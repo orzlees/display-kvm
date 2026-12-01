@@ -150,6 +150,33 @@ func (s *managementServer) handle(ctx context.Context, request model.Request) mo
 			}
 		case model.ManagementTrialStop:
 			close(release)
+		case model.ManagementActionInputTest:
+			var req model.ManagementInputTestRequest
+			if err := model.DecodeJSON(request.Management.Data, &req); err != nil {
+				response.Error = ipc.PublicError(err)
+				return response
+			}
+			now := time.Now().UTC()
+			res := model.ManagementInputTestResponse{
+				DisplayID: req.DisplayID,
+				Scheme:    req.Scheme,
+				State:     model.StateSent,
+				SentAt:    &now,
+			}
+			if req.Scheme.Protocol == model.ProtocolVCP {
+				before := uint16(15)
+				obsVal := req.Scheme.Value
+				res.BeforeValue = &before
+				res.ObservedValue = &obsVal
+				res.Observation = &model.InputObservation{Value: &obsVal, ObservedAt: now.Add(time.Millisecond)}
+				res.State = model.StateConfirmed
+			}
+			encoded, err := json.Marshal(res)
+			if err != nil {
+				response.Error = ipc.PublicError(err)
+				return response
+			}
+			management.Data = encoded
 		}
 		response.Management = &management
 	default:
@@ -365,5 +392,43 @@ func TestManagementServiceSharedBusyAndSameSessionStop(t *testing.T) {
 	service.mu.Unlock()
 	if busy {
 		t.Fatal("Step结束后共享门禁未释放")
+	}
+}
+
+func TestManagementServiceTestDisplayInput(t *testing.T) {
+	server := newManagementServer(t)
+	service := New(func() (Client, error) { return coreclient.Connect(server.root) })
+	defer service.Close()
+	if err := service.Reconnect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := service.ManagementSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. lg_input_alt 单屏直测返回 StateSent
+	lgScheme := model.InputScheme{ID: "test-lg", Protocol: model.ProtocolLGInputAlt, Value: 208}
+	lgRes, gen, err := service.TestDisplayInput(context.Background(), snapshot.Generation, "left", lgScheme)
+	if err != nil {
+		t.Fatalf("TestDisplayInput lg_input_alt 失败: %v", err)
+	}
+	if gen != snapshot.Generation || lgRes.State != model.StateSent || lgRes.DisplayID != "left" || lgRes.Scheme != lgScheme || lgRes.SentAt == nil {
+		t.Fatalf("lg_input_alt 响应不符: gen=%q res=%+v", gen, lgRes)
+	}
+
+	// 2. 标准 VCP 单屏直测返回 StateConfirmed
+	vcpScheme := model.InputScheme{ID: "test-vcp", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17}
+	vcpRes, _, err := service.TestDisplayInput(context.Background(), snapshot.Generation, "left", vcpScheme)
+	if err != nil {
+		t.Fatalf("TestDisplayInput vcp 失败: %v", err)
+	}
+	if vcpRes.State != model.StateConfirmed || vcpRes.ObservedValue == nil || *vcpRes.ObservedValue != 17 || vcpRes.BeforeValue == nil || *vcpRes.BeforeValue != 15 {
+		t.Fatalf("vcp 响应不符: %+v", vcpRes)
+	}
+
+	// 3. 非法方案在发往后台前本地拒绝
+	if _, _, err := service.TestDisplayInput(context.Background(), snapshot.Generation, "left", model.InputScheme{ID: "bad", Protocol: model.ProtocolLGInputAlt, VCPCode: 0x60, Value: 208}); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("非法方案应被本地拒绝: %v", err)
 	}
 }

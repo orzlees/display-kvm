@@ -216,6 +216,44 @@ func (s *Service) SetVCP(ctx context.Context, generation model.RuntimeGeneration
 	return result, response.Generation, nil
 }
 
+// TestDisplayInput 通过唯一管理通道对单台显示器执行即时输入切换测试（同时支持标准 vcp 与 lg_input_alt），
+// 不要求预先绑定目标主机，严格绑定 ExpectedGeneration 并核验响应与请求 DisplayID/Scheme 一致。
+func (s *Service) TestDisplayInput(ctx context.Context, generation model.RuntimeGeneration, displayID model.DisplayID, scheme model.InputScheme) (model.ManagementInputTestResponse, model.RuntimeGeneration, error) {
+	req := model.ManagementInputTestRequest{
+		DisplayID: displayID,
+		Scheme:    scheme,
+	}
+	if err := req.Validate(); err != nil {
+		return model.ManagementInputTestResponse{}, "", err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return model.ManagementInputTestResponse{}, "", err
+	}
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action:             model.ManagementActionInputTest,
+		ExpectedGeneration: generation,
+		Data:               data,
+	})
+	if err != nil {
+		return model.ManagementInputTestResponse{}, "", err
+	}
+	if response.Generation != generation {
+		return model.ManagementInputTestResponse{}, response.Generation, model.NewError(model.CodeInvalidRequest, "后台运行代已变更，请刷新后重试", nil)
+	}
+	var result model.ManagementInputTestResponse
+	if err := model.DecodeJSON(response.Data, &result); err != nil {
+		return model.ManagementInputTestResponse{}, response.Generation, err
+	}
+	if err := result.Validate(); err != nil {
+		return model.ManagementInputTestResponse{}, response.Generation, err
+	}
+	if result.DisplayID != req.DisplayID || result.Scheme != req.Scheme {
+		return model.ManagementInputTestResponse{}, response.Generation, model.NewError(model.CodeInvalidRequest, "单屏输入测试响应与请求的显示器或输入方案不一致", nil)
+	}
+	return result, response.Generation, nil
+}
+
 // DiagnoseBackend 执行后台整体枚举与后端健康诊断，返回完整 BackendDiagnostic。
 func (s *Service) DiagnoseBackend(ctx context.Context, generation model.RuntimeGeneration) (diagnostics.BackendDiagnostic, model.RuntimeGeneration, error) {
 	data, err := json.Marshal(model.ManagementDiagnoseData{})

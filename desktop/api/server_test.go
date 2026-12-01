@@ -54,6 +54,9 @@ type fakeClient struct {
 	hotReloadSeq     int
 	preparedData     map[model.RequestID]json.RawMessage
 	vcpGetErr        map[string]error
+	inputTestErr     error
+	inputTestIgnore  bool
+	inputTestReqs    []model.ManagementInputTestRequest
 	trialStopErr     error
 	diagDisplayCount int
 	vcpGetCount      int
@@ -405,6 +408,53 @@ func (f *fakeClient) Management(ctx context.Context, req model.ManagementRequest
 			Code:      d.Code,
 			Value:     &val,
 			SentAt:    &now,
+		}
+		resp.Data, _ = json.Marshal(res)
+
+	case model.ManagementActionInputTest:
+		var d model.ManagementInputTestRequest
+		_ = json.Unmarshal(req.Data, &d)
+		f.mu.Lock()
+		f.inputTestReqs = append(f.inputTestReqs, d)
+		if f.inputTestErr != nil {
+			err := f.inputTestErr
+			f.mu.Unlock()
+			return resp, err
+		}
+		ignore := f.inputTestIgnore
+		k := vcpKey(d.DisplayID, 0x60)
+		beforeVal, hasBefore := f.vcpValues[k]
+		if d.Scheme.Protocol == model.ProtocolVCP && !ignore {
+			f.vcpValues[k] = d.Scheme.Value
+		}
+		afterVal := f.vcpValues[k]
+		f.mu.Unlock()
+		now := time.Now().UTC()
+		res := model.ManagementInputTestResponse{
+			DisplayID: d.DisplayID,
+			Scheme:    d.Scheme,
+			State:     model.StateSent,
+			SentAt:    &now,
+		}
+		if d.Scheme.Protocol == model.ProtocolVCP {
+			if hasBefore && beforeVal > 0 {
+				bv := beforeVal
+				res.BeforeValue = &bv
+			}
+			if afterVal > 0 {
+				ov := afterVal
+				res.ObservedValue = &ov
+				res.Observation = &model.InputObservation{
+					Value:      &ov,
+					ObservedAt: now.Add(time.Millisecond),
+				}
+				if ov == d.Scheme.Value {
+					res.State = model.StateConfirmed
+				} else {
+					res.State = model.StateSent
+					res.ReadbackUnchanged = true
+				}
+			}
 		}
 		resp.Data, _ = json.Marshal(res)
 

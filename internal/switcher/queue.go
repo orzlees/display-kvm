@@ -42,6 +42,7 @@ type outcome struct {
 	switchResult model.SwitchResult
 	preview      model.InputPreviewStatus
 	vcpResult    model.VCPResult
+	inputTest    model.ManagementInputTestResponse
 	devices      []model.Device
 	capabilities model.DeviceCapabilities
 	observation  model.InputObservation
@@ -269,6 +270,95 @@ func (q *Queue) SetVCP(ctx context.Context, req model.VCPWriteRequest) (model.VC
 		return model.VCPResult{}, err
 	}
 	return result.vcpResult.Clone(), nil
+}
+
+// TestInput通过唯一串行工作协程对单台显示器执行即时输入切换测试（同时支持标准vcp与lg_input_alt），
+// 不要求目标主机已关联该方案。写入不经过自动重试；写后读回失败降级为StateSent而不将已发切换判失败；
+// 若写后读回成功但端口值不等于目标值，则保持StateSent并标记ReadbackUnchanged以便上层给出明确提示。
+func (q *Queue) TestInput(ctx context.Context, displayID model.DisplayID, scheme model.InputScheme) (model.ManagementInputTestResponse, error) {
+	if err := q.validateDisplayID(displayID); err != nil {
+		return model.ManagementInputTestResponse{}, err
+	}
+	if err := scheme.Validate(); err != nil {
+		return model.ManagementInputTestResponse{}, err
+	}
+	result, err := q.readJob(ctx, func(ctx context.Context) outcome {
+		device, err := q.resolveDevice(ctx, displayID)
+		if err != nil {
+			return outcome{err: err}
+		}
+		caps, err := retryRead(ctx, func(ctx context.Context) (model.DeviceCapabilities, error) {
+			return q.backend.Capabilities(ctx, device)
+		})
+		if err != nil {
+			return outcome{err: operationError(err)}
+		}
+		if caps.UnavailableReason != "" {
+			return outcome{err: model.NewError(model.CodeBackendUnavailable, "显示器当前控制能力不可用："+caps.UnavailableReason, nil)}
+		}
+		supported := false
+		for _, protocol := range caps.Protocols {
+			if protocol == scheme.Protocol {
+				supported = true
+				break
+			}
+		}
+		if !supported {
+			return outcome{err: model.NewError(model.CodeUnsupportedProtocol, "显示器后端不支持该输入协议", nil)}
+		}
+		var beforeValue *uint16
+		if caps.CanReadInput {
+			obs, readErr := q.readObservation(ctx, device, scheme)
+			if readErr == nil && validObservation(obs) {
+				v := *obs.Value
+				beforeValue = &v
+			}
+			// 预读遇到取消或超时须阻止写入；其余读失败（含私有协议不支持读回）仅忽略，不阻断写入。
+			if code := model.CodeOf(readErr); code == model.CodeCanceled || code == model.CodeTimeout {
+				return outcome{err: operationError(readErr)}
+			}
+		}
+		if ctx.Err() != nil {
+			return outcome{err: operationError(ctx.Err())}
+		}
+		receipt, err := q.backend.SetInput(ctx, device, scheme)
+		if err != nil {
+			return outcome{err: operationError(errors.Join(err, ctx.Err()))}
+		}
+		if receipt.SentAt.IsZero() {
+			return outcome{err: model.NewError(model.CodeTransport, "后端未提供有效发送回执，提交结果未知", nil)}
+		}
+		sentAt := receipt.SentAt
+		resp := model.ManagementInputTestResponse{
+			DisplayID:   displayID,
+			Scheme:      scheme,
+			State:       model.StateSent,
+			SentAt:      &sentAt,
+			BeforeValue: beforeValue,
+		}
+		if caps.CanReadInput && ctx.Err() == nil {
+			readCtx, cancelRead := context.WithTimeout(ctx, 2*time.Second)
+			obs, readErr := q.readObservation(readCtx, device, scheme)
+			cancelRead()
+			if readErr == nil && validObservation(obs) && !obs.ObservedAt.Before(sentAt) {
+				clonedObs := cloneObservation(obs)
+				observed := *clonedObs.Value
+				resp.ObservedValue = &observed
+				resp.Observation = &clonedObs
+				if observed == scheme.Value {
+					resp.State = model.StateConfirmed
+				} else {
+					resp.State = model.StateSent
+					resp.ReadbackUnchanged = true
+				}
+			}
+		}
+		return outcome{inputTest: resp}
+	})
+	if err != nil {
+		return model.ManagementInputTestResponse{}, err
+	}
+	return result.inputTest.Clone(), nil
 }
 
 func (q *Queue) readJob(ctx context.Context, run func(context.Context) outcome) (outcome, error) {

@@ -99,6 +99,26 @@ func formatInputPortLabel(value uint16) string {
 	}
 }
 
+// formatInputSchemeLabel 根据协议返回可读输入口名称；标准 VCP 沿用 formatInputPortLabel，
+// LG 专用协议展示常见端口映射与十六进制值，便于核对硬件实测参数。
+func formatInputSchemeLabel(protocol model.InputProtocol, value uint16) string {
+	if protocol != model.ProtocolLGInputAlt {
+		return formatInputPortLabel(value)
+	}
+	switch value {
+	case 144:
+		return "LG HDMI 1 (144 / 0x90)"
+	case 145:
+		return "LG HDMI 2 (145 / 0x91)"
+	case 208:
+		return "LG DisplayPort 1 (208 / 0xD0)"
+	case 209:
+		return "LG DisplayPort 2 (209 / 0xD1)"
+	default:
+		return fmt.Sprintf("LG 输入值 %d (0x%X)", value, value)
+	}
+}
+
 type displaysModule struct {
 	service *app.Service
 	opMu    sync.Mutex
@@ -1932,7 +1952,10 @@ type displayTestInputResponse struct {
 	DisplayID         model.DisplayID         `json:"display_id"`
 	State             model.ExecutionState    `json:"state"`
 	SentAt            *time.Time              `json:"sent_at,omitempty"`
+	BeforeValue       *uint16                 `json:"before_value,omitempty"`
+	ObservedValue     *uint16                 `json:"observed_value,omitempty"`
 	Observation       *model.InputObservation `json:"observation,omitempty"`
+	ReadbackUnchanged bool                    `json:"readback_unchanged,omitempty"`
 	CurrentInputLabel string                  `json:"current_input_label,omitempty"`
 	Message           string                  `json:"message"`
 }
@@ -1969,16 +1992,12 @@ func (s *Server) handleDisplayTestInput(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var (
-		protocol model.InputProtocol
-		vcpCode  uint8
-		value    uint16
-	)
+	var scheme model.InputScheme
 	if req.SchemeID != "" {
 		found := false
 		for _, sc := range cfg.InputSchemes {
 			if sc.ID == req.SchemeID {
-				protocol, vcpCode, value = sc.Protocol, sc.VCPCode, sc.Value
+				scheme = sc
 				found = true
 				break
 			}
@@ -1988,7 +2007,7 @@ func (s *Server) handleDisplayTestInput(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	} else {
-		protocol = req.Protocol
+		protocol := req.Protocol
 		if protocol == "" {
 			protocol = model.ProtocolVCP
 		}
@@ -1996,153 +2015,27 @@ func (s *Server) handleDisplayTestInput(w http.ResponseWriter, r *http.Request) 
 			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "value", message: "输入值必须为 1 至 65535"})
 			return
 		}
-		value = *req.Value
+		var vcpCode uint8
 		if req.VCPCode != nil {
 			vcpCode = *req.VCPCode
 		} else if protocol == model.ProtocolVCP {
 			vcpCode = 0x60
 		}
+		scheme = model.InputScheme{
+			ID:       "test-input",
+			Protocol: protocol,
+			VCPCode:  vcpCode,
+			Value:    *req.Value,
+		}
 	}
-	if err := (model.InputScheme{ID: "test-input", Protocol: protocol, VCPCode: vcpCode, Value: value}).Validate(); err != nil {
+	if err := scheme.Validate(); err != nil {
 		s.writeError(w, http.StatusBadRequest, err)
 		return
 	}
 
-	if protocol == model.ProtocolVCP {
-		vcpRes, _, err := m.service.SetVCP(r.Context(), gen, model.VCPWriteRequest{
-			DisplayID: displayID,
-			Code:      vcpCode,
-			Value:     value,
-		})
-		if err != nil {
-			s.writeJSON(w, http.StatusOK, displayTestInputResponse{
-				DisplayID: displayID,
-				State:     model.StateFailed,
-				Message:   err.Error(),
-			})
-			return
-		}
-		resp := displayTestInputResponse{
-			DisplayID:         displayID,
-			State:             model.StateSent,
-			SentAt:            vcpRes.SentAt,
-			CurrentInputLabel: formatInputPortLabel(value),
-			Message:           fmt.Sprintf("已发送输入切换指令（%s），请目视确认屏幕画面变化", formatInputPortLabel(value)),
-		}
-		// 写入成功后尝试一次非致命读回，若读回匹配则升级为 confirmed 并刷新缓存；切走失联时仍保持 sent。
-		if vcpCode == 0x60 {
-			readCtx, cancelRead := context.WithTimeout(r.Context(), 2*time.Second)
-			readRes, _, readErr := m.service.ReadVCP(readCtx, gen, model.VCPReadRequest{
-				DisplayID: displayID,
-				Code:      0x60,
-			})
-			cancelRead()
-			if readErr == nil && readRes.Error == nil && readRes.Observation != nil && readRes.Observation.Value > 0 {
-				obsVal := readRes.Observation.Value
-				obs := &model.InputObservation{
-					Value:      &obsVal,
-					ObservedAt: readRes.Observation.ObservedAt,
-				}
-				label := formatInputPortLabel(obsVal)
-				resp.Observation = obs
-				resp.CurrentInputLabel = label
-				if obsVal == value && (resp.SentAt == nil || !obs.ObservedAt.Before(*resp.SentAt)) {
-					resp.State = model.StateConfirmed
-					resp.Message = fmt.Sprintf("已发送并读回确认输入源为 %s（仍请目视确认画面）", label)
-				}
-				m.mu.Lock()
-				if existing := m.diagnostics[displayID]; existing != nil {
-					existing.ProbedAt = time.Now().UTC()
-					existing.DDCStatus = "ok"
-					existing.DDCMessage = ""
-					existing.Readable = true
-					existing.CurrentInputCode = 0x60
-					vCopy := obsVal
-					existing.CurrentInputValue = &vCopy
-					existing.CurrentInputLabel = label
-				}
-				m.mu.Unlock()
-				s.BroadcastState()
-			}
-		}
-		s.writeJSON(w, http.StatusOK, resp)
-		return
-	}
-
-	// LG 专用协议（lg_input_alt）：查找当前配置中映射到该显示器及方案的目标，借由后台唯一队列单步试切执行。
-	schemeByID := make(map[model.SchemeID]model.InputScheme, len(cfg.InputSchemes))
-	for _, sc := range cfg.InputSchemes {
-		schemeByID[sc.ID] = sc
-	}
-	var matchedTarget model.TargetID
-	for _, t := range cfg.Targets {
-		for _, in := range t.Inputs {
-			if in.DisplayID != displayID {
-				continue
-			}
-			if req.SchemeID != "" && in.SchemeID == req.SchemeID {
-				matchedTarget = t.ID
-				break
-			}
-			if sc, ok := schemeByID[in.SchemeID]; ok && sc.Protocol == protocol && sc.Value == value {
-				matchedTarget = t.ID
-				break
-			}
-		}
-		if matchedTarget != "" {
-			break
-		}
-	}
-	if matchedTarget == "" {
-		s.writeError(w, http.StatusBadRequest, &apiError{
-			status:  http.StatusBadRequest,
-			code:    model.CodeUnsupportedOperation,
-			field:   "protocol",
-			message: "LG 专用输入协议（lg_input_alt）需先将该方案关联到目标主机后再执行单屏测试；标准 VCP 0x60 协议可直接即时测试",
-		})
-		return
-	}
-
-	reqID, err := freshID("test-")
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	beginResp, err := m.manage(r.Context(), model.ManagementRequest{
-		Action:             model.ManagementTrialBegin,
-		ExpectedGeneration: gen,
-	}, model.ManagementTrialBeginData{
-		Requests: []model.SwitchRequest{{
-			ID:         model.RequestID(reqID),
-			TargetID:   matchedTarget,
-			DisplayIDs: []model.DisplayID{displayID},
-		}},
-	})
-	if err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	if beginResp.Session == nil {
-		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回有效测试会话"})
-		return
-	}
-	sessionID := beginResp.Session.ID
-	defer func() {
-		stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancelStop()
-		_, _ = m.manage(stopCtx, model.ManagementRequest{
-			Action:             model.ManagementTrialStop,
-			ExpectedGeneration: gen,
-			SessionID:          sessionID,
-		}, nil)
-	}()
-
-	stepResp, err := m.manage(r.Context(), model.ManagementRequest{
-		Action:             model.ManagementTrialStep,
-		ExpectedGeneration: gen,
-		SessionID:          sessionID,
-		Confirmed:          true,
-	}, nil)
+	// 统一走单屏 input_test 管理 RPC，无论标准 VCP 0x60 还是 LG 专用协议（lg_input_alt）
+	// 均无需预先绑定目标主机即可即时测试。
+	testRes, _, err := m.service.TestDisplayInput(r.Context(), gen, displayID, scheme)
 	if err != nil {
 		s.writeJSON(w, http.StatusOK, displayTestInputResponse{
 			DisplayID: displayID,
@@ -2151,39 +2044,82 @@ func (s *Server) handleDisplayTestInput(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	var progress diagnostics.TrialProgress
-	if stepResp.Session == nil || json.Unmarshal(stepResp.Session.Progress, &progress) != nil || len(progress.Results) == 0 {
-		s.writeJSON(w, http.StatusOK, displayTestInputResponse{
-			DisplayID: displayID,
-			State:     model.StateUnknown,
-			Message:   "测试切换已提交但后台未返回逐屏结果，请观察显示器画面",
-		})
-		return
+
+	targetLabel := formatInputSchemeLabel(scheme.Protocol, scheme.Value)
+	resp := displayTestInputResponse{
+		DisplayID:         displayID,
+		State:             testRes.State,
+		SentAt:            testRes.SentAt,
+		BeforeValue:       testRes.BeforeValue,
+		ObservedValue:     testRes.ObservedValue,
+		Observation:       testRes.Observation,
+		ReadbackUnchanged: testRes.ReadbackUnchanged,
+		CurrentInputLabel: targetLabel,
 	}
-	for _, dr := range progress.Results[0].Displays {
-		if dr.DisplayID == displayID {
-			resp := displayTestInputResponse{
-				DisplayID:   displayID,
-				State:       dr.State,
-				SentAt:      dr.SentAt,
-				Observation: dr.Observation,
-				Message:     diagnostics.ExplainResult(dr),
-			}
-			if dr.Observation != nil && dr.Observation.Value != nil {
-				resp.CurrentInputLabel = formatInputPortLabel(*dr.Observation.Value)
-			}
-			if dr.Error != nil && dr.Error.Message != "" {
-				resp.Message = dr.Error.Message
-			}
-			s.writeJSON(w, http.StatusOK, resp)
-			return
+	var observedVal *uint16
+	if testRes.ObservedValue != nil && *testRes.ObservedValue > 0 {
+		v := *testRes.ObservedValue
+		observedVal = &v
+	} else if testRes.Observation != nil && testRes.Observation.Value != nil && *testRes.Observation.Value > 0 {
+		v := *testRes.Observation.Value
+		observedVal = &v
+		resp.ObservedValue = &v
+	}
+
+	switch {
+	case testRes.State == model.StateConfirmed:
+		label := targetLabel
+		if observedVal != nil {
+			label = formatInputSchemeLabel(scheme.Protocol, *observedVal)
+		}
+		resp.CurrentInputLabel = label
+		resp.Message = fmt.Sprintf("已发送并读回确认输入源为 %s（仍请目视确认画面）", label)
+	case testRes.ReadbackUnchanged:
+		observedLabel := targetLabel
+		if observedVal != nil {
+			observedLabel = formatInputSchemeLabel(scheme.Protocol, *observedVal)
+		}
+		resp.CurrentInputLabel = observedLabel
+		if scheme.Protocol == model.ProtocolVCP {
+			resp.Message = fmt.Sprintf("已发送输入切换指令（目标 %s），但写后读回仍为 %s。请检查端口编号是否正确，若为 LG 显示器建议改试「LG 专用输入协议（lg_input_alt）」", targetLabel, observedLabel)
+		} else {
+			resp.Message = fmt.Sprintf("已发送输入切换指令（目标 %s），但写后读回仍为 %s，请检查端口编号并目视确认屏幕画面", targetLabel, observedLabel)
+		}
+	case testRes.State == model.StateSent:
+		if scheme.Protocol == model.ProtocolLGInputAlt {
+			resp.Message = fmt.Sprintf("已通过 LG 专用输入协议（lg_input_alt）发送输入切换指令（%s）；该协议不支持自动读回，请目视确认屏幕画面变化", targetLabel)
+		} else {
+			resp.Message = fmt.Sprintf("已发送输入切换指令（%s），请目视确认屏幕画面变化", targetLabel)
+		}
+	default:
+		if testRes.Message != "" {
+			resp.Message = testRes.Message
+		} else if testRes.Error != nil && testRes.Error.Message != "" {
+			resp.Message = testRes.Error.Message
+		} else {
+			resp.Message = "测试切换已提交但结果未知，请目视确认屏幕画面"
 		}
 	}
-	s.writeJSON(w, http.StatusOK, displayTestInputResponse{
-		DisplayID: displayID,
-		State:     model.StateUnknown,
-		Message:   "未在测试结果中找到目标显示器记录",
-	})
+
+	// 标准 VCP 0x60 读回有效时同步刷新内存诊断缓存并广播状态。
+	if scheme.Protocol == model.ProtocolVCP && observedVal != nil {
+		label := formatInputPortLabel(*observedVal)
+		m.mu.Lock()
+		if existing := m.diagnostics[displayID]; existing != nil {
+			existing.ProbedAt = time.Now().UTC()
+			existing.DDCStatus = "ok"
+			existing.DDCMessage = ""
+			existing.Readable = true
+			existing.CurrentInputCode = 0x60
+			vCopy := *observedVal
+			existing.CurrentInputValue = &vCopy
+			existing.CurrentInputLabel = label
+		}
+		m.mu.Unlock()
+		s.BroadcastState()
+	}
+
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 func generateSchemeID(displayID model.DisplayID, name string, protocol model.InputProtocol, value uint16, existing []model.InputScheme) (model.SchemeID, error) {

@@ -1035,6 +1035,28 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 		if err != nil {
 			return response, err
 		}
+	case model.ManagementActionInputTest:
+		var data model.ManagementInputTestRequest
+		if err := managementData(request.Data, &data); err != nil {
+			return response, err
+		}
+		if request.SessionID != "" || request.CommitID != "" || request.Confirmed {
+			return response, managementError("data", "单屏输入测试仅接受显示器与输入方案参数")
+		}
+		if err := data.Validate(); err != nil {
+			return response, err
+		}
+		result, err := round.queue.TestInput(ctx, data.DisplayID, data.Scheme)
+		if err != nil {
+			return response, err
+		}
+		if err := result.Validate(); err != nil {
+			return response, model.NewError(model.CodeInternal, "单屏输入测试结果无效", err)
+		}
+		response.Data, err = json.Marshal(result)
+		if err != nil {
+			return response, err
+		}
 	default:
 		return response, model.NewError(model.CodeUnsupportedOperation, "不支持的管理动作", nil)
 	}

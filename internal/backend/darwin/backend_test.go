@@ -202,15 +202,24 @@ func TestExplicitInputStrategiesAndSendEvidence(t *testing.T) {
 				return CommandOutput{Stdout: "Writing " + tc.decimal + "\n"}, nil
 			}))
 			started := time.Now()
-			observation, err := b.ReadInput(context.Background(), testDevice(), testScheme(tc.protocol, tc.value))
-			if err != nil || observation.Value == nil || *observation.Value != tc.value || observation.ObservedAt.Before(started) {
-				t.Fatalf("读取必须来自本次命令：%+v，%v", observation, err)
+			observation, readErr := b.ReadInput(context.Background(), testDevice(), testScheme(tc.protocol, tc.value))
+			if tc.protocol == model.ProtocolLGInputAlt {
+				if model.CodeOf(readErr) != model.CodeUnsupportedOperation || observation.Value != nil || !observation.ObservedAt.IsZero() {
+					t.Fatalf("LG专用协议读回必须返回unsupported_operation且不返回观测：%+v，%v", observation, readErr)
+				}
+			} else if readErr != nil || observation.Value == nil || *observation.Value != tc.value || observation.ObservedAt.Before(started) {
+				t.Fatalf("读取必须来自本次命令：%+v，%v", observation, readErr)
 			}
 			receipt, err := b.SetInput(context.Background(), testDevice(), testScheme(tc.protocol, tc.value))
 			if err != nil || receipt.SentAt.IsZero() || receipt.SentAt.Before(started) {
 				t.Fatalf("成功发送须有非零回执：%+v，%v", receipt, err)
 			}
-			want := [][]string{{"display", "list"}, {"display", "uuid=" + firstUUID, "get", tc.field}, {"display", "list"}, {"display", "uuid=" + firstUUID, "set", tc.field, tc.decimal}}
+			var want [][]string
+			if tc.protocol == model.ProtocolLGInputAlt {
+				want = [][]string{{"display", "list"}, {"display", "uuid=" + firstUUID, "set", tc.field, tc.decimal}}
+			} else {
+				want = [][]string{{"display", "list"}, {"display", "uuid=" + firstUUID, "get", tc.field}, {"display", "list"}, {"display", "uuid=" + firstUUID, "set", tc.field, tc.decimal}}
+			}
 			if !reflect.DeepEqual(commands, want) {
 				t.Fatalf("协议参数应保持原值且无回退/重试：got=%q want=%q", commands, want)
 			}
@@ -242,12 +251,16 @@ func TestStaleOrAlteredDevicesNeverStartInputIO(t *testing.T) {
 			for _, scheme := range []model.InputScheme{testScheme(model.ProtocolVCP, 17), testScheme(model.ProtocolLGInputAlt, 0xD0)} {
 				observation, readErr := b.ReadInput(context.Background(), tc.device, scheme)
 				receipt, writeErr := b.SetInput(context.Background(), tc.device, scheme)
-				if model.CodeOf(readErr) != model.CodeNotFound || model.CodeOf(writeErr) != model.CodeNotFound || observation.Value != nil || !observation.ObservedAt.IsZero() || !receipt.SentAt.IsZero() {
+				wantReadCode := model.CodeNotFound
+				if scheme.Protocol == model.ProtocolLGInputAlt {
+					wantReadCode = model.CodeUnsupportedOperation
+				}
+				if model.CodeOf(readErr) != wantReadCode || model.CodeOf(writeErr) != model.CodeNotFound || observation.Value != nil || !observation.ObservedAt.IsZero() || !receipt.SentAt.IsZero() {
 					t.Fatalf("失效身份不得读写或产生结果证据：observation=%+v receipt=%+v read=%v write=%v", observation, receipt, readErr, writeErr)
 				}
 			}
-			if calls != 4 {
-				t.Fatalf("每次读写只能重新枚举，不得启动输入命令：calls=%d", calls)
+			if calls != 3 {
+				t.Fatalf("仅标准VCP读与两次写入需重新枚举，不得启动输入命令：calls=%d", calls)
 			}
 		})
 	}
@@ -310,60 +323,92 @@ func TestCommandFailuresKeepStageCauseAndNeverBecomeSuccess(t *testing.T) {
 	}
 }
 
-func TestLGReadbackFailureDoesNotConfirmSubmittedWrite(t *testing.T) {
-	underlying := errors.New("fixture private read failed")
-	for _, tc := range []struct {
-		name, stdout string
-		err          error
-	}{
-		{"transport failure", "DDC communication failure: fixture private read\n", underlying},
-		{"value with failed exit", "208\n", underlying},
-		{"empty", "", nil},
-		{"zero", "0\n", nil},
-		{"overflow", "65536\n", nil},
-		{"negative", "-1\n", nil},
-		{"signed decimal", "+208\n", nil},
-		{"hexadecimal", "0xD0\n", nil},
-		{"multiple values", "208\n145\n", nil},
-		{"write acknowledgement", "Writing 208\n", nil},
-		{"DDC diagnostic with successful exit", "DDC communication failure: fixture private read\n", nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var commands [][]string
-			b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
-				commands = append(commands, append([]string(nil), args...))
-				switch {
-				case reflect.DeepEqual(args, []string{"display", "list"}):
-					return CommandOutput{Stdout: firstList}, nil
-				case reflect.DeepEqual(args, []string{"display", "uuid=" + firstUUID, "set", "input-alt", "208"}):
-					return CommandOutput{Stdout: "Writing 208\n"}, nil
-				case reflect.DeepEqual(args, []string{"display", "uuid=" + firstUUID, "get", "input-alt"}):
-					return CommandOutput{Stdout: tc.stdout}, tc.err
-				default:
-					t.Fatalf("私有读回失败不得重试、回退或补发切换：%q", args)
-					return CommandOutput{}, nil
-				}
-			}))
-			scheme := testScheme(model.ProtocolLGInputAlt, 0xD0)
-			receipt, err := b.SetInput(context.Background(), testDevice(), scheme)
-			if err != nil || receipt.SentAt.IsZero() {
-				t.Fatalf("有效写入确认应产生提交回执：%+v，%v", receipt, err)
-			}
-			// LG私有写入可提交而读回仍不可用；不能拿目标值或Writing文本
-			// 补造观测，否则上层会误将不可安全恢复的方案用于预览。
-			observation, err := b.ReadInput(context.Background(), testDevice(), scheme)
-			if model.CodeOf(err) != model.CodeTransport || observation.Value != nil || !observation.ObservedAt.IsZero() {
-				t.Fatalf("私有读回失败不能确认目标值或提供恢复依据：%+v，%v", observation, err)
-			}
-			if tc.err != nil && !errors.Is(err, tc.err) {
-				t.Fatalf("私有读回须保留工具失败根因：%v", err)
-			}
-			want := [][]string{{"display", "list"}, {"display", "uuid=" + firstUUID, "set", "input-alt", "208"}, {"display", "list"}, {"display", "uuid=" + firstUUID, "get", "input-alt"}}
-			if !reflect.DeepEqual(commands, want) {
-				t.Fatalf("提交后仅允许独立读取，不得回退或盲目恢复：got=%q want=%q", commands, want)
-			}
-		})
+func TestLGReadbackIsUnsupportedAndNeverInvokesGetInputAlt(t *testing.T) {
+	var commands [][]string
+	b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+		commands = append(commands, append([]string(nil), args...))
+		switch {
+		case reflect.DeepEqual(args, []string{"display", "list"}):
+			return CommandOutput{Stdout: firstList}, nil
+		case reflect.DeepEqual(args, []string{"display", "uuid=" + firstUUID, "set", "input-alt", "208"}):
+			return CommandOutput{Stdout: "Writing 208\n"}, nil
+		case reflect.DeepEqual(args, []string{"display", "uuid=" + firstUUID, "get", "input-alt"}):
+			// 实测LG显示器可能返回非端口状态值63328；后端必须直接拒绝私有读回，绝不调用该命令。
+			t.Fatalf("LG专用协议不允许调用get input-alt：%q", args)
+			return CommandOutput{Stdout: "63328\n"}, nil
+		default:
+			t.Fatalf("未预期的m1ddc调用：%q", args)
+			return CommandOutput{}, nil
+		}
+	}))
+	scheme := testScheme(model.ProtocolLGInputAlt, 0xD0)
+	receipt, err := b.SetInput(context.Background(), testDevice(), scheme)
+	if err != nil || receipt.SentAt.IsZero() {
+		t.Fatalf("有效LG写入确认应产生提交回执：%+v，%v", receipt, err)
 	}
+	observation, err := b.ReadInput(context.Background(), testDevice(), scheme)
+	if model.CodeOf(err) != model.CodeUnsupportedOperation || observation.Value != nil || !observation.ObservedAt.IsZero() {
+		t.Fatalf("LG私有读回必须返回unsupported_operation且不提供观测：%+v，%v", observation, err)
+	}
+	want := [][]string{{"display", "list"}, {"display", "uuid=" + firstUUID, "set", "input-alt", "208"}}
+	if !reflect.DeepEqual(commands, want) {
+		t.Fatalf("LG读回被拒后不得触发多余命令：got=%q want=%q", commands, want)
+	}
+}
+
+func TestCommandFailureSummaryPropagatesAndRedactsPaths(t *testing.T) {
+	underlying := errors.New("exit status 1")
+	t.Run("DDC communication failure propagates into public error message", func(t *testing.T) {
+		b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			if reflect.DeepEqual(args, []string{"display", "list"}) {
+				return CommandOutput{Stdout: firstList}, nil
+			}
+			return CommandOutput{Stdout: "DDC communication failure: I/O timeout on display\nsecond line ignored\n"}, underlying
+		}))
+		_, err := b.SetInput(context.Background(), testDevice(), testScheme(model.ProtocolVCP, 17))
+		var classified *model.Error
+		if !errors.As(err, &classified) || classified == nil {
+			t.Fatalf("期望model.Error，得到%v", err)
+		}
+		if classified.Code != model.CodeTransport {
+			t.Fatalf("期望CodeTransport，得到%s", classified.Code)
+		}
+		if !strings.Contains(classified.Message, "DDC communication failure: I/O timeout on display") {
+			t.Fatalf("公共错误消息未透传DDC失败原因：%q", classified.Message)
+		}
+		if strings.Contains(classified.Message, "\n") || strings.Contains(classified.Message, "second line ignored") {
+			t.Fatalf("公共错误消息应截断为单行：%q", classified.Message)
+		}
+	})
+
+	t.Run("local absolute paths are redacted and long messages are truncated", func(t *testing.T) {
+		longDetail := strings.Repeat("x", 220)
+		b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			if reflect.DeepEqual(args, []string{"display", "list"}) {
+				return CommandOutput{Stdout: firstList}, nil
+			}
+			return CommandOutput{
+				Stdout: fmt.Sprintf("%s: failed at /Users/alice/secret/path and /dev/i2c-1: %s\n", testToolPath(), longDetail),
+			}, underlying
+		}))
+		_, err := b.ReadInput(context.Background(), testDevice(), testScheme(model.ProtocolVCP, 17))
+		var classified *model.Error
+		if !errors.As(err, &classified) || classified == nil {
+			t.Fatalf("期望model.Error，得到%v", err)
+		}
+		for _, forbidden := range []string{"/Users/alice", "secret/path", "/dev/i2c-1", testToolPath()} {
+			if strings.Contains(classified.Message, forbidden) {
+				t.Fatalf("公共错误消息泄露了本地路径 %q：%q", forbidden, classified.Message)
+			}
+		}
+		if !strings.Contains(classified.Message, "...") {
+			t.Fatalf("超长错误摘要应被截断：%q", classified.Message)
+		}
+		summary := summarizeCommandError(CommandOutput{Stdout: longDetail}, testToolPath())
+		if len([]rune(summary)) > maxPublicErrorSummaryRunes {
+			t.Fatalf("错误摘要超过上限：%d > %d", len([]rune(summary)), maxPublicErrorSummaryRunes)
+		}
+	})
 }
 
 func TestMalformedSuccessfulReadOrWriteIsNotEvidence(t *testing.T) {

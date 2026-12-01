@@ -826,3 +826,143 @@ func TestQueueVCPSerializesWithSwitchAndEnumerate(t *testing.T) {
 		t.Fatalf("VCP操作与Switch/Enumerate存在并发争用或陈旧句柄：concurrent=%v stale=%v", base.concurrent, base.stale)
 	}
 }
+
+func TestQueueTestInputProtocolsReadbackAndDegradation(t *testing.T) {
+	t.Run("VCP confirmed with before and observed values", func(t *testing.T) {
+		f := &fakeBackend{}
+		current := uint16(15)
+		f.capsHook = func(model.Device) (model.DeviceCapabilities, error) {
+			return model.DeviceCapabilities{Protocols: []model.InputProtocol{model.ProtocolVCP, model.ProtocolLGInputAlt}, CanReadInput: true}, nil
+		}
+		f.readHook = func(_ context.Context, _ model.Device, _ model.InputScheme, _ int) (model.InputObservation, error) {
+			v := current
+			return model.InputObservation{Value: &v, ObservedAt: time.Now()}, nil
+		}
+		f.writeHook = func(_ context.Context, _ model.Device, scheme model.InputScheme) (model.WriteReceipt, error) {
+			current = scheme.Value
+			return model.WriteReceipt{SentAt: time.Now()}, nil
+		}
+		q := newTestQueue(t, f, switchConfig())
+		scheme := model.InputScheme{ID: "test-hdmi", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17}
+		res, err := q.TestInput(context.Background(), "left", scheme)
+		if err != nil {
+			t.Fatalf("TestInput VCP失败：%v", err)
+		}
+		if res.State != model.StateConfirmed || res.ReadbackUnchanged ||
+			res.BeforeValue == nil || *res.BeforeValue != 15 ||
+			res.ObservedValue == nil || *res.ObservedValue != 17 || res.SentAt == nil {
+			t.Fatalf("VCP确认结果不符：%+v", res)
+		}
+	})
+
+	t.Run("VCP readback unchanged marks ReadbackUnchanged", func(t *testing.T) {
+		f := &fakeBackend{}
+		f.readHook = func(_ context.Context, _ model.Device, _ model.InputScheme, _ int) (model.InputObservation, error) {
+			// 模拟LG显示器静默忽略VCP 0x60写入，写后读回仍为旧端口15
+			v := uint16(15)
+			return model.InputObservation{Value: &v, ObservedAt: time.Now()}, nil
+		}
+		q := newTestQueue(t, f, switchConfig())
+		scheme := model.InputScheme{ID: "test-hdmi", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17}
+		res, err := q.TestInput(context.Background(), "left", scheme)
+		if err != nil {
+			t.Fatalf("TestInput VCP未变场景不应返回错误：%v", err)
+		}
+		if res.State != model.StateSent || !res.ReadbackUnchanged ||
+			res.BeforeValue == nil || *res.BeforeValue != 15 ||
+			res.ObservedValue == nil || *res.ObservedValue != 15 {
+			t.Fatalf("写后读回仍为旧端口应判StateSent+ReadbackUnchanged：%+v", res)
+		}
+	})
+
+	t.Run("VCP post-write readback failure degrades to StateSent", func(t *testing.T) {
+		f := &fakeBackend{}
+		f.readHook = func(_ context.Context, _ model.Device, _ model.InputScheme, call int) (model.InputObservation, error) {
+			if call == 1 {
+				v := uint16(15)
+				return model.InputObservation{Value: &v, ObservedAt: time.Now()}, nil
+			}
+			return model.InputObservation{}, model.NewError(model.CodeUnreachable, "切走后DDC通道断开", nil)
+		}
+		q := newTestQueue(t, f, switchConfig())
+		scheme := model.InputScheme{ID: "test-hdmi", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17}
+		res, err := q.TestInput(context.Background(), "left", scheme)
+		if err != nil {
+			t.Fatalf("写后读回失败应降级为StateSent而非判失败：%v", err)
+		}
+		if res.State != model.StateSent || res.ReadbackUnchanged || res.ObservedValue != nil || res.BeforeValue == nil || *res.BeforeValue != 15 {
+			t.Fatalf("写后失联降级结果不符：%+v", res)
+		}
+	})
+
+	t.Run("LG input_alt works without target and without readback", func(t *testing.T) {
+		for _, canRead := range []bool{false, true} {
+			f := &fakeBackend{}
+			f.capsHook = func(model.Device) (model.DeviceCapabilities, error) {
+				return model.DeviceCapabilities{Protocols: []model.InputProtocol{model.ProtocolVCP, model.ProtocolLGInputAlt}, CanReadInput: canRead}, nil
+			}
+			f.readHook = func(_ context.Context, _ model.Device, scheme model.InputScheme, _ int) (model.InputObservation, error) {
+				if scheme.Protocol == model.ProtocolLGInputAlt {
+					return model.InputObservation{}, model.NewError(model.CodeUnsupportedOperation, "LG不支持读回", nil)
+				}
+				v := uint16(15)
+				return model.InputObservation{Value: &v, ObservedAt: time.Now()}, nil
+			}
+			cfg := switchConfig()
+			cfg.Targets = nil
+			cfg.Groups = nil
+			q := newTestQueue(t, f, cfg)
+			scheme := model.InputScheme{ID: "lg-dp1", Protocol: model.ProtocolLGInputAlt, Value: 208}
+			res, err := q.TestInput(context.Background(), "left", scheme)
+			if err != nil {
+				t.Fatalf("canRead=%v LG单屏测试失败：%v", canRead, err)
+			}
+			if res.State != model.StateSent || res.ReadbackUnchanged || res.ObservedValue != nil || res.SentAt == nil {
+				t.Fatalf("canRead=%v LG单屏测试结果不符：%+v", canRead, res)
+			}
+			if len(f.writes) != 1 || f.writes[0].scheme != scheme {
+				t.Fatalf("canRead=%v LG单屏测试未执行SetInput：%+v", canRead, f.writes)
+			}
+		}
+	})
+
+	t.Run("unsupported protocol rejects before SetInput", func(t *testing.T) {
+		f := &fakeBackend{}
+		q := newTestQueue(t, f, switchConfig())
+		scheme := model.InputScheme{ID: "lg-dp1", Protocol: model.ProtocolLGInputAlt, Value: 208}
+		if _, err := q.TestInput(context.Background(), "left", scheme); model.CodeOf(err) != model.CodeUnsupportedProtocol {
+			t.Fatalf("不支持的协议应返回unsupported_protocol，得到%v", err)
+		}
+		if len(f.writes) != 0 {
+			t.Fatalf("拒绝不支持协议后不得写入：%d", len(f.writes))
+		}
+	})
+
+	t.Run("Switch with CanReadInput false or LG read unsupported returns StateSent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			id      model.RequestID
+			canRead bool
+		}{
+			{"CanReadInput false", "lg-switch-no-read", false},
+			{"LG ReadInput unsupported", "lg-switch-unsupported", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := &fakeBackend{}
+				f.capsHook = func(model.Device) (model.DeviceCapabilities, error) {
+					return model.DeviceCapabilities{Protocols: []model.InputProtocol{model.ProtocolLGInputAlt}, CanReadInput: tc.canRead}, nil
+				}
+				f.readHook = func(context.Context, model.Device, model.InputScheme, int) (model.InputObservation, error) {
+					return model.InputObservation{}, model.NewError(model.CodeUnsupportedOperation, "LG不支持读回", nil)
+				}
+				cfg := switchConfig()
+				cfg.InputSchemes[0] = model.InputScheme{ID: "left-port", Protocol: model.ProtocolLGInputAlt, Value: 208}
+				q := newTestQueue(t, f, cfg)
+				res := checkedSwitch(t, q, onlyLeft(tc.id))
+				if len(res.Displays) != 1 || res.Displays[0].State != model.StateSent || res.Displays[0].Error != nil {
+					t.Fatalf("不可读协议切屏应返回StateSent而非StateUnknown：%+v", res.Displays)
+				}
+			})
+		}
+	})
+}

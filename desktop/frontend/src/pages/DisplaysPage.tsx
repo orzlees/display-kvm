@@ -41,11 +41,13 @@ import type {
 import { DisplayVcpPanel } from './core/DisplayVcpStrip';
 import {
   BUILT_IN_PORT_PRESETS,
+  LG_INPUT_PRESETS,
+  extractDiagnostic,
   extractErrorMessage,
   formatHexByte,
   formatInputPortValue,
+  mapInputValueBetweenProtocols,
   parseInputValue,
-  parseVcpCodeInput,
   type QuickPortPreset,
 } from './core/format';
 
@@ -56,6 +58,25 @@ type SelectionKind =
 
 type DetailTab = 'ports' | 'vcp';
 
+interface TestInputFeedback extends DisplayTestInputResponse {
+  detail?: string;
+}
+
+function normalizeTestInputFeedback(
+  resp: DisplayTestInputResponse,
+  fallbackMessage: string,
+): TestInputFeedback {
+  const raw = resp as TestInputFeedback;
+  const rawMessage = typeof raw.message === 'string' ? raw.message.trim() : '';
+  const rawDetail = typeof raw.detail === 'string' ? raw.detail.trim() : '';
+  const detail = rawDetail && rawDetail !== rawMessage ? rawDetail : undefined;
+  return {
+    ...raw,
+    message: rawMessage || detail || fallbackMessage,
+    detail: rawMessage ? detail : undefined,
+  };
+}
+
 function resolveDisplayDiag(
   display: DisplayItemView,
   diagnostics?: Record<DisplayID, DisplayDiagnosticSnapshot>,
@@ -63,14 +84,18 @@ function resolveDisplayDiag(
   ddcStatus?: string;
   ddcMessage?: string;
   currentInputLabel?: string;
+  protocols: string[];
   probed: boolean;
 } {
   const snap = diagnostics?.[display.id];
   const ddcStatus = display.ddc_status || snap?.ddc_status;
   const ddcMessage = display.ddc_message || snap?.ddc_message;
   const currentInputLabel = display.current_input_label || snap?.current_input_label;
+  const protocols = snap?.protocols?.length
+    ? snap.protocols
+    : (snap?.diagnostic?.Capabilities?.protocols ?? []);
   const probed = Boolean(ddcStatus || display.probed_at || snap?.probed_at);
-  return { ddcStatus, ddcMessage, currentInputLabel, probed };
+  return { ddcStatus, ddcMessage, currentInputLabel, protocols, probed };
 }
 
 function ddcBadgeInfo(
@@ -112,19 +137,22 @@ function ddcBadgeInfo(
   };
 }
 
-function schemeReadableTitle(scheme: InputScheme): string {
+function schemeReadableTitle(
+  scheme: InputScheme,
+  t: (k: string, fb?: string) => string,
+): string {
   if (scheme.protocol === 'lg_input_alt') {
-    return `LG 协议 · ${scheme.value} (0x${scheme.value.toString(16).toUpperCase()})`;
+    return `${t('displays.scheme_lg_prefix', 'LG 专用')} · ${formatInputPortValue(scheme.value, 'lg_input_alt')}`;
   }
   const code = typeof scheme.vcp_code === 'number' && scheme.vcp_code > 0 ? scheme.vcp_code : 0x60;
   if (code === 0x60) {
-    return formatInputPortValue(scheme.value);
+    return formatInputPortValue(scheme.value, 'vcp');
   }
   return `VCP ${formatHexByte(code)} = ${scheme.value}`;
 }
 
 export function DisplaysPage() {
-  const { daemon, t, toast, reconnect, startDaemon, startingDaemon, setWorkbench } = useApp();
+  const { daemon, platform, t, toast, reconnect, startDaemon, startingDaemon, setWorkbench } = useApp();
 
   const [state, setState] = useState<DisplaysStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -133,7 +161,7 @@ export function DisplaysPage() {
   const [bindingBackendId, setBindingBackendId] = useState<string | null>(null);
   const [savingScheme, setSavingScheme] = useState(false);
   const [testingKey, setTestingKey] = useState<string | null>(null);
-  const [testResult, setTestResult] = useState<DisplayTestInputResponse | null>(null);
+  const [testResult, setTestResult] = useState<TestInputFeedback | null>(null);
   const [deletingScheme, setDeletingScheme] = useState<InputScheme | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
 
@@ -143,13 +171,11 @@ export function DisplaysPage() {
   // 候选设备自定义名称缓冲（支持点击前按需改名）
   const [candidateNameDrafts, setCandidateNameDrafts] = useState<Record<string, string>>({});
 
-  // 快捷添加输入端口表单状态
+  // 快捷添加输入端口表单状态（后端强约束 vcp=0x60、lg_input_alt=0，不提供必被拒绝的自定义 VCP 码输入框）
   const [portName, setPortName] = useState('');
   const [portProtocol, setPortProtocol] = useState<InputProtocol>('vcp');
-  const [portVcpCode, setPortVcpCode] = useState('0x60');
   const [portValue, setPortValue] = useState('15');
   const [portFormError, setPortFormError] = useState('');
-  const [showAdvancedCode, setShowAdvancedCode] = useState(false);
 
   const autoProbedRef = useRef(false);
   const mountedRef = useRef(true);
@@ -343,16 +369,33 @@ export function DisplaysPage() {
   );
 
   const applyPresetChip = useCallback((preset: QuickPortPreset) => {
-    setPortProtocol('vcp');
-    setPortVcpCode(formatHexByte(preset.vcp_code));
+    setPortProtocol(preset.protocol);
     setPortValue(String(preset.value));
     setPortName(preset.label.replace(/\s*\(\d+\)$/, ''));
     setPortFormError('');
   }, []);
 
+  const handleProtocolChange = useCallback(
+    (next: InputProtocol) => {
+      if (next === portProtocol) return;
+      const parsed = parseInputValue(portValue);
+      if (parsed !== null) {
+        const mapped = mapInputValueBetweenProtocols(parsed, portProtocol, next);
+        if (mapped !== null) {
+          setPortValue(String(mapped));
+        }
+      } else if (!portValue.trim()) {
+        setPortValue(next === 'lg_input_alt' ? '208' : '15');
+      }
+      setPortProtocol(next);
+      setPortFormError('');
+    },
+    [portProtocol, portValue],
+  );
+
   const parseFormPortInputs = useCallback((): {
     protocol: InputProtocol;
-    vcpCode?: number;
+    vcpCode: number;
     value: number;
     name: string;
   } | null => {
@@ -362,22 +405,13 @@ export function DisplaysPage() {
       setPortFormError(t('devices.error.input_value', '输入值必须是 1–65535 的十进制或 0x 十六进制整数'));
       return null;
     }
-    let vcpCode: number | undefined;
-    if (portProtocol === 'vcp') {
-      const parsedCode = parseVcpCodeInput(portVcpCode);
-      if (parsedCode === null) {
-        setPortFormError(t('displays.error.vcp_code', 'VCP 特性码必须为 1–255（十进制或 0x 十六进制）'));
-        return null;
-      }
-      vcpCode = parsedCode;
-    }
     return {
       protocol: portProtocol,
-      vcpCode,
+      vcpCode: portProtocol === 'lg_input_alt' ? 0 : 0x60,
       value: parsedVal,
       name: portName.trim(),
     };
-  }, [portName, portProtocol, portValue, portVcpCode, t]);
+  }, [portName, portProtocol, portValue, t]);
 
   const handleSaveScheme = useCallback(async () => {
     if (!selectedDisplay) return;
@@ -409,6 +443,28 @@ export function DisplaysPage() {
     }
   }, [selectedDisplay, parseFormPortInputs, syncWorkbenchSilently, t, toast]);
 
+  const presentTestInputError = useCallback(
+    (displayId: DisplayID, err: unknown) => {
+      const msg = extractErrorMessage(err);
+      const diag = extractDiagnostic(err);
+      const rawDetail = diag?.detail?.trim();
+      const detail = rawDetail && rawDetail !== msg.trim() ? rawDetail : undefined;
+      setTestResult({
+        display_id: displayId,
+        state: 'failed',
+        message: msg,
+        detail,
+      });
+      toast({
+        title: msg,
+        description: detail,
+        tone: 'danger',
+        duration: 5000,
+      });
+    },
+    [toast],
+  );
+
   const handleTestFormInput = useCallback(async () => {
     if (!selectedDisplay) return;
     const parsed = parseFormPortInputs();
@@ -422,21 +478,25 @@ export function DisplaysPage() {
         value: parsed.value,
       });
       if (!mountedRef.current) return;
-      setTestResult(resp);
+      const feedback = normalizeTestInputFeedback(resp, t('displays.test_done', '输入测试已完成'));
+      setTestResult(feedback);
       toast({
-        title: resp.message,
-        tone: resp.state === 'failed' ? 'danger' : resp.state === 'confirmed' ? 'success' : 'info',
-        duration: 3600,
+        title: feedback.message,
+        description: feedback.detail,
+        tone: feedback.state === 'failed' ? 'danger' : feedback.state === 'confirmed' ? 'success' : 'info',
+        duration: feedback.state === 'failed' ? 5000 : 4000,
       });
-      if (resp.state === 'confirmed') {
+      if (feedback.state === 'confirmed') {
         syncWorkbenchSilently();
       }
     } catch (err) {
-      toast({ title: extractErrorMessage(err), tone: 'danger' });
+      if (mountedRef.current) {
+        presentTestInputError(selectedDisplay.id, err);
+      }
     } finally {
       if (mountedRef.current) setTestingKey(null);
     }
-  }, [selectedDisplay, parseFormPortInputs, syncWorkbenchSilently, toast]);
+  }, [selectedDisplay, parseFormPortInputs, presentTestInputError, syncWorkbenchSilently, t, toast]);
 
   const handleTestSavedScheme = useCallback(
     async (scheme: InputScheme) => {
@@ -446,22 +506,26 @@ export function DisplaysPage() {
       try {
         const resp = await api.testDisplayInput(selectedDisplay.id, { scheme_id: scheme.id });
         if (!mountedRef.current) return;
-        setTestResult(resp);
+        const feedback = normalizeTestInputFeedback(resp, t('displays.test_done', '输入测试已完成'));
+        setTestResult(feedback);
         toast({
-          title: resp.message,
-          tone: resp.state === 'failed' ? 'danger' : resp.state === 'confirmed' ? 'success' : 'info',
-          duration: 3600,
+          title: feedback.message,
+          description: feedback.detail,
+          tone: feedback.state === 'failed' ? 'danger' : feedback.state === 'confirmed' ? 'success' : 'info',
+          duration: feedback.state === 'failed' ? 5000 : 4000,
         });
-        if (resp.state === 'confirmed') {
+        if (feedback.state === 'confirmed') {
           syncWorkbenchSilently();
         }
       } catch (err) {
-        toast({ title: extractErrorMessage(err), tone: 'danger' });
+        if (mountedRef.current) {
+          presentTestInputError(selectedDisplay.id, err);
+        }
       } finally {
         if (mountedRef.current) setTestingKey(null);
       }
     },
-    [selectedDisplay, syncWorkbenchSilently, toast],
+    [selectedDisplay, presentTestInputError, syncWorkbenchSilently, t, toast],
   );
 
   const handleConfirmDeleteScheme = useCallback(async () => {
@@ -848,7 +912,7 @@ export function DisplaysPage() {
                                     <div className="min-w-0 flex-1 space-y-0.5">
                                       <div className="flex flex-wrap items-center gap-2">
                                         <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                                          {schemeReadableTitle(scheme)}
+                                          {schemeReadableTitle(scheme, t)}
                                         </span>
                                         <code className="text-[11px] font-mono text-[var(--text-tertiary)]">
                                           {scheme.id}
@@ -861,7 +925,7 @@ export function DisplaysPage() {
                                       </div>
                                       <div className="text-[11.5px] text-[var(--text-tertiary)] font-mono">
                                         {scheme.protocol === 'lg_input_alt'
-                                          ? `lg_input_alt · value=${scheme.value}`
+                                          ? `lg_input_alt (0x50 / 0xF4) · value=${scheme.value} (0x${scheme.value.toString(16).toUpperCase()})`
                                           : `VCP ${formatHexByte(scheme.vcp_code || 0x60)} · value=${scheme.value}`}
                                       </div>
                                     </div>
@@ -897,7 +961,7 @@ export function DisplaysPage() {
                             <div
                               data-testid="test-input-result"
                               className={[
-                                'rounded-[var(--radius-md)] border px-3.5 py-2.5 text-[12.5px] flex flex-wrap items-center justify-between gap-2',
+                                'rounded-[var(--radius-md)] border px-3.5 py-2.5 text-[12.5px] flex flex-wrap items-start justify-between gap-2',
                                 testResult.state === 'failed'
                                   ? 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]'
                                   : testResult.state === 'confirmed'
@@ -905,14 +969,26 @@ export function DisplaysPage() {
                                     : 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]',
                               ].join(' ')}
                             >
-                              <span className="inline-flex items-center gap-1.5">
+                              <div className="flex items-start gap-1.5 min-w-0 flex-1">
                                 {testResult.state === 'confirmed' ? (
-                                  <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                                ) : testResult.state === 'failed' ? (
+                                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
                                 ) : (
-                                  <Play className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                  <Play className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
                                 )}
-                                <span>{testResult.message}</span>
-                              </span>
+                                <div className="space-y-0.5 min-w-0">
+                                  <div>{testResult.message}</div>
+                                  {testResult.detail && (
+                                    <div
+                                      data-testid="test-input-detail"
+                                      className="text-[11.5px] opacity-90 break-words"
+                                    >
+                                      {testResult.detail}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
                               {testResult.current_input_label && (
                                 <Badge tone="neutral" size="sm">
                                   {testResult.current_input_label}
@@ -933,33 +1009,112 @@ export function DisplaysPage() {
                             )}
                           />
 
-                          {/* 常用输入口预设 Chips */}
+                          {/* 协议选择与只读特性码 / 平台支持说明 */}
+                          <div className="space-y-2.5 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="text-[12px] font-medium text-[var(--text-secondary)]">
+                                {t('displays.protocol', '输入协议')}
+                              </div>
+                              <SegmentedControl<InputProtocol>
+                                ariaLabel={t('displays.protocol', '输入协议')}
+                                value={portProtocol}
+                                onChange={handleProtocolChange}
+                                options={[
+                                  { value: 'vcp', label: t('devices.protocol_vcp', '标准 DDC/CI') },
+                                  { value: 'lg_input_alt', label: t('devices.protocol_lg', 'LG 专用协议') },
+                                ]}
+                              />
+                            </div>
+
+                            <div
+                              data-testid="protocol-guidance"
+                              className="space-y-1.5 text-[12px] text-[var(--text-secondary)]"
+                            >
+                              {portProtocol === 'vcp' ? (
+                                <p>
+                                  {t(
+                                    'displays.protocol_vcp_readonly',
+                                    '标准 DDC/CI 固定使用 VCP 0x60 切换输入源；若 LG 显示器切不动，可改试「LG 专用协议」。',
+                                  )}
+                                </p>
+                              ) : (
+                                <>
+                                  <p>
+                                    {t(
+                                      'displays.protocol_lg_readonly',
+                                      'LG 专用协议自动使用 0x50 / 0xF4（无需手动填写 VCP 码），仅在标准 VCP 0x60 切不动 LG 显示器时选用。',
+                                    )}
+                                  </p>
+                                  <p className="text-[11.5px] text-[var(--text-tertiary)]">
+                                    {t(
+                                      'displays.lg_platform_support',
+                                      '平台支持：Apple Silicon macOS 与 Windows（AMD / NVIDIA）支持；Linux 与 Intel Mac 不支持。',
+                                    )}
+                                  </p>
+                                  {platform === 'linux' && (
+                                    <p
+                                      data-testid="lg-platform-warning"
+                                      className="text-[11.5px] text-[var(--warning)] flex items-start gap-1.5"
+                                    >
+                                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                                      <span>
+                                        {t(
+                                          'displays.lg_platform_linux_warn',
+                                          '当前运行环境为 Linux，通常不支持 LG 专用协议（lg_input_alt）。',
+                                        )}
+                                      </span>
+                                    </p>
+                                  )}
+                                  {diag.protocols.length > 0 && !diag.protocols.includes('lg_input_alt') && (
+                                    <p
+                                      data-testid="lg-display-unsupported-hint"
+                                      className="text-[11.5px] text-[var(--warning)] flex items-start gap-1.5"
+                                    >
+                                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                                      <span>
+                                        {t(
+                                          'displays.lg_display_unsupported_hint',
+                                          { protocols: diag.protocols.join(', ') },
+                                          `当前显示器探测到的协议列表未包含 lg_input_alt（已知协议：${diag.protocols.join(', ')}），当前环境或硬件可能不支持该协议，仍可保存或尝试测试。`,
+                                        )}
+                                      </span>
+                                    </p>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* 按协议动态切换常用输入口预设 Chips */}
                           <div className="space-y-1.5">
                             <div className="text-[12px] font-medium text-[var(--text-secondary)]">
-                              {t('displays.presets', '常用输入口预设')}
+                              {portProtocol === 'lg_input_alt'
+                                ? t('displays.presets_lg', 'LG 专用输入口预设（0x50 / 0xF4）')
+                                : t('displays.presets', '常用输入口预设')}
                             </div>
-                            <div className="flex flex-wrap gap-2">
-                              {BUILT_IN_PORT_PRESETS.map((preset) => {
-                                const isActive =
-                                  portProtocol === 'vcp' &&
-                                  portVcpCode.toLowerCase() === '0x60' &&
-                                  portValue === String(preset.value);
-                                return (
-                                  <button
-                                    key={preset.id}
-                                    type="button"
-                                    onClick={() => applyPresetChip(preset)}
-                                    className={[
-                                      'px-3 py-1.5 rounded-[var(--radius-pill)] border text-[12px] font-medium transition-colors cursor-pointer',
-                                      isActive
-                                        ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)]'
-                                        : 'bg-[var(--bg-surface)] border-[var(--border-default)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
-                                    ].join(' ')}
-                                  >
-                                    {preset.label}
-                                  </button>
-                                );
-                              })}
+                            <div className="flex flex-wrap gap-2" data-testid="port-presets-list">
+                              {(portProtocol === 'lg_input_alt' ? LG_INPUT_PRESETS : BUILT_IN_PORT_PRESETS).map(
+                                (preset) => {
+                                  const parsedCurrentValue = parseInputValue(portValue);
+                                  const isActive =
+                                    portProtocol === preset.protocol && parsedCurrentValue === preset.value;
+                                  return (
+                                    <button
+                                      key={preset.id}
+                                      type="button"
+                                      onClick={() => applyPresetChip(preset)}
+                                      className={[
+                                        'px-3 py-1.5 rounded-[var(--radius-pill)] border text-[12px] font-medium transition-colors cursor-pointer',
+                                        isActive
+                                          ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)]'
+                                          : 'bg-[var(--bg-surface)] border-[var(--border-default)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
+                                      ].join(' ')}
+                                    >
+                                      {preset.label}
+                                    </button>
+                                  );
+                                },
+                              )}
                             </div>
                           </div>
 
@@ -991,66 +1146,11 @@ export function DisplaysPage() {
                                 id="port-value-input"
                                 type="text"
                                 className="dk-input font-mono"
-                                placeholder="15"
+                                placeholder={portProtocol === 'lg_input_alt' ? '208' : '15'}
                                 value={portValue}
                                 onChange={(ev) => setPortValue(ev.target.value)}
                               />
                             </div>
-                          </div>
-
-                          {/* 可选自定义 VCP 码与 LG 协议切换 */}
-                          <div className="space-y-3">
-                            <button
-                              type="button"
-                              onClick={() => setShowAdvancedCode((prev) => !prev)}
-                              className="text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                            >
-                              {showAdvancedCode
-                                ? t('displays.hide_advanced_protocol', '收起协议与自定义 VCP 码')
-                                : t('displays.show_advanced_protocol', '自定义 VCP 特性码 / LG 专用协议（高级）')}
-                            </button>
-
-                            {showAdvancedCode && (
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
-                                <div>
-                                  <div className="block mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
-                                    {t('displays.protocol', '输入协议')}
-                                  </div>
-                                  <SegmentedControl<InputProtocol>
-                                    fullWidth
-                                    ariaLabel={t('displays.protocol', '输入协议')}
-                                    value={portProtocol}
-                                    onChange={(next) => {
-                                      setPortProtocol(next);
-                                      setPortFormError('');
-                                    }}
-                                    options={[
-                                      { value: 'vcp', label: t('devices.protocol_vcp', '标准 DDC/CI') },
-                                      { value: 'lg_input_alt', label: t('devices.protocol_lg', 'LG 专用协议') },
-                                    ]}
-                                  />
-                                </div>
-
-                                {portProtocol === 'vcp' && (
-                                  <div>
-                                    <label
-                                      htmlFor="port-vcp-code-input"
-                                      className="block mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]"
-                                    >
-                                      {t('displays.custom_vcp', 'VCP 特性码')}
-                                    </label>
-                                    <input
-                                      id="port-vcp-code-input"
-                                      type="text"
-                                      className="dk-input font-mono"
-                                      placeholder="0x60"
-                                      value={portVcpCode}
-                                      onChange={(ev) => setPortVcpCode(ev.target.value)}
-                                    />
-                                  </div>
-                                )}
-                              </div>
-                            )}
                           </div>
 
                           {portFormError && (
@@ -1209,7 +1309,7 @@ export function DisplaysPage() {
         title={t('displays.delete_scheme_title', '删除此输入端口方案？')}
         description={
           deletingScheme
-            ? `${schemeReadableTitle(deletingScheme)} (${deletingScheme.id})`
+            ? `${schemeReadableTitle(deletingScheme, t)} (${deletingScheme.id})`
             : undefined
         }
         confirmLabel={t('common.delete', 'Delete')}

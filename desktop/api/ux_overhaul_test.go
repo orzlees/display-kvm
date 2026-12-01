@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/orzlee/displayKvm/desktop/api"
@@ -415,5 +416,94 @@ func TestOneClickSaveAndTestEndpoints(t *testing.T) {
 	})
 	if badSched.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid schedule target, got %d: %s", badSched.Code, badSched.Body.String())
+	}
+}
+
+func TestDisplayInputTestLGDirectReadbackUnchangedAndErrorPropagation(t *testing.T) {
+	srv, _, fc, _, _, _ := newTestServer(t)
+	fc.mu.Lock()
+	fc.hotReloadOnApply = true
+	// 移除全部 Targets，确保 lg_input_alt 与 vcp 均可在无任何目标绑定时直接测试。
+	fc.cfg.Targets = nil
+	fc.cfg.Groups = nil
+	fc.vcpValues[vcpKey("left", 0x60)] = 15
+	fc.mu.Unlock()
+
+	// 1. lg_input_alt 在无任何 Target 绑定时直接调用 test-input 返回 200 + StateSent
+	lgRec := doJSON(t, srv, http.MethodPost, "/api/v1/displays/left/test-input", srv.Token(), map[string]any{
+		"protocol": "lg_input_alt",
+		"value":    208,
+	})
+	if lgRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for unbound lg_input_alt test-input, got %d: %s", lgRec.Code, lgRec.Body.String())
+	}
+	var lgResp struct {
+		DisplayID         model.DisplayID      `json:"display_id"`
+		State             model.ExecutionState `json:"state"`
+		SentAt            string               `json:"sent_at"`
+		ReadbackUnchanged bool                 `json:"readback_unchanged"`
+		CurrentInputLabel string               `json:"current_input_label"`
+		Message           string               `json:"message"`
+	}
+	if err := json.Unmarshal(lgRec.Body.Bytes(), &lgResp); err != nil {
+		t.Fatal(err)
+	}
+	if lgResp.DisplayID != "left" || lgResp.State != model.StateSent || lgResp.SentAt == "" || lgResp.ReadbackUnchanged || !strings.Contains(lgResp.Message, "lg_input_alt") {
+		t.Fatalf("unexpected lg_input_alt test-input response: %+v", lgResp)
+	}
+
+	// 2. VCP 写后读回仍为旧端口（如 LG 静默忽略标准 VCP 0x60）时返回清晰中文建议提示
+	fc.mu.Lock()
+	fc.vcpValues[vcpKey("left", 0x60)] = 15
+	fc.inputTestIgnore = true
+	fc.mu.Unlock()
+
+	unchangedRec := doJSON(t, srv, http.MethodPost, "/api/v1/displays/left/test-input", srv.Token(), map[string]any{
+		"protocol": "vcp",
+		"value":    17,
+	})
+	if unchangedRec.Code != http.StatusOK {
+		t.Fatalf("vcp readback unchanged test-input=%d %s", unchangedRec.Code, unchangedRec.Body.String())
+	}
+	var unchangedResp struct {
+		DisplayID         model.DisplayID      `json:"display_id"`
+		State             model.ExecutionState `json:"state"`
+		ObservedValue     *uint16              `json:"observed_value"`
+		ReadbackUnchanged bool                 `json:"readback_unchanged"`
+		CurrentInputLabel string               `json:"current_input_label"`
+		Message           string               `json:"message"`
+	}
+	if err := json.Unmarshal(unchangedRec.Body.Bytes(), &unchangedResp); err != nil {
+		t.Fatal(err)
+	}
+	if unchangedResp.State != model.StateSent || !unchangedResp.ReadbackUnchanged ||
+		unchangedResp.ObservedValue == nil || *unchangedResp.ObservedValue != 15 ||
+		unchangedResp.CurrentInputLabel != "DisplayPort 1 (15)" ||
+		!strings.Contains(unchangedResp.Message, "lg_input_alt") {
+		t.Fatalf("unexpected readback-unchanged response: %+v", unchangedResp)
+	}
+
+	// 3. 后端 DDC communication failure 原样透传至测试结果 Message
+	fc.mu.Lock()
+	fc.inputTestIgnore = false
+	fc.inputTestErr = model.NewError(model.CodeTransport, "m1ddc发送输入切换失败：DDC communication failure: I/O timeout（命令执行错误不能证明输入切换未发送）", nil)
+	fc.mu.Unlock()
+
+	errRec := doJSON(t, srv, http.MethodPost, "/api/v1/displays/left/test-input", srv.Token(), map[string]any{
+		"protocol": "lg_input_alt",
+		"value":    208,
+	})
+	if errRec.Code != http.StatusOK {
+		t.Fatalf("error test-input=%d %s", errRec.Code, errRec.Body.String())
+	}
+	var errResp struct {
+		State   model.ExecutionState `json:"state"`
+		Message string               `json:"message"`
+	}
+	if err := json.Unmarshal(errRec.Body.Bytes(), &errResp); err != nil {
+		t.Fatal(err)
+	}
+	if errResp.State != model.StateFailed || !strings.Contains(errResp.Message, "DDC communication failure") {
+		t.Fatalf("expected DDC communication failure in failed response, got %+v", errResp)
 	}
 }

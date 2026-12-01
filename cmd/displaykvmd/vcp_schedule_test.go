@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -338,5 +339,146 @@ func TestDirectActionScheduleValidationExecutionAndDesktopSettingsRoundTrip(t *t
 	}
 	if !reflect.DeepEqual(m.settingsSnapshot.Document.Desktop, initialDoc.Desktop) {
 		t.Fatalf("重载后 DesktopSettings 丢失: %+v", m.settingsSnapshot.Document.Desktop)
+	}
+}
+
+type inputTestBackend struct {
+	*managementBackend
+	protocols  []model.InputProtocol
+	canRead    bool
+	ignoreVCP  bool
+	setErr     error
+	lastScheme model.InputScheme
+}
+
+func (b *inputTestBackend) Capabilities(context.Context, model.Device) (model.DeviceCapabilities, error) {
+	return model.DeviceCapabilities{Protocols: b.protocols, CanReadInput: b.canRead}, nil
+}
+
+func (b *inputTestBackend) ReadInput(_ context.Context, _ model.Device, scheme model.InputScheme) (model.InputObservation, error) {
+	if scheme.Protocol == model.ProtocolLGInputAlt {
+		return model.InputObservation{}, model.NewError(model.CodeUnsupportedOperation, "LG专用输入协议不支持读回", nil)
+	}
+	b.mu.Lock()
+	val := b.value
+	b.mu.Unlock()
+	return model.InputObservation{Value: &val, ObservedAt: time.Now()}, nil
+}
+
+func (b *inputTestBackend) SetInput(_ context.Context, _ model.Device, scheme model.InputScheme) (model.WriteReceipt, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastScheme = scheme
+	if b.setErr != nil {
+		return model.WriteReceipt{}, b.setErr
+	}
+	if !b.ignoreVCP {
+		b.value = scheme.Value
+	}
+	return model.WriteReceipt{SentAt: time.Now()}, nil
+}
+
+func TestManagementInputTest(t *testing.T) {
+	m, cfg, rules, root, base := managementFixture(t)
+	base.value = 15
+	// 清空目标与规则以验证无需绑定 Target 即可直测 lg_input_alt 与 vcp；
+	// 保留一条不引用任何目标的禁用日程以满足 managementStart 的 EngineAvailable 就绪等待。
+	cfg.Targets = []model.Target{}
+	cfg.Groups = []model.Group{}
+	rules = []automation.Rule{}
+	idleSchedules := []scheduler.Schedule{{ID: "idle-no-target", Enabled: false, Time: "01:30", Timezone: "UTC"}}
+	m.schedules = idleSchedules
+	doc := m.settingsSnapshot.Document
+	doc.Configuration = cfg
+	doc.Rules = rules
+	doc.Schedules = idleSchedules
+	managementSetDocument(t, m, doc)
+
+	ib := &inputTestBackend{
+		managementBackend: base,
+		protocols:         []model.InputProtocol{model.ProtocolVCP, model.ProtocolLGInputAlt},
+		canRead:           true,
+	}
+	m.selected = ib
+	connection, snapshot := managementStart(t, m, cfg, rules, root)
+
+	// 1. lg_input_alt 无目标绑定直测成功返回 StateSent
+	lgReq, _ := json.Marshal(model.ManagementInputTestRequest{
+		DisplayID: "left",
+		Scheme:    model.InputScheme{ID: "test-lg", Protocol: model.ProtocolLGInputAlt, Value: 208},
+	})
+	lgResp, err := connection.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementActionInputTest,
+		ExpectedGeneration: snapshot.Generation,
+		Data:               lgReq,
+	})
+	if err != nil {
+		t.Fatalf("input_test lg_input_alt 失败: %v", err)
+	}
+	var lgResult model.ManagementInputTestResponse
+	if err := model.DecodeJSON(lgResp.Data, &lgResult); err != nil {
+		t.Fatalf("解码 lg_input_alt 结果失败: %v", err)
+	}
+	if lgResult.State != model.StateSent || lgResult.ReadbackUnchanged || lgResult.ObservedValue != nil || lgResult.SentAt == nil {
+		t.Fatalf("lg_input_alt 响应不符: %+v", lgResult)
+	}
+
+	// 2. VCP 写后读回未变（如 LG 静默忽略 0x60）标记 ReadbackUnchanged
+	ib.mu.Lock()
+	ib.value = 15
+	ib.ignoreVCP = true
+	ib.mu.Unlock()
+	vcpReq, _ := json.Marshal(model.ManagementInputTestRequest{
+		DisplayID: "left",
+		Scheme:    model.InputScheme{ID: "test-vcp", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17},
+	})
+	vcpResp, err := connection.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementActionInputTest,
+		ExpectedGeneration: snapshot.Generation,
+		Data:               vcpReq,
+	})
+	if err != nil {
+		t.Fatalf("input_test VCP 未变场景失败: %v", err)
+	}
+	var vcpResult model.ManagementInputTestResponse
+	if err := model.DecodeJSON(vcpResp.Data, &vcpResult); err != nil {
+		t.Fatal(err)
+	}
+	if vcpResult.State != model.StateSent || !vcpResult.ReadbackUnchanged ||
+		vcpResult.BeforeValue == nil || *vcpResult.BeforeValue != 15 ||
+		vcpResult.ObservedValue == nil || *vcpResult.ObservedValue != 15 {
+		t.Fatalf("VCP 写后未变响应不符: %+v", vcpResult)
+	}
+
+	// 3. 底层 m1ddc DDC communication failure 经 IPC PublicError 透传
+	ib.mu.Lock()
+	ib.setErr = model.NewError(model.CodeTransport, "m1ddc发送输入切换失败：DDC communication failure: I/O timeout（命令执行错误不能证明输入切换未发送）", nil)
+	ib.mu.Unlock()
+	if _, err := connection.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementActionInputTest,
+		ExpectedGeneration: snapshot.Generation,
+		Data:               vcpReq,
+	}); model.CodeOf(err) != model.CodeTransport || !strings.Contains(err.Error(), "DDC communication failure") {
+		t.Fatalf("DDC 失败原因未透传: %v", err)
+	}
+
+	// 4. 跨代和未知显示器门禁
+	if _, err := connection.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementActionInputTest,
+		ExpectedGeneration: "run-stale",
+		Data:               vcpReq,
+	}); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("跨代 input_test 未被拒绝: %v", err)
+	}
+	missingReq, _ := json.Marshal(model.ManagementInputTestRequest{
+		DisplayID: "missing",
+		Scheme:    model.InputScheme{ID: "test-vcp", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17},
+	})
+	if _, err := connection.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementActionInputTest,
+		ExpectedGeneration: snapshot.Generation,
+		Data:               missingReq,
+	}); model.CodeOf(err) != model.CodeNotFound {
+		t.Fatalf("未知显示器 input_test 未返回 not_found: %v", err)
 	}
 }

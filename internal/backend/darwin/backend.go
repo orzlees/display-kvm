@@ -75,7 +75,10 @@ func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {
 }
 
 // Capabilities报告当前工具和枚举对象可用时本适配器能执行的协议，不探测或
-// 推断具体链路是否接受DDC。CanReadInput表示提供读取操作，实际读回仍可失败；
+// 推断具体链路是否接受DDC。CanReadInput仅保留标准VCP 0x60读回能力；
+// LG专用输入协议（lg_input_alt）在实测硬件（如LG ULTRAGEAR）上执行m1ddc get input-alt
+// 会返回非端口编号的状态值（如63328而非144/145/208/209），不具备可靠读回，
+// 因此ReadInput对ProtocolLGInputAlt一律返回unsupported_operation（与Windows后端一致）。
 // LG alternate只在方案显式选择时使用，品牌、OS和枚举成功均不作为硬件支持证据。
 func (b *Backend) Capabilities(ctx context.Context, device model.Device) (model.DeviceCapabilities, error) {
 	if err := b.validateDevice(ctx, device); err != nil {
@@ -87,6 +90,14 @@ func (b *Backend) Capabilities(ctx context.Context, device model.Device) (model.
 func (b *Backend) ReadInput(ctx context.Context, device model.Device, scheme model.InputScheme) (model.InputObservation, error) {
 	if err := scheme.Validate(); err != nil {
 		return model.InputObservation{}, err
+	}
+	if err := b.availability(ctx); err != nil {
+		return model.InputObservation{}, err
+	}
+	if scheme.Protocol == model.ProtocolLGInputAlt {
+		// 实测LG显示器经m1ddc get input-alt返回的状态值（如63328）并非真实端口编号，
+		// 不能作为切屏写后确认或预览恢复依据；与Windows后端保持一致，直接拒绝私有协议读回。
+		return model.InputObservation{}, model.NewError(model.CodeUnsupportedOperation, "LG专用输入协议（lg_input_alt）未提供可靠读回，不能用于预览预读或自动确认", nil)
 	}
 	if err := b.validateDevice(ctx, device); err != nil {
 		return model.InputObservation{}, err
@@ -346,6 +357,78 @@ func (b *Backend) run(ctx context.Context, stage string, args ...string) (Comman
 	}
 	// m1ddc没有结构化DDC错误码；保留非零退出、原始输出和阶段，不据字符串
 	// 猜测所有失败均为unsupported、权限不足或未发送，也不在此处重试或协议回退。
+	// 将脱敏且截断的单行摘要写入公共Message，使DDC communication failure等真实原因能经IPC透传到CLI与桌面端。
 	cause := fmt.Errorf("m1ddc%s；stdout=%q；stderr=%q: %w", stage, output.Stdout, output.Stderr, err)
-	return output, model.NewError(code, "m1ddc"+stage+"失败；命令执行错误不能证明输入切换未发送", cause)
+	message := "m1ddc" + stage + "失败；命令执行错误不能证明输入切换未发送"
+	if summary := summarizeCommandError(output, b.toolPath); summary != "" {
+		message = "m1ddc" + stage + "失败：" + summary + "（命令执行错误不能证明输入切换未发送）"
+	}
+	return output, model.NewError(code, message, cause)
+}
+
+const maxPublicErrorSummaryRunes = 160
+
+// absolutePathPattern匹配POSIX绝对路径、家目录简写路径及Windows盘符路径，
+// 仅在起始位置或常见分隔符后生效，避免误伤如"I/O"之类的普通斜杠文本。
+var absolutePathPattern = regexp.MustCompile(`(?i)(^|[\s:='"(\[])(?:[a-z]:[\\/][^\s:,'"()]+|~\/[^\s:,'"()]+|\/[a-z0-9._-]+(?:\/[^\s:,'"()]*)*)`)
+
+// summarizeCommandError从m1ddc失败输出中提取首条有效诊断文本，脱敏本地绝对路径并截断为单行，
+// 确保公共错误消息既保留具体失败原因（如DDC communication failure），又不泄露本机目录结构。
+func summarizeCommandError(output CommandOutput, toolPath string) string {
+	line := firstNonEmptyLine(output.Stdout)
+	stderrLine := firstNonEmptyLine(output.Stderr)
+	if line == "" || (strings.HasPrefix(line, "Writing ") && stderrLine != "") {
+		line = stderrLine
+	}
+	if line == "" {
+		return ""
+	}
+	if toolPath != "" {
+		line = strings.ReplaceAll(line, toolPath, "m1ddc")
+		if dir := filepath.Dir(toolPath); dir != "" && dir != "." && dir != string(filepath.Separator) {
+			line = strings.ReplaceAll(line, dir, "[路径]")
+		}
+	}
+	line = absolutePathPattern.ReplaceAllString(line, "${1}[路径]")
+	var cleaned strings.Builder
+	cleaned.Grow(len(line))
+	lastSpace := false
+	for _, r := range line {
+		if r < 0x20 || r == 0x7f {
+			if !lastSpace {
+				cleaned.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if r == ' ' {
+			if lastSpace {
+				continue
+			}
+			lastSpace = true
+			cleaned.WriteByte(' ')
+			continue
+		}
+		lastSpace = false
+		cleaned.WriteRune(r)
+	}
+	summary := strings.TrimSpace(cleaned.String())
+	if summary == "" {
+		return ""
+	}
+	runes := []rune(summary)
+	if len(runes) > maxPublicErrorSummaryRunes {
+		return string(runes[:maxPublicErrorSummaryRunes-3]) + "..."
+	}
+	return summary
+}
+
+func firstNonEmptyLine(text string) string {
+	for _, raw := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }

@@ -1,11 +1,11 @@
-import type { InputScheme, PresentationDiagnostic } from '../../types/api';
+import type { InputProtocol, InputScheme, PresentationDiagnostic } from '../../types/api';
 import { ApiError } from '../../lib/api';
 
 export interface QuickPortPreset {
   id: string;
   schemeId: string;
   label: string;
-  protocol: 'vcp';
+  protocol: InputProtocol;
   vcp_code: number;
   value: number;
 }
@@ -21,7 +21,74 @@ export const BUILT_IN_PORT_PRESETS: QuickPortPreset[] = [
   { id: 'usbc', schemeId: 'preset-usbc', label: 'USB-C (27)', protocol: 'vcp', vcp_code: 0x60, value: 27 },
 ];
 
-export function formatInputPortValue(value: number): string {
+/**
+ * 兼容别名：标准 VCP 0x60 常用输入预设。
+ */
+export const INPUT_PRESETS: QuickPortPreset[] = BUILT_IN_PORT_PRESETS;
+
+/**
+ * LG 专用替代输入协议（lg_input_alt，底层自动走 0x50 / 0xF4，vcp_code 固定为 0）常用输入口预设。
+ */
+export const LG_INPUT_PRESETS: QuickPortPreset[] = [
+  { id: 'lg-hdmi1', schemeId: 'preset-lg-hdmi1', label: 'HDMI 1 (144)', protocol: 'lg_input_alt', vcp_code: 0, value: 144 },
+  { id: 'lg-hdmi2', schemeId: 'preset-lg-hdmi2', label: 'HDMI 2 (145)', protocol: 'lg_input_alt', vcp_code: 0, value: 145 },
+  { id: 'lg-dp1', schemeId: 'preset-lg-dp1', label: 'DisplayPort 1 (208)', protocol: 'lg_input_alt', vcp_code: 0, value: 208 },
+  { id: 'lg-dp2', schemeId: 'preset-lg-dp2', label: 'DisplayPort 2 (209)', protocol: 'lg_input_alt', vcp_code: 0, value: 209 },
+  { id: 'lg-usbc', schemeId: 'preset-lg-usbc', label: 'USB-C / DP 3 (210)', protocol: 'lg_input_alt', vcp_code: 0, value: 210 },
+];
+
+const VCP_TO_LG_VALUE_MAP: Record<number, number> = {
+  15: 208,
+  16: 209,
+  17: 144,
+  18: 145,
+  27: 210,
+};
+
+const LG_TO_VCP_VALUE_MAP: Record<number, number> = {
+  208: 15,
+  209: 16,
+  144: 17,
+  145: 18,
+  210: 27,
+};
+
+/**
+ * 在标准 VCP 0x60 与 LG 专用协议间换算常见输入预设值，避免切换协议时将 15/17/18 误发给 lg_input_alt。
+ * 非预设自定义值返回 null，由调用方保留原输入。
+ */
+export function mapInputValueBetweenProtocols(
+  value: number,
+  from: InputProtocol,
+  to: InputProtocol,
+): number | null {
+  if (from === to) return value;
+  if (from === 'vcp' && to === 'lg_input_alt') {
+    return VCP_TO_LG_VALUE_MAP[value] ?? null;
+  }
+  if (from === 'lg_input_alt' && to === 'vcp') {
+    return LG_TO_VCP_VALUE_MAP[value] ?? null;
+  }
+  return null;
+}
+
+export function formatInputPortValue(value: number, protocol?: string): string {
+  if (protocol === 'lg_input_alt') {
+    switch (value) {
+      case 144:
+        return 'HDMI 1 (144)';
+      case 145:
+        return 'HDMI 2 (145)';
+      case 208:
+        return 'DisplayPort 1 (208)';
+      case 209:
+        return 'DisplayPort 2 (209)';
+      case 210:
+        return 'USB-C / DP 3 (210)';
+      default:
+        return `输入值 ${value}`;
+    }
+  }
   switch (value) {
     case 1:
       return 'VGA 1 (1)';
@@ -80,7 +147,7 @@ export function formatHexByte(code: number): string {
 
 export function formatSchemeLabel(scheme: InputScheme): string {
   if (scheme.protocol === 'lg_input_alt') {
-    return `${scheme.id} · LG (${scheme.value} / 0x${scheme.value.toString(16).toUpperCase()})`;
+    return `${scheme.id} · LG 专用 · ${formatInputPortValue(scheme.value, 'lg_input_alt')}`;
   }
   const code = typeof scheme.vcp_code === 'number' && scheme.vcp_code > 0 ? scheme.vcp_code : 0x60;
   return `${scheme.id} · VCP ${formatHexByte(code)} = ${scheme.value}`;

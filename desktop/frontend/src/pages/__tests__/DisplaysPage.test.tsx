@@ -318,7 +318,7 @@ describe('DisplaysPage', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('adds schemes (preset, custom VCP 0xF4, LG alt), tests input in 1 click, and deletes via ConfirmModal', async () => {
+  it('adds vcp and lg_input_alt schemes with dynamic presets and value mapping, tests input in 1 click, and deletes via ConfirmModal', async () => {
     let currentState = makeProbedState();
     const upsertBodies: unknown[] = [];
     const testBodies: unknown[] = [];
@@ -359,8 +359,8 @@ describe('DisplaysPage', () => {
         return jsonResponse({
           display_id: 'disp-main',
           state: 'confirmed',
-          current_input_label: 'HDMI 2 (18)',
-          message: '已切换并确认输入源 HDMI 2 (18)',
+          current_input_label: 'DisplayPort 1 (208)',
+          message: '已切换并确认输入源 DisplayPort 1 (208)',
         });
       }
       if (url === '/api/v1/displays/disp-main/schemes/in-1' && method === 'DELETE') {
@@ -385,8 +385,9 @@ describe('DisplaysPage', () => {
       expect(screen.getByTestId('display-ports-tab')).toBeTruthy();
     });
 
-    // 确认页内零勾选框、存在温和单行切回提示
+    // 确认页内零勾选框、无必被后端拒绝的自定义 VCP 特性码输入框，且存在温和单行切回提示
     expect(screen.queryAllByRole('checkbox')).toHaveLength(0);
+    expect(screen.queryByLabelText('VCP 特性码')).toBeNull();
     expect(screen.getByText('切走画面后请使用显示器实体按键切回')).toBeTruthy();
 
     // 1. 已保存端口一键「测试切换」
@@ -397,49 +398,145 @@ describe('DisplaysPage', () => {
       expect(screen.getByTestId('test-input-result').textContent).toContain('已切换并确认输入源');
     });
 
-    // 2. 点击预设 HDMI 2 -> 展开高级选项改 VCP 码 0xF4 -> 1-click「添加并保存」（0 弹窗）
+    // 2. 标准 DDC/CI 模式下默认占位符 15，选 HDMI 2 (18) 后提交固定 vcp_code: 96 (0x60)
     const addForm = screen.getByTestId('add-port-form');
-    fireEvent.click(within(addForm).getByRole('button', { name: 'HDMI 2 (18)' }));
-    fireEvent.click(within(addForm).getByRole('button', { name: '自定义 VCP 特性码 / LG 专用协议（高级）' }));
-    const vcpCodeInput = within(addForm).getByLabelText('VCP 特性码') as HTMLInputElement;
-    expect(vcpCodeInput.value).toBe('0x60');
-    fireEvent.change(vcpCodeInput, { target: { value: '0xF4' } });
-    fireEvent.change(within(addForm).getByLabelText('端口备注名称（可选）'), {
-      target: { value: 'HDMI 2 Custom' },
+    const valueInput = within(addForm).getByLabelText('输入值（十进制或 0x 十六进制）') as HTMLInputElement;
+    expect(valueInput.placeholder).toBe('15');
+    expect(valueInput.value).toBe('15');
+    expect(within(addForm).getByTestId('protocol-guidance').textContent).toContain('VCP 0x60');
+
+    // 3. 切换至 LG 专用协议：自动换算 15 -> 208、占位符变为 208、展示 LG 预设（144/145/208/209/210）与平台/能力温和提示
+    fireEvent.click(within(addForm).getByRole('radio', { name: 'LG 专用协议' }));
+    expect(valueInput.value).toBe('208');
+    expect(valueInput.placeholder).toBe('208');
+    expect(within(addForm).queryByLabelText('VCP 特性码')).toBeNull();
+    expect(within(addForm).getByTestId('protocol-guidance').textContent).toContain('0x50 / 0xF4');
+    expect(within(addForm).getByTestId('lg-display-unsupported-hint').textContent).toContain('lg_input_alt');
+
+    const presetsList = within(addForm).getByTestId('port-presets-list');
+    expect(within(presetsList).getByRole('button', { name: 'HDMI 1 (144)' })).toBeTruthy();
+    expect(within(presetsList).getByRole('button', { name: 'HDMI 2 (145)' })).toBeTruthy();
+    expect(within(presetsList).getByRole('button', { name: 'DisplayPort 1 (208)' })).toBeTruthy();
+    expect(within(presetsList).getByRole('button', { name: 'DisplayPort 2 (209)' })).toBeTruthy();
+    expect(within(presetsList).getByRole('button', { name: 'USB-C / DP 3 (210)' })).toBeTruthy();
+
+    // 4. 在 LG 协议下直接点「测试此输入」与「添加并保存」，均发送 protocol: 'lg_input_alt', vcp_code: 0, value: 208
+    fireEvent.click(within(addForm).getByRole('button', { name: '测试此输入' }));
+    await waitFor(() => {
+      expect(testBodies[1]).toEqual({
+        protocol: 'lg_input_alt',
+        vcp_code: 0,
+        value: 208,
+      });
     });
 
     fireEvent.click(within(addForm).getByRole('button', { name: '添加并保存' }));
     await waitFor(() => {
       expect(upsertBodies[0]).toEqual({
-        name: 'HDMI 2 Custom',
-        protocol: 'vcp',
-        vcp_code: 0xf4,
-        value: 18,
+        protocol: 'lg_input_alt',
+        vcp_code: 0,
+        value: 208,
       });
     });
     expect(screen.queryByRole('dialog')).toBeNull();
 
-    // 3. 切换 LG 专用协议验证不带 vcp_code，并点击「测试此输入」
-    fireEvent.click(within(addForm).getByRole('radio', { name: 'LG 专用协议' }));
-    expect(within(addForm).queryByLabelText('VCP 特性码')).toBeNull();
-    fireEvent.change(within(addForm).getByLabelText('输入值（十进制或 0x 十六进制）'), {
-      target: { value: '0xD0' },
-    });
-    fireEvent.click(within(addForm).getByRole('button', { name: '测试此输入' }));
+    // 5. 再选 LG HDMI 1 (144) 保存并校验已保存列表可读化展示（LG 专用 · HDMI 1 (144)）
+    fireEvent.click(within(presetsList).getByRole('button', { name: 'HDMI 1 (144)' }));
+    fireEvent.click(within(addForm).getByRole('button', { name: '添加并保存' }));
     await waitFor(() => {
-      expect(testBodies[1]).toEqual({
+      expect(upsertBodies[1]).toEqual({
+        name: 'HDMI 1',
         protocol: 'lg_input_alt',
-        value: 0xd0,
+        vcp_code: 0,
+        value: 144,
+      });
+      const lgRow = document.querySelector('[data-scheme-row="scheme-2"]') as HTMLElement;
+      expect(lgRow.textContent).toContain('LG 专用 · HDMI 1 (144)');
+    });
+
+    // 6. 切回标准 DDC/CI：144 自动换算为 17，占位符恢复 15，提交固定 vcp_code: 96
+    fireEvent.click(within(addForm).getByRole('radio', { name: '标准 DDC/CI' }));
+    expect(valueInput.value).toBe('17');
+    expect(valueInput.placeholder).toBe('15');
+    fireEvent.click(within(addForm).getByRole('button', { name: '添加并保存' }));
+    await waitFor(() => {
+      expect(upsertBodies[2]).toEqual({
+        protocol: 'vcp',
+        vcp_code: 96,
+        value: 17,
       });
     });
 
-    // 4. 删除已保存端口保留 ConfirmModal 二次确认
+    // 7. 删除已保存端口保留 ConfirmModal 二次确认
     fireEvent.click(screen.getByRole('button', { name: 'Delete in-1' }));
     const confirmDialog = await screen.findByRole('dialog');
     fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Delete' }));
     await waitFor(() => {
       expect(deletedSchemeIds).toEqual(['in-1']);
       expect(document.querySelector('[data-scheme-row="in-1"]')).toBeNull();
+    });
+  });
+
+  it('displays backend readback-unchanged guidance and DDC failure details on test-input', async () => {
+    const probedState = makeProbedState();
+    let testCall = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(probedState);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST') return jsonResponse(probedState);
+      if (url === '/api/v1/displays/disp-main/test-input' && method === 'POST') {
+        testCall += 1;
+        if (testCall === 1) {
+          return jsonResponse({
+            display_id: 'disp-main',
+            state: 'sent',
+            current_input_label: 'DisplayPort 1 (15)',
+            message: '写后读回未变化，LG 显示器请改试 lg_input_alt',
+            detail: 'readback stayed at 15 after writing 17',
+          });
+        }
+        return jsonResponse({
+          display_id: 'disp-main',
+          state: 'failed',
+          message: '输入切换测试失败',
+          detail: 'DDC communication failure',
+        });
+      }
+      if (url === '/api/v1/workbench') return jsonResponse(makeBootstrap().workbench);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('add-port-form')).toBeTruthy();
+    });
+
+    const addForm = screen.getByTestId('add-port-form');
+    fireEvent.click(within(addForm).getByRole('button', { name: 'HDMI 1 (17)' }));
+    fireEvent.click(within(addForm).getByRole('button', { name: '测试此输入' }));
+
+    await waitFor(() => {
+      const feedback = screen.getByTestId('test-input-result');
+      expect(feedback.textContent).toContain('写后读回未变化，LG 显示器请改试 lg_input_alt');
+      expect(screen.getByTestId('test-input-detail').textContent).toContain(
+        'readback stayed at 15 after writing 17',
+      );
+    });
+
+    // 第二次测试返回 DDC failure 详情
+    fireEvent.click(within(addForm).getByRole('button', { name: '测试此输入' }));
+    await waitFor(() => {
+      const feedback = screen.getByTestId('test-input-result');
+      expect(feedback.textContent).toContain('输入切换测试失败');
+      expect(screen.getByTestId('test-input-detail').textContent).toContain('DDC communication failure');
     });
   });
 

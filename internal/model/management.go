@@ -29,6 +29,7 @@ const (
 	ManagementPreviewStatus      ManagementAction = "preview_status"
 	ManagementVCPGet             ManagementAction = "vcp_get"
 	ManagementVCPSet             ManagementAction = "vcp_set"
+	ManagementActionInputTest    ManagementAction = "input_test"
 )
 
 // Data的唯一线格式如下，所有字段由对应操作严格解码，不接受其他包裹层：
@@ -58,7 +59,8 @@ const (
 // ExpectedGeneration；启动请求的断开不会取消由后台轮次持有的预览和恢复责任。
 // vcp_get: VCPReadRequest；响应Data为VCPResult（含Observation）。
 // vcp_set: VCPWriteRequest（允许Value=0）；响应Data为VCPResult（含Value与SentAt）。
-// 两者均校验ExpectedGeneration，保证DisplayID绑定读取时的配置代次。
+// input_test: ManagementInputTestRequest；响应Data为ManagementInputTestResponse。
+// 三者均校验ExpectedGeneration，保证DisplayID绑定读取时的配置代次。
 type ManagementRequest struct {
 	Action             ManagementAction  `json:"action"`
 	ExpectedGeneration RuntimeGeneration `json:"expected_generation,omitempty"`
@@ -89,6 +91,104 @@ type ManagementPreviewRulesData struct {
 
 type ManagementPreviewStartData struct {
 	Request SwitchRequest `json:"request"`
+}
+
+// ManagementInputTestRequest描述单屏即时输入切换测试请求，不要求预先绑定目标主机。
+type ManagementInputTestRequest struct {
+	DisplayID DisplayID   `json:"display_id"`
+	Scheme    InputScheme `json:"scheme"`
+}
+
+func (r ManagementInputTestRequest) Validate() error {
+	if !ValidID(string(r.DisplayID)) {
+		return invalid("display_id", "显示器逻辑ID无效")
+	}
+	if err := r.Scheme.Validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ManagementInputTestResponse封装单屏输入切换测试的执行证据。
+// BeforeValue与ObservedValue均使用指针区分“未读回”与真实端口值；
+// ReadbackUnchanged为true表示写后读回成功但仍不等于目标值（例如显示器静默忽略标准VCP 0x60）。
+type ManagementInputTestResponse struct {
+	DisplayID         DisplayID         `json:"display_id"`
+	Scheme            InputScheme       `json:"scheme"`
+	State             ExecutionState    `json:"state"`
+	SentAt            *time.Time        `json:"sent_at,omitempty"`
+	BeforeValue       *uint16           `json:"before_value,omitempty"`
+	ObservedValue     *uint16           `json:"observed_value,omitempty"`
+	Observation       *InputObservation `json:"observation,omitempty"`
+	ReadbackUnchanged bool              `json:"readback_unchanged,omitempty"`
+	Message           string            `json:"message,omitempty"`
+	Error             *Error            `json:"error,omitempty"`
+}
+
+func (r ManagementInputTestResponse) Clone() ManagementInputTestResponse {
+	if r.SentAt != nil {
+		sentAt := *r.SentAt
+		r.SentAt = &sentAt
+	}
+	if r.BeforeValue != nil {
+		value := *r.BeforeValue
+		r.BeforeValue = &value
+	}
+	if r.ObservedValue != nil {
+		value := *r.ObservedValue
+		r.ObservedValue = &value
+	}
+	if r.Observation != nil {
+		obs := *r.Observation
+		if obs.Value != nil {
+			value := *obs.Value
+			obs.Value = &value
+		}
+		r.Observation = &obs
+	}
+	if r.Error != nil {
+		errCopy := *r.Error
+		r.Error = &errCopy
+	}
+	return r
+}
+
+func (r ManagementInputTestResponse) Validate() error {
+	if !ValidID(string(r.DisplayID)) {
+		return invalid("display_id", "显示器逻辑ID无效")
+	}
+	if err := r.Scheme.Validate(); err != nil {
+		return err
+	}
+	if r.SentAt != nil && r.SentAt.IsZero() {
+		return invalid("sent_at", "输入测试发送时间无效")
+	}
+	if r.Observation != nil && r.Observation.ObservedAt.IsZero() {
+		return invalid("observation.observed_at", "输入测试观测缺少有效时间戳")
+	}
+	if r.Error != nil {
+		if err := r.Error.Validate(); err != nil {
+			return err
+		}
+	}
+	switch r.State {
+	case StateSent, StateConfirmed:
+		if r.SentAt == nil || r.SentAt.IsZero() || r.Error != nil {
+			return invalid("state", "发送或确认状态需要发送证据且不能附带失败")
+		}
+		if r.State == StateConfirmed {
+			if r.Observation == nil || r.Observation.Value == nil || r.Observation.ObservedAt.Before(*r.SentAt) || *r.Observation.Value != r.Scheme.Value {
+				return invalid("observation", "确认需要发送后取得的相同输入读回证据")
+			}
+		}
+	case StateFailed, StateUnknown:
+		if r.Error == nil && strings.TrimSpace(r.Message) == "" {
+			return invalid("error", "失败或未知状态必须保留原因")
+		}
+	default:
+		return invalid("state", "未知输入测试执行状态")
+	}
+	return nil
 }
 
 type InputPreviewState string
@@ -220,7 +320,7 @@ func (r ManagementRequest) Validate() error {
 		ManagementPrepareRules, ManagementPrepareCalibration, ManagementApplyCommit,
 		ManagementPreviewRules, ManagementRuleRecords, ManagementSchedulesState, ManagementPrepareSchedules,
 		ManagementPreviewStart, ManagementPreviewStatus,
-		ManagementVCPGet, ManagementVCPSet:
+		ManagementVCPGet, ManagementVCPSet, ManagementActionInputTest:
 		if !ValidID(string(r.ExpectedGeneration)) {
 			return invalid("expected_generation", "操作必须绑定读取时的运行代")
 		}
