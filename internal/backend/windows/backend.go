@@ -51,6 +51,12 @@ type Transport interface {
 	SetVCPFeature(ctx context.Context, monitor PhysicalMonitor, code uint8, value uint32) error
 }
 
+// vcpMaxTransport是Transport的可选扩展接口，用于在读取通用VCP特性时同时返回驱动上限值。
+// 不修改基础Transport 5方法签名，以兼容仅实现GetVCPFeature的既有测试桩。
+type vcpMaxTransport interface {
+	GetVCPFeatureWithMax(ctx context.Context, monitor PhysicalMonitor, code uint8) (value, maximum uint32, err error)
+}
+
 // Backend只保存当前枚举周期的描述信息，不保存物理裸句柄。实际设备操作仍由上层
 // 单一写入者串行调度；这里的锁仅保护枚举周期，不创建第二套队列或重试机制。
 type Backend struct {
@@ -87,7 +93,10 @@ type monitorSet struct {
 
 var instanceSequence atomic.Uint64
 
-var _ backend.Backend = (*Backend)(nil)
+var (
+	_ backend.Backend       = (*Backend)(nil)
+	_ backend.VCPController = (*Backend)(nil)
+)
 
 func New(transport Transport) *Backend {
 	return &Backend{transport: transport, instance: instanceSequence.Add(1)}
@@ -223,6 +232,59 @@ func (b *Backend) SetInput(ctx context.Context, device model.Device, scheme mode
 	}
 	// 成功仅证明本次传输提交；独立ReadInput才提供观测，不能在这里声称画面成功。
 	return model.WriteReceipt{SentAt: sentAt}, nil
+}
+
+// GetVCP读取通用DDC/CI VCP特性，显式允许value==0，且不强依赖MCCS能力串声明0x60：
+// 部分显示器（如LG私有切屏机型）不声明标准0x60，但仍支持亮度/对比度/音量/静音DXVA2读写。
+// 驱动明确返回不支持时由nativeError/transportError统一映射为unsupported_operation。
+func (b *Backend) GetVCP(ctx context.Context, device model.Device, code uint8) (observation model.VCPObservation, err error) {
+	if code == 0 {
+		return model.VCPObservation{}, model.NewError(model.CodeInvalidRequest, "VCP特性码必须为1至255", nil)
+	}
+	err = b.withDevice(ctx, device, false, func(monitor PhysicalMonitor) error {
+		var value, maximum uint32
+		var hasMax bool
+		var callErr error
+		if maxTransport, ok := b.transport.(vcpMaxTransport); ok {
+			value, maximum, callErr = maxTransport.GetVCPFeatureWithMax(ctx, monitor, code)
+			hasMax = true
+		} else {
+			value, callErr = b.transport.GetVCPFeature(ctx, monitor, code)
+		}
+		if callErr != nil {
+			return operationError(ctx, fmt.Sprintf("读取VCP 0x%02X", code), callErr)
+		}
+		if value > 65535 {
+			return model.NewError(model.CodeTransport, "VCP读回超出uint16范围，不能截断", nil)
+		}
+		obs := model.VCPObservation{
+			Code:       code,
+			Value:      uint16(value),
+			ObservedAt: time.Now(),
+		}
+		if hasMax && maximum > 0 {
+			if maximum > 65535 {
+				return model.NewError(model.CodeTransport, "VCP最大值超出uint16范围，不能截断", nil)
+			}
+			maxVal := uint16(maximum)
+			obs.MaxValue = &maxVal
+		}
+		observation = obs
+		return operationError(ctx, fmt.Sprintf("完成VCP 0x%02X读回", code), nil)
+	})
+	return observation, err
+}
+
+// SetVCP写入通用DDC/CI VCP特性，显式允许value==0，不强依赖MCCS 0x60能力声明；
+// 驱动明确返回不支持时统一映射为unsupported_operation。
+func (b *Backend) SetVCP(ctx context.Context, device model.Device, code uint8, value uint16) error {
+	if code == 0 {
+		return model.NewError(model.CodeInvalidRequest, "VCP特性码必须为1至255", nil)
+	}
+	return b.withDevice(ctx, device, false, func(monitor PhysicalMonitor) error {
+		callErr := b.transport.SetVCPFeature(ctx, monitor, code, uint32(value))
+		return operationError(ctx, fmt.Sprintf("写入VCP 0x%02X", code), callErr)
+	})
 }
 
 func (b *Backend) validateScheme(scheme model.InputScheme) error {
@@ -401,7 +463,7 @@ func transportError(stage string, cause error) error {
 			code = model.CodePermissionDenied
 		case errors.Is(cause, fs.ErrNotExist):
 			code = model.CodeUnreachable
-		case errors.Is(cause, errors.ErrUnsupported):
+		case errors.Is(cause, errors.ErrUnsupported) || nativeUnsupported(cause):
 			code = model.CodeUnsupportedOperation
 		default:
 			code = model.CodeTransport

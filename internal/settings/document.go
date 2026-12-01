@@ -5,6 +5,7 @@ package settings
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
@@ -24,8 +25,17 @@ const (
 
 type RuntimeSettings = controltools.Paths
 
+type HotkeyBinding struct {
+	ID          string              `json:"id"`
+	Enabled     bool                `json:"enabled"`
+	Accelerator string              `json:"accelerator"`
+	Action      model.SwitchRequest `json:"action"`
+}
+
 type DesktopSettings struct {
-	Language string `json:"language"`
+	Language string          `json:"language"`
+	Theme    string          `json:"theme,omitempty"` // "", "system", "light", "dark"
+	Hotkeys  []HotkeyBinding `json:"hotkeys,omitempty"`
 }
 
 type Document struct {
@@ -79,7 +89,8 @@ func Load(reader io.Reader) (Document, error) {
 	// 一旦显式提供分区，就必须给出有效语言；不能把{}或空字符串当作旧格式缺省，
 	// 否则损坏或拼写错误的偏好会被静默覆盖。内存字段构造的零值在Encode边界另行规范。
 	if desktop, present := root["desktop"]; present {
-		if _, err := documentFields(desktop, []string{"language"}, nil); err != nil {
+		// theme/hotkeys为向后兼容的可选扩展字段：旧文档省略时继续合法，显式给出null或未知键仍严格拒绝。
+		if _, err := documentFields(desktop, []string{"language"}, []string{"theme", "hotkeys"}); err != nil {
 			return Document{}, documentError("desktop", "桌面设置字段无效", err)
 		}
 		if doc.Desktop.Language == "" {
@@ -132,7 +143,7 @@ func (d Document) Validate() error {
 	if err := automation.ValidateRules(d.Configuration, d.Rules); err != nil {
 		return err
 	}
-	if err := scheduler.ValidateSchedules(d.Schedules); err != nil {
+	if err := scheduler.ValidateSchedulesWithConfig(d.Configuration, d.Schedules); err != nil {
 		return err
 	}
 	// Prepare及既有字段构造可能未填写新增桌面分区；内存零值按system处理，
@@ -142,9 +153,173 @@ func (d Document) Validate() error {
 	default:
 		return documentError("desktop.language", "桌面语言只接受system、zh-CN或en", nil)
 	}
+	// 主题允许为空以兼容旧文档及未显式设置的草稿；非空时只接受已知枚举。
+	switch d.Desktop.Theme {
+	case "", "system", "light", "dark":
+	default:
+		return documentError("desktop.theme", "桌面主题只接受system、light或dark", nil)
+	}
+	if err := validateHotkeys(d.Configuration, d.Desktop.Hotkeys); err != nil {
+		return err
+	}
 	for field, path := range map[string]string{"tool_path": d.Runtime.ToolPath, "busctl_path": d.Runtime.BusctlPath, "udevadm_path": d.Runtime.UdevadmPath} {
 		if path != "" && (!filepath.IsAbs(path) || strings.IndexByte(path, 0) >= 0) {
 			return documentError("runtime."+field, "非空运行工具位置必须是绝对路径", nil)
+		}
+	}
+	return nil
+}
+
+// validateHotkeys对全部热键绑定（含已停用项）统一执行ID唯一性、规范化快捷键查重及动作引用核验，
+// 避免停用项在后续启用时突然暴露重复快捷键或失效目标。
+func validateHotkeys(cfg config.Config, hotkeys []HotkeyBinding) error {
+	seenIDs := make(map[string]bool, len(hotkeys))
+	seenAccelerators := make(map[string]bool, len(hotkeys))
+	for i, hk := range hotkeys {
+		field := fmt.Sprintf("desktop.hotkeys[%d]", i)
+		if !model.ValidID(hk.ID) || seenIDs[hk.ID] {
+			return documentError(field+".id", "快捷键绑定ID无效或重复", nil)
+		}
+		seenIDs[hk.ID] = true
+		normalized, err := normalizeAccelerator(hk.Accelerator)
+		if err != nil {
+			return documentError(field+".accelerator", "快捷键格式无效", err)
+		}
+		if seenAccelerators[normalized] {
+			return documentError(field+".accelerator", "快捷键绑定重复", nil)
+		}
+		seenAccelerators[normalized] = true
+		if hk.Action.ID != "" {
+			return documentError(field+".action.id", "快捷键动作不能预置请求关联ID", nil)
+		}
+		request := hk.Action
+		request.ID = "settings:hotkey:validation"
+		if err := request.Validate(); err != nil {
+			return documentError(field+".action", "快捷键动作无效", err)
+		}
+		if err := validateActionScope(cfg, hk.Action); err != nil {
+			return documentError(field+".action", "快捷键动作引用或显示器选择无效", err)
+		}
+	}
+	return nil
+}
+
+// normalizeAccelerator按修饰键别名与固定顺序规范化快捷键，仅用于配置内查重，不改写用户保存的原始写法。
+func normalizeAccelerator(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", documentError("accelerator", "快捷键不能为空", nil)
+	}
+	if strings.ContainsAny(raw, "\x00\r\n\t") {
+		return "", documentError("accelerator", "快捷键不能包含控制字符", nil)
+	}
+	parts := strings.Split(raw, "+")
+	modifierPresent := make(map[string]bool, 6)
+	var key string
+	for _, seg := range parts {
+		part := strings.TrimSpace(seg)
+		if part == "" {
+			return "", documentError("accelerator", "快捷键包含空键位片段", nil)
+		}
+		if strings.ContainsAny(part, " \v\f") {
+			return "", documentError("accelerator", "快捷键键位不能包含空白字符", nil)
+		}
+		token := strings.ToLower(part)
+		if mod, isMod := canonicalModifier(token); isMod {
+			if modifierPresent[mod] {
+				return "", documentError("accelerator", "快捷键包含重复修饰键", nil)
+			}
+			modifierPresent[mod] = true
+			continue
+		}
+		if key != "" {
+			return "", documentError("accelerator", "快捷键只能包含一个主键", nil)
+		}
+		key = canonicalKey(token)
+	}
+	if key == "" {
+		return "", documentError("accelerator", "快捷键必须包含主键", nil)
+	}
+	order := []string{"cmdorctrl", "cmd", "ctrl", "alt", "shift", "super"}
+	normalized := make([]string, 0, len(modifierPresent)+1)
+	for _, mod := range order {
+		if modifierPresent[mod] {
+			normalized = append(normalized, mod)
+		}
+	}
+	normalized = append(normalized, key)
+	return strings.Join(normalized, "+"), nil
+}
+
+func canonicalModifier(token string) (string, bool) {
+	switch token {
+	case "cmdorctrl", "commandorcontrol":
+		return "cmdorctrl", true
+	case "cmd", "command":
+		return "cmd", true
+	case "ctrl", "control":
+		return "ctrl", true
+	case "alt", "option", "opt":
+		return "alt", true
+	case "shift":
+		return "shift", true
+	case "super", "meta", "win":
+		return "super", true
+	default:
+		return "", false
+	}
+}
+
+func canonicalKey(token string) string {
+	switch token {
+	case "esc":
+		return "escape"
+	case "return":
+		return "enter"
+	case "del":
+		return "delete"
+	case "spacebar":
+		return "space"
+	default:
+		return token
+	}
+}
+
+func validateActionScope(cfg config.Config, action model.SwitchRequest) error {
+	var target *model.Target
+	for i := range cfg.Targets {
+		if cfg.Targets[i].ID == action.TargetID {
+			target = &cfg.Targets[i]
+			break
+		}
+	}
+	if target == nil {
+		return documentError("target_id", "目标不存在", nil)
+	}
+	scope := append([]model.DisplayID(nil), action.DisplayIDs...)
+	if action.GroupID != "" {
+		found := false
+		for _, group := range cfg.Groups {
+			if group.ID == action.GroupID {
+				scope, found = append([]model.DisplayID(nil), group.DisplayIDs...), true
+				break
+			}
+		}
+		if !found {
+			return documentError("group_id", "分组不存在", nil)
+		}
+	}
+	if len(scope) == 0 {
+		for _, input := range target.Inputs {
+			scope = append(scope, input.DisplayID)
+		}
+	}
+	mapped := make(map[model.DisplayID]bool, len(target.Inputs))
+	for _, input := range target.Inputs {
+		mapped[input.DisplayID] = true
+	}
+	for _, id := range scope {
+		if !mapped[id] {
+			return documentError("display_ids", "目标未映射所选显示器", nil)
 		}
 	}
 	return nil

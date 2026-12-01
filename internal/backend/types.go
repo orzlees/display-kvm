@@ -19,6 +19,15 @@ type Backend interface {
 	SetInput(ctx context.Context, device model.Device, scheme model.InputScheme) (model.WriteReceipt, error)
 }
 
+// VCPController是Backend的可选扩展接口，用于读写通用DDC/CI VCP特性
+// （如亮度0x10、对比度0x12、音量0x62、静音0x8D）。不并入基础Backend接口，
+// 以避免破坏仅实现输入切换的已有测试桩与平台适配。与输入源不同，通用VCP允许value==0；
+// 不支持该特性或后端未实现本接口时，调用方应收到unsupported_operation。
+type VCPController interface {
+	GetVCP(ctx context.Context, device model.Device, code uint8) (model.VCPObservation, error)
+	SetVCP(ctx context.Context, device model.Device, code uint8, value uint16) error
+}
+
 // ReadInput和SetInput的实现每次须在设备I/O前调用scheme.Validate；上层已经
 // 校验配置也不能替代该边界校验。Enumerate和Capabilities不接收输入方案。
 // 不支持协议/读回分别返回unsupported_protocol/unsupported_operation；许可不足或

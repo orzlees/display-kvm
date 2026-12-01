@@ -343,3 +343,53 @@ func TestBackendCapabilitiesDescribeAdapterWithoutInventingHardwareSupport(t *te
 		t.Fatalf("失效设备不得报告可用能力：%+v %v", capabilities, err)
 	}
 }
+
+func TestVCPControllerReadWriteAndZeroValue(t *testing.T) {
+	runner := &fakeRunner{run: func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+		switch {
+		case containsArg(args, "--version"):
+			return CommandOutput{Stdout: "2.2.7\n"}, nil
+		case containsArg(args, "detect"):
+			return CommandOutput{Stdout: displayFixture}, nil
+		case containsArg(args, "getvcp"):
+			code := args[len(args)-1]
+			if code == "10" {
+				return CommandOutput{Stdout: "VCP 10 C 0 100\n"}, nil
+			}
+			if code == "8D" {
+				return CommandOutput{Stdout: "VCP 8D SNC x02\n"}, nil
+			}
+			return CommandOutput{}, errors.New("unexpected getvcp code")
+		case containsArg(args, "setvcp"):
+			return CommandOutput{}, nil
+		default:
+			return CommandOutput{}, errors.New("unexpected command")
+		}
+	}}
+	b := newTestBackend(t, runner)
+	obs, err := b.GetVCP(context.Background(), fixtureDevice(), model.VCPBrightness)
+	if err != nil || obs.Code != model.VCPBrightness || obs.Value != 0 || obs.MaxValue == nil || *obs.MaxValue != 100 || obs.ObservedAt.IsZero() {
+		t.Fatalf("连续VCP读取失败：%+v err=%v", obs, err)
+	}
+	wantGet := []string{"--noconfig", "--disable-udf", "--bus", "7", "getvcp", "--terse", "10"}
+	if got := runner.calls[len(runner.calls)-1].args; !reflect.DeepEqual(got, wantGet) {
+		t.Fatalf("getvcp参数不符：got=%v want=%v", got, wantGet)
+	}
+	muteObs, err := b.GetVCP(context.Background(), fixtureDevice(), model.VCPMute)
+	if err != nil || muteObs.Value != 2 || muteObs.MaxValue != nil {
+		t.Fatalf("非连续VCP读取失败：%+v err=%v", muteObs, err)
+	}
+	if err := b.SetVCP(context.Background(), fixtureDevice(), model.VCPBrightness, 0); err != nil {
+		t.Fatalf("写入0值应成功：%v", err)
+	}
+	wantSet := []string{"--noconfig", "--disable-udf", "--bus", "7", "setvcp", "10", "0", "--noverify"}
+	if got := runner.calls[len(runner.calls)-1].args; !reflect.DeepEqual(got, wantSet) {
+		t.Fatalf("setvcp参数不符：got=%v want=%v", got, wantSet)
+	}
+	if _, err := b.GetVCP(context.Background(), fixtureDevice(), 0); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("0特性码应被拒绝：%v", err)
+	}
+	if err := b.SetVCP(context.Background(), fixtureDevice(), 0, 10); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("0特性码写入应被拒绝：%v", err)
+	}
+}

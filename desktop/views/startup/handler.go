@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -320,7 +321,8 @@ func (h *handler) act(ctx context.Context, form url.Values) int {
 	// 改Manager，也不能覆盖CLI设置的高级工具路径或其它业务分区。
 	if values, ok := form["language"]; ok && h.documentAvailable {
 		h.document.Desktop.Language = values[0]
-		h.documentDirty = h.document.Desktop != h.documentBase.Desktop
+		// DesktopSettings包含Hotkeys切片，不能使用!=直接比较结构体，改用DeepEqual判断草稿是否脏。
+		h.documentDirty = !reflect.DeepEqual(h.document.Desktop, h.documentBase.Desktop)
 	}
 	// 开关可提交性必须与view使用同一份已呈现状态。草稿刷新不替换base，
 	// 而已禁用的开关不会提交；按旧base.Known解析会把省略误当成关闭。

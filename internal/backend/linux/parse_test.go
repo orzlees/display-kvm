@@ -115,3 +115,40 @@ func TestParseInputUsesHexAndRejectsUnknownStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestParseVCPContinuousAndSimpleNonContinuous(t *testing.T) {
+	obs, err := parseVCP(CommandOutput{Stdout: "VCP 10 C 50 100\n"}, model.VCPBrightness)
+	if err != nil || obs.Code != model.VCPBrightness || obs.Value != 50 || obs.MaxValue == nil || *obs.MaxValue != 100 {
+		t.Fatalf("连续特性解析失败：%+v err=%v", obs, err)
+	}
+	zeroC, err := parseVCP(CommandOutput{Stdout: "VCP 10 C 0 100\n"}, model.VCPBrightness)
+	if err != nil || zeroC.Value != 0 || zeroC.MaxValue == nil || *zeroC.MaxValue != 100 {
+		t.Fatalf("连续特性0值应合法：%+v err=%v", zeroC, err)
+	}
+	snc, err := parseVCP(CommandOutput{Stdout: "VCP 8D SNC x01\n"}, model.VCPMute)
+	if err != nil || snc.Code != model.VCPMute || snc.Value != 1 || snc.MaxValue != nil {
+		t.Fatalf("简单非连续特性解析失败：%+v err=%v", snc, err)
+	}
+	zeroSNC, err := parseVCP(CommandOutput{Stdout: "VCP 8d SNC x00\n"}, model.VCPMute)
+	if err != nil || zeroSNC.Value != 0 || zeroSNC.MaxValue != nil {
+		t.Fatalf("非连续特性0值应合法：%+v err=%v", zeroSNC, err)
+	}
+	for _, tc := range []struct {
+		code uint8
+		text string
+	}{
+		{model.VCPBrightness, ""},
+		{model.VCPBrightness, "VCP 10 ERR\n"},
+		{model.VCPBrightness, "VCP 12 C 50 100\n"},
+		{model.VCPBrightness, "VCP 10 C 50\n"},
+		{model.VCPBrightness, "VCP 10 C -1 100\n"},
+		{model.VCPBrightness, "VCP 10 C 50 65536\n"},
+		{model.VCPMute, "VCP 8D SNC 01\n"},
+		{model.VCPMute, "VCP 8D SNC x10000\n"},
+		{model.VCPBrightness, "VCP 10 C 50 100\nVCP 10 C 60 100\n"},
+	} {
+		if _, err := parseVCP(CommandOutput{Stdout: tc.text}, tc.code); model.CodeOf(err) != model.CodeTransport {
+			t.Fatalf("异常VCP输出应被拒绝：code=0x%02X text=%q err=%v", tc.code, tc.text, err)
+		}
+	}
+}

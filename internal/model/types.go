@@ -86,6 +86,122 @@ type InputObservation struct {
 	ObservedAt time.Time `json:"observed_at"`
 }
 
+// 常用标准MCCS VCP特性码。通用VCP控制不强制限于这四个常量，具体支持由各后端与硬件决定。
+const (
+	VCPBrightness uint8 = 0x10
+	VCPContrast   uint8 = 0x12
+	VCPVolume     uint8 = 0x62
+	VCPMute       uint8 = 0x8D
+)
+
+// VCPObservation记录通用DDC/CI VCP读回值。与输入源不同，亮度/对比度/音量/静音
+// 均合法取0值，因此Value不使用0作为缺失哨兵；MaxValue为nil表示非连续特性或驱动未提供上限。
+type VCPObservation struct {
+	Code       uint8     `json:"code"`
+	Value      uint16    `json:"value"`
+	MaxValue   *uint16   `json:"max_value,omitempty"`
+	ObservedAt time.Time `json:"observed_at"`
+}
+
+func (o VCPObservation) Clone() VCPObservation {
+	if o.MaxValue != nil {
+		maxValue := *o.MaxValue
+		o.MaxValue = &maxValue
+	}
+	return o
+}
+
+// VCPReadRequest描述通用VCP特性读回请求。Code=0为MCCS保留值，同时用于拒绝JSON缺省字段。
+type VCPReadRequest struct {
+	DisplayID DisplayID `json:"display_id"`
+	Code      uint8     `json:"code"`
+}
+
+func (r VCPReadRequest) Validate() error {
+	if !ValidID(string(r.DisplayID)) {
+		return invalid("display_id", "显示器逻辑ID无效")
+	}
+	if r.Code == 0 {
+		return invalid("code", "VCP特性码必须为1至255")
+	}
+	return nil
+}
+
+// VCPWriteRequest描述通用VCP特性写入请求。Value允许为0（如0%亮度、0音量或静音关闭），
+// 独立于InputScheme的1..65535输入源校验规则。
+type VCPWriteRequest struct {
+	DisplayID DisplayID `json:"display_id"`
+	Code      uint8     `json:"code"`
+	Value     uint16    `json:"value"`
+}
+
+func (r VCPWriteRequest) Validate() error {
+	if !ValidID(string(r.DisplayID)) {
+		return invalid("display_id", "显示器逻辑ID无效")
+	}
+	if r.Code == 0 {
+		return invalid("code", "VCP特性码必须为1至255")
+	}
+	return nil
+}
+
+// VCPResult封装单次通用VCP读写结果，供vcp_get/vcp_set通过ManagementResponse.Data返回。
+// Value使用指针以区分写操作显式设置0与读操作省略该字段。
+type VCPResult struct {
+	DisplayID   DisplayID       `json:"display_id"`
+	Code        uint8           `json:"code"`
+	Value       *uint16         `json:"value,omitempty"`
+	Observation *VCPObservation `json:"observation,omitempty"`
+	SentAt      *time.Time      `json:"sent_at,omitempty"`
+	Error       *Error          `json:"error,omitempty"`
+}
+
+func (r VCPResult) Clone() VCPResult {
+	if r.Value != nil {
+		value := *r.Value
+		r.Value = &value
+	}
+	if r.Observation != nil {
+		obs := r.Observation.Clone()
+		r.Observation = &obs
+	}
+	if r.SentAt != nil {
+		sentAt := *r.SentAt
+		r.SentAt = &sentAt
+	}
+	if r.Error != nil {
+		errCopy := *r.Error
+		r.Error = &errCopy
+	}
+	return r
+}
+
+func (r VCPResult) Validate() error {
+	if !ValidID(string(r.DisplayID)) {
+		return invalid("display_id", "显示器逻辑ID无效")
+	}
+	if r.Code == 0 {
+		return invalid("code", "VCP特性码必须为1至255")
+	}
+	if r.Observation != nil {
+		if r.Observation.Code != r.Code {
+			return invalid("observation.code", "VCP观测特性码与结果特性码不一致")
+		}
+		if r.Observation.ObservedAt.IsZero() {
+			return invalid("observation.observed_at", "VCP观测缺少有效时间戳")
+		}
+	}
+	if r.SentAt != nil && r.SentAt.IsZero() {
+		return invalid("sent_at", "VCP发送时间无效")
+	}
+	if r.Error != nil {
+		if err := r.Error.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // WriteReceipt只证明传输已提交，不证明读回值或目标主机画面。后端不能在这里
 // 声称画面成功；切走导致通道失联时，上一条有效观测仍应按原时间保留。
 type WriteReceipt struct {

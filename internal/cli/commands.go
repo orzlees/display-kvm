@@ -2,11 +2,14 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
 
+	"github.com/orzlee/displayKvm/internal/automation"
 	"github.com/orzlee/displayKvm/internal/config"
+	"github.com/orzlee/displayKvm/internal/diagnostics"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -30,18 +33,36 @@ func (r *runner) list(ctx context.Context, args []string) outcome {
 	}{devices}}
 }
 
+type statusObservation struct {
+	DisplayID        model.DisplayID         `json:"display_id"`
+	SchemeID         model.SchemeID          `json:"scheme_id,omitempty"`
+	Observation      *model.InputObservation `json:"observation,omitempty"`
+	ObservationIssue *model.Error            `json:"observation_issue,omitempty"`
+	IdentityIssue    *model.Error            `json:"identity_issue,omitempty"`
+	CapabilityIssue  *model.Error            `json:"capability_issue,omitempty"`
+	BackendIssue     *model.Error            `json:"backend_issue,omitempty"`
+}
+
+// statusData保留全部既有基础字段并按omitempty追加管理层可选信息（运行代、定时状态、
+// 实时探测观测与最近自动化记录），确保旧脚本解析与旧后台降级保持100%向后兼容。
 type statusData struct {
-	Daemon            string                  `json:"daemon"`
-	Configuration     *config.Config          `json:"configuration"`
-	Devices           []model.Device          `json:"devices"`
-	EventCapabilities []model.EventCapability `json:"event_capabilities"`
-	CurrentInput      string                  `json:"current_input"`
-	LastSwitch        string                  `json:"last_switch"`
-	Note              string                  `json:"note"`
+	Daemon            string                   `json:"daemon"`
+	Generation        model.RuntimeGeneration  `json:"generation,omitempty"`
+	Configuration     *config.Config           `json:"configuration"`
+	Devices           []model.Device           `json:"devices"`
+	EventCapabilities []model.EventCapability  `json:"event_capabilities"`
+	Timer             *model.TimerRuntimeState `json:"timer,omitempty"`
+	Observations      []statusObservation      `json:"observations,omitempty"`
+	LastRecord        *automation.Record       `json:"last_record,omitempty"`
+	CurrentInput      string                   `json:"current_input"`
+	LastSwitch        string                   `json:"last_switch"`
+	Note              string                   `json:"note"`
 }
 
 func (r *runner) status(ctx context.Context, args []string) outcome {
-	if err := parse(r.flags("status"), args); err != nil {
+	fs := r.flags("status")
+	probe := fs.Bool("probe", false, "通过后台诊断实时探测已配置显示器输入观测")
+	if err := parse(fs, args); err != nil {
 		return r.parseFailure(err)
 	}
 	data := statusData{Daemon: "unknown", CurrentInput: "unknown", LastSwitch: "unknown", Note: "当前接口未提供输入或历史切换观测；目标映射不能证明当前画面"}
@@ -66,9 +87,127 @@ func (r *runner) status(ctx context.Context, args []string) outcome {
 			data.EventCapabilities = []model.EventCapability{}
 		}
 	}
-	result := failure(err)
-	result.data = data
-	return result
+	if err != nil {
+		result := failure(err)
+		result.data = data
+		return result
+	}
+	// 管理快照、最近规则记录与--probe实时探测均为增强信息：若对接旧版后台或后台暂不
+	// 支持对应管理动作，平滑降级保留基础状态并给出说明，不破坏既有status退出码与字段。
+	snap, snapErr := managementSnapshot(ctx, c)
+	if snapErr != nil {
+		if ctx.Err() != nil {
+			result := failure(snapErr)
+			result.data = data
+			return result
+		}
+		if *probe {
+			data.Note += "；当前后台不支持管理接口或实时探测，已降级仅返回基础状态"
+		}
+		return outcome{data: data}
+	}
+	data.Generation = snap.Generation
+	timer := snap.Snapshot.Timer
+	data.Timer = &timer
+	if snap.Snapshot.EngineAvailable {
+		if recResp, recErr := managementCall(ctx, c, model.ManagementRequest{
+			Action:             model.ManagementRuleRecords,
+			ExpectedGeneration: snap.Generation,
+		}); recErr == nil {
+			if records, decErr := decodeJSONSlice[automation.Record](recResp.Data); decErr == nil && len(records) > 0 {
+				latest := records[len(records)-1]
+				data.LastRecord = &latest
+			}
+		}
+	}
+	if *probe {
+		observations, degraded, probeErr := probeDisplayObservations(ctx, c, snap.Generation, cfg)
+		if probeErr != nil {
+			result := failure(probeErr)
+			result.data = data
+			return result
+		}
+		if degraded {
+			data.Note += "；当前后台不支持诊断探测动作，已降级忽略--probe"
+		} else {
+			data.Observations = observations
+			data.Note = "已通过后台诊断读取已配置方案的输入观测；读回一致仍不证明目标主机画面"
+		}
+	}
+	return outcome{data: data}
+}
+
+// probeDisplayObservations仅使用配置中已显式映射的方案触发诊断读回，不猜测或枚举输入码。
+func probeDisplayObservations(ctx context.Context, c Client, generation model.RuntimeGeneration, cfg config.Config) ([]statusObservation, bool, error) {
+	schemeForDisplay := selectProbeSchemes(cfg)
+	observations := make([]statusObservation, 0, len(cfg.Displays))
+	for _, display := range cfg.Displays {
+		schemeID := schemeForDisplay[display.ID]
+		payload, err := json.Marshal(model.ManagementDiagnoseData{DisplayID: display.ID, SchemeID: schemeID})
+		if err != nil {
+			return nil, false, model.NewError(model.CodeInternal, "无法编码状态探测参数", err)
+		}
+		resp, err := managementCall(ctx, c, model.ManagementRequest{
+			Action:             model.ManagementDiagnose,
+			ExpectedGeneration: generation,
+			Data:               payload,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, err
+			}
+			if model.CodeOf(err) == model.CodeUnsupportedOperation {
+				return nil, true, nil
+			}
+			observations = append(observations, statusObservation{
+				DisplayID:    display.ID,
+				SchemeID:     schemeID,
+				BackendIssue: publicError(err),
+			})
+			continue
+		}
+		var diag diagnostics.Diagnostic
+		if err := model.DecodeJSON(resp.Data, &diag); err != nil {
+			observations = append(observations, statusObservation{
+				DisplayID:    display.ID,
+				SchemeID:     schemeID,
+				BackendIssue: model.NewError(model.CodeTransport, "诊断探测载荷无效", nil),
+			})
+			continue
+		}
+		observations = append(observations, statusObservation{
+			DisplayID:        display.ID,
+			SchemeID:         schemeID,
+			Observation:      diag.Observation,
+			ObservationIssue: diag.ObservationIssue,
+			IdentityIssue:    diag.IdentityIssue,
+			CapabilityIssue:  diag.CapabilityIssue,
+			BackendIssue:     diag.BackendIssue,
+		})
+	}
+	return observations, false, nil
+}
+
+func selectProbeSchemes(cfg config.Config) map[model.DisplayID]model.SchemeID {
+	schemes := make(map[model.SchemeID]model.InputScheme, len(cfg.InputSchemes))
+	for _, scheme := range cfg.InputSchemes {
+		schemes[scheme.ID] = scheme
+	}
+	selected := make(map[model.DisplayID]model.SchemeID, len(cfg.Displays))
+	for _, target := range cfg.Targets {
+		for _, input := range target.Inputs {
+			current, exists := selected[input.DisplayID]
+			if !exists {
+				selected[input.DisplayID] = input.SchemeID
+				continue
+			}
+			// 同一显示器绑定多种协议时优先选用已配置的标准VCP方案以便读取当前输入。
+			if schemes[current].Protocol != model.ProtocolVCP && schemes[input.SchemeID].Protocol == model.ProtocolVCP {
+				selected[input.DisplayID] = input.SchemeID
+			}
+		}
+	}
+	return selected
 }
 
 func (r *runner) checkConfig(args []string) outcome {

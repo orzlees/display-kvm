@@ -27,6 +27,8 @@ const (
 	ManagementPrepareSchedules   ManagementAction = "prepare_schedules"
 	ManagementPreviewStart       ManagementAction = "preview_start"
 	ManagementPreviewStatus      ManagementAction = "preview_status"
+	ManagementVCPGet             ManagementAction = "vcp_get"
+	ManagementVCPSet             ManagementAction = "vcp_set"
 )
 
 // Data的唯一线格式如下，所有字段由对应操作严格解码，不接受其他包裹层：
@@ -54,6 +56,9 @@ const (
 // input_preview，Data为InputPreviewStatus。preview_status无Data，SessionID缺省查
 // 当前运行代最近会话（含终态），没有会话则Session和Data均缺省。两个动作均校验
 // ExpectedGeneration；启动请求的断开不会取消由后台轮次持有的预览和恢复责任。
+// vcp_get: VCPReadRequest；响应Data为VCPResult（含Observation）。
+// vcp_set: VCPWriteRequest（允许Value=0）；响应Data为VCPResult（含Value与SentAt）。
+// 两者均校验ExpectedGeneration，保证DisplayID绑定读取时的配置代次。
 type ManagementRequest struct {
 	Action             ManagementAction  `json:"action"`
 	ExpectedGeneration RuntimeGeneration `json:"expected_generation,omitempty"`
@@ -214,7 +219,8 @@ func (r ManagementRequest) Validate() error {
 		ManagementTrialStep, ManagementTrialStop, ManagementPrepareConfig,
 		ManagementPrepareRules, ManagementPrepareCalibration, ManagementApplyCommit,
 		ManagementPreviewRules, ManagementRuleRecords, ManagementSchedulesState, ManagementPrepareSchedules,
-		ManagementPreviewStart, ManagementPreviewStatus:
+		ManagementPreviewStart, ManagementPreviewStatus,
+		ManagementVCPGet, ManagementVCPSet:
 		if !ValidID(string(r.ExpectedGeneration)) {
 			return invalid("expected_generation", "操作必须绑定读取时的运行代")
 		}

@@ -31,10 +31,12 @@ func (r *runner) configuration(ctx context.Context, args []string) (string, outc
 		return command, failure(usageError("command", "未知配置命令"))
 	}
 	fs := r.flags(command)
-	var path, tool string
+	var path, tool, busctl, udevadm string
 	var overwrite bool
 	fs.StringVar(&path, "file", "", "完整配置文件")
 	fs.StringVar(&tool, "tool", "", "高级工具绝对路径覆盖；留空使用包内工具，不搜索PATH")
+	fs.StringVar(&busctl, "busctl", "", "Linux busctl绝对路径覆盖；留空使用默认解析")
+	fs.StringVar(&udevadm, "udevadm", "", "Linux udevadm绝对路径覆盖；留空使用默认解析")
 	if args[0] != "set-tool" {
 		fs.BoolVar(&overwrite, "overwrite", false, "明确覆盖已有有效完整文档，仍检查锁和版本")
 	}
@@ -45,18 +47,36 @@ func (r *runner) configuration(ctx context.Context, args []string) (string, outc
 		return command, failure(usageError("file", "必须显式指定配置目标文件"))
 	}
 	if args[0] == "set-tool" {
-		hasTool := false
-		fs.Visit(func(entry *flag.Flag) { hasTool = hasTool || entry.Name == "tool" })
-		if !hasTool {
-			return command, failure(usageError("tool", "修改工具必须显式指定--tool"))
+		// 使用fs.Visit区分“未传参数（保持原值）”与“显式传空字符串（恢复默认）”，实现局部更新。
+		var updates runtimeToolUpdates
+		fs.Visit(func(entry *flag.Flag) {
+			switch entry.Name {
+			case "tool":
+				updates.tool = &tool
+			case "busctl":
+				updates.busctl = &busctl
+			case "udevadm":
+				updates.udevadm = &udevadm
+			}
+		})
+		if updates.tool == nil && updates.busctl == nil && updates.udevadm == nil {
+			return command, failure(usageError("tool", "修改工具必须至少显式指定--tool、--busctl或--udevadm之一"))
 		}
-		result, err := r.setSettingsTool(ctx, path, tool)
+		result, err := r.setSettingsTools(ctx, path, updates)
 		return command, settingsOutcome(result, err)
 	}
 	document := settings.NewDocument()
 	document.Runtime.ToolPath = tool
+	document.Runtime.BusctlPath = busctl
+	document.Runtime.UdevadmPath = udevadm
 	result, err := r.saveSettingsDocument(ctx, path, document, overwrite)
 	return command, settingsOutcome(result, err)
+}
+
+type runtimeToolUpdates struct {
+	tool    *string
+	busctl  *string
+	udevadm *string
 }
 
 func settingsOutcome(result settings.SaveResult, err error) outcome {
@@ -105,7 +125,7 @@ func (r *runner) saveSettingsDocument(ctx context.Context, path string, document
 
 // 工具修改不改变启动选择或当前进程；读取和按所读Revision保存共用一个短持
 // 写者，避免离线修改覆盖后台正在提交的配置、规则、日程或校准。
-func (r *runner) setSettingsTool(ctx context.Context, path, tool string) (result settings.SaveResult, err error) {
+func (r *runner) setSettingsTools(ctx context.Context, path string, updates runtimeToolUpdates) (result settings.SaveResult, err error) {
 	notSaved := false
 	result.Saved = &notSaved
 	store, err := r.settingsStore()
@@ -122,6 +142,14 @@ func (r *runner) setSettingsTool(ctx context.Context, path, tool string) (result
 		return result, err
 	}
 	document := snapshot.Document
-	document.Runtime.ToolPath = tool
+	if updates.tool != nil {
+		document.Runtime.ToolPath = *updates.tool
+	}
+	if updates.busctl != nil {
+		document.Runtime.BusctlPath = *updates.busctl
+	}
+	if updates.udevadm != nil {
+		document.Runtime.UdevadmPath = *updates.udevadm
+	}
 	return writer.Save(ctx, document, snapshot.Revision)
 }

@@ -76,3 +76,89 @@ func TestValidateScheduleBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadSchedulesDirectActionAndBackwardCompatibility(t *testing.T) {
+	withAction := `{"version":1,"schedules":[{"id":"morning","enabled":true,"time":"09:00","timezone":"Asia/Shanghai","action":{"target_id":"work","display_ids":["left"],"timeout_ms":5000}},{"id":"legacy","enabled":true,"time":"18:00","timezone":"UTC"}]}`
+	schedules, err := LoadSchedules(strings.NewReader(withAction))
+	if err != nil {
+		t.Fatalf("带直连动作的日程加载失败: %v", err)
+	}
+	if len(schedules) != 2 || schedules[0].Action == nil || schedules[0].Action.TargetID != "work" || len(schedules[0].Action.DisplayIDs) != 1 || schedules[0].Action.DisplayIDs[0] != "left" || schedules[0].Action.TimeoutMillis != 5000 {
+		t.Fatalf("直连动作未完整解码: %#v", schedules)
+	}
+	if schedules[1].Action != nil {
+		t.Fatalf("旧格式无action日程应保持nil: %#v", schedules[1].Action)
+	}
+
+	for name, raw := range map[string]string{
+		"preset_action_id":    `{"version":1,"schedules":[{"id":"morning","enabled":true,"time":"09:00","timezone":"UTC","action":{"id":"req-1","target_id":"work"}}]}`,
+		"missing_target_id":   `{"version":1,"schedules":[{"id":"morning","enabled":true,"time":"09:00","timezone":"UTC","action":{}}]}`,
+		"group_and_displays":  `{"version":1,"schedules":[{"id":"morning","enabled":true,"time":"09:00","timezone":"UTC","action":{"target_id":"work","group_id":"all","display_ids":["left"]}}]}`,
+		"timeout_out_of_band": `{"version":1,"schedules":[{"id":"morning","enabled":true,"time":"09:00","timezone":"UTC","action":{"target_id":"work","timeout_ms":30001}}]}`,
+		"unknown_action_key":  `{"version":1,"schedules":[{"id":"morning","enabled":true,"time":"09:00","timezone":"UTC","action":{"target_id":"work","extra":true}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadSchedules(strings.NewReader(raw))
+			var validation *model.Error
+			if !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig {
+				t.Fatalf("非法日程动作未被拒绝: %v", err)
+			}
+			if name == "preset_action_id" && validation.Field != "schedules[0].action.id" {
+				t.Fatalf("预置动作ID字段定位错误: %q", validation.Field)
+			}
+		})
+	}
+}
+
+func TestValidateSchedulesWithConfig(t *testing.T) {
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Displays: []model.Display{
+			{ID: "left"},
+			{ID: "right"},
+		},
+		InputSchemes: []model.InputScheme{
+			{ID: "hdmi", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17},
+		},
+		Targets: []model.Target{
+			{ID: "work", Inputs: []model.TargetInput{{DisplayID: "left", SchemeID: "hdmi"}}},
+		},
+		Groups: []model.Group{
+			{ID: "only-left", DisplayIDs: []model.DisplayID{"left"}},
+			{ID: "both", DisplayIDs: []model.DisplayID{"left", "right"}},
+		},
+	}
+
+	validCases := []Schedule{
+		{ID: "legacy", Enabled: true, Time: "08:00", Timezone: "UTC"},
+		{ID: "target-only", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "work"}},
+		{ID: "by-group", Enabled: true, Time: "10:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "work", GroupID: "only-left"}},
+		{ID: "by-display", Enabled: false, Time: "11:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "work", DisplayIDs: []model.DisplayID{"left"}}},
+	}
+	if err := ValidateSchedulesWithConfig(cfg, validCases); err != nil {
+		t.Fatalf("合法日程配置被拒绝: %v", err)
+	}
+
+	for name, schedule := range map[string]Schedule{
+		"missing_target":         {ID: "s1", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "missing"}},
+		"missing_group":          {ID: "s1", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "work", GroupID: "missing"}},
+		"group_unmapped_display": {ID: "s1", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "work", GroupID: "both"}},
+		"unmapped_display":       {ID: "s1", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "work", DisplayIDs: []model.DisplayID{"right"}}},
+		"disabled_bad_target":    {ID: "s1", Enabled: false, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "missing"}},
+		"preset_request_id":      {ID: "s1", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{ID: "req-1", TargetID: "work"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := ValidateSchedulesWithConfig(cfg, []Schedule{schedule})
+			var validation *model.Error
+			if !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig {
+				t.Fatalf("非法日程动作引用未被拒绝: %v", err)
+			}
+		})
+	}
+
+	badCfg := cfg
+	badCfg.Version = 99
+	if err := ValidateSchedulesWithConfig(badCfg, validCases); err == nil {
+		t.Fatal("非法配置快照未被ValidateSchedulesWithConfig拒绝")
+	}
+}

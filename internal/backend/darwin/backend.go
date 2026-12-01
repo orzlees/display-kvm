@@ -28,7 +28,10 @@ type Backend struct {
 	goarch   string
 }
 
-var _ backend.Backend = (*Backend)(nil)
+var (
+	_ backend.Backend       = (*Backend)(nil)
+	_ backend.VCPController = (*Backend)(nil)
+)
 
 // New要求用户提供可执行文件的绝对路径；空路径保持未配置，不查询PATH。
 // runner为nil时使用标准库执行器；注入实现也必须在返回前完成取消和资源清理。
@@ -139,6 +142,108 @@ func inputField(protocol model.InputProtocol) (string, error) {
 		return "input-alt", nil
 	default:
 		return "", model.NewError(model.CodeUnsupportedProtocol, "m1ddc后端不支持该输入协议", nil)
+	}
+}
+
+// GetVCP将标准MCCS VCP码映射为m1ddc子命令名并依次读取当前值与最大值。
+// 允许0值（如0%亮度、0音量）；max失败时若未取消则退化为MaxValue=nil，避免非连续特性误报整体失败。
+func (b *Backend) GetVCP(ctx context.Context, device model.Device, code uint8) (model.VCPObservation, error) {
+	if err := b.availability(ctx); err != nil {
+		return model.VCPObservation{}, err
+	}
+	field, err := vcpField(code)
+	if err != nil {
+		return model.VCPObservation{}, err
+	}
+	if err := b.validateDevice(ctx, device); err != nil {
+		return model.VCPObservation{}, err
+	}
+	output, err := b.run(ctx, "读取VCP特性", "display", device.BackendID, "get", field)
+	if err != nil {
+		return model.VCPObservation{}, err
+	}
+	valueText := strings.TrimSpace(output.Stdout)
+	value, parseErr := strconv.ParseUint(valueText, 10, 16)
+	if parseErr != nil || !decimalDigits(valueText) {
+		return model.VCPObservation{}, invalidOutput("读取VCP特性", output, parseErr)
+	}
+	observation := model.VCPObservation{
+		Code:       code,
+		Value:      uint16(value),
+		ObservedAt: time.Now(),
+	}
+	maxOutput, maxErr := b.run(ctx, "读取VCP最大值", "display", device.BackendID, "max", field)
+	if maxErr != nil {
+		if ctx.Err() != nil {
+			return observation, maxErr
+		}
+		return observation, nil
+	}
+	maxText := strings.TrimSpace(maxOutput.Stdout)
+	if decimalDigits(maxText) {
+		if maxValue, err := strconv.ParseUint(maxText, 10, 16); err == nil && maxValue > 0 {
+			m := uint16(maxValue)
+			observation.MaxValue = &m
+		}
+	}
+	return observation, nil
+}
+
+// SetVCP使用十进制参数调用m1ddc set命令（m1ddc通过atoi解析参数，不能传十六进制），允许写入0值。
+func (b *Backend) SetVCP(ctx context.Context, device model.Device, code uint8, value uint16) error {
+	if err := b.availability(ctx); err != nil {
+		return err
+	}
+	field, err := vcpField(code)
+	if err != nil {
+		return err
+	}
+	if err := b.validateDevice(ctx, device); err != nil {
+		return err
+	}
+	valueText := strconv.FormatUint(uint64(value), 10)
+	output, err := b.run(ctx, "写入VCP特性", "display", device.BackendID, "set", field, valueText)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(output.Stdout) != "Writing "+valueText {
+		return invalidOutput("写入VCP特性，无法确认提交", output, nil)
+	}
+	return nil
+}
+
+// vcpField按随包m1ddc v1.3.1的attrCodeFromCommand白名单映射标准DDC地址0x51特性码；
+// 未知特性码不能透传原始字节，必须明确返回unsupported_operation。
+func vcpField(code uint8) (string, error) {
+	switch code {
+	case model.VCPBrightness:
+		return "luminance", nil
+	case model.VCPContrast:
+		return "contrast", nil
+	case 0x16:
+		return "red", nil
+	case 0x18:
+		return "green", nil
+	case 0x1A:
+		return "blue", nil
+	case 0x60:
+		return "input", nil
+	case model.VCPVolume:
+		return "volume", nil
+	case model.VCPMute:
+		return "mute", nil
+	case 0xD6:
+		return "standby", nil
+	case 0xE7:
+		return "kvm", nil
+	case 0xE8:
+		return "pbp-input", nil
+	case 0xE9:
+		return "pbp", nil
+	case 0xF3:
+		return "asus-kvm", nil
+	default:
+		return "", model.NewError(model.CodeUnsupportedOperation, "m1ddc不支持该VCP特性码", nil)
 	}
 }
 

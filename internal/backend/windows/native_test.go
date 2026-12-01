@@ -465,3 +465,40 @@ func TestNativeBOOLFailurePreservesCodeAndSuccessIgnoresLastError(t *testing.T) 
 		t.Fatalf("BOOL失败丢失原码：%v", err)
 	}
 }
+
+func TestNativeVCPControllerPreservesMaxAndMapsUnsupported(t *testing.T) {
+	f := newFakeNativeAPI()
+	// MCCS能力串不包含0x60，模拟仅支持亮度/音量的屏幕或LG私有切屏机型。
+	f.caps[101] = []byte("(prot(monitor)type(LCD)vcp(10 12 62))\x00")
+	b := New(newNativeTransport(f))
+	device := enumerateOne(t, b)
+
+	f.readValue, f.readMaximum = 0, 100
+	obs, err := b.GetVCP(context.Background(), device, model.VCPBrightness)
+	if err != nil || obs.Code != model.VCPBrightness || obs.Value != 0 || obs.MaxValue == nil || *obs.MaxValue != 100 || obs.ObservedAt.IsZero() {
+		t.Fatalf("原生VCP读回必须保留0值与最大值：%+v err=%v", obs, err)
+	}
+	f.readValue, f.readMaximum = 1, 0
+	muteObs, err := b.GetVCP(context.Background(), device, model.VCPMute)
+	if err != nil || muteObs.Value != 1 || muteObs.MaxValue != nil {
+		t.Fatalf("maximum==0时MaxValue应为nil：%+v err=%v", muteObs, err)
+	}
+	if err := b.SetVCP(context.Background(), device, model.VCPBrightness, 0); err != nil {
+		t.Fatalf("原生VCP写入0值失败：%v", err)
+	}
+	if len(f.writes) != 1 || f.writes[0].code != model.VCPBrightness || f.writes[0].value != 0 {
+		t.Fatalf("原生SetVCP参数不符：%+v", f.writes)
+	}
+	for _, errno := range []syscall.Errno{50, 0xc0262580, 0xc0262584} {
+		f.readErr = errno
+		if _, err := b.GetVCP(context.Background(), device, model.VCPVolume); model.CodeOf(err) != model.CodeUnsupportedOperation {
+			t.Fatalf("Win32不支持错误0x%X应映射为unsupported_operation，得到：%v", uint32(errno), err)
+		}
+		f.readErr = nil
+		f.writeErr = errno
+		if err := b.SetVCP(context.Background(), device, model.VCPVolume, 50); model.CodeOf(err) != model.CodeUnsupportedOperation {
+			t.Fatalf("Win32不支持写错误0x%X应映射为unsupported_operation，得到：%v", uint32(errno), err)
+		}
+		f.writeErr = nil
+	}
+}

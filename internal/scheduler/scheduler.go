@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -49,7 +50,7 @@ func New(runtime daemon.AutomationRuntime, cfg config.Config, rules []automation
 	if runtime.Events == nil {
 		return nil, scheduleError("", "调度器需要后台事件流", nil)
 	}
-	if err := ValidateSchedules(schedules); err != nil {
+	if err := ValidateSchedulesWithConfig(cfg, schedules); err != nil {
 		return nil, err
 	}
 	clock := options.Clock
@@ -67,19 +68,72 @@ func New(runtime daemon.AutomationRuntime, cfg config.Config, rules []automation
 			return nil, scheduleError("timezone", "日程时区不可加载", err)
 		}
 		s.states = append(s.states, scheduleState{
-			schedule: schedule, location: location,
+			schedule: cloneSchedule(schedule), location: location,
 			hour:   int(schedule.Time[0]-'0')*10 + int(schedule.Time[1]-'0'),
 			minute: int(schedule.Time[3]-'0')*10 + int(schedule.Time[4]-'0'),
 		})
 	}
+	// 对已启用且携带直连动作的日程，仅在内存副本合成隐式定时规则，不修改持久化rules；
+	// 动作执行继续经由同一automation.Engine和后台唯一Switcher队列，完整复用防抖、冷却、冲突裁决与记录/预览。
+	effectiveRules := synthesizeScheduleRules(rules, schedules)
 	// 仅替换引擎输入流，动作和新轮次补扫仍使用同一后台Runtime；本包不建立第二队列。
 	runtime.Events = s.output
-	engine, err := automation.New(runtime, cfg, rules)
+	engine, err := automation.New(runtime, cfg, effectiveRules)
 	if err != nil {
 		return nil, err
 	}
 	s.engine = engine
 	return s, nil
+}
+
+// synthesizeScheduleRules仅在内存构造传给内部Engine的规则副本，不污染调用方持有的持久化rules。
+func synthesizeScheduleRules(rules []automation.Rule, schedules []Schedule) []automation.Rule {
+	effective := append([]automation.Rule(nil), rules...)
+	usedIDs := make(map[string]bool, len(rules)+len(schedules))
+	for _, rule := range rules {
+		usedIDs[rule.ID] = true
+	}
+	for _, schedule := range schedules {
+		if !schedule.Enabled || schedule.Action == nil {
+			continue
+		}
+		action := *schedule.Action
+		action.DisplayIDs = append([]model.DisplayID(nil), action.DisplayIDs...)
+		effective = append(effective, automation.Rule{
+			ID:      syntheticRuleID(schedule.ID, usedIDs),
+			Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventTimer,
+				Source: "scheduler",
+				Name:   schedule.ID,
+			},
+			Action: action,
+		})
+	}
+	return effective
+}
+
+// syntheticRuleID优先使用可读的"schedule:<id>"；若超出model.ValidID的128字节上限
+// 或与用户已有显式规则ID冲突，则退回确定性摘要ID，避免内部合成规则破坏合法配置启动。
+func syntheticRuleID(scheduleID string, used map[string]bool) string {
+	candidate := "schedule:" + scheduleID
+	if model.ValidID(candidate) && !used[candidate] {
+		used[candidate] = true
+		return candidate
+	}
+	digest := sha256.Sum256([]byte(scheduleID))
+	prefix := "schedule:auto:" + hex.EncodeToString(digest[:12])
+	if !used[prefix] {
+		used[prefix] = true
+		return prefix
+	}
+	for suffix := 1; ; suffix++ {
+		candidate = fmt.Sprintf("%s:%d", prefix, suffix)
+		if !used[candidate] {
+			used[candidate] = true
+			return candidate
+		}
+	}
 }
 
 // Run只启动一次，启动时才建立时间基线，因此构造后延迟启动也不会补做历史。
@@ -356,7 +410,7 @@ func (s *Scheduler) Status() []ScheduleStatus {
 	defer s.mu.Unlock()
 	statuses := make([]ScheduleStatus, len(s.states))
 	for i, state := range s.states {
-		statuses[i] = ScheduleStatus{Schedule: state.schedule, MissedPolicy: "skip"}
+		statuses[i] = ScheduleStatus{Schedule: cloneSchedule(state.schedule), MissedPolicy: "skip"}
 		if s.running && !state.next.IsZero() {
 			next := state.next
 			statuses[i].NextTrigger = &next

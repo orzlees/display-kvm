@@ -77,11 +77,35 @@ type outcome struct {
 const usage = `DisplayKVM 命令行
 用法: displaykvm [--json] [--config-dir DIR] COMMAND [参数]
   list                         枚举后台发现的设备
-  status                       查看后台、配置及事件能力；缺少观测时明确未知
+  status [--probe]             查看后台、配置、运行代及事件能力；--probe实时探测已配置显示器
   switch --target ID [--display ID ... | --group ID] [--timeout-ms N] [--dry-run]
+  preview start --target ID [--display ID ... | --group ID] [--timeout-ms N]
+                               通过后台发起限时预览并自动恢复
+  preview status [--generation ID] [--session ID]
+                               查询当前运行代预览状态
+  rules list                   查看当前运行代规则列表
+  rules records [--generation ID] [--limit N]
+                               查看最近自动化裁决记录
+  rules preview (--event-file PATH | --kind KIND [--source SRC] [--name NAME]
+                 [--attribute KEY=VALUE ...] [--usb-vid N] [--usb-pid N]
+                 [--usb-serial STR] [--usb-path STR]) [--generation ID]
+                               只读模拟事件匹配结果，不切换显示器
+  rules prepare --file PATH [--generation ID]
+  rules apply --generation ID --commit ID --confirm
+  rules query --commit ID      查询规则提交的保存与生效证据
+  schedules list [--generation ID]
+                               查看当前运行代定时日程与下次触发状态
+  schedules prepare --file PATH [--generation ID]
+  schedules apply --generation ID --commit ID --confirm
+  schedules query --commit ID  查询日程提交的保存与生效证据
+  vcp get --display ID --code CODE [--generation ID]
+                               读取通用VCP特性（支持brightness/contrast/volume/mute或数值/0x十六进制）
+  vcp set --display ID --code CODE --value N [--generation ID]
+                               写入通用VCP特性（显式允许0值，不自动重试）
   config check --file PATH      只读检查完整配置文档，不写文件
-  config new --file PATH [--tool PATH] [--overwrite]
-  config set-tool --file PATH --tool PATH  只修改高级工具覆盖；留空使用包内工具，不启停后台
+  config new --file PATH [--tool PATH] [--busctl PATH] [--udevadm PATH] [--overwrite]
+  config set-tool --file PATH [--tool PATH] [--busctl PATH] [--udevadm PATH]
+                               按传入参数局部修改运行工具覆盖；未传入项保持不变，留空使用默认
   startup status               查看独立服务和桌面登录启动状态，无需后台在线
   startup configure --config COMPLETE_FILE
                                只保存下一次登录所用参数，不修改业务文件
@@ -168,6 +192,14 @@ func Run(ctx context.Context, args []string, opts Options) int {
 		result = r.status(ctx, remaining[1:])
 	case "switch":
 		result = r.switchDisplays(ctx, remaining[1:])
+	case "preview":
+		command, result = r.preview(ctx, remaining[1:])
+	case "rules":
+		command, result = r.rules(ctx, remaining[1:])
+	case "schedules":
+		command, result = r.schedules(ctx, remaining[1:])
+	case "vcp":
+		command, result = r.vcp(ctx, remaining[1:])
 	case "config":
 		command, result = r.configuration(ctx, remaining[1:])
 	case "startup":

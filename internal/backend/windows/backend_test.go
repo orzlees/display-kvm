@@ -442,3 +442,38 @@ func TestOutOfRangeReadAndMissingTransport(t *testing.T) {
 	_, err = New(nil).Enumerate(context.Background())
 	requireCode(t, err, model.CodeBackendUnavailable)
 }
+
+func TestVCPControllerWorksWithLegacyTransportAndWithoutMCCS60(t *testing.T) {
+	transport := newFakeTransport()
+	// 故意清空Capabilities.Protocols，验证通用VCP不强依赖MCCS 0x60能力声明。
+	transport.physical["logical-a"][0].Capabilities = model.DeviceCapabilities{
+		UnavailableReason: "显示器MCCS能力未声明VCP 0x60",
+	}
+	b := New(transport)
+	device := enumerateOne(t, b)
+
+	transport.readValue = 0
+	obs, err := b.GetVCP(context.Background(), device, model.VCPBrightness)
+	if err != nil || obs.Code != model.VCPBrightness || obs.Value != 0 || obs.MaxValue != nil || obs.ObservedAt.IsZero() {
+		t.Fatalf("无vcpMaxTransport与无0x60声明时仍应支持读取0值：%+v err=%v", obs, err)
+	}
+	if err := b.SetVCP(context.Background(), device, model.VCPBrightness, 0); err != nil {
+		t.Fatalf("通用VCP写入0值应成功：%v", err)
+	}
+	if len(transport.writes) != 1 || transport.writes[0].code != model.VCPBrightness || transport.writes[0].value != 0 {
+		t.Fatalf("写入记录不符：%+v", transport.writes)
+	}
+	transport.readErr = errors.ErrUnsupported
+	if _, err := b.GetVCP(context.Background(), device, model.VCPVolume); model.CodeOf(err) != model.CodeUnsupportedOperation {
+		t.Fatalf("驱动不支持应映射为unsupported_operation，得到：%v", err)
+	}
+	if _, err := b.GetVCP(context.Background(), device, 0); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("0特性码应被拒绝：%v", err)
+	}
+	if err := b.SetVCP(context.Background(), device, 0, 10); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("0特性码写入应被拒绝：%v", err)
+	}
+	if transport.destroyed[101] != 4 {
+		t.Fatalf("每次枚举与VCP操作均须释放物理句柄：destroyed=%v", transport.destroyed)
+	}
+}

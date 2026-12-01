@@ -41,6 +41,7 @@ type Queue struct {
 type outcome struct {
 	switchResult model.SwitchResult
 	preview      model.InputPreviewStatus
+	vcpResult    model.VCPResult
 	devices      []model.Device
 	capabilities model.DeviceCapabilities
 	observation  model.InputObservation
@@ -186,6 +187,88 @@ func (q *Queue) ReadInput(ctx context.Context, id model.DisplayID, scheme model.
 		return outcome{observation: cloneObservation(observation), err: err}
 	})
 	return cloneObservation(result.observation), err
+}
+
+// ReadVCP通过唯一串行工作协程与resolveDevice读取通用VCP特性，与枚举/切屏互斥。
+// 后端未实现可选VCPController接口时明确返回unsupported_operation，不影响既有Backend契约。
+func (q *Queue) ReadVCP(ctx context.Context, req model.VCPReadRequest) (model.VCPResult, error) {
+	if err := req.Validate(); err != nil {
+		return model.VCPResult{}, err
+	}
+	if err := q.validateDisplayID(req.DisplayID); err != nil {
+		return model.VCPResult{}, err
+	}
+	controller, ok := q.backend.(backend.VCPController)
+	if !ok {
+		return model.VCPResult{}, model.NewError(model.CodeUnsupportedOperation, "当前显示器后端不支持通用VCP控制", nil)
+	}
+	result, err := q.readJob(ctx, func(ctx context.Context) outcome {
+		device, err := q.resolveDevice(ctx, req.DisplayID)
+		if err != nil {
+			return outcome{err: err}
+		}
+		observation, err := retryRead(ctx, func(ctx context.Context) (model.VCPObservation, error) {
+			return controller.GetVCP(ctx, device, req.Code)
+		})
+		if err != nil {
+			return outcome{err: err}
+		}
+		if observation.ObservedAt.IsZero() || observation.Code != req.Code {
+			return outcome{err: model.NewError(model.CodeTransport, "后端未提供有效VCP观测或特性码不匹配", nil)}
+		}
+		cloned := observation.Clone()
+		return outcome{vcpResult: model.VCPResult{
+			DisplayID:   req.DisplayID,
+			Code:        req.Code,
+			Observation: &cloned,
+		}}
+	})
+	if err != nil {
+		return model.VCPResult{}, err
+	}
+	return result.vcpResult.Clone(), nil
+}
+
+// SetVCP通过唯一串行工作协程与resolveDevice写入通用VCP特性，显式允许req.Value==0。
+// 写入不经过retryRead自动重试，防止超时或传输异常时重复下发硬件命令。
+func (q *Queue) SetVCP(ctx context.Context, req model.VCPWriteRequest) (model.VCPResult, error) {
+	if err := req.Validate(); err != nil {
+		return model.VCPResult{}, err
+	}
+	if err := q.validateDisplayID(req.DisplayID); err != nil {
+		return model.VCPResult{}, err
+	}
+	controller, ok := q.backend.(backend.VCPController)
+	if !ok {
+		return model.VCPResult{}, model.NewError(model.CodeUnsupportedOperation, "当前显示器后端不支持通用VCP控制", nil)
+	}
+	result, err := q.readJob(ctx, func(ctx context.Context) outcome {
+		device, err := q.resolveDevice(ctx, req.DisplayID)
+		if err != nil {
+			return outcome{err: err}
+		}
+		if ctx.Err() != nil {
+			return outcome{err: operationError(ctx.Err())}
+		}
+		if err := controller.SetVCP(ctx, device, req.Code, req.Value); err != nil {
+			return outcome{err: operationError(errors.Join(err, ctx.Err()))}
+		}
+		if ctx.Err() != nil {
+			return outcome{err: operationError(ctx.Err())}
+		}
+		sentAt := time.Now()
+		val := req.Value
+		return outcome{vcpResult: model.VCPResult{
+			DisplayID: req.DisplayID,
+			Code:      req.Code,
+			Value:     &val,
+			SentAt:    &sentAt,
+		}}
+	})
+	if err != nil {
+		return model.VCPResult{}, err
+	}
+	return result.vcpResult.Clone(), nil
 }
 
 func (q *Queue) readJob(ctx context.Context, run func(context.Context) outcome) (outcome, error) {

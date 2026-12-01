@@ -464,3 +464,108 @@ func TestInjectedOutputCannotBypassLimit(t *testing.T) {
 		t.Fatalf("注入传输也须遵守输出上限：%+v，%v", devices, err)
 	}
 }
+
+func TestVCPControllerMappingZeroAndUnsupported(t *testing.T) {
+	var _ backend.VCPController = (*Backend)(nil)
+
+	t.Run("get with max and zero value", func(t *testing.T) {
+		var calls [][]string
+		b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			calls = append(calls, append([]string(nil), args...))
+			switch {
+			case reflect.DeepEqual(args, []string{"display", "list"}):
+				return CommandOutput{Stdout: firstList}, nil
+			case reflect.DeepEqual(args, []string{"display", "uuid=" + firstUUID, "get", "luminance"}):
+				return CommandOutput{Stdout: "0\n"}, nil
+			case reflect.DeepEqual(args, []string{"display", "uuid=" + firstUUID, "max", "luminance"}):
+				return CommandOutput{Stdout: "100\n"}, nil
+			case reflect.DeepEqual(args, []string{"display", "uuid=" + firstUUID, "get", "mute"}):
+				return CommandOutput{Stdout: "1\n"}, nil
+			case reflect.DeepEqual(args, []string{"display", "uuid=" + firstUUID, "max", "mute"}):
+				return CommandOutput{Stdout: "0\n"}, nil
+			default:
+				return CommandOutput{}, fmt.Errorf("unexpected args: %v", args)
+			}
+		}))
+		obs, err := b.GetVCP(context.Background(), testDevice(), model.VCPBrightness)
+		if err != nil || obs.Code != model.VCPBrightness || obs.Value != 0 || obs.MaxValue == nil || *obs.MaxValue != 100 || obs.ObservedAt.IsZero() {
+			t.Fatalf("亮度0值与最大值读取失败：%+v err=%v", obs, err)
+		}
+		muteObs, err := b.GetVCP(context.Background(), testDevice(), model.VCPMute)
+		if err != nil || muteObs.Code != model.VCPMute || muteObs.Value != 1 || muteObs.MaxValue != nil {
+			t.Fatalf("静音读回失败（max=0时MaxValue应为nil）：%+v err=%v", muteObs, err)
+		}
+		if len(calls) != 6 {
+			t.Fatalf("预期2次(list+get+max)共6次命令调用，得到%d: %v", len(calls), calls)
+		}
+	})
+
+	t.Run("set zero and standard codes", func(t *testing.T) {
+		var setCalls [][]string
+		b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			if reflect.DeepEqual(args, []string{"display", "list"}) {
+				return CommandOutput{Stdout: firstList}, nil
+			}
+			setCalls = append(setCalls, append([]string(nil), args...))
+			return CommandOutput{Stdout: "Writing " + args[len(args)-1] + "\n"}, nil
+		}))
+		for _, tc := range []struct {
+			code  uint8
+			field string
+			value uint16
+		}{
+			{model.VCPBrightness, "luminance", 0},
+			{model.VCPContrast, "contrast", 75},
+			{model.VCPVolume, "volume", 0},
+			{model.VCPMute, "mute", 2},
+		} {
+			if err := b.SetVCP(context.Background(), testDevice(), tc.code, tc.value); err != nil {
+				t.Fatalf("SetVCP(0x%02X, %d) 失败：%v", tc.code, tc.value, err)
+			}
+		}
+		want := [][]string{
+			{"display", "uuid=" + firstUUID, "set", "luminance", "0"},
+			{"display", "uuid=" + firstUUID, "set", "contrast", "75"},
+			{"display", "uuid=" + firstUUID, "set", "volume", "0"},
+			{"display", "uuid=" + firstUUID, "set", "mute", "2"},
+		}
+		if !reflect.DeepEqual(setCalls, want) {
+			t.Fatalf("m1ddc写入参数不匹配：got=%v want=%v", setCalls, want)
+		}
+	})
+
+	t.Run("unknown code returns unsupported without invoking runner", func(t *testing.T) {
+		called := 0
+		b := testBackend(runnerFunc(func(context.Context, string, ...string) (CommandOutput, error) {
+			called++
+			return CommandOutput{}, nil
+		}))
+		for _, code := range []uint8{0x00, 0x99, 0xF4} {
+			if _, err := b.GetVCP(context.Background(), testDevice(), code); model.CodeOf(err) != model.CodeUnsupportedOperation {
+				t.Fatalf("未知特性码0x%02X GetVCP应返回unsupported_operation，得到%v", code, err)
+			}
+			if err := b.SetVCP(context.Background(), testDevice(), code, 10); model.CodeOf(err) != model.CodeUnsupportedOperation {
+				t.Fatalf("未知特性码0x%02X SetVCP应返回unsupported_operation，得到%v", code, err)
+			}
+		}
+		if called != 0 {
+			t.Fatalf("未知特性码不得启动外部命令，调用次数=%d", called)
+		}
+	})
+
+	t.Run("max failure degrades to nil max unless canceled", func(t *testing.T) {
+		b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			if reflect.DeepEqual(args, []string{"display", "list"}) {
+				return CommandOutput{Stdout: firstList}, nil
+			}
+			if args[2] == "get" {
+				return CommandOutput{Stdout: "42\n"}, nil
+			}
+			return CommandOutput{}, errors.New("max unsupported")
+		}))
+		obs, err := b.GetVCP(context.Background(), testDevice(), model.VCPVolume)
+		if err != nil || obs.Value != 42 || obs.MaxValue != nil {
+			t.Fatalf("max失败在未取消时应保留已读值并降级MaxValue=nil：%+v %v", obs, err)
+		}
+	})
+}

@@ -52,7 +52,10 @@ type Backend struct {
 	goos     string
 }
 
-var _ backend.Backend = (*Backend)(nil)
+var (
+	_ backend.Backend       = (*Backend)(nil)
+	_ backend.VCPController = (*Backend)(nil)
+)
 
 // New不做I/O，空路径保持未配置；由上层注入用户提供的绝对工具路径。
 // runner为nil时使用标准库执行器，注入实现也必须在Run返回前结束进程与资源生命周期。
@@ -153,6 +156,55 @@ func (b *Backend) SetInput(ctx context.Context, device model.Device, scheme mode
 	// 非空输出不得猜测成功。真实回执仍需实机确认，不能从模拟执行器推出上游保证。
 	// --noverify禁止内置读回，后续确认须取得不早于此时间的独立观测，不能承诺画面成功。
 	return model.WriteReceipt{SentAt: time.Now()}, nil
+}
+
+// GetVCP通过ddcutil getvcp --terse读取通用VCP特性，支持连续(C)与简单非连续(SNC)格式及0值。
+func (b *Backend) GetVCP(ctx context.Context, device model.Device, code uint8) (model.VCPObservation, error) {
+	if err := b.availability(ctx); err != nil {
+		return model.VCPObservation{}, err
+	}
+	if code == 0 {
+		return model.VCPObservation{}, model.NewError(model.CodeInvalidRequest, "VCP特性码必须为1至255", nil)
+	}
+	if err := b.validateDevice(ctx, device); err != nil {
+		return model.VCPObservation{}, err
+	}
+	bus := strings.TrimPrefix(device.BackendID, "i2c-")
+	codeHex := fmt.Sprintf("%02X", code)
+	output, err := b.run(ctx, "读取VCP特性", "--bus", bus, "getvcp", "--terse", codeHex)
+	if err != nil {
+		return model.VCPObservation{}, err
+	}
+	observation, err := parseVCP(output, code)
+	if err != nil {
+		return model.VCPObservation{}, err
+	}
+	observation.ObservedAt = time.Now()
+	return observation, nil
+}
+
+// SetVCP通过ddcutil setvcp --noverify写入通用VCP特性，显式允许value==0。
+func (b *Backend) SetVCP(ctx context.Context, device model.Device, code uint8, value uint16) error {
+	if err := b.availability(ctx); err != nil {
+		return err
+	}
+	if code == 0 {
+		return model.NewError(model.CodeInvalidRequest, "VCP特性码必须为1至255", nil)
+	}
+	if err := b.validateDevice(ctx, device); err != nil {
+		return err
+	}
+	bus := strings.TrimPrefix(device.BackendID, "i2c-")
+	codeHex := fmt.Sprintf("%02X", code)
+	val := strconv.FormatUint(uint64(value), 10)
+	output, err := b.run(ctx, "写入VCP特性", "--bus", bus, "setvcp", codeHex, val, "--noverify")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(output.Stdout) != "" {
+		return invalidOutput("写入VCP特性，无法确认提交", output, nil)
+	}
+	return nil
 }
 
 func (b *Backend) validateDevice(ctx context.Context, device model.Device) error {

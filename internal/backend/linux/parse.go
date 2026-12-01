@@ -181,6 +181,70 @@ func parseInput(output CommandOutput) (uint16, error) {
 	return uint16(value), nil
 }
 
+// parseVCP解析ddcutil getvcp --terse的通用单行输出：
+// 连续特性为"VCP <HEX> C <cur> <max>"，简单非连续特性为"VCP <HEX> SNC x<hex>"。
+// 与输入切换不同，亮度/音量/静音均合法取0值，因此两类格式均允许value==0。
+func parseVCP(output CommandOutput, code uint8) (model.VCPObservation, error) {
+	text := strings.TrimSpace(output.Stdout)
+	if strings.ContainsAny(text, "\r\n") {
+		return model.VCPObservation{}, invalidOutput("读取VCP特性，响应不是单条记录", output, nil)
+	}
+	fields := strings.Fields(text)
+	if len(fields) < 4 || fields[0] != "VCP" {
+		return model.VCPObservation{}, invalidOutput("读取VCP特性，缺少有效VCP观测", output, nil)
+	}
+	if len(fields[1]) == 0 || len(fields[1]) > 2 {
+		return model.VCPObservation{}, invalidOutput("读取VCP特性，特性码格式无效", output, nil)
+	}
+	parsedCode, err := strconv.ParseUint(fields[1], 16, 8)
+	if err != nil || uint8(parsedCode) != code {
+		return model.VCPObservation{}, invalidOutput("读取VCP特性，响应特性码与请求不一致", output, err)
+	}
+	switch fields[2] {
+	case "C":
+		if len(fields) != 5 {
+			return model.VCPObservation{}, invalidOutput("读取VCP特性，连续特性字段数无效", output, nil)
+		}
+		current, okCur := parseDecimalUint16(fields[3])
+		maximum, okMax := parseDecimalUint16(fields[4])
+		if !okCur || !okMax {
+			return model.VCPObservation{}, invalidOutput("读取VCP特性，连续数值格式无效", output, nil)
+		}
+		return model.VCPObservation{Code: code, Value: current, MaxValue: &maximum}, nil
+	case "SNC":
+		if len(fields) != 4 {
+			return model.VCPObservation{}, invalidOutput("读取VCP特性，非连续特性字段数无效", output, nil)
+		}
+		parts := inputValue.FindStringSubmatch(fields[3])
+		if parts == nil {
+			return model.VCPObservation{}, invalidOutput("读取VCP特性，非连续数值格式无效", output, nil)
+		}
+		value, err := strconv.ParseUint(parts[1], 16, 16)
+		if err != nil {
+			return model.VCPObservation{}, invalidOutput("读取VCP特性，非连续数值超出范围", output, err)
+		}
+		return model.VCPObservation{Code: code, Value: uint16(value)}, nil
+	default:
+		return model.VCPObservation{}, invalidOutput("读取VCP特性，缺少有效VCP观测", output, nil)
+	}
+}
+
+func parseDecimalUint16(text string) (uint16, bool) {
+	if text == "" {
+		return 0, false
+	}
+	for _, c := range text {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+	}
+	value, err := strconv.ParseUint(text, 10, 16)
+	if err != nil {
+		return 0, false
+	}
+	return uint16(value), true
+}
+
 func invalidOutput(stage string, output CommandOutput, cause error) error {
 	if cause == nil {
 		cause = errors.New("命令输出不符合已核对的ddcutil 2.2.7格式")

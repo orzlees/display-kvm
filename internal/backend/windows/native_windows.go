@@ -359,10 +359,11 @@ func (windowsNativeAPI) getVCP(handle uintptr, code uint8) (uint32, uint32, erro
 	if err != nil {
 		return 0, 0, err
 	}
-	var value uint32
-	// 输入源是非连续特性，不请求没有端口范围含义的maximum；类型输出同样可选。
-	ok, _, callErr := p.getVCP.Call(handle, uintptr(code), 0, uintptr(unsafe.Pointer(&value)), 0)
-	return value, 0, nativeBOOLResult("GetVCPFeatureAndVCPFeatureReply", ok, callErr)
+	var value, maximum uint32
+	// 传入&maximum以保留连续VCP特性（亮度/对比度/音量）的上限值；
+	// 0x60等非连续输入源在调用侧不以maximum作为端口范围约束，vcpType输出参数仍保持可选。
+	ok, _, callErr := p.getVCP.Call(handle, uintptr(code), 0, uintptr(unsafe.Pointer(&value)), uintptr(unsafe.Pointer(&maximum)))
+	return value, maximum, nativeBOOLResult("GetVCPFeatureAndVCPFeatureReply", ok, callErr)
 }
 
 func (windowsNativeAPI) setVCP(handle uintptr, code uint8, value uint32) error {

@@ -324,3 +324,90 @@ func TestEventCarriesPlatformFactsWithoutAssumingUniqueUSBSerial(t *testing.T) {
 		t.Fatal("不可用能力必须提供明确原因")
 	}
 }
+
+func TestVCPContractsAndManagementActions(t *testing.T) {
+	if model.VCPBrightness != 0x10 || model.VCPContrast != 0x12 || model.VCPVolume != 0x62 || model.VCPMute != 0x8D {
+		t.Fatal("标准VCP常量值不符")
+	}
+	for _, req := range []model.VCPReadRequest{
+		{DisplayID: "", Code: model.VCPBrightness},
+		{DisplayID: "bad id", Code: model.VCPBrightness},
+		{DisplayID: "left", Code: 0},
+	} {
+		if err := req.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("非法VCP读取请求应拒绝：%+v err=%v", req, err)
+		}
+	}
+	for _, req := range []model.VCPWriteRequest{
+		{DisplayID: "", Code: model.VCPBrightness, Value: 0},
+		{DisplayID: "left", Code: 0, Value: 50},
+	} {
+		if err := req.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("非法VCP写入请求应拒绝：%+v err=%v", req, err)
+		}
+	}
+	zeroWrite := model.VCPWriteRequest{DisplayID: "left", Code: model.VCPBrightness, Value: 0}
+	if err := zeroWrite.Validate(); err != nil {
+		t.Fatalf("通用VCP写入必须允许0值：%v", err)
+	}
+	rawWrite, err := json.Marshal(zeroWrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedWrite model.VCPWriteRequest
+	if err := model.DecodeJSON(rawWrite, &decodedWrite); err != nil || decodedWrite != zeroWrite {
+		t.Fatalf("VCPWriteRequest JSON往返失败：%s %+v %v", rawWrite, decodedWrite, err)
+	}
+	when := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	maxVal := uint16(100)
+	zeroVal := uint16(0)
+	getResult := model.VCPResult{
+		DisplayID: "left",
+		Code:      model.VCPBrightness,
+		Observation: &model.VCPObservation{
+			Code:       model.VCPBrightness,
+			Value:      0,
+			MaxValue:   &maxVal,
+			ObservedAt: when,
+		},
+	}
+	if err := getResult.Validate(); err != nil {
+		t.Fatalf("合法VCP读取结果被拒绝：%v", err)
+	}
+	cloned := getResult.Clone()
+	*cloned.Observation.MaxValue = 50
+	if *getResult.Observation.MaxValue != 100 {
+		t.Fatal("VCPResult.Clone未深拷贝MaxValue指针")
+	}
+	rawGet, err := json.Marshal(getResult)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedGet model.VCPResult
+	if err := model.DecodeJSON(rawGet, &decodedGet); err != nil || decodedGet.Observation == nil || decodedGet.Observation.Value != 0 || *decodedGet.Observation.MaxValue != 100 {
+		t.Fatalf("VCP读取结果JSON往返失败：%s %+v %v", rawGet, decodedGet, err)
+	}
+	setResult := model.VCPResult{DisplayID: "left", Code: model.VCPVolume, Value: &zeroVal, SentAt: &when}
+	if err := setResult.Validate(); err != nil {
+		t.Fatalf("合法VCP写入结果被拒绝：%v", err)
+	}
+	rawSet, err := json.Marshal(setResult)
+	if err != nil || !strings.Contains(string(rawSet), `"value":0`) {
+		t.Fatalf("VCP写入结果必须保留显式0值：%s %v", rawSet, err)
+	}
+	for _, action := range []model.ManagementAction{model.ManagementVCPGet, model.ManagementVCPSet} {
+		req := model.ManagementRequest{Action: action}
+		if err := req.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("缺少ExpectedGeneration的%s应拒绝：%v", action, err)
+		}
+		req.ExpectedGeneration = "run-1"
+		req.Data = rawWrite
+		wire := model.Request{
+			Version: model.ProtocolVersion, ID: "vcp-req-1", Token: validEndpoint().Token,
+			Operation: model.OperationManagement, Management: &req,
+		}
+		if err := wire.Validate(); err != nil {
+			t.Fatalf("合法%s管理请求应通过：%v", action, err)
+		}
+	}
+}

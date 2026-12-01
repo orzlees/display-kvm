@@ -68,7 +68,10 @@ type nativeAPI interface {
 
 type nativeTransport struct{ api nativeAPI }
 
-var _ Transport = (*nativeTransport)(nil)
+var (
+	_ Transport       = (*nativeTransport)(nil)
+	_ vcpMaxTransport = (*nativeTransport)(nil)
+)
 
 func newNativeTransport(api nativeAPI) *nativeTransport { return &nativeTransport{api: api} }
 
@@ -328,18 +331,23 @@ func (t *nativeTransport) DestroyPhysicalMonitor(monitor PhysicalMonitor) error 
 }
 
 func (t *nativeTransport) GetVCPFeature(ctx context.Context, monitor PhysicalMonitor, code uint8) (uint32, error) {
+	value, _, err := t.GetVCPFeatureWithMax(ctx, monitor, code)
+	return value, err
+}
+
+// GetVCPFeatureWithMax同时返回驱动报告的当前值与最大值，供通用VCP读取保留连续特性上限；
+// 0x60输入读取仍通过GetVCPFeature忽略maximum，不把驱动上限当作端口号范围。
+func (t *nativeTransport) GetVCPFeatureWithMax(ctx context.Context, monitor PhysicalMonitor, code uint8) (uint32, uint32, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	value, _, err := t.api.getVCP(monitor.Handle, code)
+	value, maximum, err := t.api.getVCP(monitor.Handle, code)
 	if err != nil {
-		return 0, nativeError("GetVCPFeatureAndVCPFeatureReply", err)
+		return 0, 0, nativeError("GetVCPFeatureAndVCPFeatureReply", err)
 	}
-	// 0x60是非连续输入源代码，maximum不能作为端口取值范围。保留完整current，
-	// 由共享Backend已有的uint16边界拒绝越界，避免截断或误拒驱动的合法非连续读数。
 	// 成功读回是已发生的观测。不能在这里用随后取消替换成功值；共享Backend先记录
 	// 值和时间，再合并取消与清理错误，保持历史观测可追溯。
-	return value, nil
+	return value, maximum, nil
 }
 
 func (t *nativeTransport) SetVCPFeature(ctx context.Context, monitor PhysicalMonitor, code uint8, value uint32) error {

@@ -241,3 +241,146 @@ func TestUnifiedSettingsRejectsStandaloneConfigurationAndPartitions(t *testing.T
 		})
 	}
 }
+
+func TestDesktopSettingsThemeHotkeysAndScheduleActionRoundTrip(t *testing.T) {
+	// 旧格式仅含desktop.language且无theme/hotkeys/schedule.action，必须100%兼容。
+	const legacy = `{"kind":"displaykvm-settings","version":1,"configuration":{"version":3,"displays":[{"id":"left","name":"","identity":{}}],"input_schemes":[{"id":"hdmi","protocol":"vcp","vcp_code":96,"value":17}],"targets":[{"id":"work","name":"","inputs":[{"display_id":"left","scheme_id":"hdmi"}]}],"groups":[]},"rules":[],"schedules":[{"id":"morning","enabled":true,"time":"09:00","timezone":"UTC"}],"runtime":{"tool_path":""},"desktop":{"language":"zh-CN"}}`
+	legacyDoc, err := Load(strings.NewReader(legacy))
+	if err != nil {
+		t.Fatalf("旧格式桌面文档加载失败: %v", err)
+	}
+	if legacyDoc.Desktop.Language != "zh-CN" || legacyDoc.Desktop.Theme != "" || legacyDoc.Desktop.Hotkeys != nil || legacyDoc.Schedules[0].Action != nil {
+		t.Fatalf("旧格式缺省字段语义异常: %+v", legacyDoc.Desktop)
+	}
+
+	for _, theme := range []string{"", "system", "light", "dark"} {
+		t.Run("theme_"+theme, func(t *testing.T) {
+			doc := unifiedFixture(t)
+			doc.Configuration.Groups = []model.Group{{ID: "g1", DisplayIDs: []model.DisplayID{"left"}}}
+			doc.Schedules[0].Action = &model.SwitchRequest{TargetID: "work", DisplayIDs: []model.DisplayID{"left"}}
+			doc.Desktop.Theme = theme
+			doc.Desktop.Hotkeys = []HotkeyBinding{
+				{
+					ID:          "hk-work",
+					Enabled:     true,
+					Accelerator: "Ctrl+Alt+1",
+					Action:      model.SwitchRequest{TargetID: "work"},
+				},
+				{
+					ID:          "hk-group",
+					Enabled:     false,
+					Accelerator: "CmdOrCtrl+Shift+2",
+					Action:      model.SwitchRequest{TargetID: "work", GroupID: "g1"},
+				},
+			}
+			var buf bytes.Buffer
+			if err := Encode(&buf, doc); err != nil {
+				t.Fatalf("编码失败: %v", err)
+			}
+			loaded, err := Load(&buf)
+			if err != nil || !reflect.DeepEqual(doc, loaded) {
+				t.Fatalf("主题/快捷键/日程直连动作往返不一致: got=%+v want=%+v err=%v", loaded, doc, err)
+			}
+		})
+	}
+}
+
+func TestDesktopSettingsRejectsInvalidThemeHotkeysAndScheduleAction(t *testing.T) {
+	// JSON层严格拒绝desktop未知键、大小写别名和null扩展字段。
+	const base = `{"kind":"displaykvm-settings","version":1,"configuration":{"version":3,"displays":[{"id":"left","name":"","identity":{}}],"input_schemes":[{"id":"hdmi","protocol":"vcp","vcp_code":96,"value":17}],"targets":[{"id":"work","name":"","inputs":[{"display_id":"left","scheme_id":"hdmi"}]}],"groups":[]},"rules":[],"schedules":[],"runtime":{"tool_path":""},"desktop":`
+	for name, desktopJSON := range map[string]string{
+		"null_theme":    `{"language":"system","theme":null}`,
+		"null_hotkeys":  `{"language":"system","hotkeys":null}`,
+		"theme_alias":   `{"language":"system","Theme":"dark"}`,
+		"hotkeys_alias": `{"language":"system","Hotkeys":[]}`,
+		"unknown_field": `{"language":"system","theme":"dark","extra":1}`,
+		"bad_theme_str": `{"language":"system","theme":"sepia"}`,
+		"theme_case":    `{"language":"system","theme":"DARK"}`,
+		"bad_hk_key":    `{"language":"system","hotkeys":[{"id":"h1","enabled":true,"accelerator":"Ctrl+Alt+1","action":{"target_id":"work"},"extra":true}]}`,
+	} {
+		t.Run("json_"+name, func(t *testing.T) {
+			_, err := Load(strings.NewReader(base + desktopJSON + `}`))
+			var validation *model.Error
+			if !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig {
+				t.Fatalf("非法desktop JSON未被拒绝: %v", err)
+			}
+		})
+	}
+
+	// Validate层校验主题枚举、热键合法性/规范化去重/动作引用、以及日程直连动作引用。
+	for name, mutate := range map[string]func(*Document){
+		"非法主题": func(d *Document) { d.Desktop.Theme = "auto" },
+		"空热键ID": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "work"}}}
+		},
+		"重复热键ID": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{
+				{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "work"}},
+				{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+2", Action: model.SwitchRequest{TargetID: "work"}},
+			}
+		},
+		"空快捷键": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "   ", Action: model.SwitchRequest{TargetID: "work"}}}
+		},
+		"控制字符快捷键": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1\n", Action: model.SwitchRequest{TargetID: "work"}}}
+		},
+		"尾部加号快捷键": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+", Action: model.SwitchRequest{TargetID: "work"}}}
+		},
+		"仅修饰键": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Shift", Action: model.SwitchRequest{TargetID: "work"}}}
+		},
+		"重复修饰键": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Control+1", Action: model.SwitchRequest{TargetID: "work"}}}
+		},
+		"多主键": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+A+B", Action: model.SwitchRequest{TargetID: "work"}}}
+		},
+		"规范化重复_顺序与别名": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{
+				{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "work"}},
+				{ID: "hk2", Enabled: true, Accelerator: "Option + Control + 1", Action: model.SwitchRequest{TargetID: "work"}},
+			}
+		},
+		"规范化重复_含停用项": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{
+				{ID: "hk1", Enabled: true, Accelerator: "CommandOrControl+Shift+Esc", Action: model.SwitchRequest{TargetID: "work"}},
+				{ID: "hk2", Enabled: false, Accelerator: "shift+cmdorctrl+escape", Action: model.SwitchRequest{TargetID: "work"}},
+			}
+		},
+		"热键动作预置ID": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{ID: "req-1", TargetID: "work"}}}
+		},
+		"热键动作目标不存在": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "missing"}}}
+		},
+		"热键动作分组不存在": func(d *Document) {
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "work", GroupID: "missing"}}}
+		},
+		"热键动作显示器未映射": func(d *Document) {
+			d.Configuration.Displays = append(d.Configuration.Displays, model.Display{ID: "right"})
+			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "work", DisplayIDs: []model.DisplayID{"right"}}}}
+		},
+		"日程直连动作目标不存在": func(d *Document) {
+			d.Schedules[0].Action = &model.SwitchRequest{TargetID: "missing"}
+		},
+		"日程直连动作预置ID": func(d *Document) {
+			d.Schedules[0].Action = &model.SwitchRequest{ID: "req-1", TargetID: "work"}
+		},
+		"停用日程直连动作显示器未映射": func(d *Document) {
+			d.Configuration.Displays = append(d.Configuration.Displays, model.Display{ID: "right"})
+			d.Schedules[0].Enabled = false
+			d.Schedules[0].Action = &model.SwitchRequest{TargetID: "work", DisplayIDs: []model.DisplayID{"right"}}
+		},
+	} {
+		t.Run("validate_"+name, func(t *testing.T) {
+			doc := unifiedFixture(t)
+			mutate(&doc)
+			var validation *model.Error
+			if err := doc.Validate(); !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig {
+				t.Fatalf("非法配置未被Document.Validate拒绝: %v", err)
+			}
+		})
+	}
+}

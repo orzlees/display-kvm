@@ -85,10 +85,27 @@ type runtimeManager struct {
 }
 
 func newRuntimeManager(opts options, instance *ipc.Instance, selected backend.Backend, schedules []scheduler.Schedule) *runtimeManager {
-	return &runtimeManager{opts: opts, instance: instance, selected: selected, schedules: append([]scheduler.Schedule{}, schedules...),
+	return &runtimeManager{opts: opts, instance: instance, selected: selected, schedules: cloneSchedules(schedules),
 		sessions: make(map[string]*managedSession), commits: make(map[model.RequestID]*managedCommit),
 		requests: make(chan *managedCommit, 1), registerSources: registerPlatformSources,
 		drain: func(ctx context.Context, service *daemon.Daemon) error { return service.Drain(ctx) }}
+}
+
+// cloneSchedules深拷贝日程及其可选直连动作指针，防止跨运行代或提交草稿共享同一SwitchRequest内存。
+func cloneSchedules(schedules []scheduler.Schedule) []scheduler.Schedule {
+	if schedules == nil {
+		return nil
+	}
+	copied := make([]scheduler.Schedule, len(schedules))
+	for i, schedule := range schedules {
+		if schedule.Action != nil {
+			action := *schedule.Action
+			action.DisplayIDs = append([]model.DisplayID(nil), action.DisplayIDs...)
+			schedule.Action = &action
+		}
+		copied[i] = schedule
+	}
+	return copied
 }
 
 func runtimeID(prefix string) (string, error) {
@@ -100,6 +117,9 @@ func runtimeID(prefix string) (string, error) {
 }
 
 func (m *runtimeManager) start(ctx context.Context, cfg config.Config, rules []automation.Rule, schedules []scheduler.Schedule) (_ *runtimeRound, result error) {
+	if err := scheduler.ValidateSchedulesWithConfig(cfg, schedules); err != nil {
+		return nil, err
+	}
 	id, err := runtimeID("run-")
 	if err != nil {
 		return nil, err
@@ -127,7 +147,7 @@ func (m *runtimeManager) start(ctx context.Context, cfg config.Config, rules []a
 	life, cancel := context.WithCancel(ctx)
 	// 每轮固定独立日程副本；闭包不能捕获启动时m.schedules，否则日程保存后的
 	// 下一次配置或规则提交会悄悄恢复旧日程，提交回执也会与实际调度输入不一致。
-	round := &runtimeRound{generation: model.RuntimeGeneration(id), cfg: cfg, rules: rules, schedules: append([]scheduler.Schedule{}, schedules...), service: service, queue: queue, diagnostic: diagnostic, life: life, cancel: cancel, done: make(chan error, 1)}
+	round := &runtimeRound{generation: model.RuntimeGeneration(id), cfg: cfg, rules: rules, schedules: cloneSchedules(schedules), service: service, queue: queue, diagnostic: diagnostic, life: life, cancel: cancel, done: make(chan error, 1)}
 	defer func() {
 		if result != nil {
 			cancel()
@@ -340,7 +360,7 @@ func encodeSchedules(schedules []scheduler.Schedule) ([]byte, error) {
 func (m *runtimeManager) persist(ctx context.Context, commit *managedCommit) (config.Config, []automation.Rule, []scheduler.Schedule, error) {
 	m.finishCommit(commit, model.CommitSaving, known(false), known(false), "", nil)
 	cfg, rules := commit.round.cfg, commit.round.rules
-	schedules := append([]scheduler.Schedule{}, commit.round.schedules...)
+	schedules := cloneSchedules(commit.round.schedules)
 	result := persistenceResult{saved: known(false)}
 	var err error
 	switch commit.status.Kind {
@@ -364,13 +384,16 @@ func (m *runtimeManager) persist(ctx context.Context, commit *managedCommit) (co
 			if err := automation.ValidateRules(updated, rules); err != nil {
 				return err
 			}
+			if err := scheduler.ValidateSchedulesWithConfig(updated, schedules); err != nil {
+				return err
+			}
 			result = m.saveCandidate(ctx, commit.status.Kind, updated, rules, schedules)
 			cfg = updated
 			commit.cfg = updated
 			return result.err
 		})
 	case model.ManagementPrepareSchedules:
-		schedules = append([]scheduler.Schedule{}, commit.schedules...)
+		schedules = cloneSchedules(commit.schedules)
 	}
 	if commit.status.Kind != model.ManagementPrepareCalibration {
 		result = m.saveCandidate(ctx, commit.status.Kind, cfg, rules, schedules)
@@ -453,6 +476,20 @@ func managementData(data json.RawMessage, target any) error {
 	}
 	if err := model.DecodeJSON(data, target); err != nil {
 		return model.NewError(model.CodeInvalidRequest, "管理数据结构无效", err)
+	}
+	return nil
+}
+
+// requireJSONField用于在0值为合法业务值的协议载荷（如vcp_set的value=0）中确认调用方显式提供了字段，
+// 防止JSON缺省字段或null被Go结构体解码静默落成0值而误写硬件。
+func requireJSONField(data json.RawMessage, field string) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return managementError(field, "管理数据结构无效")
+	}
+	raw, ok := fields[field]
+	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return managementError(field, "操作缺少必填字段")
 	}
 	return nil
 }
@@ -745,6 +782,22 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 			if err == nil {
 				err = automation.ValidateRules(commit.cfg, round.rules)
 			}
+			if err == nil {
+				// 防止配置删除目标/分组后破坏已保存日程的直连动作引用，提前在Prepare阶段拦截。
+				err = scheduler.ValidateSchedulesWithConfig(commit.cfg, round.schedules)
+			}
+			if err == nil && m.settingsWriter != nil {
+				m.mu.Lock()
+				candidate := m.settingsSnapshot.Document
+				m.mu.Unlock()
+				if candidate.Kind == settings.Kind {
+					// 同步核验桌面快捷键等完整文档跨分区引用，避免到Apply落盘才失败。
+					candidate.Configuration = commit.cfg
+					candidate.Rules = round.rules
+					candidate.Schedules = round.schedules
+					err = candidate.Validate()
+				}
+			}
 		case model.ManagementPrepareRules:
 			if m.settingsWriter == nil {
 				return response, managementError("rules", "完整配置写者不可用，不能保存规则")
@@ -772,7 +825,11 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 			loaded, loadErr := scheduler.LoadSchedules(bytes.NewReader(request.Data))
 			err = loadErr
 			if err == nil {
-				commit.schedules = append([]scheduler.Schedule{}, loaded...)
+				// 结合当前运行代配置核验日程直连动作的目标、分组与逐屏映射，避免非法引用留到触发期报错。
+				err = scheduler.ValidateSchedulesWithConfig(round.cfg, loaded)
+			}
+			if err == nil {
+				commit.schedules = cloneSchedules(loaded)
 			}
 		}
 		if err != nil {
@@ -817,6 +874,53 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 			return response, err
 		}
 		response.Data, err = json.Marshal(value)
+		if err != nil {
+			return response, err
+		}
+	case model.ManagementVCPGet:
+		var data model.VCPReadRequest
+		if err := managementData(request.Data, &data); err != nil {
+			return response, err
+		}
+		if request.SessionID != "" || request.CommitID != "" || request.Confirmed {
+			return response, managementError("data", "VCP读取仅接受显示器与特性码参数")
+		}
+		if err := data.Validate(); err != nil {
+			return response, err
+		}
+		result, err := round.queue.ReadVCP(ctx, data)
+		if err != nil {
+			return response, err
+		}
+		if err := result.Validate(); err != nil {
+			return response, model.NewError(model.CodeInternal, "VCP读取结果无效", err)
+		}
+		response.Data, err = json.Marshal(result)
+		if err != nil {
+			return response, err
+		}
+	case model.ManagementVCPSet:
+		var data model.VCPWriteRequest
+		if err := managementData(request.Data, &data); err != nil {
+			return response, err
+		}
+		if request.SessionID != "" || request.CommitID != "" || request.Confirmed {
+			return response, managementError("data", "VCP写入仅接受显示器、特性码与目标值参数")
+		}
+		if err := requireJSONField(request.Data, "value"); err != nil {
+			return response, err
+		}
+		if err := data.Validate(); err != nil {
+			return response, err
+		}
+		result, err := round.queue.SetVCP(ctx, data)
+		if err != nil {
+			return response, err
+		}
+		if err := result.Validate(); err != nil {
+			return response, model.NewError(model.CodeInternal, "VCP写入结果无效", err)
+		}
+		response.Data, err = json.Marshal(result)
 		if err != nil {
 			return response, err
 		}

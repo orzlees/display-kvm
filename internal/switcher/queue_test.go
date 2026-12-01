@@ -645,3 +645,184 @@ func TestDedupCapacityRejectsWithoutEvictingLiveResults(t *testing.T) {
 		t.Fatal("容量耗尽后重复执行已有ID")
 	}
 }
+
+type recordedVCPWrite struct {
+	device model.Device
+	code   uint8
+	value  uint16
+}
+
+type fakeVCPBackend struct {
+	*fakeBackend
+	vcpGetHook func(context.Context, model.Device, uint8, int) (model.VCPObservation, error)
+	vcpSetHook func(context.Context, model.Device, uint8, uint16) error
+	vcpReads   int
+	vcpWrites  []recordedVCPWrite
+}
+
+func (f *fakeVCPBackend) GetVCP(ctx context.Context, device model.Device, code uint8) (model.VCPObservation, error) {
+	leave, err := f.enter(&device)
+	defer leave()
+	if err != nil {
+		return model.VCPObservation{}, err
+	}
+	f.mu.Lock()
+	f.vcpReads++
+	attempt := f.vcpReads
+	f.mu.Unlock()
+	if f.vcpGetHook != nil {
+		return f.vcpGetHook(ctx, device, code, attempt)
+	}
+	maxVal := uint16(100)
+	return model.VCPObservation{Code: code, Value: 0, MaxValue: &maxVal, ObservedAt: time.Now()}, nil
+}
+
+func (f *fakeVCPBackend) SetVCP(ctx context.Context, device model.Device, code uint8, value uint16) error {
+	leave, err := f.enter(&device)
+	defer leave()
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.vcpWrites = append(f.vcpWrites, recordedVCPWrite{device: device, code: code, value: value})
+	f.mu.Unlock()
+	if f.vcpSetHook != nil {
+		return f.vcpSetHook(ctx, device, code, value)
+	}
+	return nil
+}
+
+func TestQueueVCPRejectsBackendWithoutVCPController(t *testing.T) {
+	f := &fakeBackend{}
+	q := newTestQueue(t, f, switchConfig())
+	if _, err := q.ReadVCP(context.Background(), model.VCPReadRequest{DisplayID: "left", Code: model.VCPBrightness}); model.CodeOf(err) != model.CodeUnsupportedOperation {
+		t.Fatalf("未实现VCPController的后端ReadVCP应返回unsupported_operation：%v", err)
+	}
+	if _, err := q.SetVCP(context.Background(), model.VCPWriteRequest{DisplayID: "left", Code: model.VCPBrightness, Value: 0}); model.CodeOf(err) != model.CodeUnsupportedOperation {
+		t.Fatalf("未实现VCPController的后端SetVCP应返回unsupported_operation：%v", err)
+	}
+	if f.generation != 0 {
+		t.Fatalf("不支持VCP的后端不应触发枚举：generation=%d", f.generation)
+	}
+}
+
+func newVCPTestQueue(t *testing.T, f *fakeVCPBackend, cfg config.Config) *Queue {
+	t.Helper()
+	q, err := New(f, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = q.Close() })
+	return q
+}
+
+func TestQueueVCPReadWriteValidationRetryAndZeroValue(t *testing.T) {
+	base := &fakeBackend{}
+	f := &fakeVCPBackend{fakeBackend: base}
+	q := newVCPTestQueue(t, f, switchConfig())
+
+	// 非法请求与未知显示器校验
+	if _, err := q.ReadVCP(context.Background(), model.VCPReadRequest{DisplayID: "left", Code: 0}); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("Code==0应拒绝：%v", err)
+	}
+	if _, err := q.ReadVCP(context.Background(), model.VCPReadRequest{DisplayID: "missing", Code: model.VCPBrightness}); model.CodeOf(err) != model.CodeNotFound {
+		t.Fatalf("未配置显示器应返回not_found：%v", err)
+	}
+	if _, err := q.SetVCP(context.Background(), model.VCPWriteRequest{DisplayID: "missing", Code: model.VCPBrightness, Value: 0}); model.CodeOf(err) != model.CodeNotFound {
+		t.Fatalf("未配置显示器写入应返回not_found：%v", err)
+	}
+
+	// ReadVCP支持0值与可重试读错误
+	f.vcpGetHook = func(_ context.Context, _ model.Device, code uint8, attempt int) (model.VCPObservation, error) {
+		if attempt == 1 {
+			err := model.NewError(model.CodeUnreachable, "瞬时不可达", nil)
+			err.Retryable = true
+			return model.VCPObservation{}, err
+		}
+		maxVal := uint16(100)
+		return model.VCPObservation{Code: code, Value: 0, MaxValue: &maxVal, ObservedAt: time.Now()}, nil
+	}
+	readRes, err := q.ReadVCP(context.Background(), model.VCPReadRequest{DisplayID: "left", Code: model.VCPBrightness})
+	if err != nil || readRes.DisplayID != "left" || readRes.Code != model.VCPBrightness || readRes.Observation == nil || readRes.Observation.Value != 0 || readRes.Observation.MaxValue == nil || *readRes.Observation.MaxValue != 100 {
+		t.Fatalf("ReadVCP结果异常：%+v err=%v", readRes, err)
+	}
+	if f.vcpReads != 2 {
+		t.Fatalf("可重试读错误应重试一次后成功，实际读取次数=%d", f.vcpReads)
+	}
+
+	// SetVCP允许0值且返回SentAt与Value
+	setRes, err := q.SetVCP(context.Background(), model.VCPWriteRequest{DisplayID: "left", Code: model.VCPVolume, Value: 0})
+	if err != nil || setRes.DisplayID != "left" || setRes.Code != model.VCPVolume || setRes.Value == nil || *setRes.Value != 0 || setRes.SentAt == nil || setRes.SentAt.IsZero() {
+		t.Fatalf("SetVCP(0)结果异常：%+v err=%v", setRes, err)
+	}
+	if len(f.vcpWrites) != 1 || f.vcpWrites[0].code != model.VCPVolume || f.vcpWrites[0].value != 0 || f.vcpWrites[0].device.Identity.Path != "/left" {
+		t.Fatalf("SetVCP未按resolveDevice写入目标设备：%+v", f.vcpWrites)
+	}
+
+	// SetVCP绝不自动重试可重试传输错误
+	f.vcpSetHook = func(context.Context, model.Device, uint8, uint16) error {
+		err := model.NewError(model.CodeTransport, "写超时", nil)
+		err.Retryable = true
+		return err
+	}
+	if _, err := q.SetVCP(context.Background(), model.VCPWriteRequest{DisplayID: "left", Code: model.VCPContrast, Value: 50}); model.CodeOf(err) != model.CodeTransport {
+		t.Fatalf("SetVCP错误应原样返回：%v", err)
+	}
+	if len(f.vcpWrites) != 2 {
+		t.Fatalf("SetVCP禁止自动重试，期望仅执行1次写入，总写入=%d", len(f.vcpWrites))
+	}
+}
+
+func TestQueueVCPSerializesWithSwitchAndEnumerate(t *testing.T) {
+	base := &fakeBackend{}
+	f := &fakeVCPBackend{fakeBackend: base}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	base.writeHook = func(ctx context.Context, _ model.Device, _ model.InputScheme) (model.WriteReceipt, error) {
+		blocked := false
+		once.Do(func() {
+			blocked = true
+			close(started)
+		})
+		if blocked {
+			select {
+			case <-ctx.Done():
+				return model.WriteReceipt{}, ctx.Err()
+			case <-release:
+			}
+		}
+		return model.WriteReceipt{SentAt: time.Now()}, nil
+	}
+	q := newVCPTestQueue(t, f, switchConfig())
+	finished := make(chan error, 12)
+	go func() {
+		_, err := q.Switch(context.Background(), onlyLeft("vcp-serial-first"))
+		finished <- err
+	}()
+	await(t, started)
+	for i := 0; i < 5; i++ {
+		go func() {
+			_, err := q.ReadVCP(context.Background(), model.VCPReadRequest{DisplayID: "left", Code: model.VCPBrightness})
+			finished <- err
+		}()
+		go func() {
+			_, err := q.SetVCP(context.Background(), model.VCPWriteRequest{DisplayID: "left", Code: model.VCPBrightness, Value: 0})
+			finished <- err
+		}()
+	}
+	go func() {
+		_, err := q.Enumerate(context.Background())
+		finished <- err
+	}()
+	awaitQueued(t, q, 11)
+	close(release)
+	for i := 0; i < 12; i++ {
+		if err := await(t, finished); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if base.concurrent || base.stale {
+		t.Fatalf("VCP操作与Switch/Enumerate存在并发争用或陈旧句柄：concurrent=%v stale=%v", base.concurrent, base.stale)
+	}
+}

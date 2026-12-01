@@ -12,10 +12,11 @@ import (
 )
 
 type Schedule struct {
-	ID       string `json:"id"`
-	Enabled  bool   `json:"enabled"`
-	Time     string `json:"time"`
-	Timezone string `json:"timezone"`
+	ID       string               `json:"id"`
+	Enabled  bool                 `json:"enabled"`
+	Time     string               `json:"time"`
+	Timezone string               `json:"timezone"`
+	Action   *model.SwitchRequest `json:"action,omitempty"`
 }
 
 type ScheduleStatus struct {
@@ -53,7 +54,7 @@ func LoadSchedules(reader io.Reader) ([]Schedule, error) {
 	if err := ValidateSchedules(*document.Schedules); err != nil {
 		return nil, err
 	}
-	return append([]Schedule{}, (*document.Schedules)...), nil
+	return cloneSchedules(*document.Schedules), nil
 }
 
 func ValidateSchedules(schedules []Schedule) error {
@@ -77,8 +78,100 @@ func ValidateSchedules(schedules []Schedule) error {
 		if _, err := time.LoadLocation(schedule.Timezone); err != nil {
 			return scheduleError(field+".timezone", "日程时区不可加载", err)
 		}
+		if schedule.Action != nil {
+			// 配置态日程动作与规则动作沿用同一契约：禁止预置运行时请求ID，每次真实触发由引擎生成新ID。
+			if schedule.Action.ID != "" {
+				return scheduleError(field+".action.id", "日程动作不能预置请求关联ID", nil)
+			}
+			request := *schedule.Action
+			request.ID = "scheduler:validation"
+			if err := request.Validate(); err != nil {
+				return scheduleError(field+".action", "日程动作无效", err)
+			}
+		}
 	}
 	return nil
+}
+
+// ValidateSchedulesWithConfig在基础日程校验之外，进一步核验非空直连动作在配置快照中的目标、
+// 分组及逐屏映射，避免非法引用留到定时触发时才失败；无action的旧日程保持100%兼容。
+func ValidateSchedulesWithConfig(cfg config.Config, schedules []Schedule) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := ValidateSchedules(schedules); err != nil {
+		return err
+	}
+	for i, schedule := range schedules {
+		if schedule.Action == nil {
+			continue
+		}
+		if err := validateScheduleActionScope(cfg, *schedule.Action); err != nil {
+			return scheduleError(fmt.Sprintf("schedules[%d].action", i), "日程动作引用或显示器选择无效", err)
+		}
+	}
+	return nil
+}
+
+func validateScheduleActionScope(cfg config.Config, action model.SwitchRequest) error {
+	var target *model.Target
+	for i := range cfg.Targets {
+		if cfg.Targets[i].ID == action.TargetID {
+			target = &cfg.Targets[i]
+			break
+		}
+	}
+	if target == nil {
+		return scheduleError("target_id", "目标不存在", nil)
+	}
+	scope := append([]model.DisplayID(nil), action.DisplayIDs...)
+	if action.GroupID != "" {
+		found := false
+		for _, group := range cfg.Groups {
+			if group.ID == action.GroupID {
+				scope, found = append([]model.DisplayID(nil), group.DisplayIDs...), true
+				break
+			}
+		}
+		if !found {
+			return scheduleError("group_id", "分组不存在", nil)
+		}
+	}
+	if len(scope) == 0 {
+		for _, input := range target.Inputs {
+			scope = append(scope, input.DisplayID)
+		}
+	}
+	mapped := make(map[model.DisplayID]bool, len(target.Inputs))
+	for _, input := range target.Inputs {
+		mapped[input.DisplayID] = true
+	}
+	for _, id := range scope {
+		if !mapped[id] {
+			return scheduleError("display_ids", "目标未映射所选显示器", nil)
+		}
+	}
+	return nil
+}
+
+func cloneSchedule(schedule Schedule) Schedule {
+	if schedule.Action != nil {
+		action := *schedule.Action
+		action.DisplayIDs = append([]model.DisplayID(nil), action.DisplayIDs...)
+		schedule.Action = &action
+	}
+	return schedule
+}
+
+func cloneSchedules(schedules []Schedule) []Schedule {
+	if schedules == nil {
+		return nil
+	}
+	result := make([]Schedule, len(schedules))
+	for i, schedule := range schedules {
+		result[i] = cloneSchedule(schedule)
+	}
+	return result
 }
 
 func scheduleError(field, message string, cause error) *model.Error {

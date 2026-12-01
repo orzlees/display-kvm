@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 
 	"github.com/orzlee/displayKvm/internal/model"
 )
@@ -36,6 +38,44 @@ func managementSnapshot(ctx context.Context, c Client) (model.ManagementResponse
 	return response, err
 }
 
+// decodeJSONSlice将后台返回的顶层JSON数组包裹进统一items对象后交由model.DecodeJSON严格解码，
+// 保留重复键、未知字段与嵌套深度检查，避免对数组载荷退回到宽松json.Unmarshal。
+func decodeJSONSlice[T any](raw json.RawMessage) ([]T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, model.NewError(model.CodeTransport, "管理响应数组载荷无效", nil)
+	}
+	wrapped := make([]byte, 0, len(trimmed)+10)
+	wrapped = append(wrapped, `{"items":`...)
+	wrapped = append(wrapped, trimmed...)
+	wrapped = append(wrapped, '}')
+	var envelope struct {
+		Items []T `json:"items"`
+	}
+	if err := model.DecodeJSON(wrapped, &envelope); err != nil {
+		return nil, err
+	}
+	if envelope.Items == nil {
+		return []T{}, nil
+	}
+	return envelope.Items, nil
+}
+
+// resolveGeneration允许调用方显式指定运行代；省略时通过只读快照获取当前运行代，减少只读与查询命令样板。
+func resolveGeneration(ctx context.Context, c Client, explicit string) (model.RuntimeGeneration, *model.ManagementSnapshot, error) {
+	if explicit != "" {
+		if !model.ValidID(explicit) {
+			return "", nil, usageError("generation", "运行代ID无效")
+		}
+		return model.RuntimeGeneration(explicit), nil, nil
+	}
+	snapshot, err := managementSnapshot(ctx, c)
+	if err != nil {
+		return "", nil, err
+	}
+	return snapshot.Generation, snapshot.Snapshot, nil
+}
+
 func (r *runner) calibrate(ctx context.Context, args []string) (string, outcome) {
 	if len(args) == 0 {
 		return "calibrate", failure(usageError("command", "校准必须指定begin、prepare、apply、query或trial；使用help查看用法"))
@@ -49,16 +89,16 @@ func (r *runner) calibrate(ctx context.Context, args []string) (string, outcome)
 	case "trial":
 		return r.trial(ctx, args[1:])
 	case "apply":
-		return command, r.applyCalibration(ctx, args[1:])
+		return command, r.applyCommit(ctx, "calibrate", model.ManagementPrepareCalibration, calibrationWarning, args[1:])
 	case "query":
-		return command, r.queryCalibration(ctx, args[1:])
+		return command, r.queryCommit(ctx, "calibrate", args[1:])
 	default:
 		return command, failure(usageError("command", "未知校准步骤；使用help查看用法"))
 	}
 }
 
-func (r *runner) queryCalibration(ctx context.Context, args []string) outcome {
-	fs := r.flags("calibrate query")
+func (r *runner) queryCommit(ctx context.Context, domain string, args []string) outcome {
+	fs := r.flags(domain + " query")
 	id := fs.String("commit", "", "既有提交ID")
 	if err := parse(fs, args); err != nil {
 		return r.parseFailure(err)
@@ -75,11 +115,11 @@ func (r *runner) queryCalibration(ctx context.Context, args []string) outcome {
 	return commitOutcome(response, request.CommitID, err, "仅查询既有提交，不保存、不Apply，也不重发；saved与effective分别表示落盘和当前运行代生效证据")
 }
 
-func (r *runner) applyCalibration(ctx context.Context, args []string) outcome {
-	fs := r.flags("calibrate apply")
+func (r *runner) applyCommit(ctx context.Context, domain string, expectedKind model.ManagementAction, warning string, args []string) outcome {
+	fs := r.flags(domain + " apply")
 	id := fs.String("commit", "", "已Prepare受理的提交ID")
 	generation := fs.String("generation", "", "Prepare时的运行代")
-	confirmed := fs.Bool("confirm", false, "已人工核对预览并明确要求保存及生效")
+	confirmed := fs.Bool("confirm", false, "已人工核对并明确要求保存及生效")
 	if err := parse(fs, args); err != nil {
 		return r.parseFailure(err)
 	}
@@ -88,7 +128,11 @@ func (r *runner) applyCalibration(ctx context.Context, args []string) outcome {
 		return failure(err)
 	}
 	if !*confirmed {
-		return failure(usageError("confirm", calibrationWarning+" 保存与重建必须显式提供--confirm"))
+		prefix := ""
+		if warning != "" {
+			prefix = warning + " "
+		}
+		return failure(usageError("confirm", prefix+"保存与重建必须显式提供--confirm"))
 	}
 	c, err := r.connect(ctx)
 	if err != nil {
@@ -100,8 +144,8 @@ func (r *runner) applyCalibration(ctx context.Context, args []string) outcome {
 	if err != nil {
 		return commitOutcome(prepared, request.CommitID, err, "尚未发送Apply；请查询同一CommitID核对Prepare结果")
 	}
-	if prepared.Commit == nil || prepared.Commit.ID != request.CommitID || prepared.Commit.Kind != model.ManagementPrepareCalibration || prepared.Commit.PreparedGeneration != request.ExpectedGeneration {
-		return commitOutcome(prepared, request.CommitID, model.NewError(model.CodeInvalidRequest, "提交不是该运行代已受理的校准提交，未发送Apply", nil), "请核对校准Prepare返回的提交ID及运行代")
+	if prepared.Commit == nil || prepared.Commit.ID != request.CommitID || prepared.Commit.Kind != expectedKind || prepared.Commit.PreparedGeneration != request.ExpectedGeneration {
+		return commitOutcome(prepared, request.CommitID, model.NewError(model.CodeInvalidRequest, "提交不是该运行代已受理的匹配提交，未发送Apply", nil), "请核对Prepare返回的提交ID、类型及运行代")
 	}
 	if prepared.Commit.Phase != model.CommitAccepted {
 		return commitOutcome(prepared, request.CommitID, nil, "该提交已不处于accepted阶段，未再次Apply；只查询保存和生效状态")
@@ -121,7 +165,47 @@ func (r *runner) applyCalibration(ctx context.Context, args []string) outcome {
 	if queryErr == nil {
 		return commitOutcome(latest, request.CommitID, nil, "Apply未取得完整应答，随后仅查询同一CommitID；未重发Apply。请保留此ID继续查询")
 	}
-	return commitOutcome(response, request.CommitID, err, "Apply应答和后续查询均未取得确定结果；保存/生效状态未知。仅用calibrate query --commit查询此ID，勿重发Apply")
+	return commitOutcome(response, request.CommitID, err, "Apply应答和后续查询均未取得确定结果；保存/生效状态未知。仅用"+domain+" query --commit查询此ID，勿重发Apply")
+}
+
+// submitPrepare统一规则与日程文档的两阶段Prepare提交流程：先在客户端预生成CommitID，
+// 若发送后断连则仅按同一ID只读查询，绝不换新ID重发，避免重复登记或掩盖已受理意图。
+func (r *runner) submitPrepare(ctx context.Context, c Client, domain string, kind model.ManagementAction, generation model.RuntimeGeneration, payload []byte) outcome {
+	id, err := r.opts.NewCommitID(generation)
+	if err != nil {
+		return failure(err)
+	}
+	request := model.ManagementRequest{
+		Action:             kind,
+		ExpectedGeneration: generation,
+		CommitID:           id,
+		Data:               json.RawMessage(payload),
+	}
+	if err := request.Validate(); err != nil {
+		return failure(err)
+	}
+	response, err := managementCall(ctx, c, request)
+	if err != nil {
+		queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), model.ResponseTimeout)
+		defer cancel()
+		latest, queryErr := r.reconnectCommitQuery(queryCtx, id)
+		if queryErr != nil {
+			return commitOutcome(response, id, err, "Prepare应答和同ID查询均未取得确定结果；请用"+domain+" query保留并查询此CommitID，不重新Prepare，也不Apply")
+		}
+		response = latest
+	}
+	data := managementData{
+		Response: response,
+		CommitID: id,
+		Note:     "Prepare仅accepted、未保存、未生效。核对后显式执行" + domain + " apply --generation --commit --confirm；保留此CommitID，断连只查询，不重发Prepare或Apply",
+	}
+	if response.Commit != nil && response.Commit.Error != nil {
+		return outcome{data: data, err: response.Commit.Error, code: ExitFailure}
+	}
+	if response.Commit == nil || response.Commit.ID != id || response.Commit.Kind != kind || response.Commit.PreparedGeneration != generation || response.Commit.Phase != model.CommitAccepted || response.Commit.Saved != nil && *response.Commit.Saved || response.Commit.Effective != nil && *response.Commit.Effective {
+		return outcome{data: data, err: model.NewError(model.CodeTransport, "未取得匹配的accepted提交，不应继续Apply", nil), code: ExitFailure}
+	}
+	return outcome{data: data}
 }
 
 func commitOutcome(response model.ManagementResponse, id model.RequestID, err error, note string) outcome {

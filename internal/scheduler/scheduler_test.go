@@ -671,3 +671,158 @@ func TestStoppedSchedulerRejectsCommandsAndReclaimsTimers(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectScheduleActionFiresAndSupportsPreviewAndRecords(t *testing.T) {
+	clock := &fakeClock{now: instant(t, "2026-11-06T08:00:00Z")}
+	schedule := daily("morning")
+	schedule.Action = &model.SwitchRequest{
+		TargetID:      "self",
+		DisplayIDs:    []model.DisplayID{"left"},
+		TimeoutMillis: 4000,
+	}
+	var callerRules []automation.Rule
+	h := startHarness(t, clock, []Schedule{schedule}, callerRules)
+	if len(callerRules) != 0 {
+		t.Fatalf("合成隐式规则不得污染调用方rules: %#v", callerRules)
+	}
+
+	// 外部篡改Status返回的Action切片不能影响调度器内部状态。
+	statuses := h.s.Status()
+	if len(statuses) != 1 || statuses[0].Schedule.Action == nil || statuses[0].Schedule.Action.TargetID != "self" {
+		t.Fatalf("Status未保留日程直连动作: %#v", statuses)
+	}
+	statuses[0].Schedule.Action.DisplayIDs[0] = "tampered"
+	if h.s.Status()[0].Schedule.Action.DisplayIDs[0] != "left" {
+		t.Fatal("Status返回的日程动作未做深拷贝")
+	}
+
+	// Preview应命中内存隐式规则且不签发运行时请求ID。
+	previewEvent := model.Event{
+		ID:         "preview-morning",
+		Kind:       model.EventTimer,
+		Source:     "scheduler",
+		Name:       "morning",
+		ObservedAt: instant(t, "2026-11-06T09:00:00Z"),
+	}
+	decisions, err := h.s.Preview(previewEvent)
+	if err != nil {
+		t.Fatalf("Preview失败: %v", err)
+	}
+	if len(decisions) != 1 || decisions[0].RuleID != "schedule:morning" || decisions[0].Reason != "ready" ||
+		decisions[0].Request.TargetID != "self" || decisions[0].Request.ID != "" || len(decisions[0].DisplayIDs) != 1 || decisions[0].DisplayIDs[0] != "left" {
+		t.Fatalf("隐式日程规则Preview结果不符: %#v", decisions)
+	}
+
+	// 到点触发应走同一Switcher队列并留下完整Records证据。
+	h.tick(instant(t, "2026-11-06T09:00:00Z"))
+	req := receive(t, h.calls)
+	if req.TargetID != "self" || req.ID == "" || req.TimeoutMillis != 4000 || len(req.DisplayIDs) != 1 || req.DisplayIDs[0] != "left" {
+		t.Fatalf("直连日程触发请求不符: %#v", req)
+	}
+	completed := awaitRecord(t, h.s, func(record automation.Record) bool {
+		return record.Decision.Reason == "completed" && record.Decision.RuleID == "schedule:morning"
+	})
+	if completed.Event == nil || completed.Event.Kind != model.EventTimer || completed.Event.Source != "scheduler" || completed.Event.Name != "morning" {
+		t.Fatalf("直连日程Records缺少规范定时事件: %#v", completed)
+	}
+}
+
+func TestDirectScheduleActionConflictResolutionAndRuleIDCollisionSafety(t *testing.T) {
+	clock := &fakeClock{now: instant(t, "2026-11-06T08:00:00Z")}
+	longID := fmt.Sprintf("long-%0123d", 1) // 恰好128字节合法ID
+	schedules := []Schedule{
+		{ID: "morning", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "self"}},
+		{ID: longID, Enabled: true, Time: "10:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "self"}},
+		{ID: "disabled", Enabled: false, Time: "11:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "self"}},
+	}
+	// 显式规则刻意占用"schedule:morning" ID且赋予更高优先级，验证既不ID冲突也正常走冲突裁决。
+	explicit := automation.Rule{
+		ID:       "schedule:morning",
+		Enabled:  true,
+		Priority: 10,
+		When:     automation.Condition{Kind: model.EventTimer, Source: "scheduler", Name: "morning"},
+		Action:   model.SwitchRequest{TargetID: "self"},
+	}
+	rules := []automation.Rule{explicit}
+	h := startHarness(t, clock, schedules, rules)
+	if len(rules) != 1 || rules[0].ID != "schedule:morning" {
+		t.Fatalf("调用方持久化rules被意外改写: %#v", rules)
+	}
+
+	// 命中morning时，高优先级显式规则ready，隐式规则按同屏冲突判conflict，其余不匹配规则为no_match。
+	decisions, err := h.s.Preview(model.Event{
+		ID: "p-conflict", Kind: model.EventTimer, Source: "scheduler", Name: "morning",
+		ObservedAt: instant(t, "2026-11-06T09:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("冲突Preview失败: %v", err)
+	}
+	var readyID, conflictID string
+	for _, d := range decisions {
+		switch d.Reason {
+		case "ready":
+			readyID = d.RuleID
+		case "conflict":
+			conflictID = d.RuleID
+		}
+	}
+	if len(decisions) != 3 || readyID != "schedule:morning" || conflictID == "" || conflictID == "schedule:morning" || !model.ValidID(conflictID) {
+		t.Fatalf("隐式规则冲突裁决或ID避让不符: %#v", decisions)
+	}
+
+	// 128字节日程ID应通过摘要ID合法合成并命中Preview。
+	longDecisions, err := h.s.Preview(model.Event{
+		ID: "p-long", Kind: model.EventTimer, Source: "scheduler", Name: longID,
+		ObservedAt: instant(t, "2026-11-06T10:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("超长日程ID Preview失败: %v", err)
+	}
+	longReady := 0
+	for _, d := range longDecisions {
+		if d.Reason == "ready" && model.ValidID(d.RuleID) && d.RuleID != "schedule:morning" {
+			longReady++
+		}
+	}
+	if longReady != 1 {
+		t.Fatalf("超长日程ID隐式规则合成失败: %#v", longDecisions)
+	}
+
+	// 停用日程不合成隐式规则，Preview全部规则均应为no_match。
+	disabledDecisions, err := h.s.Preview(model.Event{
+		ID: "p-disabled", Kind: model.EventTimer, Source: "scheduler", Name: "disabled",
+		ObservedAt: instant(t, "2026-11-06T11:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("停用日程Preview失败: %v", err)
+	}
+	for _, d := range disabledDecisions {
+		if d.Reason != "no_match" {
+			t.Fatalf("停用日程不应合成隐式规则或触发命中: %#v", disabledDecisions)
+		}
+	}
+}
+
+func TestSchedulerNewRejectsInvalidDirectScheduleAction(t *testing.T) {
+	rt := daemon.AutomationRuntime{
+		Events: make(chan model.Event, 1),
+		Switch: func(context.Context, model.SwitchRequest) (model.SwitchResult, error) {
+			return model.SwitchResult{}, nil
+		},
+		Rescan: func(context.Context) (daemon.Baseline, error) {
+			return daemon.Baseline{ObservedAt: time.Unix(1, 0), USBKnown: true}, nil
+		},
+	}
+	for name, schedule := range map[string]Schedule{
+		"missing_target":  {ID: "bad", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "missing"}},
+		"preset_id":       {ID: "bad", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{ID: "req-1", TargetID: "self"}},
+		"disabled_bad":    {ID: "bad", Enabled: false, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "missing"}},
+		"unmapped_screen": {ID: "bad", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "self", DisplayIDs: []model.DisplayID{"right"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := New(rt, schedulerConfig(), nil, []Schedule{schedule}, Options{}); model.CodeOf(err) != model.CodeInvalidConfig {
+				t.Fatalf("非法直连日程未被scheduler.New拒绝: %v", err)
+			}
+		})
+	}
+}
