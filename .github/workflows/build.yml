@@ -723,7 +723,9 @@ jobs:
 
   desktop-windows:
     needs: [prepare, frontend-build, core]
-    runs-on: macos-26
+    # Windows 核心、GUI 及 ZIP 包装均为 CGO_ENABLED=0 纯 Go 交叉构建且零 macOS 依赖，
+    # 迁移至 ubuntu-24.04 避免与 desktop-macos-arm64 并发争抢 macos-26 Runner。
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -893,6 +895,8 @@ jobs:
       - name: 原生 Linux amd64 GTK3 桌面构建与离线许可包装
         run: |
           set -eu
+          # Debian 容器以 UID 0 读取宿主挂载工作区，显式登记 safe.directory 兜底容器内所有 git 调用。
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sh build/build-linux-desktop.sh --target "linux-$BUILD_ARCH" --version "$BUILD_VERSION" --run-id "$GUI_RUN_ID"
           sh packaging/package.sh linux-desktop --run-id "$PACKAGE_RUN_ID" --app "build/out/$GUI_RUN_ID/stage/displaykvm"
       - name: 保留 Linux amd64 GUI 候选
@@ -965,6 +969,8 @@ jobs:
       - name: 原生 Linux arm64 GTK3 桌面构建与离线许可包装
         run: |
           set -eu
+          # Debian 容器以 UID 0 读取宿主挂载工作区，显式登记 safe.directory 兜底容器内所有 git 调用。
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sh build/build-linux-desktop.sh --target "linux-$BUILD_ARCH" --version "$BUILD_VERSION" --run-id "$GUI_RUN_ID"
           sh packaging/package.sh linux-desktop --run-id "$PACKAGE_RUN_ID" --app "build/out/$GUI_RUN_ID/stage/displaykvm"
       - name: 保留 Linux arm64 GUI 候选

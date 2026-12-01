@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -218,5 +219,159 @@ func TestBuildSourceExcludesNodeModulesAndFrontendDist(t *testing.T) {
 	}
 	if !changedMod || changedHash == coreHash {
 		t.Fatalf("修改前端源码未触发 SourceContentSHA256 变更：mod=%v hash=%q", changedMod, changedHash)
+	}
+}
+
+func TestGitReadOnlyArgsIncludesSafeDirectory(t *testing.T) {
+	target := noticeTempDir(t)
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absTarget = filepath.Clean(absTarget)
+	realTarget := absTarget
+	if resolved, err := filepath.EvalSymlinks(absTarget); err == nil {
+		realTarget = filepath.Clean(resolved)
+	}
+
+	args, err := gitReadOnlyArgs(target, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		t.Fatalf("gitReadOnlyArgs 失败：%v", err)
+	}
+	joined := strings.Join(args, "\x00")
+	if !strings.Contains(joined, "-c\x00safe.directory="+absTarget) {
+		t.Fatalf("缺少绝对路径 safe.directory 参数：%v", args)
+	}
+	if realTarget != absTarget && !strings.Contains(joined, "-c\x00safe.directory="+realTarget) {
+		t.Fatalf("缺少真实路径 safe.directory 参数：%v", args)
+	}
+	if !strings.Contains(joined, "-C\x00"+absTarget+"\x00rev-parse\x00--verify\x00HEAD") {
+		t.Fatalf("缺少目标仓库与子命令参数：%v", args)
+	}
+
+	if runtime.GOOS != "windows" {
+		linkParent := noticeTempDir(t)
+		link := filepath.Join(linkParent, "repo-link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		absLink, err := filepath.Abs(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		absLink = filepath.Clean(absLink)
+		linkArgs, err := gitReadOnlyArgs(link, "status", "--porcelain", "--untracked-files=no")
+		if err != nil {
+			t.Fatalf("符号链接目录 gitReadOnlyArgs 失败：%v", err)
+		}
+		linkJoined := strings.Join(linkArgs, "\x00")
+		if !strings.Contains(linkJoined, "-c\x00safe.directory="+absLink) || !strings.Contains(linkJoined, "-c\x00safe.directory="+realTarget) {
+			t.Fatalf("符号链接目录应同时包含原路径与真实路径 safe.directory：%v", linkArgs)
+		}
+	}
+}
+
+func TestBuildSourcePassesSafeDirectoryAndSurfacesStderr(t *testing.T) {
+	repo := noticeTempDir(t)
+	runGitFixture(t, repo, "init")
+	runGitFixture(t, repo, "config", "user.name", "DisplayKVM Test")
+	runGitFixture(t, repo, "config", "user.email", "test@displaykvm.local")
+
+	files := map[string]string{
+		"go.mod":                 "module " + projectModule + "\n\ngo 1.26.10\n",
+		"cmd/displaykvm/main.go": "package main\nfunc main() {}\n",
+		"internal/core/core.go":  "package core\n",
+		"desktop/main.go":        "package main\nfunc main() {}\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGitFixture(t, repo, "add", ".")
+	runGitFixture(t, repo, "commit", "-m", "fixture")
+
+	wantHeadBytes, err := exec.Command("git", "-C", repo, "rev-parse", "--verify", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("读取预期 HEAD 失败：%v", err)
+	}
+	wantHead := strings.TrimSpace(string(wantHeadBytes))
+
+	if runtime.GOOS != "windows" {
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatalf("未找到 git 可执行文件：%v", err)
+		}
+		wrapDir := noticeTempDir(t)
+		tracePath := filepath.Join(wrapDir, "git-args.log")
+		wrapScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DISPLAYKVM_TEST_GIT_TRACE\"\nexec \"$DISPLAYKVM_TEST_REAL_GIT\" \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(wrapDir, "git"), []byte(wrapScript), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DISPLAYKVM_TEST_GIT_TRACE", tracePath)
+		t.Setenv("DISPLAYKVM_TEST_REAL_GIT", realGit)
+		t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		rev, dirty, hash, err := buildSource(repo)
+		if err != nil {
+			t.Fatalf("干净仓库 buildSource 失败：%v", err)
+		}
+		if rev != wantHead || dirty || len(hash) != 64 {
+			t.Fatalf("干净仓库 buildSource 结果不符：rev=%q(want %q) dirty=%v hash=%q", rev, wantHead, dirty, hash)
+		}
+
+		// 修改已跟踪文件后应检出 dirty=true。
+		if err := os.WriteFile(filepath.Join(repo, "internal", "core", "core.go"), []byte("package core\n// dirty\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		revDirty, dirtyAfter, _, err := buildSource(repo)
+		if err != nil {
+			t.Fatalf("脏仓库 buildSource 失败：%v", err)
+		}
+		if revDirty != wantHead || !dirtyAfter {
+			t.Fatalf("脏仓库 buildSource 结果不符：rev=%q dirty=%v", revDirty, dirtyAfter)
+		}
+
+		traceBytes, err := os.ReadFile(tracePath)
+		if err != nil {
+			t.Fatalf("读取 git 调用记录失败：%v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(traceBytes)), "\n")
+		if len(lines) != 4 {
+			t.Fatalf("预期 4 次 git 只读调用（两次 buildSource），实际 %d 次：\n%s", len(lines), string(traceBytes))
+		}
+		absRepo, err := filepath.Abs(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		absRepo = filepath.Clean(absRepo)
+		for _, line := range lines {
+			if !strings.Contains(line, "-c safe.directory="+absRepo) {
+				t.Fatalf("git 调用缺少 safe.directory 参数：%q", line)
+			}
+		}
+	} else {
+		rev, dirty, hash, err := buildSource(repo)
+		if err != nil {
+			t.Fatalf("干净仓库 buildSource 失败：%v", err)
+		}
+		if rev != wantHead || dirty || len(hash) != 64 {
+			t.Fatalf("干净仓库 buildSource 结果不符：rev=%q(want %q) dirty=%v hash=%q", rev, wantHead, dirty, hash)
+		}
+	}
+
+	// 非 git 仓库应保留 git stderr 详情，而不是仅返回裸 exit status 128。
+	nonGitDir := noticeTempDir(t)
+	_, _, _, err = buildSource(nonGitDir)
+	if err == nil {
+		t.Fatal("非 git 目录 buildSource 应失败")
+	}
+	errMsg := err.Error()
+	if !strings.Contains(errMsg, "无法记录实际构建提交") || !strings.Contains(errMsg, "stderr:") {
+		t.Fatalf("git 失败错误应包含 stderr 排障详情：%q", errMsg)
 	}
 }

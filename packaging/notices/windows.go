@@ -15,17 +15,70 @@ import (
 	"strings"
 )
 
+func gitReadOnlyArgs(repo string, subArgs ...string) ([]string, error) {
+	absRepo, err := filepath.Abs(repo)
+	if err != nil {
+		return nil, fmt.Errorf("无法解析仓库绝对路径：%w", err)
+	}
+	absRepo = filepath.Clean(absRepo)
+	// 容器内 UID 0 访问宿主挂载工作区（如 Debian 容器 UID 0 读取 UID 1001 目录）
+	// 或符号链接路径（如 macOS /var -> /private/var）会触发 Git safe.directory 拒绝；
+	// 仅在本次只读 git 调用中显式放行仓库自身路径，不修改全局配置。
+	seen := make(map[string]struct{}, 4)
+	args := make([]string, 0, 8+len(subArgs))
+	addSafeDir := func(dir string) {
+		for _, candidate := range []string{dir, filepath.ToSlash(dir)} {
+			if candidate == "" {
+				continue
+			}
+			if _, ok := seen[candidate]; ok {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			args = append(args, "-c", "safe.directory="+candidate)
+		}
+	}
+	addSafeDir(absRepo)
+	if realRepo, err := filepath.EvalSymlinks(absRepo); err == nil {
+		realRepo = filepath.Clean(realRepo)
+		if realRepo != absRepo {
+			addSafeDir(realRepo)
+		}
+	}
+	args = append(args, "-C", absRepo)
+	args = append(args, subArgs...)
+	return args, nil
+}
+
+func runGitReadOnly(repo string, subArgs ...string) ([]byte, error) {
+	args, err := gitReadOnlyArgs(repo, subArgs...)
+	if err != nil {
+		return nil, err
+	}
+	data, err := exec.Command("git", args...).Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
+				return nil, fmt.Errorf("%w (stderr: %s)", err, stderr)
+			}
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
 // 归档标签不注入产品版本；额外记录实际检出的提交与已跟踪文件修改状态，
 // 防止把不同来源的GUI和核心仅凭相同文件名、版本标签配成一包。
 func buildSource(repo string) (string, bool, string, error) {
-	data, err := exec.Command("git", "-C", repo, "rev-parse", "--verify", "HEAD").Output()
+	data, err := runGitReadOnly(repo, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return "", false, "", fmt.Errorf("无法记录实际构建提交：%w", err)
 	}
 	revision := strings.TrimSpace(string(data))
-	status, err := exec.Command("git", "-C", repo, "status", "--porcelain", "--untracked-files=no").Output()
+	status, err := runGitReadOnly(repo, "status", "--porcelain", "--untracked-files=no")
 	if err != nil {
-		return "", false, "", err
+		return "", false, "", fmt.Errorf("无法检查工作区修改状态：%w", err)
 	}
 	// 仅比较提交和dirty布尔值无法区分同提交的两份不同工作树。
 	// 将产品源码、前端源码、桌面资源及模块锁定文件一起哈希，包含未提交的新源码；
