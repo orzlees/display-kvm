@@ -296,7 +296,7 @@ export function HotkeysPage() {
         title={t('hotkeys.title', 'Global Hotkeys')}
         description={t(
           'hotkeys.subtitle',
-          'Trigger input switching from any application with system-wide keyboard shortcuts.',
+          '绑定系统级键盘快捷键，在任意应用前台按下组合键即可立刻切换显示器输入。',
         )}
         actions={
           <>

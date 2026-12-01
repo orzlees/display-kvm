@@ -280,7 +280,7 @@ export function SettingsPage() {
         title={t('settings.ui.title', 'Settings')}
         description={t(
           'settings.ui.subtitle',
-          'Customize appearance, language, login startup, configuration profiles, and runtime tools.',
+          '调整界面外观与语言、设置开机自动启动、管理配置文件，以及按需指定底层控制工具路径。',
         )}
       />
 

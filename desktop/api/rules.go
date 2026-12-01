@@ -30,6 +30,7 @@ func (s *Server) registerRuleRoutes() {
 	s.mux.HandleFunc("POST /api/v1/rules/preview", s.handleRulesPreview)
 	s.mux.HandleFunc("POST /api/v1/rules/prepare", s.handleRulesPrepare)
 	s.mux.HandleFunc("POST /api/v1/rules/apply", s.handleRulesApply)
+	s.mux.HandleFunc("POST /api/v1/rules/save", s.handleRulesSave)
 	s.mux.HandleFunc("POST /api/v1/rules/commit/query", s.handleRulesCommitQuery)
 	s.mux.HandleFunc("POST /api/v1/rules/{id}/toggle", s.handleRulesToggle)
 	s.mux.HandleFunc("DELETE /api/v1/rules/{id}", s.handleRulesDelete)
@@ -288,11 +289,10 @@ func (m *rulesModule) validateDraft(ctx context.Context, generation model.Runtim
 	return doc, snapshot, nil
 }
 
-func (s *Server) handleRulesGet(w http.ResponseWriter, r *http.Request) {
-	snapshot, cfg, rules, err := s.rules.loadSnapshot(r.Context())
+func (s *Server) buildRulesState(ctx context.Context) (rulesStateResponse, error) {
+	snapshot, cfg, rules, err := s.rules.loadSnapshot(ctx)
 	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
-		return
+		return rulesStateResponse{}, err
 	}
 	usbAvail, usbReason, usbFields := usbStateCapability(snapshot.Capabilities)
 	resp := rulesStateResponse{
@@ -320,14 +320,95 @@ func (s *Server) handleRulesGet(w http.ResponseWriter, r *http.Request) {
 		resp.Displays = append(resp.Displays, ruleOption{ID: string(d.ID), Name: d.Name})
 	}
 	if snapshot.EngineAvailable {
-		if err := s.rules.readManagementData(r.Context(), model.ManagementRequest{
+		if err := s.rules.readManagementData(ctx, model.ManagementRequest{
 			Action:             model.ManagementRuleRecords,
 			ExpectedGeneration: snapshot.Generation,
 		}, &resp.Records); err != nil {
 			resp.RecordsError = err.Error()
 		}
 	}
+	return resp, nil
+}
+
+func (s *Server) handleRulesGet(w http.ResponseWriter, r *http.Request) {
+	resp, err := s.buildRulesState(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	s.writeJSON(w, http.StatusOK, resp)
+}
+
+// handleRulesSave 一键校验、保存并热重载自动化规则列表，返回刷新后的 RulesView。
+func (s *Server) handleRulesSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Generation model.RuntimeGeneration `json:"generation,omitempty"`
+		Rules      []automation.Rule       `json:"rules"`
+	}
+	if !s.decodeJSON(w, r, documentJSONMaxBytes, &req) {
+		return
+	}
+	snapshot, _, _, err := s.rules.loadSnapshot(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	gen := req.Generation
+	if gen == "" {
+		gen = snapshot.Generation
+	}
+	doc, _, err := s.rules.validateDraft(r.Context(), gen, req.Rules)
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	commitID, err := coreclient.NewCommitID(gen)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	prepResp, err := s.rules.manageCommit(r.Context(), model.ManagementRequest{
+		Action:             model.ManagementPrepareRules,
+		ExpectedGeneration: gen,
+		CommitID:           commitID,
+		Data:               doc,
+	})
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	if prepResp.Commit == nil || prepResp.Commit.Phase != model.CommitAccepted {
+		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回有效的规则预备回执"})
+		return
+	}
+	applyResp, err := s.rules.manageCommit(r.Context(), model.ManagementRequest{
+		Action:             model.ManagementApplyCommit,
+		ExpectedGeneration: gen,
+		CommitID:           commitID,
+		Confirmed:          true,
+	})
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	settled, _ := settleHotReloadCommit(r.Context(), s.service, commitID, applyResp)
+	if err := verifyRuleCommit(settled, commitID); err == nil {
+		applyResp = settled
+	}
+	if applyResp.Commit != nil && applyResp.Commit.Phase == model.CommitFailed {
+		if applyResp.Commit.Error != nil {
+			s.writeError(w, 0, applyResp.Commit.Error)
+		} else {
+			s.writeError(w, http.StatusInternalServerError, &apiError{status: http.StatusInternalServerError, code: model.CodeIO, message: "保存自动化规则失败"})
+		}
+		return
+	}
+	state, err := s.buildRulesState(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, state)
 }
 
 func (s *Server) handleRulesRecords(w http.ResponseWriter, r *http.Request) {

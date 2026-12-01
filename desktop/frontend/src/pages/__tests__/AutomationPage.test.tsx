@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppProvider } from '../../context/AppContext';
 import { setToken } from '../../lib/api';
@@ -49,7 +49,7 @@ function makeBootstrap(): BootstrapResponse {
   };
 }
 
-function makeRulesState(): RulesStateResponse {
+function makeRulesState(overrides?: Partial<RulesStateResponse>): RulesStateResponse {
   return {
     connected: true,
     generation: 'gen-1',
@@ -111,10 +111,11 @@ function makeRulesState(): RulesStateResponse {
         },
       },
     ],
+    ...overrides,
   };
 }
 
-function makeSchedulesState(): SchedulesStateResponse {
+function makeSchedulesState(overrides?: Partial<SchedulesStateResponse>): SchedulesStateResponse {
   return {
     connected: true,
     generation: 'gen-1',
@@ -154,6 +155,7 @@ function makeSchedulesState(): SchedulesStateResponse {
     groups: [{ id: 'grp-desk', name: 'Main Desk' }],
     displays: [{ id: 'disp-1', name: 'Left Monitor' }],
     local_timezone: 'Asia/Shanghai',
+    ...overrides,
   };
 }
 
@@ -177,43 +179,18 @@ describe('AutomationPage', () => {
     vi.restoreAllMocks();
   });
 
-  it('builds a usb_present persistent state rule visually and completes 2-phase commit', async () => {
-    let preparedPayload: unknown = null;
-    let appliedPayload: unknown = null;
+  it('builds a usb_present persistent state rule visually and saves in 1 click without commit modals', async () => {
+    let savedPayload: unknown = null;
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
       if (url === '/api/v1/rules') return jsonResponse(makeRulesState());
       if (url === '/api/v1/schedules') return jsonResponse(makeSchedulesState());
-      if (url === '/api/v1/rules/prepare' && init?.method === 'POST') {
-        preparedPayload = JSON.parse(String(init.body));
-        return jsonResponse({
-          generation: 'gen-1',
-          commit: {
-            id: 'commit-usb-1',
-            kind: 'prepare_rules',
-            phase: 'accepted',
-            prepared_generation: 'gen-1',
-            saved: null,
-            effective: null,
-          },
-        });
-      }
-      if (url === '/api/v1/rules/apply' && init?.method === 'POST') {
-        appliedPayload = JSON.parse(String(init.body));
-        return jsonResponse({
-          generation: 'gen-2',
-          commit: {
-            id: 'commit-usb-1',
-            kind: 'prepare_rules',
-            phase: 'applied',
-            prepared_generation: 'gen-1',
-            effective_generation: 'gen-2',
-            saved: true,
-            effective: true,
-          },
-        });
+      if (url === '/api/v1/rules/save' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { generation: string; rules: RulesStateResponse['rules'] };
+        savedPayload = body;
+        return jsonResponse(makeRulesState({ generation: 'gen-2', rules: body.rules }));
       }
       return jsonResponse({});
     }) as typeof fetch;
@@ -231,50 +208,39 @@ describe('AutomationPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'New Rule' }));
 
     fireEvent.change(screen.getByLabelText('Rule ID'), { target: { value: 'dock-present' } });
-    // 切换至持续 USB 状态模式
     fireEvent.click(screen.getByRole('radio', { name: 'USB Persistent State' }));
     fireEvent.change(screen.getByLabelText('Vendor ID (VID)'), { target: { value: '0x1234' } });
     fireEvent.change(screen.getByLabelText('Product ID (PID)'), { target: { value: '0x5678' } });
     fireEvent.change(screen.getByLabelText('Serial'), { target: { value: 'SN-DOCK-1' } });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Prepare & Save' }));
+    expect(screen.queryAllByRole('checkbox')).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: '保存生效' }));
 
     await waitFor(() => {
-      expect(screen.getByRole('dialog')).toBeTruthy();
-      expect(screen.getByText('commit-usb-1')).toBeTruthy();
-    });
-
-    expect(preparedPayload).toMatchObject({
-      generation: 'gen-1',
-      rules: expect.arrayContaining([
-        expect.objectContaining({
-          id: 'dock-present',
-          enabled: true,
-          when: {
-            usb_present: true,
-            usb: {
-              vendor_id: 0x1234,
-              product_id: 0x5678,
-              serial: 'SN-DOCK-1',
-            },
-          },
-          action: { target_id: 'target-mac' },
-        }),
-      ]),
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm & Apply' }));
-
-    await waitFor(() => {
-      expect(appliedPayload).toEqual({
+      expect(savedPayload).toMatchObject({
         generation: 'gen-1',
-        commit_id: 'commit-usb-1',
-        confirmed: true,
+        rules: expect.arrayContaining([
+          expect.objectContaining({
+            id: 'dock-present',
+            enabled: true,
+            when: {
+              usb_present: true,
+              usb: {
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+                serial: 'SN-DOCK-1',
+              },
+            },
+            action: { target_id: 'target-mac' },
+          }),
+        ]),
       });
+      expect(screen.getByText('dock-present')).toBeTruthy();
     });
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('creates a direct-action schedule with Use Local Timezone and runs 2-phase commit', async () => {
+  it('creates a direct-action schedule with Use Local Timezone and saves in 1 click without unknown fields', async () => {
     vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(
       () =>
         ({
@@ -283,42 +249,17 @@ describe('AutomationPage', () => {
         }) as unknown as Intl.DateTimeFormat,
     );
 
-    let preparedScheduleBody: Record<string, unknown> | null = null;
-    let appliedScheduleBody: Record<string, unknown> | null = null;
+    let savedScheduleBody: { generation: string; schedules: Array<Record<string, unknown>> } | null = null;
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
       if (url === '/api/v1/rules') return jsonResponse(makeRulesState());
       if (url === '/api/v1/schedules') return jsonResponse(makeSchedulesState());
-      if (url === '/api/v1/schedules/prepare' && init?.method === 'POST') {
-        preparedScheduleBody = JSON.parse(String(init.body));
-        return jsonResponse({
-          generation: 'gen-1',
-          commit: {
-            id: 'commit-sched-1',
-            kind: 'prepare_schedules',
-            phase: 'accepted',
-            prepared_generation: 'gen-1',
-            saved: null,
-            effective: null,
-          },
-        });
-      }
-      if (url === '/api/v1/schedules/apply' && init?.method === 'POST') {
-        appliedScheduleBody = JSON.parse(String(init.body));
-        return jsonResponse({
-          generation: 'gen-2',
-          commit: {
-            id: 'commit-sched-1',
-            kind: 'prepare_schedules',
-            phase: 'applied',
-            prepared_generation: 'gen-1',
-            effective_generation: 'gen-2',
-            saved: true,
-            effective: true,
-          },
-        });
+      if (url === '/api/v1/schedules/save' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        savedScheduleBody = body;
+        return jsonResponse(makeSchedulesState({ generation: 'gen-2', schedules: body.schedules }));
       }
       return jsonResponse({});
     }) as typeof fetch;
@@ -343,16 +284,15 @@ describe('AutomationPage', () => {
     fireEvent.change(screen.getByLabelText('Time (24h)'), { target: { value: '08:30' } });
     fireEvent.click(screen.getByRole('button', { name: 'Use Local Timezone' }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Prepare & Save' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存生效' }));
 
     await waitFor(() => {
-      expect(screen.getByText('commit-sched-1')).toBeTruthy();
+      expect(savedScheduleBody).not.toBeNull();
+      expect(screen.getByText('morning-mac')).toBeTruthy();
     });
+    expect(screen.queryByRole('dialog')).toBeNull();
 
-    const schedules = (
-      preparedScheduleBody as unknown as { schedules: Array<Record<string, unknown>> }
-    ).schedules;
-    const created = schedules.find((s) => s.id === 'morning-mac');
+    const created = savedScheduleBody!.schedules.find((s) => s.id === 'morning-mac');
     expect(created).toEqual({
       id: 'morning-mac',
       enabled: true,
@@ -362,14 +302,87 @@ describe('AutomationPage', () => {
     });
     // 严格确保不向 Go 后端发送协议外的未知字段
     expect(created).not.toHaveProperty('weekdays');
+  });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm & Apply' }));
+  it('toggles and deletes rules & schedules via 1-click save with ConfirmModal only on delete', async () => {
+    const ruleSaves: Array<{ generation?: string; rules: RulesStateResponse['rules'] }> = [];
+    const schedSaves: Array<{ generation?: string; schedules: SchedulesStateResponse['schedules'] }> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/rules' && method === 'GET') return jsonResponse(makeRulesState());
+      if (url === '/api/v1/schedules' && method === 'GET') return jsonResponse(makeSchedulesState());
+      if (url === '/api/v1/rules/save' && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as {
+          generation?: string;
+          rules: RulesStateResponse['rules'];
+        };
+        ruleSaves.push(body);
+        return jsonResponse(makeRulesState({ generation: `gen-r-${ruleSaves.length}`, rules: body.rules }));
+      }
+      if (url === '/api/v1/schedules/save' && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as {
+          generation?: string;
+          schedules: SchedulesStateResponse['schedules'];
+        };
+        schedSaves.push(body);
+        return jsonResponse(
+          makeSchedulesState({ generation: `gen-s-${schedSaves.length}`, schedules: body.schedules }),
+        );
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="automation">
+        <AutomationPage />
+      </AppProvider>,
+    );
+
     await waitFor(() => {
-      expect(appliedScheduleBody).toEqual({
-        generation: 'gen-1',
-        commit_id: 'commit-sched-1',
-        confirmed: true,
-      });
+      expect(screen.getByText('wake-work')).toBeTruthy();
+    });
+
+    // 1. RulesTab 开关直连 POST /api/v1/rules/save（0 弹窗）
+    const ruleRow = document.querySelector('[data-rule-id="wake-work"]') as HTMLElement;
+    fireEvent.click(ruleRow.querySelector('button[role="switch"]') as HTMLElement);
+    await waitFor(() => {
+      expect(ruleSaves).toHaveLength(1);
+      expect(ruleSaves[0].rules[0].enabled).toBe(false);
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // 2. RulesTab 删除经 ConfirmModal -> POST /api/v1/rules/save
+    fireEvent.click(screen.getByRole('button', { name: 'Delete wake-work' }));
+    const ruleDeleteDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(ruleDeleteDialog).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => {
+      expect(ruleSaves).toHaveLength(2);
+      expect(ruleSaves[1].rules).toEqual([]);
+    });
+
+    // 3. SchedulesTab 开关直连 POST /api/v1/schedules/save（0 弹窗）
+    fireEvent.click(screen.getByRole('radio', { name: 'Schedules' }));
+    await waitFor(() => {
+      expect(screen.getByText('evening-pc')).toBeTruthy();
+    });
+    const schedRow = document.querySelector('[data-schedule-id="evening-pc"]') as HTMLElement;
+    fireEvent.click(schedRow.querySelector('button[role="switch"]') as HTMLElement);
+    await waitFor(() => {
+      expect(schedSaves).toHaveLength(1);
+      expect(schedSaves[0].schedules[0].enabled).toBe(false);
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // 4. SchedulesTab 删除经 ConfirmModal -> POST /api/v1/schedules/save
+    fireEvent.click(screen.getByRole('button', { name: 'Delete evening-pc' }));
+    const schedDeleteDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(schedDeleteDialog).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => {
+      expect(schedSaves).toHaveLength(2);
+      expect(schedSaves[1].schedules).toEqual([]);
     });
   });
 
@@ -431,231 +444,5 @@ describe('AutomationPage', () => {
         usb: { vendor_id: 0x1234, product_id: 0x9999 },
       }),
     });
-  });
-
-  it('deletes a rule via ConfirmModal and applies 2-phase commit', async () => {
-    let deletedRuleId = '';
-    let appliedCommitId = '';
-
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
-      if (url === '/api/v1/rules') return jsonResponse(makeRulesState());
-      if (url === '/api/v1/schedules') return jsonResponse(makeSchedulesState());
-      if (url === '/api/v1/rules/wake-work' && init?.method === 'DELETE') {
-        deletedRuleId = 'wake-work';
-        return jsonResponse({
-          generation: 'gen-1',
-          commit: {
-            id: 'commit-del-1',
-            kind: 'prepare_rules',
-            phase: 'accepted',
-            prepared_generation: 'gen-1',
-            saved: null,
-            effective: null,
-          },
-          rules: [],
-        });
-      }
-      if (url === '/api/v1/rules/apply' && init?.method === 'POST') {
-        const body = JSON.parse(String(init.body)) as { commit_id: string };
-        appliedCommitId = body.commit_id;
-        return jsonResponse({
-          generation: 'gen-2',
-          commit: {
-            id: 'commit-del-1',
-            kind: 'prepare_rules',
-            phase: 'applied',
-            prepared_generation: 'gen-1',
-            effective_generation: 'gen-2',
-            saved: true,
-            effective: true,
-          },
-        });
-      }
-      return jsonResponse({});
-    }) as typeof fetch;
-
-    render(
-      <AppProvider initialPage="automation">
-        <AutomationPage />
-      </AppProvider>,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText('wake-work')).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Delete wake-work' }));
-    await waitFor(() => {
-      expect(screen.getByRole('dialog')).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
-
-    await waitFor(() => {
-      expect(deletedRuleId).toBe('wake-work');
-      expect(screen.getByText('commit-del-1')).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm & Apply' }));
-    await waitFor(() => {
-      expect(appliedCommitId).toBe('commit-del-1');
-    });
-  });
-
-  it('auto-reconnects and queries rules & schedules commits after phase=applying without replaying apply', async () => {
-    let ruleApplyCalls = 0;
-    let ruleQueryCalls = 0;
-    let schedApplyCalls = 0;
-    let schedQueryCalls = 0;
-    let reconnectCalls = 0;
-
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      const method = init?.method || 'GET';
-      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
-      if (url === '/api/v1/rules' && method === 'GET') return jsonResponse(makeRulesState());
-      if (url === '/api/v1/schedules' && method === 'GET') return jsonResponse(makeSchedulesState());
-      if (url === '/api/v1/reconnect' && method === 'POST') {
-        reconnectCalls++;
-        return jsonResponse(makeBootstrap().workbench);
-      }
-      if (url === '/api/v1/rules/wake-work/toggle' && method === 'POST') {
-        return jsonResponse({
-          generation: 'gen-1',
-          commit: {
-            id: 'commit-rule-applying',
-            kind: 'prepare_rules',
-            phase: 'accepted',
-            prepared_generation: 'gen-1',
-            saved: null,
-            effective: null,
-          },
-          rules: makeRulesState().rules,
-        });
-      }
-      if (url === '/api/v1/rules/apply' && method === 'POST') {
-        ruleApplyCalls++;
-        return jsonResponse({
-          generation: 'gen-1',
-          commit: {
-            id: 'commit-rule-applying',
-            kind: 'prepare_rules',
-            phase: 'applying',
-            prepared_generation: 'gen-1',
-            saved: true,
-            effective: null,
-          },
-        });
-      }
-      if (url === '/api/v1/rules/commit/query' && method === 'POST') {
-        ruleQueryCalls++;
-        return jsonResponse({
-          generation: 'gen-2',
-          commit: {
-            id: 'commit-rule-applying',
-            kind: 'prepare_rules',
-            phase: 'applied',
-            prepared_generation: 'gen-1',
-            effective_generation: 'gen-2',
-            saved: true,
-            effective: true,
-          },
-        });
-      }
-      if (url === '/api/v1/schedules/evening-pc/toggle' && method === 'POST') {
-        return jsonResponse({
-          generation: 'gen-2',
-          commit: {
-            id: 'commit-sched-applying',
-            kind: 'prepare_schedules',
-            phase: 'accepted',
-            prepared_generation: 'gen-2',
-            saved: null,
-            effective: null,
-          },
-          schedules: makeSchedulesState().schedules,
-        });
-      }
-      if (url === '/api/v1/schedules/apply' && method === 'POST') {
-        schedApplyCalls++;
-        return jsonResponse({
-          generation: 'gen-2',
-          commit: {
-            id: 'commit-sched-applying',
-            kind: 'prepare_schedules',
-            phase: 'applying',
-            prepared_generation: 'gen-2',
-            saved: true,
-            effective: null,
-          },
-        });
-      }
-      if (url === '/api/v1/schedules/commit/query' && method === 'POST') {
-        schedQueryCalls++;
-        return jsonResponse({
-          generation: 'gen-3',
-          commit: {
-            id: 'commit-sched-applying',
-            kind: 'prepare_schedules',
-            phase: 'applied',
-            prepared_generation: 'gen-2',
-            effective_generation: 'gen-3',
-            saved: true,
-            effective: true,
-          },
-        });
-      }
-      return jsonResponse({});
-    }) as typeof fetch;
-
-    render(
-      <AppProvider initialPage="automation">
-        <AutomationPage />
-      </AppProvider>,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText('wake-work')).toBeTruthy();
-    });
-
-    // 1. RulesTab toggle -> apply returns applying -> auto reconnect + query -> modal closes
-    const ruleRow = document.querySelector('[data-rule-id="wake-work"]') as HTMLElement;
-    const ruleSwitch = ruleRow.querySelector('button[role="switch"]') as HTMLElement;
-    fireEvent.click(ruleSwitch);
-    await waitFor(() => {
-      expect(screen.getByText('commit-rule-applying')).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm & Apply' }));
-    await waitFor(
-      () => {
-        expect(screen.queryByRole('dialog')).toBeNull();
-      },
-      { timeout: 4000 },
-    );
-    expect(ruleApplyCalls).toBe(1);
-    expect(ruleQueryCalls).toBe(1);
-
-    // 2. SchedulesTab toggle -> apply returns applying -> auto reconnect + query -> modal closes
-    fireEvent.click(screen.getByRole('radio', { name: 'Schedules' }));
-    await waitFor(() => {
-      expect(screen.getByText('evening-pc')).toBeTruthy();
-    });
-    const schedRow = document.querySelector('[data-schedule-id="evening-pc"]') as HTMLElement;
-    const schedSwitch = schedRow.querySelector('button[role="switch"]') as HTMLElement;
-    fireEvent.click(schedSwitch);
-    await waitFor(() => {
-      expect(screen.getByText('commit-sched-applying')).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm & Apply' }));
-    await waitFor(
-      () => {
-        expect(screen.queryByRole('dialog')).toBeNull();
-      },
-      { timeout: 4000 },
-    );
-    expect(schedApplyCalls).toBe(1);
-    expect(schedQueryCalls).toBe(1);
-    expect(reconnectCalls).toBe(2);
   });
 });

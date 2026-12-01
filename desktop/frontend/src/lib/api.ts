@@ -7,14 +7,17 @@ import type {
   DisplayID,
   DisplayInspectResponse,
   DisplaysStateResponse,
+  DisplayTestInputResponse,
   DisplayVCPResponse,
   ErrorCode,
+  Group,
   GroupID,
   HardwareEvent,
   HotkeyBinding,
   HotkeysPauseResponse,
   HotkeysResponse,
   InputProtocol,
+  InputScheme,
   LanguagePreference,
   ManagementCommitResponse,
   PresentationDiagnostic,
@@ -33,6 +36,7 @@ import type {
   SettingsResponse,
   SwitchConfirmPayload,
   SwitchSelectionPayload,
+  Target,
   TargetID,
   TargetInput,
   TargetItemCreatedResponse,
@@ -226,6 +230,13 @@ export const api = {
     return requestJSON<WorkbenchResponse>('/api/v1/reconnect', { method: 'POST' });
   },
 
+  startDaemon(): Promise<WorkbenchResponse> {
+    return requestJSON<WorkbenchResponse>('/api/v1/daemon/start', {
+      method: 'POST',
+      body: {},
+    });
+  },
+
   refresh(): Promise<WorkbenchResponse> {
     return requestJSON<WorkbenchResponse>('/api/v1/refresh', { method: 'POST' });
   },
@@ -233,6 +244,63 @@ export const api = {
   // ---- 2. Displays, Calibration, Trial & VCP ----
   getDisplays(signal?: AbortSignal): Promise<DisplaysStateResponse> {
     return requestJSON<DisplaysStateResponse>('/api/v1/displays', { signal });
+  },
+
+  probeAllDisplays(force = false): Promise<DisplaysStateResponse> {
+    return requestJSON<DisplaysStateResponse>('/api/v1/displays/probe-all', {
+      method: 'POST',
+      body: { force },
+    });
+  },
+
+  quickBindDisplay(payload: {
+    display_id?: DisplayID;
+    backend_id: string;
+    name: string;
+    generation?: RuntimeGeneration;
+  }): Promise<DisplaysStateResponse> {
+    return requestJSON<DisplaysStateResponse>('/api/v1/displays/quick-bind', {
+      method: 'POST',
+      body: payload,
+    });
+  },
+
+  upsertDisplayScheme(
+    displayId: DisplayID,
+    payload: {
+      scheme_id?: SchemeID;
+      name?: string;
+      protocol?: InputProtocol;
+      vcp_code?: number;
+      value: number;
+    },
+  ): Promise<DisplaysStateResponse> {
+    return requestJSON<DisplaysStateResponse>(
+      `/api/v1/displays/${encodeSegment(displayId)}/schemes`,
+      { method: 'POST', body: payload },
+    );
+  },
+
+  deleteDisplayScheme(displayId: DisplayID, schemeId: SchemeID): Promise<DisplaysStateResponse> {
+    return requestJSON<DisplaysStateResponse>(
+      `/api/v1/displays/${encodeSegment(displayId)}/schemes/${encodeSegment(schemeId)}`,
+      { method: 'DELETE', body: {} },
+    );
+  },
+
+  testDisplayInput(
+    displayId: DisplayID,
+    payload: {
+      scheme_id?: SchemeID;
+      protocol?: InputProtocol;
+      vcp_code?: number;
+      value?: number;
+    },
+  ): Promise<DisplayTestInputResponse> {
+    return requestJSON<DisplayTestInputResponse>(
+      `/api/v1/displays/${encodeSegment(displayId)}/test-input`,
+      { method: 'POST', body: payload },
+    );
   },
 
   scanDisplays(generation?: RuntimeGeneration): Promise<DisplaysStateResponse> {
@@ -494,6 +562,18 @@ export const api = {
     });
   },
 
+  saveTargets(payload: {
+    generation?: RuntimeGeneration;
+    targets: Target[];
+    groups: Group[];
+    auto_schemes?: InputScheme[];
+  }): Promise<TargetsStateResponse> {
+    return requestJSON<TargetsStateResponse>('/api/v1/targets/save', {
+      method: 'POST',
+      body: payload,
+    });
+  },
+
   startTargetPreview(targetId: TargetID): Promise<TargetsStateResponse> {
     return requestJSON<TargetsStateResponse>('/api/v1/targets/preview/start', {
       method: 'POST',
@@ -530,6 +610,16 @@ export const api = {
     event: HardwareEvent;
   }): Promise<RulePreviewResponse> {
     return requestJSON<RulePreviewResponse>('/api/v1/rules/preview', {
+      method: 'POST',
+      body: payload,
+    });
+  },
+
+  saveRules(payload: {
+    generation?: RuntimeGeneration;
+    rules: AutomationRule[];
+  }): Promise<RulesStateResponse> {
+    return requestJSON<RulesStateResponse>('/api/v1/rules/save', {
       method: 'POST',
       body: payload,
     });
@@ -601,6 +691,16 @@ export const api = {
 
   previewSchedule(payload: { time: string; timezone: string }): Promise<SchedulePreviewResponse> {
     return requestJSON<SchedulePreviewResponse>('/api/v1/schedules/preview', {
+      method: 'POST',
+      body: payload,
+    });
+  },
+
+  saveSchedules(payload: {
+    generation?: RuntimeGeneration;
+    schedules: ScheduleItem[];
+  }): Promise<SchedulesStateResponse> {
+    return requestJSON<SchedulesStateResponse>('/api/v1/schedules/save', {
       method: 'POST',
       body: payload,
     });

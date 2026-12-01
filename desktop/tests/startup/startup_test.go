@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/orzlee/displayKvm/desktop/api"
@@ -112,17 +113,32 @@ func (d dialogStub) SaveFile(ctx context.Context, suggested string) (string, boo
 }
 
 type hostStub struct {
+	mu     sync.Mutex
 	themes []string
 	events []string
 }
 
 func (h *hostStub) SetTheme(theme string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.themes = append(h.themes, theme)
 	return nil
 }
 
 func (h *hostStub) EmitEvent(name string, _ any) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.events = append(h.events, name)
+}
+
+func (h *hostStub) themesSnapshot() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.themes...)
+}
+
+func (h *hostStub) StartDaemon(context.Context) error {
+	return nil
 }
 
 type hotkeyBridgeStub struct {
@@ -386,8 +402,9 @@ func TestThemePersistenceSyncsHostAndPreservesRuntime(t *testing.T) {
 	if len(backend.writes) != 1 || backend.writes[0].document.Desktop.Theme != "dark" || backend.writes[0].document.Runtime.ToolPath != toolPath {
 		t.Fatalf("主题持久化必须保留 Runtime.ToolPath：%+v", backend.writes)
 	}
-	if len(host.themes) == 0 || host.themes[len(host.themes)-1] != "dark" {
-		t.Fatalf("主题变更未实时同步至 HostBridge：%v", host.themes)
+	themes := host.themesSnapshot()
+	if len(themes) == 0 || themes[len(themes)-1] != "dark" {
+		t.Fatalf("主题变更未实时同步至 HostBridge：%v", themes)
 	}
 }
 

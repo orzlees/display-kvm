@@ -51,6 +51,8 @@ export interface AppContextValue {
   t: (key: string, valuesOrFallback?: Record<string, string | number> | string, fallback?: string) => string;
   refresh: () => Promise<void>;
   reconnect: (opts?: { silent?: boolean }) => Promise<WorkbenchResponse>;
+  startDaemon: (opts?: { silent?: boolean }) => Promise<WorkbenchResponse>;
+  startingDaemon: boolean;
   reloadBootstrap: () => Promise<void>;
   setWorkbench: React.Dispatch<React.SetStateAction<WorkbenchResponse | null>>;
   setHotkeys: React.Dispatch<React.SetStateAction<HotkeyStatus[]>>;
@@ -150,6 +152,7 @@ export interface AppProviderProps {
 
 export function AppProvider({ children, initialPage }: AppProviderProps) {
   const [loading, setLoading] = useState(true);
+  const [startingDaemon, setStartingDaemon] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [bootstrapData, setBootstrapData] = useState<BootstrapResponse | null>(null);
   const [workbench, setWorkbench] = useState<WorkbenchResponse | null>(null);
@@ -373,6 +376,34 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
     }
   }, [toast]);
 
+  const startDaemon = useCallback(
+    async (opts?: { silent?: boolean }): Promise<WorkbenchResponse> => {
+      setStartingDaemon(true);
+      try {
+        const next = await api.startDaemon();
+        if (next && typeof next === 'object' && 'view' in next && next.view) {
+          setWorkbench(next);
+        }
+        setError(null);
+        if (!opts?.silent) {
+          const msg = catalogRef.current.messages['workbench.daemon_started'] || '后台服务已启动';
+          toast({ title: msg, tone: 'success', duration: 2600 });
+        }
+        return next;
+      } catch (err) {
+        const apiErr =
+          err instanceof ApiError ? err : new ApiError(0, { code: 'transport', error: String(err) });
+        if (!opts?.silent) {
+          toast({ title: apiErr.message, tone: 'danger' });
+        }
+        throw apiErr;
+      } finally {
+        setStartingDaemon(false);
+      }
+    },
+    [toast],
+  );
+
   const setTheme = useCallback(
     async (nextTheme: ThemePreference) => {
       const prevTheme = theme;
@@ -465,6 +496,8 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
       t,
       refresh,
       reconnect,
+      startDaemon,
+      startingDaemon,
       reloadBootstrap,
       setWorkbench,
       setHotkeys,
@@ -490,6 +523,8 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
       t,
       refresh,
       reconnect,
+      startDaemon,
+      startingDaemon,
       reloadBootstrap,
       setTheme,
       setLanguage,

@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppProvider, useApp } from '../../context/AppContext';
 import { setToken, TOKEN_HEADER } from '../../lib/api';
-import { VCP_CODE, type BootstrapResponse, type WorkbenchResponse } from '../../types/api';
+import type { BootstrapResponse, WorkbenchResponse } from '../../types/api';
 import { WorkbenchPage } from '../WorkbenchPage';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -67,6 +67,9 @@ function makeConnectedWorkbench(overrides?: Partial<WorkbenchResponse>): Workben
         available: true,
         reason: '',
         selected: false,
+        ddc_status: 'ok',
+        current_input_value: 15,
+        current_input_label: 'DisplayPort 1 (15)',
         targets: [
           { target_id: 'tgt-mac', target_name: 'MacBook Pro', ready: true, display_count: 1 },
         ],
@@ -122,7 +125,7 @@ describe('WorkbenchPage', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders disconnected onboarding card with copy command, reconnect, and settings navigation', async () => {
+  it('renders offline 1-click start daemon button, collapsed manual command details, and starts daemon', async () => {
     const offlineWb = makeConnectedWorkbench({
       view: {
         ...makeConnectedWorkbench().view,
@@ -139,15 +142,19 @@ describe('WorkbenchPage', () => {
       configurable: true,
     });
 
+    let startDaemonCalls = 0;
+    const vcpUrls: string[] = [];
+
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap(offlineWb, false));
-      if (url === '/api/v1/reconnect' && init?.method === 'POST') {
-        expect(new Headers(init.headers).get(TOKEN_HEADER)).toBe('wb-token-001');
-        return jsonResponse(onlineWb);
-      }
       if (url.includes('/vcp')) {
-        return jsonResponse({ error: 'unsupported', code: 'unsupported_operation' }, 400);
+        vcpUrls.push(url);
+      }
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap(offlineWb, false));
+      if (url === '/api/v1/daemon/start' && init?.method === 'POST') {
+        expect(new Headers(init.headers).get(TOKEN_HEADER)).toBe('wb-token-001');
+        startDaemonCalls++;
+        return jsonResponse(onlineWb);
       }
       return jsonResponse({});
     });
@@ -162,9 +169,12 @@ describe('WorkbenchPage', () => {
     await waitFor(() => {
       expect(screen.getByTestId('daemon-offline-card')).toBeTruthy();
     });
+
+    // 手动命令行启动默认折叠在 <details> 中，且保留复制能力
+    const manualDetails = screen.getByTestId('manual-start-details') as HTMLDetailsElement;
+    expect(manualDetails.open).toBe(false);
     expect(screen.getByText(/displaykvmd --config/)).toBeTruthy();
 
-    // 一键复制启动命令
     fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith(offlineWb.start_commands[0]);
@@ -174,15 +184,61 @@ describe('WorkbenchPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Configure Autostart' }));
     expect(screen.getByTestId('active-page').textContent).toBe('settings');
 
-    // 一键重连后台并恢复工作台矩阵
-    const reconnectBtns = screen.getAllByRole('button', { name: 'Reconnect' });
-    fireEvent.click(reconnectBtns[0]);
+    // 点击主按钮「一键启动后台服务」调用 POST /api/v1/daemon/start 并恢复工作台
+    fireEvent.click(screen.getByTestId('start-daemon-primary'));
     await waitFor(() => {
+      expect(startDaemonCalls).toBe(1);
       expect(screen.getByText('Dual Desk')).toBeTruthy();
     });
+
+    // 工作台恢复在线后也不应发起任何 VCP 轮询
+    expect(vcpUrls).toHaveLength(0);
+    expect(document.querySelector('[data-vcp-display]')).toBeNull();
   });
 
-  it('switches via one-click target card, renders per-display evidence (incl. value 0), and confirms picture inline', async () => {
+  it('renders 2-step onboarding card when online with no targets and navigates to displays/targets', async () => {
+    const emptyTargetsWb = makeConnectedWorkbench({
+      groups: [],
+      displays: [
+        {
+          id: 'disp-1',
+          name: 'Studio Left',
+          available: true,
+          reason: '',
+          selected: false,
+          targets: [],
+        },
+      ],
+    });
+    const vcpUrls: string[] = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/vcp')) vcpUrls.push(url);
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap(emptyTargetsWb, true));
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="workbench">
+        <PageHarness />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('workbench-onboarding')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '前往绑定显示器' }));
+    expect(screen.getByTestId('active-page').textContent).toBe('displays');
+
+    fireEvent.click(screen.getByRole('button', { name: '前往配置电脑目标' }));
+    expect(screen.getByTestId('active-page').textContent).toBe('targets');
+
+    expect(vcpUrls).toHaveLength(0);
+  });
+
+  it('renders current-port badge, switches via one-click card, confirms picture inline, and never polls VCP', async () => {
     const initialWb = makeConnectedWorkbench();
     const switchedWb: WorkbenchResponse = {
       ...initialWb,
@@ -225,8 +281,10 @@ describe('WorkbenchPage', () => {
       },
     };
 
+    const vcpUrls: string[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/vcp')) vcpUrls.push(url);
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap(initialWb, true));
       if (url === '/api/v1/switch' && init?.method === 'POST') {
         const body = JSON.parse(String(init.body));
@@ -243,9 +301,6 @@ describe('WorkbenchPage', () => {
         expect(body).toEqual({ request_id: 'req-switch-42', display_id: 'disp-1' });
         return jsonResponse(confirmedWb);
       }
-      if (url.includes('/vcp')) {
-        return jsonResponse({ error: 'unsupported', code: 'unsupported_operation' }, 400);
-      }
       return jsonResponse({});
     });
     globalThis.fetch = fetchMock as typeof fetch;
@@ -259,6 +314,11 @@ describe('WorkbenchPage', () => {
     await waitFor(() => {
       expect(screen.getByText('Dual Desk')).toBeTruthy();
     });
+
+    // 验证当前输入口徽章显示，且工作台无 VCP 控制条、零 /vcp 请求
+    expect(screen.getByTestId('current-port-disp-1').textContent).toBe('DisplayPort 1 (15)');
+    expect(document.querySelector('[data-vcp-display]')).toBeNull();
+    expect(vcpUrls).toHaveLength(0);
 
     // 点击屏组目标大卡片执行一键切屏
     const groupCardContainer = document.querySelector(
@@ -278,132 +338,6 @@ describe('WorkbenchPage', () => {
     await waitFor(() => {
       expect(screen.getByText('Picture Confirmed')).toBeTruthy();
     });
-  });
-
-  it('debounces VCP slider updates including value 0, toggles mute, and hides unsupported VCP controls', async () => {
-    const wb = makeConnectedWorkbench({
-      groups: [],
-      displays: [
-        {
-          id: 'disp-1',
-          name: 'Studio Left',
-          available: true,
-          reason: '',
-          selected: false,
-          targets: [],
-        },
-        {
-          id: 'disp-2',
-          name: 'Legacy Monitor',
-          available: true,
-          reason: '',
-          selected: false,
-          targets: [],
-        },
-      ],
-    });
-
-    const vcpWrites: Array<{ url: string; body: { code: number; value: number } }> = [];
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap(wb, true));
-
-      if (url.startsWith('/api/v1/displays/disp-1/vcp') && (!init?.method || init.method === 'GET')) {
-        const code = Number(new URL(url, 'http://localhost').searchParams.get('code'));
-        if (code === VCP_CODE.BRIGHTNESS) {
-          return jsonResponse({
-            generation: 'g1',
-            result: {
-              display_id: 'disp-1',
-              code,
-              observation: { code, value: 65, max_value: 100, observed_at: '2026-12-01T10:00:00Z' },
-            },
-          });
-        }
-        if (code === VCP_CODE.MUTE) {
-          return jsonResponse({
-            generation: 'g1',
-            result: {
-              display_id: 'disp-1',
-              code,
-              observation: { code, value: 2, observed_at: '2026-12-01T10:00:00Z' },
-            },
-          });
-        }
-        // Contrast 与 Volume 返回不支持，应优雅隐藏
-        return jsonResponse({
-          generation: 'g1',
-          result: {
-            display_id: 'disp-1',
-            code,
-            error: { code: 'unsupported_operation', message: 'Not supported' },
-          },
-        });
-      }
-
-      if (url.startsWith('/api/v1/displays/disp-2/vcp')) {
-        // disp-2 全部 VCP 均不支持，整张控制卡应被折叠隐藏
-        return jsonResponse({ error: 'unsupported', code: 'unsupported_operation' }, 400);
-      }
-
-      if (url === '/api/v1/displays/disp-1/vcp' && init?.method === 'PUT') {
-        const body = JSON.parse(String(init.body)) as { code: number; value: number };
-        vcpWrites.push({ url, body });
-        return jsonResponse({
-          generation: 'g1',
-          result: {
-            display_id: 'disp-1',
-            code: body.code,
-            value: body.value,
-            observation: { code: body.code, value: body.value, max_value: 100, observed_at: '2026-12-01T10:00:05Z' },
-          },
-        });
-      }
-
-      return jsonResponse({});
-    });
-    globalThis.fetch = fetchMock as typeof fetch;
-
-    render(
-      <AppProvider initialPage="workbench">
-        <WorkbenchPage />
-      </AppProvider>,
-    );
-
-    // 等待 VCP 探测完成
-    await waitFor(() => {
-      expect(screen.getByLabelText('Brightness')).toBeTruthy();
-    });
-
-    // 验证不支持的 Contrast / Volume 与全不支持的 Legacy Monitor 控制卡已隐藏
-    expect(screen.queryByLabelText('Contrast')).toBeNull();
-    expect(screen.queryByLabelText('Volume')).toBeNull();
-    expect(document.querySelector('[data-vcp-display="disp-2"]')).toBeNull();
-
-    // 使用 fake timers 验证滑块防抖合并并完整支持 value === 0
-    vi.useFakeTimers();
-    const brightnessSlider = screen.getByLabelText('Brightness') as HTMLInputElement;
-    fireEvent.change(brightnessSlider, { target: { value: '30' } });
-    fireEvent.change(brightnessSlider, { target: { value: '10' } });
-    fireEvent.change(brightnessSlider, { target: { value: '0' } });
-
-    expect(vcpWrites.length).toBe(0);
-    await act(async () => {
-      vi.advanceTimersByTime(220);
-    });
-    vi.useRealTimers();
-
-    await waitFor(() => {
-      expect(vcpWrites).toHaveLength(1);
-      expect(vcpWrites[0].body).toEqual({ code: VCP_CODE.BRIGHTNESS, value: 0 });
-    });
-
-    // 验证静音开关（MCCS 0x8D: 静音写 1）
-    const muteSwitch = screen.getByRole('switch');
-    fireEvent.click(muteSwitch);
-    await waitFor(() => {
-      expect(vcpWrites.some((w) => w.body.code === VCP_CODE.MUTE && w.body.value === 1)).toBe(true);
-    });
+    expect(vcpUrls).toHaveLength(0);
   });
 });

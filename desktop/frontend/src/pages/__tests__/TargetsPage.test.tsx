@@ -105,86 +105,35 @@ describe('TargetsPage', () => {
     vi.restoreAllMocks();
   });
 
-  it('toggles group member pills, edits target matrix Select, and preserves draft when cancelling commit modal', async () => {
+  it('quick-adds a target, picks a built-in port preset passing auto_schemes, toggles group member, and saves in 1 click', async () => {
     let currentState = makeTargetsState();
-    const confirmSpy = vi.spyOn(window, 'confirm');
-    const calls: string[] = [];
+    const savePayloads: unknown[] = [];
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method || 'GET';
-      calls.push(`${method} ${url}`);
-
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
       if (url === '/api/v1/targets' && method === 'GET') return jsonResponse(currentState);
-
-      if (url === '/api/v1/targets/groups/grp-1' && method === 'PUT') {
-        const body = JSON.parse(String(init?.body)) as { name: string; display_ids: string[] };
-        currentState = {
-          ...currentState,
-          revision: currentState.revision + 1,
-          dirty: true,
-          groups: [{ id: 'grp-1', name: body.name, display_ids: body.display_ids }],
-        };
-        return jsonResponse(currentState);
-      }
-
-      if (url === '/api/v1/targets/items/tgt-1' && method === 'PUT') {
+      if (url === '/api/v1/targets/save' && method === 'POST') {
         const body = JSON.parse(String(init?.body)) as {
-          name: string;
-          inputs: Array<{ display_id: string; scheme_id: string }>;
+          generation?: string;
+          targets: TargetsStateResponse['targets'];
+          groups: TargetsStateResponse['groups'];
+          auto_schemes?: TargetsStateResponse['input_schemes'];
         };
+        savePayloads.push(body);
         currentState = {
           ...currentState,
-          revision: currentState.revision + 1,
-          dirty: true,
-          targets: [{ id: 'tgt-1', name: body.name, inputs: body.inputs }],
+          generation: 'gen-21',
+          input_schemes: [...currentState.input_schemes, ...(body.auto_schemes ?? [])],
+          targets: body.targets.map((t, i) => ({ ...t, id: t.id || `tgt-new-${i + 1}` })),
+          groups: body.groups,
         };
         return jsonResponse(currentState);
       }
-
-      if (url === '/api/v1/targets/validate' && method === 'POST') {
-        return jsonResponse({ valid: true, state: currentState });
-      }
-
-      if (url === '/api/v1/targets/prepare' && method === 'POST') {
-        currentState = {
-          ...currentState,
-          revision: currentState.revision + 1,
-          commit: {
-            id: 'commit-tgt-5',
-            kind: 'prepare_config',
-            phase: 'accepted',
-            prepared_generation: 'gen-20',
-            saved: null,
-            effective: null,
-            can_apply: true,
-            can_cancel: true,
-            can_query: true,
-          },
-        };
-        return jsonResponse(currentState);
-      }
-
-      if (url === '/api/v1/targets/commit/cancel' && method === 'POST') {
-        // 取消两阶段提交弹窗后，draft 保持 dirty: true 不丢失
-        currentState = {
-          ...currentState,
-          revision: currentState.revision + 1,
-          dirty: true,
-          commit: undefined,
-        };
-        return jsonResponse(currentState);
-      }
-
-      if (url === '/api/v1/targets/discard' && method === 'POST') {
-        currentState = makeTargetsState();
-        return jsonResponse(currentState);
-      }
-
+      if (url === '/api/v1/workbench') return jsonResponse(makeBootstrap().workbench);
       return jsonResponse({});
-    });
-    globalThis.fetch = fetchMock as typeof fetch;
+    }) as typeof fetch;
 
     render(
       <AppProvider initialPage="targets">
@@ -196,58 +145,112 @@ describe('TargetsPage', () => {
       expect(screen.getByTestId('targets-matrix')).toBeTruthy();
     });
 
-    // 初始无未保存草稿条
+    // 初始无未保存草稿条、零勾选框
     expect(screen.queryByTestId('draft-save-bar')).toBeNull();
+    expect(screen.queryAllByRole('checkbox')).toHaveLength(0);
 
-    // 1. 切换屏组成员胶囊（加入 Right Monitor）
+    // 1. 快捷添加新电脑目标
+    const quickAdd = screen.getByTestId('quick-add-target');
+    fireEvent.change(within(quickAdd).getByLabelText('新电脑名称'), {
+      target: { value: 'Windows PC' },
+    });
+    fireEvent.click(within(quickAdd).getByRole('button', { name: '添加电脑目标' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('draft-save-bar')).toBeTruthy();
+    });
+
+    // 2. 为新电脑目标的 Right Monitor 选用内置快速预设 USB-C (27)
+    const newRow = document.querySelector('[data-target-row="local-target-1"]') as HTMLElement;
+    expect(newRow).toBeTruthy();
+    fireEvent.click(within(newRow).getByLabelText('Right Monitor'));
+    const usbcOption = await screen.findByRole('option', { name: /USB-C \(27\)/ });
+    fireEvent.click(usbcOption);
+
+    // 3. 切换屏组成员胶囊（加入 Right Monitor）
     const groupCard = document.querySelector('[data-group-card="grp-1"]') as HTMLElement;
     const rightPill = within(groupCard).getByRole('button', { name: 'Right Monitor' });
     expect(rightPill.getAttribute('aria-pressed')).toBe('false');
     fireEvent.click(rightPill);
-
-    await waitFor(() => {
-      expect(rightPill.getAttribute('aria-pressed')).toBe('true');
-      expect(screen.getByTestId('draft-save-bar')).toBeTruthy();
-    });
-
-    // 2. 通过矩阵 Select 为 Right Monitor 绑定输入方案 hdmi-17
-    const rightSelectTrigger = screen.getByLabelText('Right Monitor');
-    fireEvent.click(rightSelectTrigger);
-    const option = await screen.findByRole('option', { name: /hdmi-17/ });
-    fireEvent.click(option);
-
-    await waitFor(() => {
-      expect(calls).toContain('PUT /api/v1/targets/items/tgt-1');
-    });
-
-    // 3. 点击 Validate 校验草稿
-    const draftBar = screen.getByTestId('draft-save-bar');
-    fireEvent.click(within(draftBar).getByRole('button', { name: 'Validate' }));
-    await waitFor(() => {
-      expect(calls).toContain('POST /api/v1/targets/validate');
-    });
-
-    // 4. 点击 Save & Apply 打开两阶段确认弹窗，再点击 Cancel 取消并验证草稿完整保留！
-    fireEvent.click(within(draftBar).getByRole('button', { name: 'Save & Apply' }));
-    const commitDialog = await screen.findByRole('dialog');
-    expect(within(commitDialog).getByText('commit-tgt-5')).toBeTruthy();
-
-    fireEvent.click(within(commitDialog).getByRole('button', { name: 'Cancel' }));
-    await waitFor(() => {
-      expect(screen.queryByRole('dialog')).toBeNull();
-      expect(calls).toContain('POST /api/v1/targets/commit/cancel');
-    });
-
-    // 草稿保存条及已编辑的 Right Monitor 胶囊仍 100% 保留
-    expect(screen.getByTestId('draft-save-bar')).toBeTruthy();
     expect(rightPill.getAttribute('aria-pressed')).toBe('true');
 
-    // 5. 点击 Discard 使用 ConfirmModal（绝不调用 window.confirm）
-    fireEvent.click(within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: 'Discard' }));
-    const discardDialog = await screen.findByRole('dialog');
-    fireEvent.click(within(discardDialog).getByRole('button', { name: 'Discard Draft' }));
+    // 4. 一键「保存生效」：直接 POST /api/v1/targets/save 携带 auto_schemes，零提交弹窗、零勾选框
+    const draftBar = screen.getByTestId('draft-save-bar');
+    fireEvent.click(within(draftBar).getByRole('button', { name: '保存生效' }));
+
+    await waitFor(() => {
+      expect(savePayloads).toHaveLength(1);
+      expect(screen.queryByTestId('draft-save-bar')).toBeNull();
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(savePayloads[0]).toEqual({
+      generation: 'gen-20',
+      targets: [
+        {
+          id: 'tgt-1',
+          name: 'MacBook Pro',
+          inputs: [{ display_id: 'disp-1', scheme_id: 'dp-15' }],
+        },
+        {
+          id: '',
+          name: 'Windows PC',
+          inputs: [{ display_id: 'disp-2', scheme_id: 'preset-usbc' }],
+        },
+      ],
+      groups: [
+        {
+          id: 'grp-1',
+          name: 'Desk Pair',
+          display_ids: ['disp-1', 'disp-2'],
+        },
+      ],
+      auto_schemes: [
+        {
+          id: 'preset-usbc',
+          protocol: 'vcp',
+          vcp_code: 0x60,
+          value: 27,
+        },
+      ],
+    });
+  });
+
+  it('deletes target via ConfirmModal (without window.confirm) and supports discarding unsaved draft', async () => {
+    const baseState = makeTargetsState();
+    const confirmSpy = vi.spyOn(window, 'confirm');
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/targets') return jsonResponse(baseState);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="targets">
+        <TargetsPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('targets-matrix')).toBeTruthy();
+    });
+
+    // 删除目标弹出 ConfirmModal
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Target MacBook Pro' }));
+    const deleteDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(deleteDialog).getByRole('button', { name: 'Remove' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('draft-save-bar')).toBeTruthy();
+      expect(screen.queryByTestId('targets-matrix')).toBeNull();
+    });
+
+    // 放弃更改恢复服务器快照（不调用 window.confirm）
+    fireEvent.click(within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '放弃更改' }));
     await waitFor(() => {
       expect(screen.queryByTestId('draft-save-bar')).toBeNull();
+      expect(screen.getByTestId('targets-matrix')).toBeTruthy();
     });
     expect(confirmSpy).not.toHaveBeenCalled();
   });
@@ -347,115 +350,5 @@ describe('TargetsPage', () => {
       expect(screen.getByText('restored')).toBeTruthy();
       expect(screen.getByText(/Observed: 0/)).toBeTruthy();
     });
-  });
-
-  it('auto-reconnects and queries targets commit after phase=applying without replaying apply', async () => {
-    let applyCalls = 0;
-    let reconnectCalls = 0;
-    let queryCalls = 0;
-    let reloaded = false;
-
-    const preparedState = makeTargetsState({
-      dirty: true,
-      commit: {
-        id: 'commit-tgt-rot',
-        kind: 'prepare_config',
-        phase: 'accepted',
-        prepared_generation: 'gen-20',
-        saved: null,
-        effective: null,
-        can_apply: true,
-        can_cancel: true,
-        can_query: true,
-      },
-    });
-    const applyingState = makeTargetsState({
-      connected: false,
-      dirty: true,
-      commit: {
-        id: 'commit-tgt-rot',
-        kind: 'prepare_config',
-        phase: 'applying',
-        prepared_generation: 'gen-20',
-        saved: true,
-        effective: null,
-        can_apply: false,
-        can_cancel: false,
-        can_query: true,
-      },
-    });
-    const appliedState = makeTargetsState({
-      connected: true,
-      generation: 'gen-21',
-      dirty: false,
-      commit: {
-        id: 'commit-tgt-rot',
-        kind: 'prepare_config',
-        phase: 'applied',
-        prepared_generation: 'gen-20',
-        effective_generation: 'gen-21',
-        saved: true,
-        effective: true,
-        can_apply: false,
-        can_cancel: false,
-        can_query: true,
-      },
-    });
-    const cleanNewGenState = makeTargetsState({
-      connected: true,
-      generation: 'gen-21',
-      dirty: false,
-      commit: undefined,
-    });
-
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      const method = init?.method || 'GET';
-      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
-      if (url === '/api/v1/targets' && method === 'GET') {
-        return jsonResponse(reloaded ? cleanNewGenState : preparedState);
-      }
-      if (url === '/api/v1/targets/apply' && method === 'POST') {
-        applyCalls++;
-        return jsonResponse(applyingState);
-      }
-      if (url === '/api/v1/reconnect' && method === 'POST') {
-        reconnectCalls++;
-        return jsonResponse(makeBootstrap().workbench);
-      }
-      if (url === '/api/v1/targets/commit/query' && method === 'POST') {
-        queryCalls++;
-        reloaded = true;
-        return jsonResponse(appliedState);
-      }
-      return jsonResponse({});
-    }) as typeof fetch;
-
-    render(
-      <AppProvider initialPage="targets">
-        <TargetsPage />
-      </AppProvider>,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Review Commit' })).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Review Commit' }));
-    const dialog = await screen.findByRole('dialog');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm Save & Apply' }));
-
-    await waitFor(
-      () => {
-        expect(screen.queryByRole('dialog')).toBeNull();
-        expect(screen.queryByTestId('draft-save-bar')).toBeNull();
-      },
-      { timeout: 4000 },
-    );
-
-    expect(applyCalls).toBe(1);
-    expect(reconnectCalls).toBe(1);
-    expect(queryCalls).toBe(1);
-    expect(screen.queryByText('Waiting for Daemon Connection')).toBeNull();
   });
 });

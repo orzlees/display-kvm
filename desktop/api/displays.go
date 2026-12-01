@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -41,6 +42,63 @@ var standardInputPresets = []inputPreset{
 	{ID: "vga1", Label: "VGA 1", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 1},
 }
 
+// DisplayDiagnosticSnapshot 缓存单台显示器最近一次探测结果与可读当前输入源（进程内常驻，跨热重载保留）。
+type DisplayDiagnosticSnapshot struct {
+	DisplayID         model.DisplayID         `json:"display_id"`
+	ProbedAt          time.Time               `json:"probed_at"`
+	DDCStatus         string                  `json:"ddc_status"` // "ok" | "read_unsupported" | "error"
+	DDCMessage        string                  `json:"ddc_message,omitempty"`
+	Readable          bool                    `json:"readable"`
+	Protocols         []string                `json:"protocols"`
+	CurrentInputCode  uint8                   `json:"current_input_code,omitempty"`
+	CurrentInputValue *uint16                 `json:"current_input_value,omitempty"`
+	CurrentInputLabel string                  `json:"current_input_label,omitempty"`
+	Diagnostic        *diagnostics.Diagnostic `json:"diagnostic,omitempty"`
+}
+
+func (s *DisplayDiagnosticSnapshot) clone() *DisplayDiagnosticSnapshot {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.Protocols = append([]string{}, s.Protocols...)
+	if s.CurrentInputValue != nil {
+		v := *s.CurrentInputValue
+		cp.CurrentInputValue = &v
+	}
+	if s.Diagnostic != nil {
+		d := *s.Diagnostic
+		cp.Diagnostic = &d
+	}
+	return &cp
+}
+
+// formatInputPortLabel 将标准 MCCS VCP 0x60 输入源数值映射为可读端口名；非标准值如实展示原始数值。
+func formatInputPortLabel(value uint16) string {
+	switch value {
+	case 1:
+		return "VGA 1 (1)"
+	case 2:
+		return "VGA 2 (2)"
+	case 3:
+		return "DVI 1 (3)"
+	case 4:
+		return "DVI 2 (4)"
+	case 15:
+		return "DisplayPort 1 (15)"
+	case 16:
+		return "DisplayPort 2 (16)"
+	case 17:
+		return "HDMI 1 (17)"
+	case 18:
+		return "HDMI 2 (18)"
+	case 27:
+		return "USB-C (27)"
+	default:
+		return fmt.Sprintf("输入值 %d", value)
+	}
+}
+
 type displaysModule struct {
 	service *app.Service
 	opMu    sync.Mutex
@@ -50,6 +108,7 @@ type displaysModule struct {
 	cfg            config.Config
 	devices        []model.Device
 	diagnostic     *diagnostics.Diagnostic
+	diagnostics    map[model.DisplayID]*DisplayDiagnosticSnapshot
 	calibration    *model.CalibrationSession
 	calibrationEv  *diagnostics.CalibrationEvidence
 	trial          *model.CalibrationSession
@@ -64,9 +123,44 @@ type displaysModule struct {
 
 func newDisplaysModule(service *app.Service) *displaysModule {
 	return &displaysModule{
-		service:  service,
-		observed: make(map[string]bool),
+		service:     service,
+		diagnostics: make(map[model.DisplayID]*DisplayDiagnosticSnapshot),
+		observed:    make(map[string]bool),
 	}
+}
+
+func (m *displaysModule) diagnosticsSnapshot() map[model.DisplayID]*DisplayDiagnosticSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[model.DisplayID]*DisplayDiagnosticSnapshot, len(m.diagnostics))
+	for id, snap := range m.diagnostics {
+		if snap != nil {
+			out[id] = snap.clone()
+		}
+	}
+	return out
+}
+
+func (m *displaysModule) pruneDiagnosticsLocked(displays []model.Display) {
+	if len(m.diagnostics) == 0 {
+		return
+	}
+	keep := make(map[model.DisplayID]bool, len(displays))
+	for _, d := range displays {
+		keep[d.ID] = true
+	}
+	for id := range m.diagnostics {
+		if !keep[id] {
+			delete(m.diagnostics, id)
+		}
+	}
+}
+
+func (m *displaysModule) clearTrialLocked() {
+	m.trial = nil
+	m.progress = diagnostics.TrialProgress{}
+	m.trialInFlight = false
+	m.trialUncertain = false
 }
 
 func (m *displaysModule) hasOpenTrialLocked() bool {
@@ -80,8 +174,13 @@ func (m *displaysModule) hasPendingCommitLocked() bool {
 func (s *Server) registerDisplayRoutes() {
 	s.mux.HandleFunc("GET /api/v1/displays", s.handleDisplaysState)
 	s.mux.HandleFunc("POST /api/v1/displays/scan", s.handleDisplaysScan)
+	s.mux.HandleFunc("POST /api/v1/displays/probe-all", s.handleDisplaysProbeAll)
 	s.mux.HandleFunc("POST /api/v1/displays/bind", s.handleDisplaysBind)
+	s.mux.HandleFunc("POST /api/v1/displays/quick-bind", s.handleDisplaysQuickBind)
 	s.mux.HandleFunc("POST /api/v1/displays/{id}/inspect", s.handleDisplayInspect)
+	s.mux.HandleFunc("POST /api/v1/displays/{id}/schemes", s.handleDisplaySchemeUpsert)
+	s.mux.HandleFunc("DELETE /api/v1/displays/{id}/schemes/{schemeId}", s.handleDisplaySchemeDelete)
+	s.mux.HandleFunc("POST /api/v1/displays/{id}/test-input", s.handleDisplayTestInput)
 	s.mux.HandleFunc("POST /api/v1/displays/{id}/calibration/begin", s.handleDisplayCalibrationBegin)
 	s.mux.HandleFunc("POST /api/v1/displays/calibration/cancel", s.handleDisplayCalibrationCancel)
 	s.mux.HandleFunc("POST /api/v1/displays/calibration/prepare", s.handleDisplayCalibrationPrepare)
@@ -96,14 +195,19 @@ func (s *Server) registerDisplayRoutes() {
 }
 
 type displayItemView struct {
-	ID            model.DisplayID          `json:"id"`
-	Name          string                   `json:"name"`
-	Identity      model.IdentityHints      `json:"identity"`
-	Binding       *model.Binding           `json:"binding,omitempty"`
-	MatchStatus   string                   `json:"match_status"` // matched, ambiguous, missing, unconfirmed
-	Diagnostic    *presentation.Diagnostic `json:"diagnostic,omitempty"`
-	MappedTargets []model.TargetID             `json:"mapped_targets"`
-	Calibrations  []config.CalibrationMetadata `json:"calibrations"`
+	ID                model.DisplayID              `json:"id"`
+	Name              string                       `json:"name"`
+	Identity          model.IdentityHints          `json:"identity"`
+	Binding           *model.Binding               `json:"binding,omitempty"`
+	MatchStatus       string                       `json:"match_status"` // matched, ambiguous, missing, unconfirmed
+	DDCStatus         string                       `json:"ddc_status,omitempty"`
+	DDCMessage        string                       `json:"ddc_message,omitempty"`
+	CurrentInputValue *uint16                      `json:"current_input_value,omitempty"`
+	CurrentInputLabel string                       `json:"current_input_label,omitempty"`
+	ProbedAt          *time.Time                   `json:"probed_at,omitempty"`
+	Diagnostic        *presentation.Diagnostic     `json:"diagnostic,omitempty"`
+	MappedTargets     []model.TargetID             `json:"mapped_targets"`
+	Calibrations      []config.CalibrationMetadata `json:"calibrations"`
 }
 
 type displayCandidateView struct {
@@ -136,20 +240,21 @@ type displayCommitState struct {
 }
 
 type displaysStateResponse struct {
-	Connected    bool                     `json:"connected"`
-	Busy         bool                     `json:"busy"`
-	Generation   model.RuntimeGeneration  `json:"generation"`
-	Displays     []displayItemView        `json:"displays"`
-	Candidates   []displayCandidateView   `json:"candidates"`
-	Targets      []model.Target           `json:"targets"`
-	InputSchemes []model.InputScheme      `json:"input_schemes"`
-	InputPresets []inputPreset            `json:"input_presets"`
-	Diagnostic   *diagnostics.Diagnostic  `json:"diagnostic,omitempty"`
-	Calibration  *displayCalibrationState `json:"calibration,omitempty"`
-	Trial        *displayTrialState       `json:"trial,omitempty"`
-	Commit       *displayCommitState      `json:"commit,omitempty"`
-	CanScan      bool                     `json:"can_scan"`
-	CanBind      bool                     `json:"can_bind"`
+	Connected    bool                                           `json:"connected"`
+	Busy         bool                                           `json:"busy"`
+	Generation   model.RuntimeGeneration                        `json:"generation"`
+	Displays     []displayItemView                              `json:"displays"`
+	Candidates   []displayCandidateView                         `json:"candidates"`
+	Targets      []model.Target                                 `json:"targets"`
+	InputSchemes []model.InputScheme                            `json:"input_schemes"`
+	InputPresets []inputPreset                                  `json:"input_presets"`
+	Diagnostic   *diagnostics.Diagnostic                        `json:"diagnostic,omitempty"`
+	Diagnostics  map[model.DisplayID]*DisplayDiagnosticSnapshot `json:"diagnostics"`
+	Calibration  *displayCalibrationState                       `json:"calibration,omitempty"`
+	Trial        *displayTrialState                             `json:"trial,omitempty"`
+	Commit       *displayCommitState                            `json:"commit,omitempty"`
+	CanScan      bool                                           `json:"can_scan"`
+	CanBind      bool                                           `json:"can_bind"`
 }
 
 func (m *displaysModule) loadSnapshot(ctx context.Context) error {
@@ -167,15 +272,13 @@ func (m *displaysModule) loadSnapshot(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.generation != "" && m.generation != snapshot.Generation {
-		// 后台重建后，枚举候选、单屏诊断与校准会话均绑定旧运行代，必须清空；
-		// 提交记录保留以便查询原 CommitID，避免按新运行代重放保存。
+		// 后台重建后，枚举候选、校准与旧试切会话均已由 displaykvmd 清理，同步清空本地状态以杜绝僵尸试切；
+		// 逐屏内存诊断缓存跨热重载保留（仅裁剪已删除显示器），提交记录保留以便查询原 CommitID。
 		m.devices = nil
 		m.diagnostic = nil
 		m.calibration = nil
 		m.calibrationEv = nil
-		if m.trial != nil {
-			m.trialUncertain = true
-		}
+		m.clearTrialLocked()
 	}
 	if m.commit != nil && m.commit.Phase == model.CommitApplied &&
 		m.commit.PreparedGeneration != "" && m.commit.PreparedGeneration != snapshot.Generation {
@@ -185,6 +288,7 @@ func (m *displaysModule) loadSnapshot(ctx context.Context) error {
 		m.applyAttempted = false
 	}
 	m.generation, m.cfg = snapshot.Generation, cfg
+	m.pruneDiagnosticsLocked(cfg.Displays)
 	return nil
 }
 
@@ -196,6 +300,13 @@ func (m *displaysModule) view() displaysStateResponse {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	diagMap := make(map[model.DisplayID]*DisplayDiagnosticSnapshot, len(m.diagnostics))
+	for id, snap := range m.diagnostics {
+		if snap != nil {
+			diagMap[id] = snap.clone()
+		}
+	}
+
 	resp := displaysStateResponse{
 		Connected:    shared.Connected,
 		Busy:         shared.Busy,
@@ -206,6 +317,7 @@ func (m *displaysModule) view() displaysStateResponse {
 		InputSchemes: append([]model.InputScheme{}, m.cfg.InputSchemes...),
 		InputPresets: append([]inputPreset{}, standardInputPresets...),
 		Diagnostic:   m.diagnostic,
+		Diagnostics:  diagMap,
 	}
 	pending := m.hasPendingCommitLocked()
 	trialActive := m.hasOpenTrialLocked()
@@ -224,6 +336,19 @@ func (m *displaysModule) view() displaysStateResponse {
 			MatchStatus:   "unconfirmed",
 			MappedTargets: []model.TargetID{},
 			Calibrations:  []config.CalibrationMetadata{},
+		}
+		if snap := diagMap[d.ID]; snap != nil {
+			item.DDCStatus = snap.DDCStatus
+			item.DDCMessage = snap.DDCMessage
+			item.CurrentInputLabel = snap.CurrentInputLabel
+			if snap.CurrentInputValue != nil {
+				v := *snap.CurrentInputValue
+				item.CurrentInputValue = &v
+			}
+			if !snap.ProbedAt.IsZero() {
+				ts := snap.ProbedAt
+				item.ProbedAt = &ts
+			}
 		}
 		if resolveErr == nil && i < len(resolved) {
 			res := resolved[i]
@@ -390,17 +515,22 @@ func (s *Server) handleDisplayInspect(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusNotFound, &apiError{status: http.StatusNotFound, code: model.CodeNotFound, field: "display_id", message: "请先完成显示器身份绑定再诊断"})
 		return
 	}
-	diag, _, err := m.service.DiagnoseDisplay(r.Context(), gen, displayID, req.SchemeID)
+	snap, diag, err := m.probeDisplay(r.Context(), gen, displayID, req.SchemeID)
 	if err != nil {
 		s.writeError(w, 0, err)
 		return
 	}
 	m.mu.Lock()
-	m.diagnostic = &diag
+	m.diagnostic = diag
+	if snap != nil {
+		m.diagnostics[displayID] = snap
+	}
 	m.mu.Unlock()
+	s.BroadcastState()
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"diagnostic": diag,
-		"state":      m.view(),
+		"diagnostic":         *diag,
+		"display_diagnostic": snap,
+		"state":              m.view(),
 	})
 }
 
@@ -714,12 +844,11 @@ func (s *Server) handleDisplaysCommitApply(w http.ResponseWriter, r *http.Reques
 				m.diagnostic = nil
 				m.calibration = nil
 				m.calibrationEv = nil
-				if m.trial != nil {
-					m.trialUncertain = true
-				}
+				m.clearTrialLocked()
 				m.generation = newGen
 			}
 			m.cfg = newCfg
+			m.pruneDiagnosticsLocked(newCfg.Displays)
 			if devs := m.service.DevicesSnapshot(); len(devs) > 0 {
 				m.devices = devs
 			}
@@ -904,11 +1033,24 @@ func (s *Server) handleDisplayTrialAction(w http.ResponseWriter, r *http.Request
 	m.mu.Lock()
 	session, gen := m.trial, m.generation
 	if session == nil {
+		if stop {
+			// 无活跃试切或后台热重载已清理会话时，Stop 始终幂等归零并返回干净视图，避免用户被僵尸状态卡死。
+			m.clearTrialLocked()
+			m.mu.Unlock()
+			s.writeJSON(w, http.StatusOK, m.view())
+			return
+		}
 		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "当前没有活跃的试切会话"})
 		return
 	}
 	if req.SessionID != "" && req.SessionID != session.ID {
+		if stop {
+			m.clearTrialLocked()
+			m.mu.Unlock()
+			s.writeJSON(w, http.StatusOK, m.view())
+			return
+		}
 		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "session_id", message: "试切会话编号不匹配"})
 		return
@@ -949,6 +1091,16 @@ func (s *Server) handleDisplayTrialAction(w http.ResponseWriter, r *http.Request
 		m.trialInFlight = false
 	}
 	if err != nil {
+		if stop {
+			code := model.CodeOf(err)
+			if code == model.CodeInvalidRequest || code == model.CodeNotFound || code == model.CodeBackendUnavailable {
+				// 后台会话已过期或随热重载清除，清空本地试切状态并返回干净视图。
+				m.clearTrialLocked()
+				m.mu.Unlock()
+				s.writeJSON(w, http.StatusOK, m.view())
+				return
+			}
+		}
 		m.trialUncertain = true
 		m.mu.Unlock()
 		s.writeError(w, http.StatusServiceUnavailable, err)
@@ -1251,4 +1403,822 @@ func freshID(prefix string) (string, error) {
 		return "", &apiError{status: http.StatusInternalServerError, code: model.CodeInternal, message: "无法生成合法逻辑标识"}
 	}
 	return id, nil
+}
+
+func classifyDDCStatus(err error) string {
+	switch model.CodeOf(err) {
+	case model.CodeUnsupportedOperation, model.CodeUnsupportedProtocol:
+		return "read_unsupported"
+	default:
+		return "error"
+	}
+}
+
+// probeDisplay 执行单屏身份/协议能力诊断，并在 schemeID 为空且 DiagnoseDisplay 未带读回观测时
+// 自动通过 VCP 0x60 读取当前输入源，确保可读显示器始终缓存可读端口名（如 DisplayPort 1 (15)），
+// 不可读或通信失败的显示器明确记录 read_unsupported / error 与具体原因。
+func (m *displaysModule) probeDisplay(
+	ctx context.Context,
+	gen model.RuntimeGeneration,
+	displayID model.DisplayID,
+	schemeID model.SchemeID,
+) (*DisplayDiagnosticSnapshot, *diagnostics.Diagnostic, error) {
+	now := time.Now().UTC()
+	diag, _, err := m.service.DiagnoseDisplay(ctx, gen, displayID, schemeID)
+	if err != nil {
+		snap := &DisplayDiagnosticSnapshot{
+			DisplayID:  displayID,
+			ProbedAt:   now,
+			DDCStatus:  classifyDDCStatus(err),
+			DDCMessage: err.Error(),
+			Readable:   false,
+			Protocols:  []string{},
+		}
+		return snap, nil, err
+	}
+
+	protocols := make([]string, 0, len(diag.Capabilities.Protocols))
+	for _, p := range diag.Capabilities.Protocols {
+		protocols = append(protocols, string(p))
+	}
+	diagCopy := diag
+	snap := &DisplayDiagnosticSnapshot{
+		DisplayID:  displayID,
+		ProbedAt:   now,
+		Protocols:  protocols,
+		Diagnostic: &diagCopy,
+	}
+
+	if diag.BackendIssue != nil {
+		snap.DDCStatus = classifyDDCStatus(diag.BackendIssue)
+		snap.DDCMessage = diag.BackendIssue.Message
+		return snap, &diagCopy, nil
+	}
+	if diag.IdentityIssue != nil {
+		snap.DDCStatus = classifyDDCStatus(diag.IdentityIssue)
+		snap.DDCMessage = diag.IdentityIssue.Message
+		return snap, &diagCopy, nil
+	}
+
+	if diag.Observation != nil && diag.Observation.Value != nil && *diag.Observation.Value > 0 {
+		val := *diag.Observation.Value
+		snap.DDCStatus = "ok"
+		snap.Readable = true
+		snap.CurrentInputCode = 0x60
+		snap.CurrentInputValue = &val
+		snap.CurrentInputLabel = formatInputPortLabel(val)
+		return snap, &diagCopy, nil
+	}
+	if diag.ObservationIssue != nil {
+		snap.DDCStatus = classifyDDCStatus(diag.ObservationIssue)
+		snap.DDCMessage = diag.ObservationIssue.Message
+		return snap, &diagCopy, nil
+	}
+
+	// DiagnoseDisplay 在 schemeID 为空时按契约不执行 ReadInput；主动通过标准 VCP 0x60 读回当前输入源。
+	vcpRes, _, vcpErr := m.service.ReadVCP(ctx, gen, model.VCPReadRequest{
+		DisplayID: displayID,
+		Code:      0x60,
+	})
+	if vcpErr != nil {
+		snap.DDCStatus = classifyDDCStatus(vcpErr)
+		snap.DDCMessage = vcpErr.Error()
+		return snap, &diagCopy, nil
+	}
+	if vcpRes.Error != nil {
+		snap.DDCStatus = classifyDDCStatus(vcpRes.Error)
+		snap.DDCMessage = vcpRes.Error.Message
+		return snap, &diagCopy, nil
+	}
+	if vcpRes.Observation != nil && vcpRes.Observation.Value > 0 {
+		val := vcpRes.Observation.Value
+		snap.DDCStatus = "ok"
+		snap.Readable = true
+		snap.CurrentInputCode = 0x60
+		snap.CurrentInputValue = &val
+		snap.CurrentInputLabel = formatInputPortLabel(val)
+		return snap, &diagCopy, nil
+	}
+	snap.DDCStatus = "read_unsupported"
+	snap.DDCMessage = "显示器未返回有效当前输入源（VCP 0x60 读回为 0）"
+	return snap, &diagCopy, nil
+}
+
+// commitConfigOneClick 在单次原子请求内执行 Validate -> PrepareConfig -> ApplyCommit -> settleHotReloadCommit -> HotReloadSync，
+// 并同步刷新 displaysModule 状态（保留存活显示器的内存诊断缓存并清除旧代试切状态）。
+func (m *displaysModule) commitConfigOneClick(ctx context.Context, cfg config.Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	var encoded bytes.Buffer
+	if err := config.Encode(&encoded, cfg); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	gen := m.generation
+	m.mu.Unlock()
+	if gen == "" {
+		return &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "尚未读取后台运行代，请先刷新"}
+	}
+	commitID, err := coreclient.NewCommitID(gen)
+	if err != nil {
+		return err
+	}
+	prepResp, err := m.service.Management(ctx, model.ManagementRequest{
+		Action:             model.ManagementPrepareConfig,
+		ExpectedGeneration: gen,
+		CommitID:           commitID,
+		Confirmed:          true,
+		Data:               encoded.Bytes(),
+	})
+	if err != nil {
+		return err
+	}
+	if prepResp.Commit == nil || prepResp.Commit.ID != commitID || prepResp.Commit.Phase != model.CommitAccepted {
+		return &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回有效的预备提交回执"}
+	}
+	applyResp, err := m.service.Management(ctx, model.ManagementRequest{
+		Action:             model.ManagementApplyCommit,
+		ExpectedGeneration: gen,
+		CommitID:           commitID,
+		Confirmed:          true,
+	})
+	if err != nil {
+		return err
+	}
+	if applyResp.Commit == nil || applyResp.Commit.ID != commitID {
+		return &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回匹配的应用提交回执"}
+	}
+	settled, synced := settleHotReloadCommit(ctx, m.service, commitID, applyResp)
+	if settled.Commit != nil && settled.Commit.ID == commitID {
+		applyResp = settled
+	}
+	if applyResp.Commit != nil && applyResp.Commit.Phase == model.CommitFailed {
+		if applyResp.Commit.Error != nil {
+			return applyResp.Commit.Error
+		}
+		return &apiError{status: http.StatusInternalServerError, code: model.CodeIO, message: "配置保存未生效"}
+	}
+	m.syncAfterSave(ctx, applyResp, synced)
+	return nil
+}
+
+func (m *displaysModule) syncAfterSave(ctx context.Context, response model.ManagementResponse, synced bool) {
+	if !synced && m.service != nil && m.service.Snapshot().Connected {
+		if err := m.service.HotReloadSync(ctx); err == nil {
+			synced = true
+		}
+	}
+	if synced && m.service != nil {
+		if newCfg, _, ok := m.service.ConfigSnapshot(); ok {
+			newGen := m.service.ManagementGeneration()
+			if newGen == "" && response.Commit != nil && response.Commit.EffectiveGeneration != "" {
+				newGen = response.Commit.EffectiveGeneration
+			}
+			m.mu.Lock()
+			if newGen != "" && m.generation != newGen {
+				m.diagnostic = nil
+				m.calibration = nil
+				m.calibrationEv = nil
+				m.clearTrialLocked()
+				m.generation = newGen
+			}
+			m.cfg = newCfg
+			m.commit = nil
+			m.commitKnown = false
+			m.applyAttempted = false
+			m.pruneDiagnosticsLocked(newCfg.Displays)
+			if devs := m.service.DevicesSnapshot(); len(devs) > 0 {
+				m.devices = devs
+			}
+			m.mu.Unlock()
+			return
+		}
+	}
+	_ = m.loadSnapshot(ctx)
+	m.mu.Lock()
+	m.commit = nil
+	m.commitKnown = false
+	m.applyAttempted = false
+	m.clearTrialLocked()
+	m.mu.Unlock()
+}
+
+func (s *Server) handleDisplaysProbeAll(w http.ResponseWriter, r *http.Request) {
+	m := s.displays
+	var req struct {
+		Force bool `json:"force,omitempty"`
+	}
+	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &req) {
+		return
+	}
+	if !m.opMu.TryLock() {
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "已有显示器管理操作正在执行"})
+		return
+	}
+	defer m.opMu.Unlock()
+
+	if err := m.loadSnapshot(r.Context()); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	m.mu.Lock()
+	gen := m.generation
+	displays := append([]model.Display(nil), m.cfg.Displays...)
+	cached := make(map[model.DisplayID]bool, len(m.diagnostics))
+	for id, snap := range m.diagnostics {
+		if snap != nil {
+			cached[id] = true
+		}
+	}
+	m.mu.Unlock()
+
+	for _, d := range displays {
+		if r.Context().Err() != nil {
+			break
+		}
+		if !req.Force && cached[d.ID] {
+			continue
+		}
+		snap, _, _ := m.probeDisplay(r.Context(), gen, d.ID, "")
+		if snap != nil {
+			m.mu.Lock()
+			m.diagnostics[d.ID] = snap
+			m.mu.Unlock()
+		}
+	}
+	s.BroadcastState()
+	s.writeJSON(w, http.StatusOK, m.view())
+}
+
+func (s *Server) handleDisplaysQuickBind(w http.ResponseWriter, r *http.Request) {
+	m := s.displays
+	var req struct {
+		Generation model.RuntimeGeneration `json:"generation,omitempty"`
+		DisplayID  model.DisplayID         `json:"display_id,omitempty"`
+		BackendID  string                  `json:"backend_id"`
+		Name       string                  `json:"name"`
+	}
+	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || len(name) > 256 || strings.TrimSpace(req.BackendID) == "" {
+		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, message: "显示器名称和扫描设备标识不能为空"})
+		return
+	}
+	if !m.opMu.TryLock() {
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "已有显示器管理操作正在执行"})
+		return
+	}
+	defer m.opMu.Unlock()
+
+	if err := m.loadSnapshot(r.Context()); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	m.mu.Lock()
+	gen := m.generation
+	if req.Generation != "" && req.Generation != gen {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "generation", message: "后台运行代已过期，请刷新后重试"})
+		return
+	}
+	if m.hasPendingCommitLocked() {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未完成的提交，请先处理原提交"})
+		return
+	}
+	devices := append([]model.Device(nil), m.devices...)
+	baseCfg := m.cfg
+	m.mu.Unlock()
+
+	hasBackendDevice := func(list []model.Device, bid string) bool {
+		for _, dev := range list {
+			if dev.BackendID == bid {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasBackendDevice(devices, req.BackendID) && m.service != nil {
+		if snapDevs := m.service.DevicesSnapshot(); hasBackendDevice(snapDevs, req.BackendID) {
+			devices = snapDevs
+		} else if backend, _, bErr := m.service.DiagnoseBackend(r.Context(), gen); bErr == nil && backend.Available {
+			devices = append([]model.Device(nil), backend.Devices...)
+			m.mu.Lock()
+			m.devices = append([]model.Device(nil), devices...)
+			m.mu.Unlock()
+		}
+	}
+
+	id := req.DisplayID
+	if id == "" {
+		generated, err := freshID("display-")
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		id = model.DisplayID(generated)
+	}
+	if !model.ValidID(string(id)) {
+		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "display_id", message: "显示器逻辑ID无效"})
+		return
+	}
+	cfg, err := cloneFullConfig(baseCfg)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !hasConfiguredDisplay(cfg.Displays, id) {
+		cfg.Displays = append(cfg.Displays, model.Display{ID: id, Name: name})
+	}
+	displays, err := identity.Bind(cfg.Displays, devices, id, req.BackendID)
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	for i := range displays {
+		if displays[i].ID == id {
+			displays[i].Name = name
+		}
+	}
+	cfg.Displays = displays
+	if err := m.commitConfigOneClick(r.Context(), cfg); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+
+	// 一键绑定并热重载成功后立即探测该屏并写入内存缓存，免去用户二次手动点检测。
+	m.mu.Lock()
+	newGen := m.generation
+	m.mu.Unlock()
+	if newGen != "" {
+		if snap, _, _ := m.probeDisplay(r.Context(), newGen, id, ""); snap != nil {
+			m.mu.Lock()
+			m.diagnostics[id] = snap
+			m.mu.Unlock()
+		}
+	}
+	s.BroadcastState()
+	s.writeJSON(w, http.StatusOK, m.view())
+}
+
+func (s *Server) handleDisplaySchemeUpsert(w http.ResponseWriter, r *http.Request) {
+	m := s.displays
+	displayID := model.DisplayID(r.PathValue("id"))
+	var req struct {
+		SchemeID model.SchemeID      `json:"scheme_id,omitempty"`
+		Name     string              `json:"name,omitempty"`
+		Protocol model.InputProtocol `json:"protocol"`
+		VCPCode  *uint8              `json:"vcp_code,omitempty"`
+		Value    uint16              `json:"value"`
+	}
+	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
+		return
+	}
+	if !m.opMu.TryLock() {
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "已有显示器管理操作正在执行"})
+		return
+	}
+	defer m.opMu.Unlock()
+
+	if err := m.loadSnapshot(r.Context()); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	m.mu.Lock()
+	if m.hasPendingCommitLocked() {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未完成的提交，请先处理原提交"})
+		return
+	}
+	baseCfg := m.cfg
+	m.mu.Unlock()
+
+	if !hasConfiguredDisplay(baseCfg.Displays, displayID) {
+		s.writeError(w, http.StatusNotFound, &apiError{status: http.StatusNotFound, code: model.CodeNotFound, field: "display_id", message: "未找到指定的已绑定显示器"})
+		return
+	}
+	cfg, err := cloneFullConfig(baseCfg)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	protocol := req.Protocol
+	if protocol == "" {
+		protocol = model.ProtocolVCP
+	}
+	schemeID := req.SchemeID
+	if schemeID == "" {
+		schemeID, err = generateSchemeID(displayID, req.Name, protocol, req.Value, cfg.InputSchemes)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	scheme := model.InputScheme{
+		ID:       schemeID,
+		Protocol: protocol,
+		Value:    req.Value,
+	}
+	if req.VCPCode != nil {
+		scheme.VCPCode = *req.VCPCode
+	} else if protocol == model.ProtocolVCP {
+		scheme.VCPCode = 0x60
+	}
+	if err := scheme.Validate(); err != nil {
+		s.writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	updated := false
+	for i := range cfg.InputSchemes {
+		if cfg.InputSchemes[i].ID == scheme.ID {
+			cfg.InputSchemes[i] = scheme
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		cfg.InputSchemes = append(cfg.InputSchemes, scheme)
+	}
+	if err := m.commitConfigOneClick(r.Context(), cfg); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, m.view())
+}
+
+func (s *Server) handleDisplaySchemeDelete(w http.ResponseWriter, r *http.Request) {
+	m := s.displays
+	displayID := model.DisplayID(r.PathValue("id"))
+	schemeID := model.SchemeID(r.PathValue("schemeId"))
+	var empty struct{}
+	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &empty) {
+		return
+	}
+	if !m.opMu.TryLock() {
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "已有显示器管理操作正在执行"})
+		return
+	}
+	defer m.opMu.Unlock()
+
+	if err := m.loadSnapshot(r.Context()); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	m.mu.Lock()
+	if m.hasPendingCommitLocked() {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未完成的提交，请先处理原提交"})
+		return
+	}
+	baseCfg := m.cfg
+	m.mu.Unlock()
+
+	if !hasConfiguredDisplay(baseCfg.Displays, displayID) {
+		s.writeError(w, http.StatusNotFound, &apiError{status: http.StatusNotFound, code: model.CodeNotFound, field: "display_id", message: "未找到指定的已绑定显示器"})
+		return
+	}
+	cfg, err := cloneFullConfig(baseCfg)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	var refs []string
+	for _, target := range cfg.Targets {
+		for _, in := range target.Inputs {
+			if in.SchemeID == schemeID {
+				label := target.Name
+				if label == "" {
+					label = string(target.ID)
+				}
+				refs = append(refs, label)
+				break
+			}
+		}
+	}
+	if len(refs) > 0 {
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeInvalidRequest,
+			field:   "scheme_id",
+			message: fmt.Sprintf("输入方案 %s 正被目标主机（%s）引用，请先在目标映射中取消引用后再删除", schemeID, strings.Join(refs, "、")),
+		})
+		return
+	}
+	filtered := make([]model.InputScheme, 0, len(cfg.InputSchemes))
+	found := false
+	for _, sc := range cfg.InputSchemes {
+		if sc.ID == schemeID {
+			found = true
+			continue
+		}
+		filtered = append(filtered, sc)
+	}
+	if !found {
+		s.writeError(w, http.StatusNotFound, &apiError{status: http.StatusNotFound, code: model.CodeNotFound, field: "scheme_id", message: "未找到指定的输入方案"})
+		return
+	}
+	cfg.InputSchemes = filtered
+	if err := m.commitConfigOneClick(r.Context(), cfg); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, m.view())
+}
+
+type displayTestInputResponse struct {
+	DisplayID         model.DisplayID         `json:"display_id"`
+	State             model.ExecutionState    `json:"state"`
+	SentAt            *time.Time              `json:"sent_at,omitempty"`
+	Observation       *model.InputObservation `json:"observation,omitempty"`
+	CurrentInputLabel string                  `json:"current_input_label,omitempty"`
+	Message           string                  `json:"message"`
+}
+
+func (s *Server) handleDisplayTestInput(w http.ResponseWriter, r *http.Request) {
+	m := s.displays
+	displayID := model.DisplayID(r.PathValue("id"))
+	var req struct {
+		SchemeID model.SchemeID      `json:"scheme_id,omitempty"`
+		Protocol model.InputProtocol `json:"protocol,omitempty"`
+		VCPCode  *uint8              `json:"vcp_code,omitempty"`
+		Value    *uint16             `json:"value,omitempty"`
+	}
+	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
+		return
+	}
+	if !m.opMu.TryLock() {
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "已有显示器管理操作正在执行"})
+		return
+	}
+	defer m.opMu.Unlock()
+
+	if err := m.loadSnapshot(r.Context()); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	m.mu.Lock()
+	gen := m.generation
+	cfg := m.cfg
+	m.mu.Unlock()
+
+	if !hasConfiguredDisplay(cfg.Displays, displayID) {
+		s.writeError(w, http.StatusNotFound, &apiError{status: http.StatusNotFound, code: model.CodeNotFound, field: "display_id", message: "请先绑定该显示器后再执行输入测试"})
+		return
+	}
+
+	var (
+		protocol model.InputProtocol
+		vcpCode  uint8
+		value    uint16
+	)
+	if req.SchemeID != "" {
+		found := false
+		for _, sc := range cfg.InputSchemes {
+			if sc.ID == req.SchemeID {
+				protocol, vcpCode, value = sc.Protocol, sc.VCPCode, sc.Value
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.writeError(w, http.StatusNotFound, &apiError{status: http.StatusNotFound, code: model.CodeNotFound, field: "scheme_id", message: "未找到指定的输入方案"})
+			return
+		}
+	} else {
+		protocol = req.Protocol
+		if protocol == "" {
+			protocol = model.ProtocolVCP
+		}
+		if req.Value == nil || *req.Value == 0 {
+			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "value", message: "输入值必须为 1 至 65535"})
+			return
+		}
+		value = *req.Value
+		if req.VCPCode != nil {
+			vcpCode = *req.VCPCode
+		} else if protocol == model.ProtocolVCP {
+			vcpCode = 0x60
+		}
+	}
+	if err := (model.InputScheme{ID: "test-input", Protocol: protocol, VCPCode: vcpCode, Value: value}).Validate(); err != nil {
+		s.writeError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	if protocol == model.ProtocolVCP {
+		vcpRes, _, err := m.service.SetVCP(r.Context(), gen, model.VCPWriteRequest{
+			DisplayID: displayID,
+			Code:      vcpCode,
+			Value:     value,
+		})
+		if err != nil {
+			s.writeJSON(w, http.StatusOK, displayTestInputResponse{
+				DisplayID: displayID,
+				State:     model.StateFailed,
+				Message:   err.Error(),
+			})
+			return
+		}
+		resp := displayTestInputResponse{
+			DisplayID:         displayID,
+			State:             model.StateSent,
+			SentAt:            vcpRes.SentAt,
+			CurrentInputLabel: formatInputPortLabel(value),
+			Message:           fmt.Sprintf("已发送输入切换指令（%s），请目视确认屏幕画面变化", formatInputPortLabel(value)),
+		}
+		// 写入成功后尝试一次非致命读回，若读回匹配则升级为 confirmed 并刷新缓存；切走失联时仍保持 sent。
+		if vcpCode == 0x60 {
+			readCtx, cancelRead := context.WithTimeout(r.Context(), 2*time.Second)
+			readRes, _, readErr := m.service.ReadVCP(readCtx, gen, model.VCPReadRequest{
+				DisplayID: displayID,
+				Code:      0x60,
+			})
+			cancelRead()
+			if readErr == nil && readRes.Error == nil && readRes.Observation != nil && readRes.Observation.Value > 0 {
+				obsVal := readRes.Observation.Value
+				obs := &model.InputObservation{
+					Value:      &obsVal,
+					ObservedAt: readRes.Observation.ObservedAt,
+				}
+				label := formatInputPortLabel(obsVal)
+				resp.Observation = obs
+				resp.CurrentInputLabel = label
+				if obsVal == value && (resp.SentAt == nil || !obs.ObservedAt.Before(*resp.SentAt)) {
+					resp.State = model.StateConfirmed
+					resp.Message = fmt.Sprintf("已发送并读回确认输入源为 %s（仍请目视确认画面）", label)
+				}
+				m.mu.Lock()
+				if existing := m.diagnostics[displayID]; existing != nil {
+					existing.ProbedAt = time.Now().UTC()
+					existing.DDCStatus = "ok"
+					existing.DDCMessage = ""
+					existing.Readable = true
+					existing.CurrentInputCode = 0x60
+					vCopy := obsVal
+					existing.CurrentInputValue = &vCopy
+					existing.CurrentInputLabel = label
+				}
+				m.mu.Unlock()
+				s.BroadcastState()
+			}
+		}
+		s.writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	// LG 专用协议（lg_input_alt）：查找当前配置中映射到该显示器及方案的目标，借由后台唯一队列单步试切执行。
+	schemeByID := make(map[model.SchemeID]model.InputScheme, len(cfg.InputSchemes))
+	for _, sc := range cfg.InputSchemes {
+		schemeByID[sc.ID] = sc
+	}
+	var matchedTarget model.TargetID
+	for _, t := range cfg.Targets {
+		for _, in := range t.Inputs {
+			if in.DisplayID != displayID {
+				continue
+			}
+			if req.SchemeID != "" && in.SchemeID == req.SchemeID {
+				matchedTarget = t.ID
+				break
+			}
+			if sc, ok := schemeByID[in.SchemeID]; ok && sc.Protocol == protocol && sc.Value == value {
+				matchedTarget = t.ID
+				break
+			}
+		}
+		if matchedTarget != "" {
+			break
+		}
+	}
+	if matchedTarget == "" {
+		s.writeError(w, http.StatusBadRequest, &apiError{
+			status:  http.StatusBadRequest,
+			code:    model.CodeUnsupportedOperation,
+			field:   "protocol",
+			message: "LG 专用输入协议（lg_input_alt）需先将该方案关联到目标主机后再执行单屏测试；标准 VCP 0x60 协议可直接即时测试",
+		})
+		return
+	}
+
+	reqID, err := freshID("test-")
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	beginResp, err := m.manage(r.Context(), model.ManagementRequest{
+		Action:             model.ManagementTrialBegin,
+		ExpectedGeneration: gen,
+	}, model.ManagementTrialBeginData{
+		Requests: []model.SwitchRequest{{
+			ID:         model.RequestID(reqID),
+			TargetID:   matchedTarget,
+			DisplayIDs: []model.DisplayID{displayID},
+		}},
+	})
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	if beginResp.Session == nil {
+		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回有效测试会话"})
+		return
+	}
+	sessionID := beginResp.Session.ID
+	defer func() {
+		stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelStop()
+		_, _ = m.manage(stopCtx, model.ManagementRequest{
+			Action:             model.ManagementTrialStop,
+			ExpectedGeneration: gen,
+			SessionID:          sessionID,
+		}, nil)
+	}()
+
+	stepResp, err := m.manage(r.Context(), model.ManagementRequest{
+		Action:             model.ManagementTrialStep,
+		ExpectedGeneration: gen,
+		SessionID:          sessionID,
+		Confirmed:          true,
+	}, nil)
+	if err != nil {
+		s.writeJSON(w, http.StatusOK, displayTestInputResponse{
+			DisplayID: displayID,
+			State:     model.StateFailed,
+			Message:   err.Error(),
+		})
+		return
+	}
+	var progress diagnostics.TrialProgress
+	if stepResp.Session == nil || json.Unmarshal(stepResp.Session.Progress, &progress) != nil || len(progress.Results) == 0 {
+		s.writeJSON(w, http.StatusOK, displayTestInputResponse{
+			DisplayID: displayID,
+			State:     model.StateUnknown,
+			Message:   "测试切换已提交但后台未返回逐屏结果，请观察显示器画面",
+		})
+		return
+	}
+	for _, dr := range progress.Results[0].Displays {
+		if dr.DisplayID == displayID {
+			resp := displayTestInputResponse{
+				DisplayID:   displayID,
+				State:       dr.State,
+				SentAt:      dr.SentAt,
+				Observation: dr.Observation,
+				Message:     diagnostics.ExplainResult(dr),
+			}
+			if dr.Observation != nil && dr.Observation.Value != nil {
+				resp.CurrentInputLabel = formatInputPortLabel(*dr.Observation.Value)
+			}
+			if dr.Error != nil && dr.Error.Message != "" {
+				resp.Message = dr.Error.Message
+			}
+			s.writeJSON(w, http.StatusOK, resp)
+			return
+		}
+	}
+	s.writeJSON(w, http.StatusOK, displayTestInputResponse{
+		DisplayID: displayID,
+		State:     model.StateUnknown,
+		Message:   "未在测试结果中找到目标显示器记录",
+	})
+}
+
+func generateSchemeID(displayID model.DisplayID, name string, protocol model.InputProtocol, value uint16, existing []model.InputScheme) (model.SchemeID, error) {
+	taken := make(map[model.SchemeID]bool, len(existing))
+	for _, sc := range existing {
+		taken[sc.ID] = true
+	}
+	var slug strings.Builder
+	for _, ch := range strings.ToLower(strings.TrimSpace(name)) {
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+			slug.WriteRune(ch)
+		} else if ch == '-' || ch == '_' || ch == ' ' {
+			if slug.Len() > 0 && !strings.HasSuffix(slug.String(), "-") {
+				slug.WriteByte('-')
+			}
+		}
+		if slug.Len() >= 24 {
+			break
+		}
+	}
+	base := strings.Trim(slug.String(), "-")
+	if base == "" {
+		if protocol == model.ProtocolLGInputAlt {
+			base = fmt.Sprintf("lg-%d", value)
+		} else {
+			base = fmt.Sprintf("vcp-%d", value)
+		}
+	}
+	candidate := model.SchemeID(fmt.Sprintf("%s-%s", displayID, base))
+	if model.ValidID(string(candidate)) && !taken[candidate] {
+		return candidate, nil
+	}
+	generated, err := freshID("scheme-")
+	if err != nil {
+		return "", err
+	}
+	return model.SchemeID(generated), nil
 }

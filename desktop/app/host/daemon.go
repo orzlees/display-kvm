@@ -1,0 +1,284 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/orzlee/displayKvm/internal/loginstart"
+	"github.com/orzlee/displayKvm/internal/model"
+	"github.com/orzlee/displayKvm/internal/settings"
+)
+
+// DaemonProfileReader 抽象开机自启服务档案读取，避免 host 反向依赖 desktop/views/startup。
+type DaemonProfileReader interface {
+	Profile(ctx context.Context) (loginstart.ServiceProfile, error)
+}
+
+// DaemonReconnector 抽象共享后台服务的重连接口，*app.Service 直接满足此契约。
+type DaemonReconnector interface {
+	Reconnect(ctx context.Context) error
+}
+
+// DaemonLauncher 负责按需定位并拉起随包（或 PATH 中）的 displaykvmd 后台进程，
+// 并在缺失配置时自动初始化合法的最小 settings.json，彻底消除用户手工命令行启动门槛。
+type DaemonLauncher struct {
+	mu       sync.Mutex
+	profiles DaemonProfileReader
+
+	goos         string
+	executable   func() (string, error)
+	lookPath     func(string) (string, error)
+	homeDir      func() (string, error)
+	spawn        func(binary, settingsPath string) error
+	pollTimeout  time.Duration
+	pollBackoffs []time.Duration
+}
+
+// NewDaemonLauncher 构造随包后台启动器；profiles 允许为 nil（不支持自启或无档案时回退至默认配置路径）。
+func NewDaemonLauncher(profiles DaemonProfileReader) *DaemonLauncher {
+	return &DaemonLauncher{
+		profiles:    profiles,
+		goos:        runtime.GOOS,
+		executable:  os.Executable,
+		lookPath:    exec.LookPath,
+		homeDir:     os.UserHomeDir,
+		spawn:       spawnDetachedDaemon,
+		pollTimeout: 5 * time.Second,
+		pollBackoffs: []time.Duration{
+			100 * time.Millisecond,
+			150 * time.Millisecond,
+			200 * time.Millisecond,
+			250 * time.Millisecond,
+			350 * time.Millisecond,
+			500 * time.Millisecond,
+		},
+	}
+}
+
+func (l *DaemonLauncher) daemonBinaryName() string {
+	if l.goos == "windows" {
+		return "displaykvmd.exe"
+	}
+	return "displaykvmd"
+}
+
+// FindDaemonBinary 优先在当前桌面可执行文件同目录查找随包 displaykvmd（Windows 为 displaykvmd.exe），
+// 未找到时再回退至系统 PATH（exec.LookPath）。
+func (l *DaemonLauncher) FindDaemonBinary() (string, error) {
+	binName := l.daemonBinaryName()
+	if l.executable != nil {
+		if exePath, err := l.executable(); err == nil && exePath != "" {
+			dirs := []string{filepath.Dir(exePath)}
+			if resolved, evalErr := filepath.EvalSymlinks(exePath); evalErr == nil && resolved != "" {
+				resolvedDir := filepath.Dir(resolved)
+				if resolvedDir != dirs[0] {
+					dirs = append(dirs, resolvedDir)
+				}
+			}
+			for _, dir := range dirs {
+				candidate := filepath.Join(dir, binName)
+				if l.isUsableExecutable(candidate) {
+					if abs, absErr := filepath.Abs(candidate); absErr == nil {
+						return abs, nil
+					}
+					return candidate, nil
+				}
+			}
+		}
+	}
+	if l.lookPath != nil {
+		if found, err := l.lookPath(binName); err == nil && found != "" {
+			if abs, absErr := filepath.Abs(found); absErr == nil {
+				return abs, nil
+			}
+			return found, nil
+		}
+	}
+	return "", model.NewError(
+		model.CodeBackendUnavailable,
+		fmt.Sprintf("未找到随包或系统 PATH 中的 %s 后台程序，请检查应用包完整性", binName),
+		os.ErrNotExist,
+	)
+}
+
+func (l *DaemonLauncher) isUsableExecutable(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if l.goos != "windows" && info.Mode().Perm()&0o111 == 0 {
+		return false
+	}
+	return true
+}
+
+// ResolveOrCreateSettingsPath 按优先级确定后台完整配置文件路径：
+// 1. 已保存的登录启动服务档案中指定的 ConfigPath（且文件存在）；
+// 2. ~/.config/displaykvm/settings.json（若已存在则原样复用，绝不覆盖用户配置）；
+// 3. 自动创建 ~/.config/displaykvm（权限 0700）并写入合法的最小 settings.Document；
+//    macOS 下同时自动探测 displaykvmd 同目录的随包 m1ddc 并填入 Runtime.ToolPath。
+func (l *DaemonLauncher) ResolveOrCreateSettingsPath(ctx context.Context, daemonBinary string) (string, error) {
+	if l.profiles != nil {
+		profile, err := l.profiles.Profile(ctx)
+		if err == nil && profile.ConfigPath != "" && filepath.IsAbs(profile.ConfigPath) {
+			if info, statErr := os.Stat(profile.ConfigPath); statErr == nil && info.Mode().IsRegular() {
+				return profile.ConfigPath, nil
+			}
+		}
+	}
+	if l.homeDir == nil {
+		return "", model.NewError(model.CodePermissionDenied, "无法确定当前用户主目录", nil)
+	}
+	home, err := l.homeDir()
+	if err != nil || home == "" {
+		return "", model.NewError(model.CodePermissionDenied, "无法确定当前用户主目录", err)
+	}
+	configDir := filepath.Join(home, ".config", "displaykvm")
+	defaultPath := filepath.Join(configDir, "settings.json")
+	if info, statErr := os.Stat(defaultPath); statErr == nil && info.Mode().IsRegular() {
+		return defaultPath, nil
+	}
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return "", model.NewError(model.CodePermissionDenied, "创建默认配置目录失败", err)
+	}
+	doc := settings.NewDocument()
+	if l.goos == "darwin" && daemonBinary != "" {
+		if m1ddcPath := detectSiblingM1DDC(daemonBinary); m1ddcPath != "" {
+			doc.Runtime.ToolPath = m1ddcPath
+		}
+	}
+	var encoded bytes.Buffer
+	if err := settings.Encode(&encoded, doc); err != nil {
+		return "", err
+	}
+	if err := settings.AtomicManagedWrite(ctx, defaultPath, encoded.Bytes()); err != nil {
+		return "", err
+	}
+	return defaultPath, nil
+}
+
+// detectSiblingM1DDC 在 displaykvmd 同目录探测普通可执行文件 m1ddc（拒绝符号链接，与 controltools 契约保持一致）。
+func detectSiblingM1DDC(daemonBinary string) string {
+	dirs := []string{filepath.Dir(daemonBinary)}
+	if resolved, err := filepath.EvalSymlinks(daemonBinary); err == nil && resolved != "" {
+		resolvedDir := filepath.Dir(resolved)
+		if resolvedDir != dirs[0] {
+			dirs = append(dirs, resolvedDir)
+		}
+	}
+	for _, dir := range dirs {
+		candidate := filepath.Join(dir, "m1ddc")
+		if abs, err := filepath.Abs(candidate); err == nil {
+			candidate = abs
+		}
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		return candidate
+	}
+	return ""
+}
+
+// Start 串行化按需启动流程：若后台已可达则直接返回 nil；否则以脱离方式拉起 displaykvmd，
+// 并以短退避轮询 service.Reconnect 直至后台就绪或超出有界等待窗口。
+func (l *DaemonLauncher) Start(ctx context.Context, service DaemonReconnector) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if service == nil {
+		return model.NewError(model.CodeBackendUnavailable, "共享后台服务未初始化", nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return model.NewError(model.CodeCanceled, "启动后台前请求已取消", err)
+	}
+	if err := service.Reconnect(ctx); err == nil {
+		return nil
+	}
+	binaryPath, err := l.FindDaemonBinary()
+	if err != nil {
+		return err
+	}
+	settingsPath, err := l.ResolveOrCreateSettingsPath(ctx, binaryPath)
+	if err != nil {
+		return err
+	}
+	if err := l.spawn(binaryPath, settingsPath); err != nil {
+		return model.NewError(model.CodeBackendUnavailable, "启动 displaykvmd 后台进程失败", err)
+	}
+
+	timeout := l.pollTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	attempt := 0
+	for {
+		delay := l.backoffForAttempt(attempt)
+		attempt++
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		if delay > remaining {
+			delay = remaining
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return model.NewError(model.CodeCanceled, "等待后台就绪已取消", ctx.Err())
+		case <-timer.C:
+		}
+		if err := service.Reconnect(ctx); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("reconnect timed out")
+	}
+	return model.NewError(model.CodeDaemonUnavailable, "已拉起 displaykvmd 后台但等待连接超时，请稍后重试或检查诊断", lastErr)
+}
+
+func (l *DaemonLauncher) backoffForAttempt(attempt int) time.Duration {
+	if len(l.pollBackoffs) == 0 {
+		return 200 * time.Millisecond
+	}
+	if attempt < len(l.pollBackoffs) {
+		return l.pollBackoffs[attempt]
+	}
+	return l.pollBackoffs[len(l.pollBackoffs)-1]
+}
+
+func spawnDetachedDaemon(binary, settingsPath string) error {
+	cmd := exec.Command(binary, "-settings", settingsPath)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	configureDetachedDaemon(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// 异步回收子进程状态以防后台异常早退残留僵尸进程；桌面退出时由操作系统接管后台进程。
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}

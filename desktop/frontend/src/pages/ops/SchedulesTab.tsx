@@ -1,14 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
-  CheckCircle2,
   Clock,
   Edit3,
   Globe,
   Plus,
   RefreshCw,
-  ShieldCheck,
+  Save,
   Trash2,
 } from 'lucide-react';
 import {
@@ -19,17 +18,14 @@ import {
   CardHeader,
   ConfirmModal,
   EmptyState,
-  Modal,
   SegmentedControl,
   Select,
   Switch,
 } from '../../components/ui';
-import type { BadgeTone, SelectOption } from '../../components/ui';
+import type { SelectOption } from '../../components/ui';
 import { useApp } from '../../context/AppContext';
 import { api, ApiError } from '../../lib/api';
-import { reconcileAfterCommitApply } from '../../lib/commitSync';
 import type {
-  CommitStatus,
   ScheduleItem,
   SchedulesStateResponse,
   SwitchRequest,
@@ -97,25 +93,14 @@ function scheduleToForm(item: ScheduleItem, state: SchedulesStateResponse): Sche
   };
 }
 
-function commitPhaseTone(phase?: string): BadgeTone {
-  switch (phase) {
-    case 'applied':
-    case 'saved':
-      return 'success';
-    case 'failed':
-      return 'danger';
-    default:
-      return 'warning';
-  }
-}
-
 export interface SchedulesTabProps {
   state: SchedulesStateResponse;
+  onStateChange?: (next: SchedulesStateResponse) => void;
   onRefresh: () => Promise<void>;
 }
 
-export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
-  const { daemon, t, locale, toast, reconnect } = useApp();
+export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabProps) {
+  const { t, locale, toast } = useApp();
 
   const [form, setForm] = useState<ScheduleFormState | null>(null);
   const [formError, setFormError] = useState('');
@@ -123,18 +108,6 @@ export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
   const [busy, setBusy] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<ScheduleItem | null>(null);
-  const [pendingCommit, setPendingCommit] = useState<{
-    commit: CommitStatus;
-    generation: string;
-    summary: string;
-  } | null>(null);
-  const [commitBusy, setCommitBusy] = useState(false);
-  const unmountAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    unmountAbortRef.current = controller;
-    return () => controller.abort();
-  }, []);
 
   const statusById = useMemo(() => {
     const map = new Map<string, (typeof state.statuses)[number]>();
@@ -271,7 +244,7 @@ export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
     }
   };
 
-  const handlePrepareSave = async () => {
+  const handleSaveOneClick = async () => {
     if (!form) return;
     setFormError('');
     const next = buildNextSchedules(form);
@@ -281,17 +254,20 @@ export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
     }
     setBusy(true);
     try {
-      const resp = await api.prepareSchedules({
+      const updated = await api.saveSchedules({
         generation: state.generation,
         schedules: next.schedules,
       });
-      if (resp.commit) {
-        setPendingCommit({
-          commit: resp.commit,
-          generation: resp.generation || state.generation,
-          summary: `${form.isNew ? t('common.add', 'Add') : t('common.edit', 'Update')} ${next.item.id}`,
-        });
+      if (onStateChange) {
+        onStateChange(updated);
+      } else {
+        await onRefresh();
       }
+      setForm(null);
+      toast({
+        title: t('schedules.notice.saved_applied', '定时任务已保存并生效'),
+        tone: 'success',
+      });
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : String(err);
       setFormError(msg);
@@ -305,19 +281,23 @@ export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
     if (!state.writable) return;
     setBusy(true);
     try {
-      const resp = await api.toggleSchedule(item.id, {
+      const nextSchedules = state.schedules.map((existing) =>
+        existing.id === item.id ? { ...existing, enabled } : existing,
+      );
+      const updated = await api.saveSchedules({
         generation: state.generation,
-        enabled,
+        schedules: nextSchedules,
       });
-      if (resp.commit && resp.commit.phase !== 'applied') {
-        setPendingCommit({
-          commit: resp.commit,
-          generation: resp.generation || state.generation,
-          summary: `${enabled ? t('common.enabled', 'Enable') : t('common.disabled', 'Disable')} ${item.id}`,
-        });
+      if (onStateChange) {
+        onStateChange(updated);
       } else {
         await onRefresh();
       }
+      toast({
+        title: t('schedules.notice.saved_applied', '定时任务状态已更新并生效'),
+        tone: 'success',
+        duration: 2200,
+      });
     } catch (err) {
       toast({ title: err instanceof ApiError ? err.message : String(err), tone: 'danger' });
     } finally {
@@ -329,122 +309,26 @@ export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
     if (!deleteTarget) return;
     setBusy(true);
     try {
-      const resp = await api.deleteSchedule(deleteTarget.id, { generation: state.generation });
       const deletedId = deleteTarget.id;
+      const remaining = state.schedules.filter((existing) => existing.id !== deletedId);
+      const updated = await api.saveSchedules({
+        generation: state.generation,
+        schedules: remaining,
+      });
       setDeleteTarget(null);
       if (form && !form.isNew && form.id === deletedId) {
         setForm(null);
       }
-      if (resp.commit && resp.commit.phase !== 'applied') {
-        setPendingCommit({
-          commit: resp.commit,
-          generation: resp.generation || state.generation,
-          summary: `${t('common.delete', 'Delete')} ${deletedId}`,
-        });
+      if (onStateChange) {
+        onStateChange(updated);
       } else {
-        toast({ title: t('schedules.notice.sent', 'Schedule deleted.'), tone: 'success' });
         await onRefresh();
       }
+      toast({ title: t('schedules.notice.deleted', '定时任务已删除'), tone: 'success' });
     } catch (err) {
       toast({ title: err instanceof ApiError ? err.message : String(err), tone: 'danger' });
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handleApplyCommit = async () => {
-    if (!pendingCommit) return;
-    setCommitBusy(true);
-    try {
-      const resp = await api.applySchedules({
-        generation: pendingCommit.generation,
-        commit_id: pendingCommit.commit.id,
-        confirmed: true,
-      });
-      if (resp.commit) {
-        setPendingCommit((prev) => (prev ? { ...prev, commit: resp.commit! } : null));
-      }
-      // 常驻热重载模式下 Apply 即返回 applied 且连接保持在线（0 次重连瞬时完成）；
-      // 仅当旧版后台或真实断连时才走有界只读重连与状态查询兜底（绝不重放 Apply）。
-      const signal = unmountAbortRef.current?.signal;
-      const synced = await reconcileAfterCommitApply({
-        commit: resp.commit ?? pendingCommit.commit,
-        alreadyConnected:
-          daemon.connected &&
-          (resp.commit?.phase === 'applied' || resp.commit?.phase === 'failed'),
-        reconnect: () => reconnect({ silent: true }),
-        queryCommit: (commitId) => api.querySchedulesCommit(commitId),
-        signal,
-      });
-      if (signal?.aborted) return;
-      if (synced.latestCommit) {
-        setPendingCommit((prev) => (prev ? { ...prev, commit: synced.latestCommit! } : null));
-      }
-      if (synced.reconnected && synced.commitPhase === 'applied') {
-        toast({ title: t('schedules.notice.sent', 'Schedule changes applied.'), tone: 'success' });
-        setForm(null);
-        setPendingCommit(null);
-        await onRefresh();
-      } else if (synced.reconnected && synced.commitPhase === 'failed') {
-        toast({
-          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
-          tone: 'danger',
-        });
-      } else if (!synced.reconnected) {
-        toast({
-          title: t(
-            'devices.notice.reconnecting_pending',
-            'Commit submitted; daemon is still restarting. Query status or reconnect shortly.',
-          ),
-          tone: 'warning',
-        });
-      }
-    } catch (err) {
-      toast({ title: err instanceof ApiError ? err.message : String(err), tone: 'danger' });
-    } finally {
-      setCommitBusy(false);
-    }
-  };
-
-  const handleQueryCommit = async () => {
-    if (!pendingCommit) return;
-    setCommitBusy(true);
-    try {
-      const signal = unmountAbortRef.current?.signal;
-      const synced = await reconcileAfterCommitApply({
-        commit: pendingCommit.commit,
-        alreadyConnected: daemon.connected,
-        forceQuery: true,
-        reconnect: () => reconnect({ silent: true }),
-        queryCommit: (commitId) => api.querySchedulesCommit(commitId),
-        signal,
-      });
-      if (signal?.aborted) return;
-      if (synced.latestCommit) {
-        setPendingCommit((prev) => (prev ? { ...prev, commit: synced.latestCommit! } : null));
-      }
-      if (synced.reconnected && synced.commitPhase === 'applied') {
-        toast({ title: t('schedules.notice.queried', 'Schedule commit applied.'), tone: 'success' });
-        setForm(null);
-        setPendingCommit(null);
-        await onRefresh();
-      } else if (synced.reconnected && synced.commitPhase === 'failed') {
-        toast({
-          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
-          tone: 'danger',
-        });
-      } else if (synced.latestState) {
-        toast({ title: t('devices.notice.queried', 'Commit status refreshed.'), tone: 'info' });
-      } else if (synced.error) {
-        toast({
-          title: synced.error instanceof ApiError ? synced.error.message : String(synced.error),
-          tone: 'danger',
-        });
-      }
-    } catch (err) {
-      toast({ title: err instanceof ApiError ? err.message : String(err), tone: 'danger' });
-    } finally {
-      setCommitBusy(false);
     }
   };
 
@@ -852,10 +736,10 @@ export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
               <Button
                 variant="primary"
                 loading={busy}
-                icon={<ShieldCheck className="h-3.5 w-3.5" />}
-                onClick={() => void handlePrepareSave()}
+                icon={<Save className="h-3.5 w-3.5" />}
+                onClick={() => void handleSaveOneClick()}
               >
-                {t('schedules.validate_save', 'Prepare & Save')}
+                {t('targets.ui.save_apply', '保存生效')}
               </Button>
             </div>
           </CardFooter>
@@ -876,64 +760,6 @@ export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
         danger
         loading={busy}
       />
-
-      {/* 两阶段提交确认弹窗 */}
-      <Modal
-        open={pendingCommit !== null}
-        onClose={() => {
-          if (!commitBusy) setPendingCommit(null);
-        }}
-        title={t('schedules.confirm_title', 'Confirm Schedule Changes')}
-        description={pendingCommit?.summary}
-        size="sm"
-        footer={
-          pendingCommit ? (
-            <>
-              <Button variant="ghost" onClick={() => setPendingCommit(null)} disabled={commitBusy}>
-                {t('schedules.cancel_save', 'Dismiss')}
-              </Button>
-              {pendingCommit.commit.phase !== 'accepted' && (
-                <Button variant="secondary" loading={commitBusy} onClick={() => void handleQueryCommit()}>
-                  {t('schedules.query', 'Query Status')}
-                </Button>
-              )}
-              {pendingCommit.commit.phase === 'accepted' && (
-                <Button
-                  variant="primary"
-                  loading={commitBusy}
-                  icon={<CheckCircle2 className="h-3.5 w-3.5" />}
-                  onClick={() => void handleApplyCommit()}
-                >
-                  {t('schedules.confirm_save', 'Confirm & Apply')}
-                </Button>
-              )}
-            </>
-          ) : undefined
-        }
-      >
-        {pendingCommit && (
-          <div className="space-y-3 text-[12.5px]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--text-secondary)]">{t('common.status', 'Status')}</span>
-              <Badge tone={commitPhaseTone(pendingCommit.commit.phase)} dot>
-                {t(`rules.phase.${pendingCommit.commit.phase}`, pendingCommit.commit.phase)}
-              </Badge>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--text-secondary)]">Commit ID</span>
-              <code className="font-mono text-[11.5px] text-[var(--text-primary)]">{pendingCommit.commit.id}</code>
-            </div>
-            <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-              {t('schedules.notice.prepared', 'Schedule changes prepared. Confirm to persist and apply live.')}
-            </p>
-            {pendingCommit.commit.error && (
-              <div className="rounded-[var(--radius-sm)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[var(--danger)]">
-                {pendingCommit.commit.error.message}
-              </div>
-            )}
-          </div>
-        )}
-      </Modal>
     </div>
   );
 }

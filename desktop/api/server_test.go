@@ -53,6 +53,10 @@ type fakeClient struct {
 	hotReloadOnApply bool
 	hotReloadSeq     int
 	preparedData     map[model.RequestID]json.RawMessage
+	vcpGetErr        map[string]error
+	trialStopErr     error
+	diagDisplayCount int
+	vcpGetCount      int
 }
 
 func newFakeClient(t *testing.T) *fakeClient {
@@ -176,6 +180,7 @@ func (f *fakeClient) Management(ctx context.Context, req model.ManagementRequest
 			bd := diagnostics.BackendDiagnostic{Available: true, Devices: append([]model.Device(nil), f.devices...)}
 			resp.Data, _ = json.Marshal(bd)
 		} else {
+			f.diagDisplayCount++
 			var found model.Display
 			for _, disp := range f.cfg.Displays {
 				if disp.ID == d.DisplayID {
@@ -264,6 +269,11 @@ func (f *fakeClient) Management(ctx context.Context, req model.ManagementRequest
 
 	case model.ManagementTrialStop:
 		f.mu.Lock()
+		stopErr := f.trialStopErr
+		if stopErr != nil {
+			f.mu.Unlock()
+			return resp, stopErr
+		}
 		f.trialStopped = true
 		if f.trialRelease != nil {
 			select {
@@ -361,9 +371,13 @@ func (f *fakeClient) Management(ctx context.Context, req model.ManagementRequest
 		var d model.VCPReadRequest
 		_ = json.Unmarshal(req.Data, &d)
 		f.mu.Lock()
-		key := string(d.DisplayID) + ":" + string(rune('0'))
-		_ = key
-		val := f.vcpValues[vcpKey(d.DisplayID, d.Code)]
+		f.vcpGetCount++
+		k := vcpKey(d.DisplayID, d.Code)
+		if err := f.vcpGetErr[k]; err != nil {
+			f.mu.Unlock()
+			return resp, err
+		}
+		val := f.vcpValues[k]
 		maxVal := f.vcpMax
 		f.mu.Unlock()
 		res := model.VCPResult{
@@ -472,9 +486,11 @@ func vcpKey(id model.DisplayID, code uint8) string {
 }
 
 type fakeHost struct {
-	mu     sync.Mutex
-	themes []string
-	events []string
+	mu             sync.Mutex
+	themes         []string
+	events         []string
+	startDaemonCnt int
+	startDaemonErr error
 }
 
 func (h *fakeHost) SetTheme(theme string) error {
@@ -488,6 +504,13 @@ func (h *fakeHost) EmitEvent(name string, _ any) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.events = append(h.events, name)
+}
+
+func (h *fakeHost) StartDaemon(_ context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.startDaemonCnt++
+	return h.startDaemonErr
 }
 
 type fakeHotkeys struct {

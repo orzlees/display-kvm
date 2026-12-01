@@ -200,7 +200,7 @@ export function DiagnosticsPage() {
         title={t('diagnostics.title', 'Diagnostics')}
         description={t(
           'diagnostics.subtitle',
-          'Inspect backend health, platform capabilities, per-display status, and export sanitized reports.',
+          '遇到切屏失败、找不到显示器或事件未触发时，可在此排查硬件与后台状态并导出脱敏报告。',
         )}
         actions={
           <>

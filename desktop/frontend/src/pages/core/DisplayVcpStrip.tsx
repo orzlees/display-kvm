@@ -3,7 +3,7 @@ import { Contrast, Monitor, RefreshCw, Sun, Volume2, VolumeX } from 'lucide-reac
 import { Badge, Button, Card, CardHeader, Skeleton, Slider, Switch } from '../../components/ui';
 import { useApp } from '../../context/AppContext';
 import { api, ApiError } from '../../lib/api';
-import { VCP_CODE, type DisplayID, type WorkbenchDisplay } from '../../types/api';
+import { VCP_CODE, type DisplayID } from '../../types/api';
 import { extractErrorMessage } from './format';
 
 const VCP_DEBOUNCE_MS = 180;
@@ -47,18 +47,32 @@ const FEATURE_SPECS: Array<{ key: FeatureKey; code: number; defaultMax: number }
   { key: 'mute', code: VCP_CODE.MUTE, defaultMax: 2 },
 ];
 
-export interface DisplayVcpStripProps {
-  displays: WorkbenchDisplay[];
+// 客户端进程内缓存：按 display_id 保留已读取的 VCP 状态，切回标签页或重访显示器页时不重复轮询 DDC 总线。
+const vcpClientCache = new Map<DisplayID, DisplayVcpState>();
+
+export function clearDisplayVcpCache(): void {
+  vcpClientCache.clear();
 }
 
-export function DisplayVcpStrip({ displays }: DisplayVcpStripProps) {
-  const { t, toast } = useApp();
-  const availableDisplays = displays.filter((d) => d.available);
-  const displayKey = availableDisplays.map((d) => d.id).join(',');
+export interface DisplayVcpPanelProps {
+  displayId: DisplayID;
+  displayName: string;
+}
 
-  const [vcpMap, setVcpMap] = useState<Record<DisplayID, DisplayVcpState>>({});
+/**
+ * 单屏画质与音量控制面板（位于「显示器」页二级标签「画质与音量」）。
+ * 仅在打开该标签页且无内存缓存时，严格按串行顺序逐项读取 0x10/0x12/0x62/0x8D，避免 DDC 总线并发争抢导致 OSD 跳动。
+ */
+export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps) {
+  const { t, toast } = useApp();
+
+  const [state, setState] = useState<DisplayVcpState>(
+    () => vcpClientCache.get(displayId) ?? initialDisplayVcpState(),
+  );
   const timersRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
+  const activeDisplayRef = useRef<DisplayID>(displayId);
+  activeDisplayRef.current = displayId;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -71,109 +85,110 @@ export function DisplayVcpStrip({ displays }: DisplayVcpStripProps) {
     };
   }, []);
 
-  const probeDisplay = useCallback(async (displayId: DisplayID, signal?: AbortSignal) => {
-    setVcpMap((prev) => ({
-      ...prev,
-      [displayId]: initialDisplayVcpState(),
-    }));
+  const readSerial = useCallback(async (targetDisplayId: DisplayID, force: boolean, signal?: AbortSignal) => {
+    if (!force) {
+      const cached = vcpClientCache.get(targetDisplayId);
+      if (cached && !cached.loading) {
+        setState(cached);
+        return;
+      }
+    }
 
-    const results = await Promise.all(
-      FEATURE_SPECS.map(async (spec) => {
-        try {
-          const resp = await api.getDisplayVCP(displayId, spec.code, undefined, signal);
-          if (resp.result.error) {
-            return { key: spec.key, feature: { ...emptyFeature(spec.defaultMax), loading: false, supported: false } };
-          }
-          const obs = resp.result.observation;
-          const rawVal = obs !== undefined ? obs.value : resp.result.value;
-          if (typeof rawVal !== 'number') {
-            return { key: spec.key, feature: { ...emptyFeature(spec.defaultMax), loading: false, supported: false } };
-          }
-          const maxVal =
-            obs && typeof obs.max_value === 'number' && obs.max_value > 0
-              ? obs.max_value
-              : spec.defaultMax;
-          return {
-            key: spec.key,
-            feature: {
-              supported: true,
-              loading: false,
-              value: rawVal,
-              max: maxVal,
-              saving: false,
-            },
-          };
-        } catch (err) {
-          // 硬件/驱动返回不支持或不可达时优雅降级隐藏该控制项，不弹出干扰性报错。
-          if (signal?.aborted) {
-            return { key: spec.key, feature: { ...emptyFeature(spec.defaultMax), loading: false, supported: false } };
-          }
-          return { key: spec.key, feature: { ...emptyFeature(spec.defaultMax), loading: false, supported: false } };
-        }
-      }),
-    );
-
-    if (signal?.aborted || !mountedRef.current) return;
+    setState(initialDisplayVcpState());
 
     const next: DisplayVcpState = {
       loading: false,
-      brightness: emptyFeature(100),
-      contrast: emptyFeature(100),
-      volume: emptyFeature(100),
-      mute: emptyFeature(2),
+      brightness: { ...emptyFeature(100), loading: false },
+      contrast: { ...emptyFeature(100), loading: false },
+      volume: { ...emptyFeature(100), loading: false },
+      mute: { ...emptyFeature(2), loading: false },
     };
-    for (const item of results) {
-      next[item.key] = item.feature;
+
+    // 严格串行逐项读取，避免同一显示器 DDC/CI I2C 总线并发冲突
+    for (const spec of FEATURE_SPECS) {
+      if (signal?.aborted || !mountedRef.current || activeDisplayRef.current !== targetDisplayId) {
+        return;
+      }
+      try {
+        const resp = await api.getDisplayVCP(targetDisplayId, spec.code, undefined, signal);
+        if (signal?.aborted || !mountedRef.current || activeDisplayRef.current !== targetDisplayId) {
+          return;
+        }
+        if (resp.result.error) {
+          next[spec.key] = { ...emptyFeature(spec.defaultMax), loading: false, supported: false };
+          continue;
+        }
+        const obs = resp.result.observation;
+        const rawVal = obs !== undefined ? obs.value : resp.result.value;
+        if (typeof rawVal !== 'number') {
+          next[spec.key] = { ...emptyFeature(spec.defaultMax), loading: false, supported: false };
+          continue;
+        }
+        const maxVal =
+          obs && typeof obs.max_value === 'number' && obs.max_value > 0
+            ? obs.max_value
+            : spec.defaultMax;
+        next[spec.key] = {
+          supported: true,
+          loading: false,
+          value: rawVal,
+          max: maxVal,
+          saving: false,
+        };
+      } catch {
+        if (signal?.aborted || !mountedRef.current || activeDisplayRef.current !== targetDisplayId) {
+          return;
+        }
+        next[spec.key] = { ...emptyFeature(spec.defaultMax), loading: false, supported: false };
+      }
     }
-    setVcpMap((prev) => ({ ...prev, [displayId]: next }));
+
+    if (signal?.aborted || !mountedRef.current || activeDisplayRef.current !== targetDisplayId) {
+      return;
+    }
+
+    vcpClientCache.set(targetDisplayId, next);
+    setState(next);
   }, []);
 
   useEffect(() => {
-    if (!displayKey) {
-      setVcpMap({});
-      return;
-    }
     const controller = new AbortController();
-    const ids = displayKey.split(',').filter(Boolean);
-    for (const id of ids) {
-      void probeDisplay(id, controller.signal);
-    }
+    void readSerial(displayId, false, controller.signal);
     return () => {
       controller.abort();
     };
-  }, [displayKey, probeDisplay]);
+  }, [displayId, readSerial]);
+
+  const updateStateAndCache = useCallback(
+    (targetDisplayId: DisplayID, updater: (prev: DisplayVcpState) => DisplayVcpState) => {
+      setState((prev) => {
+        const updated = updater(prev);
+        if (activeDisplayRef.current === targetDisplayId && !updated.loading) {
+          vcpClientCache.set(targetDisplayId, updated);
+        }
+        return updated;
+      });
+    },
+    [],
+  );
 
   const sendVcpWrite = useCallback(
-    async (displayId: DisplayID, key: FeatureKey, code: number, value: number) => {
-      setVcpMap((prev) => {
-        const cur = prev[displayId];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [displayId]: {
-            ...cur,
-            [key]: { ...cur[key], saving: true },
-          },
-        };
-      });
+    async (targetDisplayId: DisplayID, key: FeatureKey, code: number, value: number) => {
+      updateStateAndCache(targetDisplayId, (cur) => ({
+        ...cur,
+        [key]: { ...cur[key], saving: true },
+      }));
 
       try {
-        const resp = await api.setDisplayVCP(displayId, { code, value });
-        if (!mountedRef.current) return;
+        const resp = await api.setDisplayVCP(targetDisplayId, { code, value });
+        if (!mountedRef.current || activeDisplayRef.current !== targetDisplayId) return;
 
         if (resp.result.error) {
           if (resp.result.error.code === 'unsupported_operation') {
-            setVcpMap((prev) => {
-              const cur = prev[displayId];
-              if (!cur) return prev;
-              return {
-                ...prev,
-                [displayId]: {
-                  ...cur,
-                  [key]: { ...cur[key], supported: false, saving: false },
-                },
-              };
-            });
+            updateStateAndCache(targetDisplayId, (cur) => ({
+              ...cur,
+              [key]: { ...cur[key], supported: false, saving: false },
+            }));
             return;
           }
           toast({ title: resp.result.error.message, tone: 'danger' });
@@ -186,64 +201,36 @@ export function DisplayVcpStrip({ displays }: DisplayVcpStripProps) {
               ? resp.result.value
               : value;
 
-        setVcpMap((prev) => {
-          const cur = prev[displayId];
-          if (!cur) return prev;
-          return {
-            ...prev,
-            [displayId]: {
-              ...cur,
-              [key]: { ...cur[key], value: confirmedVal, saving: false },
-            },
-          };
-        });
+        updateStateAndCache(targetDisplayId, (cur) => ({
+          ...cur,
+          [key]: { ...cur[key], value: confirmedVal, saving: false },
+        }));
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || activeDisplayRef.current !== targetDisplayId) return;
         if (err instanceof ApiError && err.code === 'unsupported_operation') {
-          setVcpMap((prev) => {
-            const cur = prev[displayId];
-            if (!cur) return prev;
-            return {
-              ...prev,
-              [displayId]: {
-                ...cur,
-                [key]: { ...cur[key], supported: false, saving: false },
-              },
-            };
-          });
+          updateStateAndCache(targetDisplayId, (cur) => ({
+            ...cur,
+            [key]: { ...cur[key], supported: false, saving: false },
+          }));
           return;
         }
         toast({ title: extractErrorMessage(err), tone: 'danger' });
-        setVcpMap((prev) => {
-          const cur = prev[displayId];
-          if (!cur) return prev;
-          return {
-            ...prev,
-            [displayId]: {
-              ...cur,
-              [key]: { ...cur[key], saving: false },
-            },
-          };
-        });
+        updateStateAndCache(targetDisplayId, (cur) => ({
+          ...cur,
+          [key]: { ...cur[key], saving: false },
+        }));
       }
     },
-    [toast],
+    [toast, updateStateAndCache],
   );
 
   const scheduleSliderWrite = useCallback(
-    (displayId: DisplayID, key: FeatureKey, code: number, nextValue: number) => {
+    (key: FeatureKey, code: number, nextValue: number) => {
       // 立即更新本地滑块视觉值（严格支持 0 值）
-      setVcpMap((prev) => {
-        const cur = prev[displayId];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [displayId]: {
-            ...cur,
-            [key]: { ...cur[key], value: nextValue },
-          },
-        };
-      });
+      updateStateAndCache(displayId, (cur) => ({
+        ...cur,
+        [key]: { ...cur[key], value: nextValue },
+      }));
 
       const timerKey = `${displayId}:${code}`;
       const existing = timersRef.current.get(timerKey);
@@ -256,11 +243,11 @@ export function DisplayVcpStrip({ displays }: DisplayVcpStripProps) {
       }, VCP_DEBOUNCE_MS);
       timersRef.current.set(timerKey, timer);
     },
-    [sendVcpWrite],
+    [displayId, sendVcpWrite, updateStateAndCache],
   );
 
   const commitSliderWrite = useCallback(
-    (displayId: DisplayID, key: FeatureKey, code: number, nextValue: number) => {
+    (key: FeatureKey, code: number, nextValue: number) => {
       const timerKey = `${displayId}:${code}`;
       const existing = timersRef.current.get(timerKey);
       if (existing !== undefined) {
@@ -269,173 +256,141 @@ export function DisplayVcpStrip({ displays }: DisplayVcpStripProps) {
         void sendVcpWrite(displayId, key, code, nextValue);
       }
     },
-    [sendVcpWrite],
+    [displayId, sendVcpWrite],
   );
 
-  if (availableDisplays.length === 0) {
-    return null;
-  }
-
-  // 检查是否至少有一台显示器处于加载中或支持任一 VCP 特性；全不支持时自动折叠隐藏控制面板
-  const anyLoading = availableDisplays.some((d) => (vcpMap[d.id]?.loading ?? true));
-  const supportedDisplays = availableDisplays.filter((d) => {
-    const st = vcpMap[d.id];
-    if (!st) return false;
-    return st.loading || st.brightness.supported || st.contrast.supported || st.volume.supported || st.mute.supported;
-  });
-
-  if (!anyLoading && supportedDisplays.length === 0) {
-    return null;
-  }
+  const hasAnySlider = state.brightness.supported || state.contrast.supported || state.volume.supported;
+  const hasAnyControl = hasAnySlider || state.mute.supported;
+  const isMuted = state.mute.value === 1;
 
   return (
-    <section aria-label={t('workbench.live_controls', 'Live Display Controls')} className="space-y-3">
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="text-[13px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
-          {t('workbench.live_controls', 'Live Display Controls')}
-        </h2>
-      </div>
+    <Card padding="md" data-vcp-display={displayId} data-testid="display-vcp-panel" className="space-y-4">
+      <CardHeader
+        className="mb-0"
+        title={
+          <span className="inline-flex items-center gap-2">
+            <Monitor className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+            <span>{t('displays.vcp_controlling', { name: displayName }, `正在调节：${displayName}`)}</span>
+          </span>
+        }
+        description={t(
+          'displays.vcp_hint',
+          '仅在打开本标签页时逐项读取一次参数并缓存，避免频繁打扰显示器硬件菜单。',
+        )}
+        action={
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void readSerial(displayId, true)}
+            disabled={state.loading}
+            icon={<RefreshCw className={['h-3.5 w-3.5', state.loading ? 'animate-spin' : ''].join(' ')} />}
+          >
+            {t('displays.vcp_reread', '重新读取')}
+          </Button>
+        }
+      />
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        {supportedDisplays.map((display) => {
-          const st = vcpMap[display.id] ?? initialDisplayVcpState();
-          const hasAnySlider = st.brightness.supported || st.contrast.supported || st.volume.supported;
-          const isMuted = st.mute.value === 1;
+      {state.loading ? (
+        <div className="space-y-3" aria-label={t('workbench.vcp.loading', 'Reading display controls…')}>
+          <Skeleton height={12} width="38%" />
+          <Skeleton height={8} width="100%" />
+          <Skeleton height={12} width="32%" />
+          <Skeleton height={8} width="100%" />
+        </div>
+      ) : !hasAnyControl ? (
+        <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] bg-[var(--bg-surface-subtle)] px-4 py-5 text-center space-y-1.5">
+          <p className="text-[13px] font-medium text-[var(--text-primary)]">
+            {t('workbench.vcp.read_failed', '此显示器暂不支持亮度 / 对比度 / 音量 DDC 读取')}
+          </p>
+          <p className="text-[12px] text-[var(--text-secondary)]">
+            {t(
+              'displays.vcp_unsupported_hint',
+              '部分 HDMI 线缆、扩展坞或显示器固件会限制 VCP 读回，不影响在「输入端口与测试」中尝试切换输入口。',
+            )}
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {state.brightness.supported && (
+            <Slider
+              label={t('workbench.vcp.brightness', 'Brightness')}
+              icon={<Sun className="h-3.5 w-3.5" aria-hidden="true" />}
+              min={0}
+              max={state.brightness.max}
+              value={state.brightness.value}
+              valueLabel={`${state.brightness.value}`}
+              onChange={(val) => scheduleSliderWrite('brightness', VCP_CODE.BRIGHTNESS, val)}
+              onCommit={(val) => commitSliderWrite('brightness', VCP_CODE.BRIGHTNESS, val)}
+            />
+          )}
 
-          return (
-            <Card key={display.id} padding="md" data-vcp-display={display.id}>
-              <CardHeader
-                className="mb-3"
-                title={
-                  <span className="inline-flex items-center gap-2">
-                    <Monitor className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
-                    <span className="truncate">{display.name}</span>
+          {state.contrast.supported && (
+            <Slider
+              label={t('workbench.vcp.contrast', 'Contrast')}
+              icon={<Contrast className="h-3.5 w-3.5" aria-hidden="true" />}
+              min={0}
+              max={state.contrast.max}
+              value={state.contrast.value}
+              valueLabel={`${state.contrast.value}`}
+              onChange={(val) => scheduleSliderWrite('contrast', VCP_CODE.CONTRAST, val)}
+              onCommit={(val) => commitSliderWrite('contrast', VCP_CODE.CONTRAST, val)}
+            />
+          )}
+
+          {state.volume.supported && (
+            <Slider
+              label={t('workbench.vcp.volume', 'Volume')}
+              icon={<Volume2 className="h-3.5 w-3.5" aria-hidden="true" />}
+              min={0}
+              max={state.volume.max}
+              value={state.volume.value}
+              valueLabel={`${state.volume.value}`}
+              onChange={(val) => scheduleSliderWrite('volume', VCP_CODE.VOLUME, val)}
+              onCommit={(val) => commitSliderWrite('volume', VCP_CODE.VOLUME, val)}
+            />
+          )}
+
+          {state.mute.supported && (
+            <div
+              className={[
+                hasAnySlider ? 'pt-3 border-t border-[var(--border-subtle)]' : '',
+              ]
+                .filter(Boolean)
+                .join(' ')}
+            >
+              <Switch
+                size="sm"
+                checked={isMuted}
+                disabled={state.mute.saving}
+                label={
+                  <span className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[var(--text-secondary)]">
+                    {isMuted ? (
+                      <VolumeX className="h-3.5 w-3.5 text-[var(--warning)]" aria-hidden="true" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
+                    )}
+                    <span>{t('workbench.vcp.mute', 'Mute')}</span>
+                    {isMuted && (
+                      <Badge tone="warning" size="sm">
+                        {t('workbench.vcp.mute', 'Muted')}
+                      </Badge>
+                    )}
                   </span>
                 }
-                action={
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void probeDisplay(display.id)}
-                    disabled={st.loading}
-                    aria-label={`${t('common.refresh', 'Refresh')} ${display.name}`}
-                    icon={<RefreshCw className={['h-3.5 w-3.5', st.loading ? 'animate-spin' : ''].join(' ')} />}
-                  />
-                }
+                onChange={(checked) => {
+                  // MCCS 0x8D 规范：1 表示静音，2 表示取消静音
+                  const nextVal = checked ? 1 : 2;
+                  updateStateAndCache(displayId, (cur) => ({
+                    ...cur,
+                    mute: { ...cur.mute, value: nextVal },
+                  }));
+                  void sendVcpWrite(displayId, 'mute', VCP_CODE.MUTE, nextVal);
+                }}
               />
-
-              {st.loading ? (
-                <div className="space-y-3" aria-label={t('workbench.vcp.loading', 'Reading display controls…')}>
-                  <Skeleton height={12} width="40%" />
-                  <Skeleton height={8} width="100%" />
-                  <Skeleton height={12} width="35%" />
-                  <Skeleton height={8} width="100%" />
-                </div>
-              ) : (
-                <div className="space-y-3.5">
-                  {st.brightness.supported && (
-                    <Slider
-                      label={t('workbench.vcp.brightness', 'Brightness')}
-                      icon={<Sun className="h-3.5 w-3.5" aria-hidden="true" />}
-                      min={0}
-                      max={st.brightness.max}
-                      value={st.brightness.value}
-                      valueLabel={`${st.brightness.value}`}
-                      onChange={(val) =>
-                        scheduleSliderWrite(display.id, 'brightness', VCP_CODE.BRIGHTNESS, val)
-                      }
-                      onCommit={(val) =>
-                        commitSliderWrite(display.id, 'brightness', VCP_CODE.BRIGHTNESS, val)
-                      }
-                    />
-                  )}
-
-                  {st.contrast.supported && (
-                    <Slider
-                      label={t('workbench.vcp.contrast', 'Contrast')}
-                      icon={<Contrast className="h-3.5 w-3.5" aria-hidden="true" />}
-                      min={0}
-                      max={st.contrast.max}
-                      value={st.contrast.value}
-                      valueLabel={`${st.contrast.value}`}
-                      onChange={(val) =>
-                        scheduleSliderWrite(display.id, 'contrast', VCP_CODE.CONTRAST, val)
-                      }
-                      onCommit={(val) =>
-                        commitSliderWrite(display.id, 'contrast', VCP_CODE.CONTRAST, val)
-                      }
-                    />
-                  )}
-
-                  {st.volume.supported && (
-                    <Slider
-                      label={t('workbench.vcp.volume', 'Volume')}
-                      icon={<Volume2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                      min={0}
-                      max={st.volume.max}
-                      value={st.volume.value}
-                      valueLabel={`${st.volume.value}`}
-                      onChange={(val) =>
-                        scheduleSliderWrite(display.id, 'volume', VCP_CODE.VOLUME, val)
-                      }
-                      onCommit={(val) =>
-                        commitSliderWrite(display.id, 'volume', VCP_CODE.VOLUME, val)
-                      }
-                    />
-                  )}
-
-                  {st.mute.supported && (
-                    <div
-                      className={[
-                        hasAnySlider ? 'pt-2.5 border-t border-[var(--border-subtle)]' : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' ')}
-                    >
-                      <Switch
-                        size="sm"
-                        checked={isMuted}
-                        disabled={st.mute.saving}
-                        label={
-                          <span className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[var(--text-secondary)]">
-                            {isMuted ? (
-                              <VolumeX className="h-3.5 w-3.5 text-[var(--warning)]" aria-hidden="true" />
-                            ) : (
-                              <Volume2 className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
-                            )}
-                            <span>{t('workbench.vcp.mute', 'Mute')}</span>
-                            {isMuted && (
-                              <Badge tone="warning" size="sm">
-                                {t('workbench.vcp.mute', 'Muted')}
-                              </Badge>
-                            )}
-                          </span>
-                        }
-                        onChange={(checked) => {
-                          // MCCS 0x8D 规范：1 表示静音，2 表示取消静音
-                          const nextVal = checked ? 1 : 2;
-                          setVcpMap((prev) => {
-                            const cur = prev[display.id];
-                            if (!cur) return prev;
-                            return {
-                              ...prev,
-                              [display.id]: {
-                                ...cur,
-                                mute: { ...cur.mute, value: nextVal },
-                              },
-                            };
-                          });
-                          void sendVcpWrite(display.id, 'mute', VCP_CODE.MUTE, nextVal);
-                        }}
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-            </Card>
-          );
-        })}
-      </div>
-    </section>
+            </div>
+          )}
+        </div>
+      )}
+    </Card>
   );
 }

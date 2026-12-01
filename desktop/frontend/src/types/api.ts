@@ -350,12 +350,18 @@ export interface WorkbenchGroup {
   targets: WorkbenchTargetCard[];
 }
 
+export type DisplayDDCStatus = 'ok' | 'read_unsupported' | 'error';
+
 export interface WorkbenchDisplay {
   id: DisplayID;
   name: string;
   available: boolean;
   reason: string;
   selected: boolean;
+  ddc_status?: DisplayDDCStatus | string;
+  ddc_message?: string;
+  current_input_value?: number;
+  current_input_label?: string;
   diagnostic?: PresentationDiagnostic;
   targets: WorkbenchTargetCard[];
 }
@@ -393,12 +399,30 @@ export interface InputPreset {
 
 export type DisplayMatchStatus = 'matched' | 'ambiguous' | 'missing' | 'unconfirmed';
 
+export interface DisplayDiagnosticSnapshot {
+  display_id: DisplayID;
+  probed_at: string;
+  ddc_status: DisplayDDCStatus | string;
+  ddc_message?: string;
+  readable: boolean;
+  protocols: string[];
+  current_input_code?: number;
+  current_input_value?: number;
+  current_input_label?: string;
+  diagnostic?: HardwareDiagnostic;
+}
+
 export interface DisplayItemView {
   id: DisplayID;
   name: string;
   identity: IdentityHints;
   binding?: Binding;
   match_status: DisplayMatchStatus;
+  ddc_status?: DisplayDDCStatus | string;
+  ddc_message?: string;
+  current_input_value?: number;
+  current_input_label?: string;
+  probed_at?: string;
   diagnostic?: PresentationDiagnostic;
   mapped_targets: TargetID[];
   calibrations: CalibrationMetadata[];
@@ -486,6 +510,7 @@ export interface DisplaysStateResponse {
   input_schemes: InputScheme[];
   input_presets: InputPreset[];
   diagnostic?: HardwareDiagnostic;
+  diagnostics?: Record<DisplayID, DisplayDiagnosticSnapshot>;
   calibration?: DisplayCalibrationState;
   trial?: DisplayTrialState;
   commit?: DisplayCommitState;
@@ -493,8 +518,18 @@ export interface DisplaysStateResponse {
   can_bind: boolean;
 }
 
+export interface DisplayTestInputResponse {
+  display_id: DisplayID;
+  state: ExecutionState;
+  sent_at?: string;
+  observation?: InputObservation;
+  current_input_label?: string;
+  message: string;
+}
+
 export interface DisplayInspectResponse {
   diagnostic: HardwareDiagnostic;
+  display_diagnostic?: DisplayDiagnosticSnapshot;
   state: DisplaysStateResponse;
 }
 

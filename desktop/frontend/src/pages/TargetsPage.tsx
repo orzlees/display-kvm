@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
-  CheckCircle2,
   Layers,
   Monitor,
   Play,
@@ -27,102 +26,114 @@ import {
 import type { SelectOption } from '../components/ui';
 import { useApp } from '../context/AppContext';
 import { api } from '../lib/api';
-import { reconcileAfterCommitApply } from '../lib/commitSync';
 import type {
   DisplayID,
   Group,
-  GroupID,
+  InputScheme,
   Target,
   TargetID,
   TargetInput,
   TargetsStateResponse,
 } from '../types/api';
-import { TargetsCommitModal } from './core/TargetsCommitModal';
 import { TargetsPreviewCard } from './core/TargetsPreviewCard';
-import { extractErrorMessage, formatSchemeLabel } from './core/format';
+import {
+  BUILT_IN_PORT_PRESETS,
+  extractErrorMessage,
+  formatInputPortValue,
+  formatSchemeLabel,
+} from './core/format';
 
 type PendingConfirmAction =
-  | { kind: 'discard' }
-  | { kind: 'reload' }
-  | { kind: 'delete-group'; group: Group }
-  | { kind: 'delete-target'; target: Target }
+  | { kind: 'delete-group'; groupIndex: number; group: Group }
+  | { kind: 'delete-target'; targetIndex: number; target: Target }
   | null;
+
+interface DraftTarget extends Target {
+  _localKey: string;
+}
+
+interface DraftGroup extends Group {
+  _localKey: string;
+}
 
 const PREVIEW_POLL_MS = 500;
 
+function toDraftTargets(targets: Target[]): DraftTarget[] {
+  return targets.map((item) => ({
+    ...item,
+    inputs: item.inputs.map((inp) => ({ ...inp })),
+    _localKey: item.id,
+  }));
+}
+
+function toDraftGroups(groups: Group[]): DraftGroup[] {
+  return groups.map((item) => ({
+    ...item,
+    display_ids: [...item.display_ids],
+    _localKey: item.id,
+  }));
+}
+
+function schemeDisplayOptionLabel(scheme: InputScheme): string {
+  if (scheme.protocol === 'vcp' && (!scheme.vcp_code || scheme.vcp_code === 0x60)) {
+    return `${formatInputPortValue(scheme.value)} · ${scheme.id}`;
+  }
+  return formatSchemeLabel(scheme);
+}
+
 export function TargetsPage() {
-  const { daemon, navigate, t, toast, reconnect } = useApp();
+  const { daemon, navigate, t, toast, reconnect, startDaemon, startingDaemon, setWorkbench } = useApp();
 
   const [state, setState] = useState<TargetsStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [mutating, setMutating] = useState(false);
-  const [validating, setValidating] = useState(false);
-  const [validationError, setValidationError] = useState<string>('');
-  const [preparing, setPreparing] = useState(false);
-  const [applyingCommit, setApplyingCommit] = useState(false);
-  const [cancellingCommit, setCancellingCommit] = useState(false);
-  const [queryingCommit, setQueryingCommit] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [reloading, setReloading] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const [startingPreviewId, setStartingPreviewId] = useState<TargetID | null>(null);
   const [queryingPreview, setQueryingPreview] = useState(false);
   const [confirmAction, setConfirmAction] = useState<PendingConfirmAction>(null);
-  const [confirmBusy, setConfirmBusy] = useState(false);
-  const [commitModalOpen, setCommitModalOpen] = useState(false);
 
-  // 本地名称输入缓冲，避免每次按键都发 PUT，失焦或回车时即时同步草稿
-  const [groupNameDrafts, setGroupNameDrafts] = useState<Record<GroupID, string>>({});
-  const [targetNameDrafts, setTargetNameDrafts] = useState<Record<TargetID, string>>({});
+  const [draftTargets, setDraftTargets] = useState<DraftTarget[]>([]);
+  const [draftGroups, setDraftGroups] = useState<DraftGroup[]>([]);
+  const [dirty, setDirty] = useState(false);
+  const [newTargetName, setNewTargetName] = useState('');
+  const [newGroupName, setNewGroupName] = useState('');
 
   const mountedRef = useRef(true);
-  const unmountAbortRef = useRef<AbortController | null>(null);
+  const localSeqRef = useRef(1);
+
   useEffect(() => {
     mountedRef.current = true;
-    const controller = new AbortController();
-    unmountAbortRef.current = controller;
     return () => {
       mountedRef.current = false;
-      controller.abort();
     };
   }, []);
 
-  const syncNameDrafts = useCallback((next: TargetsStateResponse) => {
-    setGroupNameDrafts(() => {
-      const map: Record<GroupID, string> = {};
-      for (const g of next.groups) map[g.id] = g.name;
-      return map;
-    });
-    setTargetNameDrafts(() => {
-      const map: Record<TargetID, string> = {};
-      for (const item of next.targets) map[item.id] = item.name;
-      return map;
-    });
+  const applyServerState = useCallback((next: TargetsStateResponse) => {
+    setState(next);
+    setDraftTargets(toDraftTargets(next.targets));
+    setDraftGroups(toDraftGroups(next.groups));
+    setDirty(false);
+    setSaveError('');
   }, []);
-
-  const applyState = useCallback(
-    (next: TargetsStateResponse) => {
-      setState(next);
-      syncNameDrafts(next);
-    },
-    [syncNameDrafts],
-  );
 
   const loadTargets = useCallback(
     async (signal?: AbortSignal) => {
       try {
         const next = await api.getTargets(signal);
-        if (signal?.aborted) return;
-        applyState(next);
-        setValidationError('');
+        if (signal?.aborted || !mountedRef.current) return;
+        applyServerState(next);
       } catch (err) {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && mountedRef.current) {
           toast({ title: extractErrorMessage(err), tone: 'danger' });
         }
       } finally {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && mountedRef.current) {
           setLoading(false);
         }
       }
     },
-    [applyState, toast],
+    [applyServerState, toast],
   );
 
   useEffect(() => {
@@ -172,486 +183,303 @@ export function TargetsPage() {
     return map;
   }, [state?.targets]);
 
+  const presetBySchemeId = useMemo(() => {
+    const map = new Map<string, (typeof BUILT_IN_PORT_PRESETS)[number]>();
+    for (const p of BUILT_IN_PORT_PRESETS) {
+      map.set(p.schemeId, p);
+    }
+    return map;
+  }, []);
+
+  // 每个单元格下拉列表都同时提供：未映射、所有已有输入方案、以及 5 个内置常用输入口快速预设
   const schemeOptions = useMemo<SelectOption[]>(() => {
     const opts: SelectOption[] = [
       {
         value: '',
-        label: t('targets.ui.unmapped', 'Unmapped'),
+        label: t('targets.ui.unmapped_full', '未映射（不切换）'),
       },
     ];
+    const existingIds = new Set<string>();
     for (const scheme of state?.input_schemes ?? []) {
+      existingIds.add(scheme.id);
       opts.push({
         value: scheme.id,
-        label: formatSchemeLabel(scheme),
+        label: schemeDisplayOptionLabel(scheme),
+      });
+    }
+    for (const preset of BUILT_IN_PORT_PRESETS) {
+      if (existingIds.has(preset.schemeId)) continue;
+      opts.push({
+        value: preset.schemeId,
+        label: t('targets.quick_preset_option', { label: preset.label }, `快速选用：${preset.label}`),
       });
     }
     return opts;
   }, [state?.input_schemes, t]);
 
-  const lockedByCommit = Boolean(state?.commit);
-
   const handleReload = useCallback(async () => {
-    setMutating(true);
+    setReloading(true);
     try {
       const next = await api.reloadTargets();
-      applyState(next);
-      setValidationError('');
+      if (!mountedRef.current) return;
+      applyServerState(next);
       toast({
-        title: t('targets.notice.reloaded', 'Reloaded configuration from daemon.'),
+        title: t('targets.notice.reloaded', '已从后台重新读取配置'),
         tone: 'info',
+        duration: 2400,
       });
     } catch (err) {
       toast({ title: extractErrorMessage(err), tone: 'danger' });
     } finally {
-      setMutating(false);
+      if (mountedRef.current) setReloading(false);
     }
-  }, [applyState, t, toast]);
+  }, [applyServerState, t, toast]);
 
-  const handleAddGroup = useCallback(async () => {
-    if (!state) return;
-    setMutating(true);
-    setValidationError('');
-    try {
-      const resp = await api.createGroup({
-        revision: state.revision,
-        name: t('targets.new_group', 'New Group'),
-        display_ids: [],
-      });
-      applyState(resp.state);
-    } catch (err) {
-      toast({ title: extractErrorMessage(err), tone: 'danger' });
-    } finally {
-      setMutating(false);
-    }
-  }, [state, applyState, t, toast]);
-
-  const handleToggleGroupMember = useCallback(
-    async (group: Group, displayId: DisplayID) => {
-      if (!state || lockedByCommit) return;
-      const exists = group.display_ids.includes(displayId);
-      const nextIds = exists
-        ? group.display_ids.filter((id) => id !== displayId)
-        : [...group.display_ids, displayId];
-      const currentName = groupNameDrafts[group.id] ?? group.name;
-      setMutating(true);
-      setValidationError('');
-      try {
-        const next = await api.updateGroup(group.id, {
-          revision: state.revision,
-          name: currentName,
-          display_ids: nextIds,
-        });
-        applyState(next);
-      } catch (err) {
-        toast({ title: extractErrorMessage(err), tone: 'danger' });
-      } finally {
-        setMutating(false);
-      }
-    },
-    [state, lockedByCommit, groupNameDrafts, applyState, toast],
-  );
-
-  const handleCommitGroupName = useCallback(
-    async (group: Group) => {
-      if (!state || lockedByCommit) return;
-      const nextName = (groupNameDrafts[group.id] ?? group.name).trim();
-      if (!nextName || nextName === group.name) {
-        setGroupNameDrafts((prev) => ({ ...prev, [group.id]: group.name }));
-        return;
-      }
-      setMutating(true);
-      setValidationError('');
-      try {
-        const next = await api.updateGroup(group.id, {
-          revision: state.revision,
-          name: nextName,
-          display_ids: group.display_ids,
-        });
-        applyState(next);
-      } catch (err) {
-        toast({ title: extractErrorMessage(err), tone: 'danger' });
-      } finally {
-        setMutating(false);
-      }
-    },
-    [state, lockedByCommit, groupNameDrafts, applyState, toast],
-  );
-
-  const handleAddTarget = useCallback(async () => {
-    if (!state) return;
-    setMutating(true);
-    setValidationError('');
-    try {
-      const resp = await api.createTarget({
-        revision: state.revision,
-        name: t('targets.new_target', 'New Target'),
+  const handleAddTarget = useCallback(() => {
+    const name =
+      newTargetName.trim() ||
+      `${t('targets.new_target_prefix', '电脑')} ${draftTargets.length + 1}`;
+    const localKey = `local-target-${localSeqRef.current++}`;
+    setDraftTargets((prev) => [
+      ...prev,
+      {
+        id: '',
+        name,
         inputs: [],
-      });
-      applyState(resp.state);
-    } catch (err) {
-      toast({ title: extractErrorMessage(err), tone: 'danger' });
-    } finally {
-      setMutating(false);
-    }
-  }, [state, applyState, t, toast]);
+        _localKey: localKey,
+      },
+    ]);
+    setNewTargetName('');
+    setDirty(true);
+    setSaveError('');
+  }, [newTargetName, draftTargets.length, t]);
 
-  const handleCommitTargetName = useCallback(
-    async (target: Target) => {
-      if (!state || lockedByCommit) return;
-      const nextName = (targetNameDrafts[target.id] ?? target.name).trim();
-      if (!nextName || nextName === target.name) {
-        setTargetNameDrafts((prev) => ({ ...prev, [target.id]: target.name }));
-        return;
-      }
-      setMutating(true);
-      setValidationError('');
-      try {
-        const next = await api.updateTarget(target.id, {
-          revision: state.revision,
-          name: nextName,
-          inputs: target.inputs,
-        });
-        applyState(next);
-      } catch (err) {
-        toast({ title: extractErrorMessage(err), tone: 'danger' });
-      } finally {
-        setMutating(false);
-      }
-    },
-    [state, lockedByCommit, targetNameDrafts, applyState, toast],
-  );
+  const handleUpdateTargetName = useCallback((index: number, nextName: string) => {
+    setDraftTargets((prev) =>
+      prev.map((item, idx) => (idx === index ? { ...item, name: nextName } : item)),
+    );
+    setDirty(true);
+    setSaveError('');
+  }, []);
 
   const handleTargetInputChange = useCallback(
-    async (target: Target, displayId: DisplayID, schemeId: string) => {
-      if (!state || lockedByCommit) return;
-      const filtered: TargetInput[] = target.inputs.filter((inItem) => inItem.display_id !== displayId);
-      const nextInputs: TargetInput[] = schemeId
-        ? [...filtered, { display_id: displayId, scheme_id: schemeId }]
-        : filtered;
-      const currentName = targetNameDrafts[target.id] ?? target.name;
-      setMutating(true);
-      setValidationError('');
-      try {
-        const next = await api.updateTarget(target.id, {
-          revision: state.revision,
-          name: currentName,
-          inputs: nextInputs,
-        });
-        applyState(next);
-      } catch (err) {
-        toast({ title: extractErrorMessage(err), tone: 'danger' });
-      } finally {
-        setMutating(false);
-      }
+    (targetIndex: number, displayId: DisplayID, schemeId: string) => {
+      setDraftTargets((prev) =>
+        prev.map((item, idx) => {
+          if (idx !== targetIndex) return item;
+          const filtered: TargetInput[] = item.inputs.filter((inItem) => inItem.display_id !== displayId);
+          const nextInputs: TargetInput[] = schemeId
+            ? [...filtered, { display_id: displayId, scheme_id: schemeId }]
+            : filtered;
+          return { ...item, inputs: nextInputs };
+        }),
+      );
+      setDirty(true);
+      setSaveError('');
     },
-    [state, lockedByCommit, targetNameDrafts, applyState, toast],
+    [],
   );
 
-  const handleValidate = useCallback(async () => {
-    setValidating(true);
-    setValidationError('');
-    try {
-      const resp = await api.validateTargets();
-      applyState(resp.state);
-      toast({
-        title: t('targets.notice.valid', 'Draft validation passed.'),
-        tone: 'success',
-        duration: 2600,
-      });
-    } catch (err) {
-      const msg = extractErrorMessage(err);
-      setValidationError(msg);
-      toast({ title: msg, tone: 'danger' });
-    } finally {
-      setValidating(false);
-    }
-  }, [applyState, t, toast]);
+  const handleAddGroup = useCallback(() => {
+    const name =
+      newGroupName.trim() ||
+      `${t('targets.new_group', '新屏组')} ${draftGroups.length + 1}`;
+    const localKey = `local-group-${localSeqRef.current++}`;
+    setDraftGroups((prev) => [
+      ...prev,
+      {
+        id: '',
+        name,
+        display_ids: [],
+        _localKey: localKey,
+      },
+    ]);
+    setNewGroupName('');
+    setDirty(true);
+    setSaveError('');
+  }, [newGroupName, draftGroups.length, t]);
 
-  const handlePrepareSave = useCallback(async () => {
+  const handleUpdateGroupName = useCallback((index: number, nextName: string) => {
+    setDraftGroups((prev) =>
+      prev.map((item, idx) => (idx === index ? { ...item, name: nextName } : item)),
+    );
+    setDirty(true);
+    setSaveError('');
+  }, []);
+
+  const handleToggleGroupMember = useCallback((groupIndex: number, displayId: DisplayID) => {
+    setDraftGroups((prev) =>
+      prev.map((group, idx) => {
+        if (idx !== groupIndex) return group;
+        const exists = group.display_ids.includes(displayId);
+        const nextIds = exists
+          ? group.display_ids.filter((id) => id !== displayId)
+          : [...group.display_ids, displayId];
+        return { ...group, display_ids: nextIds };
+      }),
+    );
+    setDirty(true);
+    setSaveError('');
+  }, []);
+
+  const handleDiscardDraft = useCallback(() => {
     if (!state) return;
-    if (state.commit) {
-      setCommitModalOpen(true);
-      return;
-    }
-    setPreparing(true);
-    setValidationError('');
-    try {
-      const next = await api.prepareTargets({
-        generation: state.generation,
-        revision: state.revision,
-      });
-      applyState(next);
-      if (next.commit) {
-        setCommitModalOpen(true);
+    setDraftTargets(toDraftTargets(state.targets));
+    setDraftGroups(toDraftGroups(state.groups));
+    setDirty(false);
+    setSaveError('');
+  }, [state]);
+
+  const handleSaveOneClick = useCallback(async () => {
+    if (!state) return;
+    setSaveError('');
+
+    const existingSchemeIds = new Set((state.input_schemes ?? []).map((sc) => sc.id));
+    const autoSchemesMap = new Map<string, InputScheme>();
+
+    const cleanTargets: Target[] = draftTargets.map((item) => {
+      for (const inp of item.inputs) {
+        if (!existingSchemeIds.has(inp.scheme_id) && !autoSchemesMap.has(inp.scheme_id)) {
+          const preset = presetBySchemeId.get(inp.scheme_id);
+          if (preset) {
+            autoSchemesMap.set(preset.schemeId, {
+              id: preset.schemeId,
+              protocol: preset.protocol,
+              vcp_code: preset.vcp_code,
+              value: preset.value,
+            });
+          }
+        }
       }
+      return {
+        id: item.id,
+        name: item.name.trim(),
+        inputs: item.inputs.map((inp) => ({ ...inp })),
+      };
+    });
+
+    const cleanGroups: Group[] = draftGroups.map((item) => ({
+      id: item.id,
+      name: item.name.trim(),
+      display_ids: [...item.display_ids],
+    }));
+
+    const autoSchemes = Array.from(autoSchemesMap.values());
+
+    setSaving(true);
+    try {
+      const next = await api.saveTargets({
+        generation: state.generation || undefined,
+        targets: cleanTargets,
+        groups: cleanGroups,
+        auto_schemes: autoSchemes.length > 0 ? autoSchemes : undefined,
+      });
+      if (!mountedRef.current) return;
+      applyServerState(next);
+      toast({
+        title: t('targets.notice.saved_applied', '目标主机与端口映射已保存并生效'),
+        tone: 'success',
+        duration: 2800,
+      });
+      // 同步刷新工作台快照，返回工作台即可直接一键切屏
+      void api
+        .getWorkbench()
+        .then((wb) => {
+          if (mountedRef.current) setWorkbench(wb);
+        })
+        .catch(() => {});
     } catch (err) {
       const msg = extractErrorMessage(err);
-      setValidationError(msg);
+      setSaveError(msg);
       toast({ title: msg, tone: 'danger' });
     } finally {
-      setPreparing(false);
+      if (mountedRef.current) setSaving(false);
     }
-  }, [state, applyState, toast]);
-
-  const handleApplyCommit = useCallback(async () => {
-    if (!state?.commit) return;
-    setApplyingCommit(true);
-    try {
-      const next = await api.applyTargets({
-        generation: state.generation,
-        commit_id: state.commit.id,
-        confirmed: true,
-      });
-      applyState(next);
-      // 常驻热重载模式下 Apply 即返回 applied 且连接保持在线（0 次重连瞬时完成）；
-      // 仅当旧版后台或真实断连时才走有界只读重连与状态查询兜底（绝不重放 Apply）。
-      const signal = unmountAbortRef.current?.signal;
-      const synced = await reconcileAfterCommitApply({
-        commit: next.commit,
-        alreadyConnected:
-          next.connected &&
-          (next.commit?.phase === 'applied' || next.commit?.phase === 'failed'),
-        reconnect: () => reconnect({ silent: true }),
-        queryCommit: (commitId) => api.queryTargetsCommit(commitId),
-        signal,
-      });
-      if (signal?.aborted) return;
-      if (synced.latestState) {
-        applyState(synced.latestState);
-      }
-      if (synced.reconnected && synced.commitPhase === 'applied') {
-        toast({
-          title: t('targets.commit.applied', 'Configuration saved and applied.'),
-          tone: 'success',
-        });
-        setCommitModalOpen(false);
-        await loadTargets();
-      } else if (synced.reconnected && synced.commitPhase === 'failed') {
-        toast({
-          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
-          tone: 'danger',
-        });
-      } else if (!synced.reconnected) {
-        toast({
-          title: t(
-            'devices.notice.reconnecting_pending',
-            'Commit submitted; daemon is still restarting. Query status or reconnect shortly.',
-          ),
-          tone: 'warning',
-        });
-      }
-    } catch (err) {
-      toast({ title: extractErrorMessage(err), tone: 'danger' });
-    } finally {
-      setApplyingCommit(false);
-    }
-  }, [state, applyState, reconnect, loadTargets, t, toast]);
-
-  const handleCancelCommit = useCallback(async () => {
-    if (!state?.commit) {
-      setCommitModalOpen(false);
-      return;
-    }
-    // 取消尚未应用的预备提交，100% 保留当前草稿编辑内容不丢失
-    if (state.commit.can_cancel) {
-      setCancellingCommit(true);
-      try {
-        const next = await api.cancelTargetsCommit();
-        applyState(next);
-        setCommitModalOpen(false);
-        toast({
-          title: t('targets.notice.draft', 'Save cancelled; draft changes are preserved.'),
-          tone: 'info',
-          duration: 2600,
-        });
-      } catch (err) {
-        toast({ title: extractErrorMessage(err), tone: 'danger' });
-      } finally {
-        setCancellingCommit(false);
-      }
-      return;
-    }
-    setCommitModalOpen(false);
-  }, [state?.commit, applyState, t, toast]);
-
-  const handleQueryCommit = useCallback(async () => {
-    if (!state?.commit) return;
-    setQueryingCommit(true);
-    try {
-      const signal = unmountAbortRef.current?.signal;
-      const synced = await reconcileAfterCommitApply({
-        commit: state.commit,
-        alreadyConnected: daemon.connected && state.connected,
-        forceQuery: true,
-        reconnect: () => reconnect({ silent: true }),
-        queryCommit: (commitId) => api.queryTargetsCommit(commitId),
-        signal,
-      });
-      if (signal?.aborted) return;
-      if (synced.latestState) {
-        applyState(synced.latestState);
-      }
-      if (synced.reconnected && synced.commitPhase === 'applied') {
-        toast({
-          title: t('targets.commit.applied', 'Configuration saved and applied.'),
-          tone: 'success',
-        });
-        setCommitModalOpen(false);
-        await loadTargets();
-      } else if (synced.reconnected && synced.commitPhase === 'failed') {
-        toast({
-          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
-          tone: 'danger',
-        });
-      } else if (synced.latestState) {
-        toast({ title: t('devices.notice.queried', 'Commit status refreshed.'), tone: 'info' });
-      } else if (synced.error) {
-        toast({ title: extractErrorMessage(synced.error), tone: 'danger' });
-      }
-    } catch (err) {
-      toast({ title: extractErrorMessage(err), tone: 'danger' });
-    } finally {
-      setQueryingCommit(false);
-    }
-  }, [state?.commit, state?.connected, daemon.connected, applyState, reconnect, loadTargets, t, toast]);
+  }, [state, draftTargets, draftGroups, presetBySchemeId, applyServerState, setWorkbench, t, toast]);
 
   const handleStartPreview = useCallback(
     async (targetId: TargetID) => {
       setStartingPreviewId(targetId);
       try {
         const next = await api.startTargetPreview(targetId);
-        applyState(next);
+        if (!mountedRef.current) return;
+        setState(next);
       } catch (err) {
         toast({ title: extractErrorMessage(err), tone: 'danger' });
       } finally {
-        setStartingPreviewId(null);
+        if (mountedRef.current) setStartingPreviewId(null);
       }
     },
-    [applyState, toast],
+    [toast],
   );
 
   const handleQueryPreview = useCallback(async () => {
     setQueryingPreview(true);
     try {
       const pv = await api.getTargetPreviewStatus(state?.preview.session_id);
+      if (!mountedRef.current) return;
       setState((prev) => (prev ? { ...prev, preview: pv } : prev));
     } catch (err) {
       toast({ title: extractErrorMessage(err), tone: 'danger' });
     } finally {
-      setQueryingPreview(false);
+      if (mountedRef.current) setQueryingPreview(false);
     }
   }, [state?.preview.session_id, toast]);
 
-  const handleExecuteConfirmModal = useCallback(async () => {
-    if (!confirmAction || !state) return;
-    setConfirmBusy(true);
-    try {
-      if (confirmAction.kind === 'discard') {
-        const next = await api.discardTargets();
-        applyState(next);
-        setValidationError('');
-        toast({
-          title: t('targets.notice.cancelled', 'All unsaved draft changes discarded.'),
-          tone: 'info',
-        });
-      } else if (confirmAction.kind === 'reload') {
-        await handleReload();
-      } else if (confirmAction.kind === 'delete-group') {
-        const next = await api.deleteGroup(confirmAction.group.id, state.revision);
-        applyState(next);
-      } else if (confirmAction.kind === 'delete-target') {
-        const next = await api.deleteTarget(confirmAction.target.id, state.revision);
-        applyState(next);
-      }
-      setConfirmAction(null);
-    } catch (err) {
-      toast({ title: extractErrorMessage(err), tone: 'danger' });
-    } finally {
-      setConfirmBusy(false);
+  const handleConfirmDelete = useCallback(() => {
+    if (!confirmAction) return;
+    if (confirmAction.kind === 'delete-target') {
+      setDraftTargets((prev) => prev.filter((_, idx) => idx !== confirmAction.targetIndex));
+    } else if (confirmAction.kind === 'delete-group') {
+      setDraftGroups((prev) => prev.filter((_, idx) => idx !== confirmAction.groupIndex));
     }
-  }, [confirmAction, state, applyState, handleReload, t, toast]);
+    setDirty(true);
+    setSaveError('');
+    setConfirmAction(null);
+  }, [confirmAction]);
 
-  const connected = (daemon.connected && (state ? state.connected : true)) || applyingCommit;
-  const showDraftBar = Boolean(state && (state.dirty || state.commit));
-
-  const confirmModalCopy = useMemo(() => {
-    if (!confirmAction) return null;
-    switch (confirmAction.kind) {
-      case 'discard':
-        return {
-          title: t('targets.ui.discard', 'Discard Draft Changes?'),
-          description: t(
-            'targets.confirm_cancel',
-            'Discard all unsaved changes and restore the last loaded configuration?',
-          ),
-          confirmLabel: t('targets.ui.discard', 'Discard Draft'),
-          danger: true,
-        };
-      case 'reload':
-        return {
-          title: t('common.reload', 'Reload Configuration?'),
-          description: t(
-            'targets.confirm_reload',
-            'Reloading will discard all unsaved draft changes. Continue?',
-          ),
-          confirmLabel: t('common.reload', 'Reload'),
-          danger: true,
-        };
-      case 'delete-group':
-        return {
-          title: t('targets.ui.delete_confirm_title', 'Remove Screen Group?'),
-          description: `${confirmAction.group.name} — ${t(
-            'targets.confirm_remove',
-            'Remove this item from your draft? Daemon config updates only after saving.',
-          )}`,
-          confirmLabel: t('common.remove', 'Remove'),
-          danger: true,
-        };
-      case 'delete-target':
-        return {
-          title: t('targets.ui.delete_confirm_title', 'Remove Target Host?'),
-          description: `${confirmAction.target.name} — ${t(
-            'targets.confirm_remove',
-            'Remove this item from your draft? Daemon config updates only after saving.',
-          )}`,
-          confirmLabel: t('common.remove', 'Remove'),
-          danger: true,
-        };
-    }
-  }, [confirmAction, t]);
+  const connected = daemon.connected && (state ? state.connected : true);
 
   return (
     <section data-page="targets" className="space-y-5">
       <PageHeader
-        title={t('targets.ui.title', 'Groups & Target Hosts')}
+        title={t('targets.ui.title', 'Targets & Groups')}
         description={t(
           'targets.ui.subtitle',
-          'Organize displays into groups, map input schemes per target host, and run 5-second safe previews.',
+          '为每台电脑创建切换目标并指定各显示器对应的输入口；支持直接选用常用接口，一键保存立即生效。',
         )}
         actions={
-          <Button
-            variant="secondary"
-            size="sm"
-            loading={mutating}
-            disabled={!connected || (state !== null && !state.can_reload)}
-            icon={<RefreshCw className="h-3.5 w-3.5" />}
-            onClick={() => {
-              if (state?.dirty) {
-                setConfirmAction({ kind: 'reload' });
-              } else {
-                void handleReload();
-              }
-            }}
-          >
-            {t('common.reload', 'Reload')}
-          </Button>
+          connected ? (
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={reloading}
+                disabled={saving}
+                icon={<RefreshCw className="h-3.5 w-3.5" />}
+                onClick={() => void handleReload()}
+              >
+                {t('common.reload', 'Reload')}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                loading={saving}
+                disabled={!dirty && !saveError}
+                icon={<Save className="h-3.5 w-3.5" />}
+                onClick={() => void handleSaveOneClick()}
+              >
+                {t('targets.ui.save_apply', '保存生效')}
+              </Button>
+            </div>
+          ) : undefined
         }
       />
 
       {loading ? (
         <div className="space-y-4">
+          <SkeletonCard lines={4} />
           <SkeletonCard lines={3} />
-          <SkeletonCard lines={5} />
         </div>
       ) : !connected ? (
         <EmptyState
@@ -659,10 +487,20 @@ export function TargetsPage() {
           title={t('targets.wait_connection', 'Waiting for Daemon Connection')}
           description={t(
             'targets.connection_hint',
-            'Connect to displaykvmd before editing screen groups and target input mappings.',
+            '启动后台服务后，即可配置电脑目标和每块显示器对应的输入口。',
           )}
           action={
-            <Button variant="primary" onClick={() => void reconnect().catch(() => {})}>
+            <Button
+              variant="primary"
+              loading={startingDaemon || daemon.connecting}
+              icon={<Play className="h-3.5 w-3.5" />}
+              onClick={() => void startDaemon().catch(() => {})}
+            >
+              {t('workbench.start_daemon', '一键启动后台服务')}
+            </Button>
+          }
+          secondaryAction={
+            <Button variant="secondary" onClick={() => void reconnect().catch(() => {})}>
               {t('workbench.reconnect', 'Reconnect')}
             </Button>
           }
@@ -673,7 +511,7 @@ export function TargetsPage() {
           title={t('targets.error_unready', 'Configuration Not Loaded')}
           description={t(
             'targets.connection_hint',
-            'Reload configuration from the daemon to start editing.',
+            '重新读取后台配置后即可开始编辑。',
           )}
           action={
             <Button variant="primary" onClick={() => void handleReload()}>
@@ -683,8 +521,8 @@ export function TargetsPage() {
         />
       ) : (
         <>
-          {/* 顶部轻量浮动未保存草稿保存条 */}
-          {showDraftBar && (
+          {/* 未保存草稿浮条：一键保存生效（0 提交弹窗，0 勾选框） */}
+          {(dirty || saveError) && (
             <div
               data-testid="draft-save-bar"
               className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--warning-border)] bg-[var(--bg-surface)]/95 backdrop-blur-md px-4 py-2.5 shadow-[var(--shadow-md)]"
@@ -696,14 +534,12 @@ export function TargetsPage() {
                 />
                 <div className="min-w-0">
                   <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                    {state.commit
-                      ? t('targets.view_submission', 'Prepared commit pending confirmation')
-                      : t('targets.ui.unsaved_bar', 'You have unsaved draft changes.')}
+                    {t('targets.ui.unsaved_bar', '有未保存的更改，点击「保存生效」即可立即更新工作台。')}
                   </div>
-                  {validationError && (
+                  {saveError && (
                     <div className="text-[12px] text-[var(--danger)] flex items-center gap-1 mt-0.5">
                       <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span>{validationError}</span>
+                      <span>{saveError}</span>
                     </div>
                   )}
                 </div>
@@ -711,34 +547,22 @@ export function TargetsPage() {
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <Button
-                  variant="ghost"
-                  size="sm"
-                  loading={validating}
-                  disabled={lockedByCommit || preparing}
-                  icon={<CheckCircle2 className="h-3.5 w-3.5" />}
-                  onClick={() => void handleValidate()}
-                >
-                  {t('common.validate', 'Validate')}
-                </Button>
-                <Button
                   variant="secondary"
                   size="sm"
-                  disabled={preparing || (Boolean(state.commit) && !state.commit?.can_cancel)}
+                  disabled={saving}
                   icon={<RotateCcw className="h-3.5 w-3.5" />}
-                  onClick={() => setConfirmAction({ kind: 'discard' })}
+                  onClick={handleDiscardDraft}
                 >
-                  {t('targets.ui.discard', 'Discard')}
+                  {t('targets.ui.discard', '放弃更改')}
                 </Button>
                 <Button
                   variant="primary"
                   size="sm"
-                  loading={preparing}
+                  loading={saving}
                   icon={<Save className="h-3.5 w-3.5" />}
-                  onClick={() => void handlePrepareSave()}
+                  onClick={() => void handleSaveOneClick()}
                 >
-                  {state.commit
-                    ? t('targets.query', 'Review Commit')
-                    : t('targets.ui.save_apply', 'Save & Apply')}
+                  {t('targets.ui.save_apply', '保存生效')}
                 </Button>
               </div>
             </div>
@@ -753,77 +577,267 @@ export function TargetsPage() {
             onQuery={() => void handleQueryPreview()}
           />
 
-          {/* 1. 屏组管理（多选显示器成员胶囊） */}
+          {/* 1. 目标主机 × 显示器输入映射矩阵（核心功能置顶） */}
+          <Card padding="md" className="space-y-4">
+            <CardHeader
+              className="mb-0"
+              title={
+                <span className="inline-flex items-center gap-2">
+                  <Monitor className="h-4 w-4 text-[var(--text-tertiary)]" aria-hidden="true" />
+                  <span>{t('targets.ui.matrix_title', '电脑目标与输入口映射')}</span>
+                  <Badge tone="neutral" size="sm">
+                    {draftTargets.length}
+                  </Badge>
+                </span>
+              }
+              description={t(
+                'targets.matrix_guide',
+                '每一行代表一台电脑，选择切换到该电脑时每块显示器要切换到的输入口；留空表示不改动该屏',
+              )}
+            />
+
+            {/* 内联快捷添加电脑目标 */}
+            <div className="flex flex-wrap items-center gap-2" data-testid="quick-add-target">
+              <input
+                type="text"
+                aria-label={t('targets.new_target_input', '新电脑名称')}
+                className="dk-input max-w-[280px]"
+                placeholder={t('targets.new_target_placeholder', '输入电脑名称，如：MacBook / Windows PC')}
+                value={newTargetName}
+                onChange={(ev) => setNewTargetName(ev.target.value)}
+                onKeyDown={(ev) => {
+                  if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    handleAddTarget();
+                  }
+                }}
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={saving}
+                icon={<Plus className="h-3.5 w-3.5" />}
+                onClick={handleAddTarget}
+              >
+                {t('targets.ui.add_target', '添加电脑目标')}
+              </Button>
+            </div>
+
+            {state.displays.length === 0 ? (
+              <EmptyState
+                compact
+                icon={<Monitor className="h-5 w-5" />}
+                title={t('targets.displays_empty', '尚未绑定任何显示器')}
+                description={t(
+                  'targets.displays_empty_hint',
+                  '请先前往「显示器」页一键纳管物理显示器，再回到这里设置每台电脑对应的输入口。',
+                )}
+                action={
+                  <Button variant="primary" size="sm" onClick={() => navigate('displays')}>
+                    {t('workbench.go_displays', '前往绑定显示器')}
+                  </Button>
+                }
+              />
+            ) : draftTargets.length === 0 ? (
+              <EmptyState
+                compact
+                icon={<Layers className="h-5 w-5" />}
+                title={t('targets.targets_empty', '尚未添加电脑目标')}
+                description={t(
+                  'targets.target_description',
+                  '在上方输入电脑名称（如 MacBook 或台式机）并点击「添加电脑目标」，然后为每块显示器选择输入口。',
+                )}
+              />
+            ) : (
+              <div className="space-y-3" data-testid="targets-matrix">
+                {draftTargets.map((target, targetIdx) => {
+                  const mappedCount = target.inputs.length;
+                  const canPreview =
+                    !dirty &&
+                    Boolean(target.id) &&
+                    mappedCount > 0 &&
+                    !state.preview.active &&
+                    !state.preview.pending;
+
+                  return (
+                    <div
+                      key={target._localKey}
+                      data-target-row={target.id || target._localKey}
+                      className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface-subtle)] p-3.5 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                          <input
+                            type="text"
+                            aria-label={`${t('targets.target_name', 'Target Name')} ${target.id || target._localKey}`}
+                            className="dk-input max-w-[280px]"
+                            value={target.name}
+                            onChange={(ev) => handleUpdateTargetName(targetIdx, ev.target.value)}
+                          />
+                          <Badge tone={mappedCount > 0 ? 'accent' : 'neutral'} size="sm">
+                            {t(
+                              'targets.mapped_count',
+                              { count: mappedCount },
+                              `${mappedCount} 台已映射`,
+                            )}
+                          </Badge>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {target.id && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={startingPreviewId === target.id}
+                              disabled={!canPreview}
+                              title={
+                                dirty
+                                  ? t('targets.ui.preview_save_first', '请先保存生效后再发起预览')
+                                  : undefined
+                              }
+                              icon={<Play className="h-3.5 w-3.5" />}
+                              onClick={() => void handleStartPreview(target.id)}
+                            >
+                              {t('targets.ui.preview_start', 'Preview 5s')}
+                            </Button>
+                          )}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={saving}
+                            aria-label={`${t('targets.remove_target', 'Remove Target')} ${target.name}`}
+                            icon={<Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />}
+                            onClick={() =>
+                              setConfirmAction({
+                                kind: 'delete-target',
+                                targetIndex: targetIdx,
+                                target,
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+
+                      {/* 逐屏输入口下拉选择矩阵（始终包含内置常用接口快速预设） */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {state.displays.map((disp) => {
+                          const mapping = target.inputs.find((i) => i.display_id === disp.id);
+                          const currentSchemeId = mapping?.scheme_id ?? '';
+                          const pres = state.presence[disp.id];
+                          const isOnline = pres?.available ?? false;
+
+                          const selectId = `target-${target._localKey}-display-${disp.id}`;
+                          return (
+                            <div
+                              key={disp.id}
+                              className="rounded-[var(--radius-sm)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-2.5 space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[12px]">
+                                <label
+                                  htmlFor={selectId}
+                                  className="font-medium text-[var(--text-primary)] truncate"
+                                >
+                                  {disp.name}
+                                </label>
+                                <span
+                                  aria-label={isOnline ? 'online' : 'offline'}
+                                  className={[
+                                    'h-2 w-2 rounded-full shrink-0',
+                                    isOnline
+                                      ? 'bg-[var(--success-dot)]'
+                                      : pres?.stale
+                                        ? 'bg-[var(--warning-dot)]'
+                                        : 'bg-[var(--text-tertiary)]',
+                                  ].join(' ')}
+                                />
+                              </div>
+                              <Select
+                                id={selectId}
+                                value={currentSchemeId}
+                                disabled={saving}
+                                placeholder={t('targets.ui.unmapped_full', '未映射（不切换）')}
+                                options={schemeOptions}
+                                onChange={(val) => handleTargetInputChange(targetIdx, disp.id, val)}
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </Card>
+
+          {/* 2. 可选屏组管理 */}
           <Card padding="md" className="space-y-4">
             <CardHeader
               className="mb-0"
               title={
                 <span className="inline-flex items-center gap-2">
                   <Layers className="h-4 w-4 text-[var(--text-tertiary)]" aria-hidden="true" />
-                  <span>{t('targets.ui.groups', 'Screen Groups')}</span>
+                  <span>{t('targets.ui.groups', '屏组（可选）')}</span>
                   <Badge tone="neutral" size="sm">
-                    {state.groups.length}
+                    {draftGroups.length}
                   </Badge>
                 </span>
               }
               description={t(
-                'targets.group_description',
-                'Select which displays belong to each group; a display can belong to multiple groups.',
+                'targets.group_optional_guide',
+                '有多块显示器需要一键同步切换时使用；单屏可忽略',
               )}
               action={
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={mutating || lockedByCommit}
-                  icon={<Plus className="h-3.5 w-3.5" />}
-                  onClick={() => void handleAddGroup()}
-                >
-                  {t('targets.ui.add_group', 'Add Group')}
-                </Button>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    aria-label={t('targets.new_group_input', '新屏组名称')}
+                    className="dk-input w-[180px]"
+                    placeholder={t('targets.new_group_placeholder', '屏组名，如：双屏桌面')}
+                    value={newGroupName}
+                    onChange={(ev) => setNewGroupName(ev.target.value)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === 'Enter') {
+                        ev.preventDefault();
+                        handleAddGroup();
+                      }
+                    }}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={saving}
+                    icon={<Plus className="h-3.5 w-3.5" />}
+                    onClick={handleAddGroup}
+                  >
+                    {t('targets.ui.add_group', '新建屏组')}
+                  </Button>
+                </div>
               }
             />
 
-            {state.groups.length === 0 ? (
-              <EmptyState
-                compact
-                icon={<Layers className="h-4 w-4" />}
-                title={t('targets.groups_empty', 'No screen groups yet')}
-                description={t(
-                  'targets.group_description',
-                  'Group multiple monitors together to switch them simultaneously.',
-                )}
-              />
-            ) : (
+            {draftGroups.length > 0 && (
               <div className="space-y-3">
-                {state.groups.map((group) => (
+                {draftGroups.map((group, groupIdx) => (
                   <div
-                    key={group.id}
-                    data-group-card={group.id}
+                    key={group._localKey}
+                    data-group-card={group.id || group._localKey}
                     className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface-subtle)] p-3.5 space-y-3"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2.5">
                       <div className="flex items-center gap-2 flex-1 min-w-[200px]">
                         <input
                           type="text"
-                          aria-label={`${t('targets.group_name', 'Group Name')} ${group.id}`}
+                          aria-label={`${t('targets.group_name', 'Group Name')} ${group.id || group._localKey}`}
                           className="dk-input max-w-[280px]"
-                          value={groupNameDrafts[group.id] ?? group.name}
-                          disabled={lockedByCommit}
-                          onChange={(ev) =>
-                            setGroupNameDrafts((prev) => ({ ...prev, [group.id]: ev.target.value }))
-                          }
-                          onBlur={() => void handleCommitGroupName(group)}
-                          onKeyDown={(ev) => {
-                            if (ev.key === 'Enter') {
-                              ev.currentTarget.blur();
-                            }
-                          }}
+                          value={group.name}
+                          onChange={(ev) => handleUpdateGroupName(groupIdx, ev.target.value)}
                         />
                         <Badge tone="neutral" size="sm">
                           {t(
                             'targets.group_count',
                             { count: group.display_ids.length },
-                            `${group.display_ids.length} display(s)`,
+                            `${group.display_ids.length} 台显示器`,
                           )}
                         </Badge>
                       </div>
@@ -831,10 +845,16 @@ export function TargetsPage() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        disabled={mutating || lockedByCommit}
+                        disabled={saving}
                         aria-label={`${t('targets.remove_group', 'Remove Group')} ${group.name}`}
                         icon={<Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />}
-                        onClick={() => setConfirmAction({ kind: 'delete-group', group })}
+                        onClick={() =>
+                          setConfirmAction({
+                            kind: 'delete-group',
+                            groupIndex: groupIdx,
+                            group,
+                          })
+                        }
                       />
                     </div>
 
@@ -842,7 +862,7 @@ export function TargetsPage() {
                     <div className="flex flex-wrap items-center gap-2">
                       {state.displays.length === 0 ? (
                         <span className="text-[12px] text-[var(--text-tertiary)]">
-                          {t('targets.displays_empty', 'No displays configured yet.')}
+                          {t('targets.displays_empty', '尚未配置显示器')}
                         </span>
                       ) : (
                         state.displays.map((disp) => {
@@ -854,8 +874,8 @@ export function TargetsPage() {
                               key={disp.id}
                               type="button"
                               aria-pressed={included}
-                              disabled={mutating || lockedByCommit}
-                              onClick={() => void handleToggleGroupMember(group, disp.id)}
+                              disabled={saving}
+                              onClick={() => handleToggleGroupMember(groupIdx, disp.id)}
                               className={[
                                 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--radius-pill)] border text-[12px] font-medium transition-colors cursor-pointer',
                                 'disabled:opacity-50 disabled:cursor-not-allowed',
@@ -887,217 +907,30 @@ export function TargetsPage() {
             )}
           </Card>
 
-          {/* 2. 目标主机 × 显示器输入映射矩阵 */}
-          <Card padding="md" className="space-y-4">
-            <CardHeader
-              className="mb-0"
-              title={
-                <span className="inline-flex items-center gap-2">
-                  <Monitor className="h-4 w-4 text-[var(--text-tertiary)]" aria-hidden="true" />
-                  <span>{t('targets.ui.matrix_title', 'Display Input Mapping Matrix')}</span>
-                  <Badge tone="neutral" size="sm">
-                    {state.targets.length}
-                  </Badge>
-                </span>
-              }
-              description={t(
-                'targets.target_description',
-                'Select a confirmed input scheme per display for each target host; unmapped displays are never guessed.',
-              )}
-              action={
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={mutating || lockedByCommit}
-                  icon={<Plus className="h-3.5 w-3.5" />}
-                  onClick={() => void handleAddTarget()}
-                >
-                  {t('targets.ui.add_target', 'Add Target')}
-                </Button>
-              }
-            />
-
-            {state.displays.length === 0 ? (
-              <EmptyState
-                compact
-                icon={<Monitor className="h-5 w-5" />}
-                title={t('targets.displays_empty', 'No displays configured yet')}
-                description={t(
-                  'targets.displays_empty_hint',
-                  'Bind displays on the Displays page before mapping target inputs.',
-                )}
-                action={
-                  <Button variant="primary" size="sm" onClick={() => navigate('displays')}>
-                    {t('workbench.go_displays', 'Configure Displays')}
-                  </Button>
-                }
-              />
-            ) : state.targets.length === 0 ? (
-              <EmptyState
-                compact
-                icon={<Layers className="h-5 w-5" />}
-                title={t('targets.targets_empty', 'No target hosts yet')}
-                description={t(
-                  'targets.target_description',
-                  'Add a target host (e.g. Work Laptop or Gaming PC) and map its monitor inputs.',
-                )}
-              />
-            ) : (
-              <div className="space-y-3" data-testid="targets-matrix">
-                {state.targets.map((target) => {
-                  const mappedCount = target.inputs.length;
-                  const canPreview =
-                    !state.dirty &&
-                    !lockedByCommit &&
-                    mappedCount > 0 &&
-                    !state.preview.active &&
-                    !state.preview.pending;
-
-                  return (
-                    <div
-                      key={target.id}
-                      data-target-row={target.id}
-                      className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface-subtle)] p-3.5 space-y-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2.5">
-                        <div className="flex items-center gap-2 flex-1 min-w-[200px]">
-                          <input
-                            type="text"
-                            aria-label={`${t('targets.target_name', 'Target Name')} ${target.id}`}
-                            className="dk-input max-w-[280px]"
-                            value={targetNameDrafts[target.id] ?? target.name}
-                            disabled={lockedByCommit}
-                            onChange={(ev) =>
-                              setTargetNameDrafts((prev) => ({
-                                ...prev,
-                                [target.id]: ev.target.value,
-                              }))
-                            }
-                            onBlur={() => void handleCommitTargetName(target)}
-                            onKeyDown={(ev) => {
-                              if (ev.key === 'Enter') {
-                                ev.currentTarget.blur();
-                              }
-                            }}
-                          />
-                          <Badge tone={mappedCount > 0 ? 'accent' : 'neutral'} size="sm">
-                            {t(
-                              'targets.mapped_count',
-                              { count: mappedCount },
-                              `${mappedCount} mapped`,
-                            )}
-                          </Badge>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            loading={startingPreviewId === target.id}
-                            disabled={!canPreview}
-                            title={
-                              state.dirty
-                                ? t('targets.ui.preview_save_first', 'Save draft changes before previewing.')
-                                : undefined
-                            }
-                            icon={<Play className="h-3.5 w-3.5" />}
-                            onClick={() => void handleStartPreview(target.id)}
-                          >
-                            {t('targets.ui.preview_start', 'Preview 5s')}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={mutating || lockedByCommit}
-                            aria-label={`${t('targets.remove_target', 'Remove Target')} ${target.name}`}
-                            icon={<Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />}
-                            onClick={() => setConfirmAction({ kind: 'delete-target', target })}
-                          />
-                        </div>
-                      </div>
-
-                      {/* 逐屏输入方案 Select 矩阵 */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                        {state.displays.map((disp) => {
-                          const mapping = target.inputs.find((i) => i.display_id === disp.id);
-                          const currentSchemeId = mapping?.scheme_id ?? '';
-                          const pres = state.presence[disp.id];
-                          const isOnline = pres?.available ?? false;
-
-                          const selectId = `target-${target.id}-display-${disp.id}`;
-                          return (
-                            <div
-                              key={disp.id}
-                              className="rounded-[var(--radius-sm)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-2.5 space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-2 text-[12px]">
-                                <label
-                                  htmlFor={selectId}
-                                  className="font-medium text-[var(--text-primary)] truncate"
-                                >
-                                  {disp.name}
-                                </label>
-                                <span
-                                  aria-label={isOnline ? 'online' : 'offline'}
-                                  className={[
-                                    'h-2 w-2 rounded-full shrink-0',
-                                    isOnline
-                                      ? 'bg-[var(--success-dot)]'
-                                      : pres?.stale
-                                        ? 'bg-[var(--warning-dot)]'
-                                        : 'bg-[var(--text-tertiary)]',
-                                  ].join(' ')}
-                                />
-                              </div>
-                              <Select
-                                id={selectId}
-                                value={currentSchemeId}
-                                disabled={mutating || lockedByCommit}
-                                placeholder={t('targets.ui.unmapped', 'Unmapped')}
-                                options={schemeOptions}
-                                onChange={(val) =>
-                                  void handleTargetInputChange(target, disp.id, val)
-                                }
-                              />
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </Card>
-
-          {/* 确认删除 / 放弃草稿 / 重新读取弹窗（绝不使用 window.confirm） */}
+          {/* 删除目标 / 屏组保留二次确认弹窗 */}
           <ConfirmModal
-            open={Boolean(confirmAction && confirmModalCopy)}
+            open={confirmAction !== null}
             onClose={() => setConfirmAction(null)}
-            onConfirm={() => void handleExecuteConfirmModal()}
-            title={confirmModalCopy?.title ?? ''}
-            description={confirmModalCopy?.description}
-            confirmLabel={confirmModalCopy?.confirmLabel}
+            onConfirm={handleConfirmDelete}
+            title={
+              confirmAction?.kind === 'delete-group'
+                ? t('targets.remove_group', '移除屏组？')
+                : t('targets.remove_target', '移除电脑目标？')
+            }
+            description={
+              confirmAction
+                ? `${confirmAction.kind === 'delete-group' ? confirmAction.group.name : confirmAction.target.name} — ${t(
+                    'targets.confirm_remove',
+                    '从草稿中移除此项目？点击「保存生效」后更新后台配置。',
+                  )}`
+                : undefined
+            }
+            confirmLabel={t('common.remove', 'Remove')}
             cancelLabel={t('common.cancel', 'Cancel')}
-            danger={confirmModalCopy?.danger}
-            loading={confirmBusy}
+            danger
           />
         </>
       )}
-
-      {/* 两阶段提交确认弹窗（保持挂载于离线分支外，取消时 100% 保留未保存草稿） */}
-      <TargetsCommitModal
-        open={commitModalOpen}
-        commit={state?.commit}
-        groupCount={state?.groups.length ?? 0}
-        targetCount={state?.targets.length ?? 0}
-        applying={applyingCommit}
-        cancelling={cancellingCommit}
-        querying={queryingCommit}
-        onCancel={() => void handleCancelCommit()}
-        onApply={() => void handleApplyCommit()}
-        onQuery={() => void handleQueryCommit()}
-      />
     </section>
   );
 }

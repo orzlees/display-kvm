@@ -129,7 +129,7 @@ export function AutomationPage() {
         title={t('automation.title', 'Automation')}
         description={t(
           'automation.subtitle',
-          'Automate display switching using hardware events, USB presence state, and daily schedules.',
+          '设置插拔 USB 扩展坞、系统唤醒或每天固定时间时自动切换显示器输入，无需手动操作。',
         )}
         actions={
           <Button
@@ -174,10 +174,18 @@ export function AutomationPage() {
       ) : (
         <>
           {activeTab === 'rules' && rulesState && (
-            <RulesTab state={rulesState} onRefresh={handleRefreshTab} />
+            <RulesTab
+              state={rulesState}
+              onStateChange={setRulesState}
+              onRefresh={handleRefreshTab}
+            />
           )}
           {activeTab === 'schedules' && schedulesState && (
-            <SchedulesTab state={schedulesState} onRefresh={handleRefreshTab} />
+            <SchedulesTab
+              state={schedulesState}
+              onStateChange={setSchedulesState}
+              onRefresh={handleRefreshTab}
+            />
           )}
           {activeTab === 'records' && rulesState && (
             <RecordsTab

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"runtime"
 	"time"
@@ -27,13 +28,17 @@ type workbenchGroup struct {
 }
 
 type workbenchDisplay struct {
-	ID         model.DisplayID          `json:"id"`
-	Name       string                   `json:"name"`
-	Available  bool                     `json:"available"`
-	Reason     string                   `json:"reason"`
-	Selected   bool                     `json:"selected"`
-	Diagnostic *presentation.Diagnostic `json:"diagnostic,omitempty"`
-	Targets    []workbenchTargetCard    `json:"targets"`
+	ID                model.DisplayID          `json:"id"`
+	Name              string                   `json:"name"`
+	Available         bool                     `json:"available"`
+	Reason            string                   `json:"reason"`
+	Selected          bool                     `json:"selected"`
+	DDCStatus         string                   `json:"ddc_status,omitempty"`
+	DDCMessage        string                   `json:"ddc_message,omitempty"`
+	CurrentInputValue *uint16                  `json:"current_input_value,omitempty"`
+	CurrentInputLabel string                   `json:"current_input_label,omitempty"`
+	Diagnostic        *presentation.Diagnostic `json:"diagnostic,omitempty"`
+	Targets           []workbenchTargetCard    `json:"targets"`
 }
 
 type workbenchResponse struct {
@@ -52,6 +57,7 @@ func (s *Server) registerWorkbenchRoutes() {
 	s.mux.HandleFunc("POST /api/v1/switch/confirm", s.handleWorkbenchConfirm)
 	s.mux.HandleFunc("POST /api/v1/reconnect", s.handleWorkbenchReconnect)
 	s.mux.HandleFunc("POST /api/v1/refresh", s.handleWorkbenchRefresh)
+	s.mux.HandleFunc("POST /api/v1/daemon/start", s.handleDaemonStart)
 }
 
 func (s *Server) workbenchSnapshot() workbenchResponse {
@@ -136,6 +142,11 @@ func (s *Server) workbenchSnapshot() workbenchResponse {
 		}
 	}
 
+	var diagCache map[model.DisplayID]*DisplayDiagnosticSnapshot
+	if s.displays != nil {
+		diagCache = s.displays.diagnosticsSnapshot()
+	}
+
 	for _, d := range view.Displays {
 		wd := workbenchDisplay{
 			ID:         d.ID,
@@ -145,6 +156,15 @@ func (s *Server) workbenchSnapshot() workbenchResponse {
 			Selected:   d.Selected,
 			Diagnostic: d.Diagnostic,
 			Targets:    []workbenchTargetCard{},
+		}
+		if snap := diagCache[d.ID]; snap != nil {
+			wd.DDCStatus = snap.DDCStatus
+			wd.DDCMessage = snap.DDCMessage
+			wd.CurrentInputLabel = snap.CurrentInputLabel
+			if snap.CurrentInputValue != nil {
+				v := *snap.CurrentInputValue
+				wd.CurrentInputValue = &v
+			}
 		}
 		if connected {
 			for _, t := range cfg.Targets {
@@ -303,6 +323,43 @@ func (s *Server) handleWorkbenchRefresh(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := s.service.Refresh(r.Context()); err != nil {
 		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, s.workbenchSnapshot())
+}
+
+func (s *Server) handleDaemonStart(w http.ResponseWriter, r *http.Request) {
+	if s.service == nil {
+		s.writeError(w, http.StatusServiceUnavailable, &apiError{
+			status:  http.StatusServiceUnavailable,
+			code:    model.CodeDaemonUnavailable,
+			message: "共享后台服务不可用",
+		})
+		return
+	}
+	var empty struct{}
+	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &empty) {
+		return
+	}
+	if s.host == nil {
+		s.writeError(w, http.StatusNotImplemented, &apiError{
+			status:  http.StatusNotImplemented,
+			code:    model.CodeUnsupportedOperation,
+			message: "当前运行模式不支持内置启动后台服务，请手动运行 displaykvmd",
+		})
+		return
+	}
+	if err := s.host.StartDaemon(r.Context()); err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			s.writeError(w, http.StatusNotImplemented, &apiError{
+				status:  http.StatusNotImplemented,
+				code:    model.CodeUnsupportedOperation,
+				message: "当前宿主未启用内置后台启动器",
+				cause:   err,
+			})
+			return
+		}
+		s.writeError(w, 0, err)
 		return
 	}
 	s.writeJSON(w, http.StatusOK, s.workbenchSnapshot())

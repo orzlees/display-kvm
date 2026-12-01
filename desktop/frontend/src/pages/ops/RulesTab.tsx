@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  CheckCircle2,
   Edit3,
   Plus,
   RefreshCw,
-  ShieldCheck,
+  Save,
   Trash2,
   Usb,
   Zap,
@@ -18,18 +17,15 @@ import {
   CardHeader,
   ConfirmModal,
   EmptyState,
-  Modal,
   SegmentedControl,
   Select,
   Switch,
 } from '../../components/ui';
-import type { BadgeTone, SelectOption } from '../../components/ui';
+import type { SelectOption } from '../../components/ui';
 import { useApp } from '../../context/AppContext';
 import { api, ApiError } from '../../lib/api';
-import { reconcileAfterCommitApply } from '../../lib/commitSync';
 import type {
   AutomationRule,
-  CommitStatus,
   EventKind,
   RuleCondition,
   RulesStateResponse,
@@ -150,48 +146,20 @@ function ruleToForm(rule: AutomationRule): RuleFormState {
   };
 }
 
-function commitPhaseTone(phase?: string): BadgeTone {
-  switch (phase) {
-    case 'applied':
-    case 'saved':
-      return 'success';
-    case 'failed':
-      return 'danger';
-    case 'accepted':
-    case 'saving':
-    case 'applying':
-    case 'unknown':
-      return 'warning';
-    default:
-      return 'neutral';
-  }
-}
-
 export interface RulesTabProps {
   state: RulesStateResponse;
+  onStateChange?: (next: RulesStateResponse) => void;
   onRefresh: () => Promise<void>;
 }
 
-export function RulesTab({ state, onRefresh }: RulesTabProps) {
-  const { daemon, t, toast, reconnect } = useApp();
+export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
+  const { t, toast } = useApp();
 
   const [form, setForm] = useState<RuleFormState | null>(null);
   const [formError, setFormError] = useState<string>('');
   const [busy, setBusy] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<AutomationRule | null>(null);
-  const [pendingCommit, setPendingCommit] = useState<{
-    commit: CommitStatus;
-    generation: string;
-    summary: string;
-  } | null>(null);
-  const [commitBusy, setCommitBusy] = useState(false);
-  const unmountAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    unmountAbortRef.current = controller;
-    return () => controller.abort();
-  }, []);
 
   const capabilityMap = useMemo(() => {
     const map = new Map<EventKind, (typeof state.capabilities)[number]>();
@@ -412,7 +380,7 @@ export function RulesTab({ state, onRefresh }: RulesTabProps) {
     }
   };
 
-  const handlePrepareSave = async () => {
+  const handleSaveOneClick = async () => {
     if (!form) return;
     setFormError('');
     const next = buildNextRules(form);
@@ -422,17 +390,20 @@ export function RulesTab({ state, onRefresh }: RulesTabProps) {
     }
     setBusy(true);
     try {
-      const resp = await api.prepareRules({
+      const updated = await api.saveRules({
         generation: state.generation,
         rules: next.rules,
       });
-      if (resp.commit) {
-        setPendingCommit({
-          commit: resp.commit,
-          generation: resp.generation || state.generation,
-          summary: `${form.isNew ? t('common.add', 'Add') : t('common.edit', 'Update')} ${next.rule.id}`,
-        });
+      if (onStateChange) {
+        onStateChange(updated);
+      } else {
+        await onRefresh();
       }
+      setForm(null);
+      toast({
+        title: t('rules.notice.saved_applied', '规则已保存并生效'),
+        tone: 'success',
+      });
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : String(err);
       setFormError(msg);
@@ -446,19 +417,23 @@ export function RulesTab({ state, onRefresh }: RulesTabProps) {
     if (!state.writable) return;
     setBusy(true);
     try {
-      const resp = await api.toggleRule(rule.id, {
+      const nextRules = state.rules.map((item) =>
+        item.id === rule.id ? { ...item, enabled } : item,
+      );
+      const updated = await api.saveRules({
         generation: state.generation,
-        enabled,
+        rules: nextRules,
       });
-      if (resp.commit && resp.commit.phase !== 'applied') {
-        setPendingCommit({
-          commit: resp.commit,
-          generation: resp.generation || state.generation,
-          summary: `${enabled ? t('common.enabled', 'Enable') : t('common.disabled', 'Disable')} ${rule.id}`,
-        });
+      if (onStateChange) {
+        onStateChange(updated);
       } else {
         await onRefresh();
       }
+      toast({
+        title: t('rules.notice.saved_applied', '规则状态已更新并生效'),
+        tone: 'success',
+        duration: 2200,
+      });
     } catch (err) {
       toast({
         title: err instanceof ApiError ? err.message : String(err),
@@ -473,22 +448,22 @@ export function RulesTab({ state, onRefresh }: RulesTabProps) {
     if (!deleteTarget) return;
     setBusy(true);
     try {
-      const resp = await api.deleteRule(deleteTarget.id, { generation: state.generation });
       const deletedId = deleteTarget.id;
+      const remaining = state.rules.filter((item) => item.id !== deletedId);
+      const updated = await api.saveRules({
+        generation: state.generation,
+        rules: remaining,
+      });
       setDeleteTarget(null);
       if (form && !form.isNew && form.id === deletedId) {
         setForm(null);
       }
-      if (resp.commit && resp.commit.phase !== 'applied') {
-        setPendingCommit({
-          commit: resp.commit,
-          generation: resp.generation || state.generation,
-          summary: `${t('common.delete', 'Delete')} ${deletedId}`,
-        });
+      if (onStateChange) {
+        onStateChange(updated);
       } else {
-        toast({ title: t('rules.notice.applied', 'Rule deleted.'), tone: 'success' });
         await onRefresh();
       }
+      toast({ title: t('rules.notice.deleted', '规则已删除'), tone: 'success' });
     } catch (err) {
       toast({
         title: err instanceof ApiError ? err.message : String(err),
@@ -496,111 +471,6 @@ export function RulesTab({ state, onRefresh }: RulesTabProps) {
       });
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handleApplyCommit = async () => {
-    if (!pendingCommit) return;
-    setCommitBusy(true);
-    try {
-      const resp = await api.applyRules({
-        generation: pendingCommit.generation,
-        commit_id: pendingCommit.commit.id,
-        confirmed: true,
-      });
-      if (resp.commit) {
-        setPendingCommit((prev) => (prev ? { ...prev, commit: resp.commit! } : null));
-      }
-      // 常驻热重载模式下 Apply 即返回 applied 且连接保持在线（0 次重连瞬时完成）；
-      // 仅当旧版后台或真实断连时才走有界只读重连与状态查询兜底（绝不重放 Apply）。
-      const signal = unmountAbortRef.current?.signal;
-      const synced = await reconcileAfterCommitApply({
-        commit: resp.commit ?? pendingCommit.commit,
-        alreadyConnected:
-          daemon.connected &&
-          (resp.commit?.phase === 'applied' || resp.commit?.phase === 'failed'),
-        reconnect: () => reconnect({ silent: true }),
-        queryCommit: (commitId) => api.queryRulesCommit(commitId),
-        signal,
-      });
-      if (signal?.aborted) return;
-      if (synced.latestCommit) {
-        setPendingCommit((prev) => (prev ? { ...prev, commit: synced.latestCommit! } : null));
-      }
-      if (synced.reconnected && synced.commitPhase === 'applied') {
-        toast({
-          title: t('rules.notice.applied', 'Rule changes saved and applied.'),
-          tone: 'success',
-        });
-        setForm(null);
-        setPendingCommit(null);
-        await onRefresh();
-      } else if (synced.reconnected && synced.commitPhase === 'failed') {
-        toast({
-          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
-          tone: 'danger',
-        });
-      } else if (!synced.reconnected) {
-        toast({
-          title: t(
-            'devices.notice.reconnecting_pending',
-            'Commit submitted; daemon is still restarting. Query status or reconnect shortly.',
-          ),
-          tone: 'warning',
-        });
-      }
-    } catch (err) {
-      toast({
-        title: err instanceof ApiError ? err.message : String(err),
-        tone: 'danger',
-      });
-    } finally {
-      setCommitBusy(false);
-    }
-  };
-
-  const handleQueryCommit = async () => {
-    if (!pendingCommit) return;
-    setCommitBusy(true);
-    try {
-      const signal = unmountAbortRef.current?.signal;
-      const synced = await reconcileAfterCommitApply({
-        commit: pendingCommit.commit,
-        alreadyConnected: daemon.connected,
-        forceQuery: true,
-        reconnect: () => reconnect({ silent: true }),
-        queryCommit: (commitId) => api.queryRulesCommit(commitId),
-        signal,
-      });
-      if (signal?.aborted) return;
-      if (synced.latestCommit) {
-        setPendingCommit((prev) => (prev ? { ...prev, commit: synced.latestCommit! } : null));
-      }
-      if (synced.reconnected && synced.commitPhase === 'applied') {
-        toast({ title: t('rules.notice.queried', 'Commit confirmed applied.'), tone: 'success' });
-        setForm(null);
-        setPendingCommit(null);
-        await onRefresh();
-      } else if (synced.reconnected && synced.commitPhase === 'failed') {
-        toast({
-          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
-          tone: 'danger',
-        });
-      } else if (synced.latestState) {
-        toast({ title: t('devices.notice.queried', 'Commit status refreshed.'), tone: 'info' });
-      } else if (synced.error) {
-        toast({
-          title: synced.error instanceof ApiError ? synced.error.message : String(synced.error),
-          tone: 'danger',
-        });
-      }
-    } catch (err) {
-      toast({
-        title: err instanceof ApiError ? err.message : String(err),
-        tone: 'danger',
-      });
-    } finally {
-      setCommitBusy(false);
     }
   };
 
@@ -776,7 +646,7 @@ export function RulesTab({ state, onRefresh }: RulesTabProps) {
         <Card>
           <CardHeader
             title={form.isNew ? t('rules.new', 'New Rule') : `${t('rules.edit', 'Edit Rule')}: ${form.id}`}
-            description={t('rules.draft_review_hint', 'Changes stay local until prepared and confirmed in the two-phase commit dialog.')}
+            description={t('rules.draft_save_hint', '配置触发条件与切屏目标后，点击「保存生效」即可立即启用。')}
             action={
               <Switch
                 checked={form.enabled}
@@ -1143,10 +1013,10 @@ export function RulesTab({ state, onRefresh }: RulesTabProps) {
               <Button
                 variant="primary"
                 loading={busy}
-                icon={<ShieldCheck className="h-3.5 w-3.5" />}
-                onClick={() => void handlePrepareSave()}
+                icon={<Save className="h-3.5 w-3.5" />}
+                onClick={() => void handleSaveOneClick()}
               >
-                {t('rules.review_save', 'Prepare & Save')}
+                {t('targets.ui.save_apply', '保存生效')}
               </Button>
             </div>
           </CardFooter>
@@ -1169,64 +1039,6 @@ export function RulesTab({ state, onRefresh }: RulesTabProps) {
         danger
         loading={busy}
       />
-
-      {/* 两阶段提交确认弹窗 */}
-      <Modal
-        open={pendingCommit !== null}
-        onClose={() => {
-          if (!commitBusy) setPendingCommit(null);
-        }}
-        title={t('rules.confirm_changes', 'Confirm Rule Changes')}
-        description={pendingCommit?.summary}
-        size="sm"
-        footer={
-          pendingCommit ? (
-            <>
-              <Button variant="ghost" onClick={() => setPendingCommit(null)} disabled={commitBusy}>
-                {t('rules.dismiss_save', 'Dismiss')}
-              </Button>
-              {pendingCommit.commit.phase !== 'accepted' && (
-                <Button variant="secondary" loading={commitBusy} onClick={() => void handleQueryCommit()}>
-                  {t('rules.query_save', 'Query Status')}
-                </Button>
-              )}
-              {pendingCommit.commit.phase === 'accepted' && (
-                <Button
-                  variant="primary"
-                  loading={commitBusy}
-                  icon={<CheckCircle2 className="h-3.5 w-3.5" />}
-                  onClick={() => void handleApplyCommit()}
-                >
-                  {t('rules.confirm_save', 'Confirm & Apply')}
-                </Button>
-              )}
-            </>
-          ) : undefined
-        }
-      >
-        {pendingCommit && (
-          <div className="space-y-3 text-[12.5px]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--text-secondary)]">{t('common.status', 'Status')}</span>
-              <Badge tone={commitPhaseTone(pendingCommit.commit.phase)} dot>
-                {t(`rules.phase.${pendingCommit.commit.phase}`, pendingCommit.commit.phase)}
-              </Badge>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--text-secondary)]">Commit ID</span>
-              <code className="font-mono text-[11.5px] text-[var(--text-primary)]">{pendingCommit.commit.id}</code>
-            </div>
-            <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-              {t('rules.commit_accepted', 'The daemon prepared this change. Confirm to persist and apply it live.')}
-            </p>
-            {pendingCommit.commit.error && (
-              <div className="rounded-[var(--radius-sm)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[var(--danger)]">
-                {pendingCommit.commit.error.message}
-              </div>
-            )}
-          </div>
-        )}
-      </Modal>
     </div>
   );
 }

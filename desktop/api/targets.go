@@ -53,6 +53,7 @@ func (s *Server) registerTargetRoutes() {
 	s.mux.HandleFunc("POST /api/v1/targets/discard", s.handleTargetsDiscard)
 	s.mux.HandleFunc("POST /api/v1/targets/prepare", s.handleTargetsPrepare)
 	s.mux.HandleFunc("POST /api/v1/targets/apply", s.handleTargetsApply)
+	s.mux.HandleFunc("POST /api/v1/targets/save", s.handleTargetsSave)
 	s.mux.HandleFunc("POST /api/v1/targets/commit/query", s.handleTargetsCommitQuery)
 	s.mux.HandleFunc("POST /api/v1/targets/commit/cancel", s.handleTargetsCommitCancel)
 	s.mux.HandleFunc("POST /api/v1/targets/preview/start", s.handleTargetsPreviewStart)
@@ -937,4 +938,187 @@ func randomTargetItemID(prefix string) (string, error) {
 		return "", err
 	}
 	return prefix + "-" + hex.EncodeToString(raw[:]), nil
+}
+
+// handleTargetsSave 一键保存目标主机、屏组与按需自动补充的输入方案（auto_schemes）：
+// 内部在单次原子请求内执行 Validate -> PrepareConfig -> ApplyCommit -> settleHotReloadCommit -> HotReloadSync，
+// 保留显示器身份与校准依据不丢失，并返回刷新后的 TargetsView。
+func (s *Server) handleTargetsSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Generation  model.RuntimeGeneration `json:"generation,omitempty"`
+		Targets     []model.Target          `json:"targets"`
+		Groups      []model.Group           `json:"groups"`
+		AutoSchemes []model.InputScheme     `json:"auto_schemes,omitempty"`
+	}
+	if !s.decodeJSON(w, r, documentJSONMaxBytes, &req) {
+		return
+	}
+	m := s.targets
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.service == nil {
+		s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeDaemonUnavailable, message: "共享后台服务不可用"})
+		return
+	}
+	if m.unresolvedLocked() {
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未确认结果的提交，请先查询原提交编号"})
+		return
+	}
+	snapshot, err := m.service.ManagementSnapshot(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if req.Generation != "" && req.Generation != snapshot.Generation {
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "generation", message: "后台运行代已变更，请刷新后再保存"})
+		return
+	}
+	baseCfg, err := config.Load(bytes.NewReader(snapshot.Configuration))
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	cfg, err := cloneFullConfig(baseCfg)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	for _, sc := range req.AutoSchemes {
+		if sc.Protocol == "" {
+			sc.Protocol = model.ProtocolVCP
+		}
+		if sc.Protocol == model.ProtocolVCP && sc.VCPCode == 0 {
+			sc.VCPCode = 0x60
+		}
+		if err := sc.Validate(); err != nil {
+			s.writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		replaced := false
+		for i := range cfg.InputSchemes {
+			if cfg.InputSchemes[i].ID == sc.ID {
+				cfg.InputSchemes[i] = sc
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			cfg.InputSchemes = append(cfg.InputSchemes, sc)
+		}
+	}
+
+	targets := make([]model.Target, 0, len(req.Targets))
+	for _, t := range req.Targets {
+		if t.ID == "" {
+			id, idErr := randomTargetItemID("target")
+			if idErr != nil {
+				s.writeError(w, http.StatusInternalServerError, idErr)
+				return
+			}
+			t.ID = model.TargetID(id)
+		}
+		inputs := append([]model.TargetInput{}, t.Inputs...)
+		if inputs == nil {
+			inputs = []model.TargetInput{}
+		}
+		t.Inputs = inputs
+		targets = append(targets, t)
+	}
+	groups := make([]model.Group, 0, len(req.Groups))
+	for _, g := range req.Groups {
+		if g.ID == "" {
+			id, idErr := randomTargetItemID("group")
+			if idErr != nil {
+				s.writeError(w, http.StatusInternalServerError, idErr)
+				return
+			}
+			g.ID = model.GroupID(id)
+		}
+		ids := append([]model.DisplayID{}, g.DisplayIDs...)
+		if ids == nil {
+			ids = []model.DisplayID{}
+		}
+		g.DisplayIDs = ids
+		groups = append(groups, g)
+	}
+	cfg.Targets = targets
+	cfg.Groups = groups
+
+	if err := cfg.Validate(); err != nil {
+		s.writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	var encoded bytes.Buffer
+	if err := config.Encode(&encoded, cfg); err != nil {
+		s.writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	commitID, err := coreclient.NewCommitID(snapshot.Generation)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	prepResp, err := m.service.Management(r.Context(), model.ManagementRequest{
+		Action:             model.ManagementPrepareConfig,
+		ExpectedGeneration: snapshot.Generation,
+		CommitID:           commitID,
+		Confirmed:          true,
+		Data:               encoded.Bytes(),
+	})
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	if prepResp.Commit == nil || prepResp.Commit.ID != commitID || prepResp.Commit.Phase != model.CommitAccepted {
+		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回有效的预备提交回执"})
+		return
+	}
+	applyResp, err := m.service.Management(r.Context(), model.ManagementRequest{
+		Action:             model.ManagementApplyCommit,
+		ExpectedGeneration: snapshot.Generation,
+		CommitID:           commitID,
+		Confirmed:          true,
+	})
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if applyResp.Commit == nil || applyResp.Commit.ID != commitID {
+		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回匹配的应用提交回执"})
+		return
+	}
+	settled, synced := settleHotReloadCommit(r.Context(), m.service, commitID, applyResp)
+	if settled.Commit != nil && settled.Commit.ID == commitID {
+		applyResp = settled
+	}
+	if applyResp.Commit != nil && applyResp.Commit.Phase == model.CommitFailed {
+		if applyResp.Commit.Error != nil {
+			s.writeError(w, 0, applyResp.Commit.Error)
+		} else {
+			s.writeError(w, http.StatusInternalServerError, &apiError{status: http.StatusInternalServerError, code: model.CodeIO, message: "保存目标与屏组配置失败"})
+		}
+		return
+	}
+	if synced {
+		if newCfg, devGen, ok := m.service.ConfigSnapshot(); ok {
+			if clonedDraft, cErr := cloneFullConfig(newCfg); cErr == nil {
+				if clonedBase, bErr := cloneFullConfig(newCfg); bErr == nil {
+					m.draft = &clonedDraft
+					m.base = clonedBase
+				}
+			}
+			if newGen := m.service.ManagementGeneration(); newGen != "" {
+				m.generation = newGen
+			} else if applyResp.Commit != nil && applyResp.Commit.EffectiveGeneration != "" {
+				m.generation = applyResp.Commit.EffectiveGeneration
+			}
+			m.deviceGeneration = devGen
+		}
+	} else {
+		_ = m.loadLocked(r.Context(), false)
+	}
+	m.commit = nil
+	m.applySent = false
+	m.revision++
+	s.writeJSON(w, http.StatusOK, m.viewLocked())
 }

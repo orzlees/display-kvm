@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/orzlee/displayKvm/desktop/app"
 	"github.com/orzlee/displayKvm/desktop/i18n"
@@ -73,6 +74,7 @@ type RuntimeOptions struct {
 	OnStateSync          func()
 	OnHotkeyStatusChange func([]HotkeyStatus)
 	OnShutdown           func()
+	DaemonLauncher       *DaemonLauncher
 	Pages                []Page
 }
 
@@ -308,6 +310,15 @@ func RunWithOptions(opts RuntimeOptions) error {
 		go func() {
 			if err := service.Reconnect(ctx); err != nil {
 				log.Printf("首次连接桌面后台失败：%v", err)
+				if opts.DaemonLauncher != nil && ctx.Err() == nil {
+					startCtx, cancelStart := context.WithTimeout(ctx, 8*time.Second)
+					defer cancelStart()
+					if startErr := opts.DaemonLauncher.Start(startCtx, service); startErr != nil {
+						log.Printf("自动拉起随包 displaykvmd 后台失败（保持离线可用）：%v", startErr)
+					} else {
+						log.Printf("已自动拉起并连接随包 displaykvmd 后台")
+					}
+				}
 			}
 		}()
 	})

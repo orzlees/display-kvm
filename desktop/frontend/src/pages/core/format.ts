@@ -1,6 +1,51 @@
 import type { InputScheme, PresentationDiagnostic } from '../../types/api';
 import { ApiError } from '../../lib/api';
 
+export interface QuickPortPreset {
+  id: string;
+  schemeId: string;
+  label: string;
+  protocol: 'vcp';
+  vcp_code: number;
+  value: number;
+}
+
+/**
+ * 标准 MCCS VCP 0x60 常用输入口预设，用于显示器快捷配置及目标映射矩阵一键选用。
+ */
+export const BUILT_IN_PORT_PRESETS: QuickPortPreset[] = [
+  { id: 'dp1', schemeId: 'preset-dp1', label: 'DisplayPort 1 (15)', protocol: 'vcp', vcp_code: 0x60, value: 15 },
+  { id: 'dp2', schemeId: 'preset-dp2', label: 'DisplayPort 2 (16)', protocol: 'vcp', vcp_code: 0x60, value: 16 },
+  { id: 'hdmi1', schemeId: 'preset-hdmi1', label: 'HDMI 1 (17)', protocol: 'vcp', vcp_code: 0x60, value: 17 },
+  { id: 'hdmi2', schemeId: 'preset-hdmi2', label: 'HDMI 2 (18)', protocol: 'vcp', vcp_code: 0x60, value: 18 },
+  { id: 'usbc', schemeId: 'preset-usbc', label: 'USB-C (27)', protocol: 'vcp', vcp_code: 0x60, value: 27 },
+];
+
+export function formatInputPortValue(value: number): string {
+  switch (value) {
+    case 1:
+      return 'VGA 1 (1)';
+    case 2:
+      return 'VGA 2 (2)';
+    case 3:
+      return 'DVI 1 (3)';
+    case 4:
+      return 'DVI 2 (4)';
+    case 15:
+      return 'DisplayPort 1 (15)';
+    case 16:
+      return 'DisplayPort 2 (16)';
+    case 17:
+      return 'HDMI 1 (17)';
+    case 18:
+      return 'HDMI 2 (18)';
+    case 27:
+      return 'USB-C (27)';
+    default:
+      return `输入值 ${value}`;
+  }
+}
+
 /**
  * 解析十进制或 0x 十六进制 VCP 特性码（合法范围 1..255）。
  */

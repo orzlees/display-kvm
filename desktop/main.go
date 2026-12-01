@@ -18,12 +18,14 @@ import (
 	"github.com/orzlee/displayKvm/internal/settings"
 )
 
-// hostBridgeAdapter 将 desktop/api.HostBridge 桥接至 Wails 原生宿主主题管理与事件总线。
+// hostBridgeAdapter 将 desktop/api.HostBridge 桥接至 Wails 原生宿主主题管理、事件总线与按需后台拉起。
 // desktop:language 由 host.languageTarget 直接推送，desktop:theme 由 host.ThemeManager
 // 推送带 effective/systemDark 的完整状态，此处跳过重复转发以避免 Wails 同事件双发。
 type hostBridgeAdapter struct {
-	theme  *host.ThemeManager
-	events *host.EventBridge
+	theme    *host.ThemeManager
+	events   *host.EventBridge
+	launcher *host.DaemonLauncher
+	service  *app.Service
 }
 
 func (a hostBridgeAdapter) SetTheme(theme string) error {
@@ -43,6 +45,13 @@ func (a hostBridgeAdapter) EmitEvent(name string, payload any) {
 	default:
 		a.events.EmitEvent(name, payload)
 	}
+}
+
+func (a hostBridgeAdapter) StartDaemon(ctx context.Context) error {
+	if a.launcher == nil || a.service == nil {
+		return errors.ErrUnsupported
+	}
+	return a.launcher.Start(ctx, a.service)
 }
 
 // hotkeyBridgeAdapter 将 desktop/app/host.HotkeyManager 适配为 desktop/api.HotkeyBridge。
@@ -160,6 +169,7 @@ func main() {
 	bridge := host.NewStartupBridge()
 	bridge.SetLanguage(language)
 	settingsBackend := startup.NewBackend(manager, files, appPath)
+	daemonLauncher := host.NewDaemonLauncher(manager)
 
 	var (
 		serverMu  sync.RWMutex
@@ -179,14 +189,20 @@ func main() {
 		Hotkeys:        hotkeys,
 		InitialHotkeys: initialHotkeys,
 		Events:         events,
+		DaemonLauncher: daemonLauncher,
 		RootHandler: func(service *app.Service) http.Handler {
 			srv, srvErr := api.NewServer(api.Options{
 				Service:  service,
 				Settings: settingsBackend,
 				Dialogs:  bridge,
-				Host:     hostBridgeAdapter{theme: theme, events: events},
-				Hotkeys:  hotkeyBridgeAdapter{manager: hotkeys},
-				Assets:   assets,
+				Host: hostBridgeAdapter{
+					theme:    theme,
+					events:   events,
+					launcher: daemonLauncher,
+					service:  service,
+				},
+				Hotkeys: hotkeyBridgeAdapter{manager: hotkeys},
+				Assets:  assets,
 			})
 			if srvErr != nil {
 				log.Printf("初始化桌面 API 服务器失败：%v", srvErr)

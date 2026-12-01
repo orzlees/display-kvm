@@ -35,6 +35,7 @@ func (s *Server) registerScheduleRoutes() {
 	s.mux.HandleFunc("POST /api/v1/schedules/preview", s.handleSchedulesPreview)
 	s.mux.HandleFunc("POST /api/v1/schedules/prepare", s.handleSchedulesPrepare)
 	s.mux.HandleFunc("POST /api/v1/schedules/apply", s.handleSchedulesApply)
+	s.mux.HandleFunc("POST /api/v1/schedules/save", s.handleSchedulesSave)
 	s.mux.HandleFunc("POST /api/v1/schedules/commit/query", s.handleSchedulesCommitQuery)
 	s.mux.HandleFunc("POST /api/v1/schedules/{id}/toggle", s.handleSchedulesToggle)
 	s.mux.HandleFunc("DELETE /api/v1/schedules/{id}", s.handleSchedulesDelete)
@@ -148,11 +149,10 @@ func encodeSchedulesDocument(items []scheduler.Schedule) ([]byte, error) {
 	}{Version: 1, Schedules: items})
 }
 
-func (s *Server) handleSchedulesGet(w http.ResponseWriter, r *http.Request) {
-	snapshot, cfg, items, statuses, timer, writable, err := s.schedules.loadState(r.Context())
+func (s *Server) buildSchedulesState(ctx context.Context) (schedulesStateResponse, error) {
+	snapshot, cfg, items, statuses, timer, writable, err := s.schedules.loadState(ctx)
 	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
-		return
+		return schedulesStateResponse{}, err
 	}
 	s.schedules.mu.Lock()
 	var commitCopy *model.CommitStatus
@@ -184,7 +184,88 @@ func (s *Server) handleSchedulesGet(w http.ResponseWriter, r *http.Request) {
 	for _, d := range cfg.Displays {
 		resp.Displays = append(resp.Displays, ruleOption{ID: string(d.ID), Name: d.Name})
 	}
+	return resp, nil
+}
+
+func (s *Server) handleSchedulesGet(w http.ResponseWriter, r *http.Request) {
+	resp, err := s.buildSchedulesState(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	s.writeJSON(w, http.StatusOK, resp)
+}
+
+// handleSchedulesSave 一键校验、保存并热重载定时日程列表，返回刷新后的 SchedulesView。
+func (s *Server) handleSchedulesSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Generation model.RuntimeGeneration `json:"generation,omitempty"`
+		Schedules  []scheduler.Schedule    `json:"schedules"`
+	}
+	if !s.decodeJSON(w, r, documentJSONMaxBytes, &req) {
+		return
+	}
+	snapshot, _, _, _, _, _, err := s.schedules.loadState(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	gen := req.Generation
+	if gen == "" {
+		gen = snapshot.Generation
+	}
+	prepResp, err := s.schedules.prepare(r.Context(), gen, "", req.Schedules)
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	if prepResp.Commit == nil || prepResp.Commit.Phase != model.CommitAccepted {
+		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回有效的日程预备回执"})
+		return
+	}
+	commitID := prepResp.Commit.ID
+	m := s.schedules
+	m.mu.Lock()
+	m.applySent = true
+	m.mu.Unlock()
+
+	applyResp, err := m.service.Management(r.Context(), model.ManagementRequest{
+		Action:             model.ManagementApplyCommit,
+		ExpectedGeneration: gen,
+		CommitID:           commitID,
+		Confirmed:          true,
+	})
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err := verifyScheduleCommit(applyResp, commitID, gen); err != nil {
+		s.writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	settled, _ := settleHotReloadCommit(r.Context(), m.service, commitID, applyResp)
+	if err := verifyScheduleCommit(settled, commitID, gen); err == nil {
+		applyResp = settled
+	}
+	if applyResp.Commit != nil && applyResp.Commit.Phase == model.CommitFailed {
+		if applyResp.Commit.Error != nil {
+			s.writeError(w, 0, applyResp.Commit.Error)
+		} else {
+			s.writeError(w, http.StatusInternalServerError, &apiError{status: http.StatusInternalServerError, code: model.CodeIO, message: "保存定时日程失败"})
+		}
+		return
+	}
+	m.mu.Lock()
+	m.commit = nil
+	m.applySent = false
+	m.mu.Unlock()
+
+	state, err := s.buildSchedulesState(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, state)
 }
 
 func (s *Server) handleSchedulesValidate(w http.ResponseWriter, r *http.Request) {
