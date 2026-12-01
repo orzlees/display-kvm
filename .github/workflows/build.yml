@@ -313,7 +313,7 @@ jobs:
 
   macos-test:
     needs: prepare
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -670,7 +670,7 @@ jobs:
   core:
     # 缺前端构建、任一Linux原生物料或任一平台测试失败，完整六平台候选不能开始。
     needs: [prepare, frontend-build, linux-tools, linux-test, macos-test, windows-native]
-    runs-on: macos-26
+    runs-on: macos-15
     env:
       BUILD_VERSION: ${{ needs.prepare.outputs.version }}
       BUILD_RUN_ID: ci-core-${{ github.run_id }}-${{ github.run_attempt }}
@@ -724,7 +724,7 @@ jobs:
   desktop-windows:
     needs: [prepare, frontend-build, core]
     # Windows 核心、GUI 及 ZIP 包装均为 CGO_ENABLED=0 纯 Go 交叉构建且零 macOS 依赖，
-    # 迁移至 ubuntu-24.04 避免与 desktop-macos-arm64 并发争抢 macos-26 Runner。
+    # 迁移至 ubuntu-24.04 避免与 desktop-macos-arm64 并发争抢 macos-15 Runner。
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -786,7 +786,7 @@ jobs:
 
   desktop-macos-arm64:
     needs: [prepare, frontend-build, core]
-    runs-on: macos-26
+    runs-on: macos-15
     env:
       BUILD_RUN_ID: ci-desktop-${{ github.run_id }}-${{ github.run_attempt }}
     steps:

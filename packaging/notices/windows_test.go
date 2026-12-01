@@ -365,7 +365,11 @@ func TestBuildSourcePassesSafeDirectoryAndSurfacesStderr(t *testing.T) {
 	}
 
 	// 非 git 仓库应保留 git stderr 详情，而不是仅返回裸 exit status 128。
+	// 写入指向不存在目录的 .git 指针文件，阻止 git 在 TMPDIR 位于仓库内时向上遍历命中父仓库。
 	nonGitDir := noticeTempDir(t)
+	if err := os.WriteFile(filepath.Join(nonGitDir, ".git"), []byte("gitdir: ./missing-git-dir\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	_, _, _, err = buildSource(nonGitDir)
 	if err == nil {
 		t.Fatal("非 git 目录 buildSource 应失败")
