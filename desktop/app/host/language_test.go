@@ -298,6 +298,13 @@ func TestSettingsProductMainReadsSelectedDocumentAndSharesLanguage(t *testing.T)
 	})
 	bridgeShared, hostShared := false, false
 	ast.Inspect(source, func(node ast.Node) bool {
+		if kv, ok := node.(*ast.KeyValueExpr); ok {
+			if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Language" {
+				if val, ok := kv.Value.(*ast.Ident); ok && languageName != "" && val.Name == languageName {
+					hostShared = true
+				}
+			}
+		}
 		call, ok := node.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -320,14 +327,14 @@ func TestSettingsProductMainReadsSelectedDocumentAndSharesLanguage(t *testing.T)
 	if !bridgeShared || !hostShared {
 		t.Fatal("主入口必须把同一个语言管理器传给原生桥和宿主")
 	}
-	for _, name := range []string{"Profile", "ReadFile", "SystemLanguages", "New", "SetLanguage", "Run"} {
+	for _, name := range []string{"Profile", "ReadFile", "SystemLanguages", "New", "SetLanguage", "RunWithOptions", "NewThemeManager", "NewHotkeyManager", "FS"} {
 		if calls[name] == 0 {
-			t.Errorf("启动必须读取已选文档并共享语言实例，缺少调用：%s", name)
+			t.Errorf("启动必须读取已选文档并装配语言/主题/热键/资产，缺少调用：%s", name)
 		}
 	}
 	for _, name := range []string{"SaveProfile", "OpenWriter", "Save", "Enable", "Disable", "WriteFile"} {
 		if calls[name] != 0 {
-			t.Errorf("语言初始化不得写用户文件或改变系统登录项：%s", name)
+			t.Errorf("启动初始化不得写用户文件或改变系统登录项：%s", name)
 		}
 	}
 }

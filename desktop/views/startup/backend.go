@@ -1,3 +1,4 @@
+// Package startup 提供独立于后台连接的开机自启与完整配置文件持久化后端。
 package startup
 
 import (
@@ -6,12 +7,93 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/orzlee/displayKvm/desktop/app/presentation"
 	"os"
+	"path/filepath"
+	"strings"
 
+	"github.com/orzlee/displayKvm/desktop/app/presentation"
 	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/settings"
 )
+
+// Known与Enabled分别表达能否确认状态和确认后的值；系统读取失败不能伪装成关闭。
+type LoginState struct {
+	Supported bool   `json:"supported"`
+	Known     bool   `json:"known"`
+	Enabled   bool   `json:"enabled"`
+	Ready     *bool  `json:"ready,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type State struct {
+	ConfigPath    string     `json:"config_path"`
+	ConfigKnown   bool       `json:"config_known"`
+	ProfileExists bool       `json:"profile_exists"`
+	ConfigError   string     `json:"config_error,omitempty"`
+	Service       LoginState `json:"service"`
+	Desktop       LoginState `json:"desktop"`
+	Version       string     `json:"version"`
+}
+
+// nil字段表示不改该项。禁用一个启动项不应重新保存历史参数或修改另一启动项，
+// 否则旧路径已失效时会连关闭自动启动都被阻断。
+type SaveRequest struct {
+	ConfigPath     *string
+	ServiceEnabled *bool
+	DesktopEnabled *bool
+	Expected       State
+}
+
+type Outcome struct {
+	Attempted  bool                     `json:"attempted"`
+	Succeeded  bool                     `json:"succeeded"`
+	Unknown    bool                     `json:"unknown"`
+	Message    string                   `json:"message,omitempty"`
+	Diagnostic *presentation.Diagnostic `json:"diagnostic,omitempty"`
+}
+
+type Problem struct {
+	Field      string                   `json:"field,omitempty"`
+	Message    string                   `json:"message"`
+	Diagnostic *presentation.Diagnostic `json:"diagnostic,omitempty"`
+}
+
+// 后端自身的已知故障保存消息键，延迟到当前语言快照呈现；它与系统返回的
+// 原始诊断不同，不能把消息键当作后台原文展示，也不能预先固定为某一种语言。
+type messageError string
+
+func (err messageError) Error() string { return string(err) }
+
+type SaveResult struct {
+	Configuration Outcome   `json:"configuration"`
+	Service       Outcome   `json:"service"`
+	Desktop       Outcome   `json:"desktop"`
+	Problems      []Problem `json:"problems,omitempty"`
+}
+
+// Backend只操作以后登录使用的本地设置，不通过后台快照推断路径，
+// 不包含立即启停服务的方法，桌面离线时也能使用同一能力。
+type Backend interface {
+	Read(context.Context) (State, error)
+	Save(context.Context, SaveRequest) (SaveResult, error)
+	ReadDocument(context.Context, string) (settings.Snapshot, error)
+	SaveDocument(context.Context, string, settings.Document, settings.Revision) (settings.SaveResult, error)
+}
+
+// FileDialogs 保留打开/保存文件对话回调契约；canceled=true 仅表示用户取消选择。
+type FileDialogs struct {
+	Open func(context.Context, string) (string, bool, error)
+	Save func(context.Context, string) (string, bool, error)
+}
+
+func boolValue(value bool) *bool { return &value }
+
+func absolutePath(path string) error {
+	if path == "" || !filepath.IsAbs(path) || strings.ContainsAny(path, "\x00\r\n") {
+		return errors.New("settings.error.absolute_path")
+	}
+	return nil
+}
 
 // Manager只包含共用登录启动能力；适配器不能借保存设置启动或停止当前服务。
 type Manager interface {

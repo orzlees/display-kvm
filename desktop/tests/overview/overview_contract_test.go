@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orzlee/displayKvm/desktop/api"
 	"github.com/orzlee/displayKvm/desktop/app"
 	"github.com/orzlee/displayKvm/desktop/i18n"
 	"github.com/orzlee/displayKvm/desktop/tray"
-	"github.com/orzlee/displayKvm/desktop/views/overview"
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/model"
 )
@@ -94,14 +94,19 @@ func fixture() *fakeClient {
 	return f
 }
 
-func connected(t *testing.T, f *fakeClient) (*app.Service, http.Handler) {
+func connected(t *testing.T, f *fakeClient) (*app.Service, *api.Server) {
 	t.Helper()
 	s := chineseService(t, func() (app.Client, error) { return f, nil })
 	t.Cleanup(s.Close)
 	if err := s.Reconnect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	return s, overview.NewHandler(s)
+	srv, err := api.NewServer(api.Options{Service: s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	return s, srv
 }
 
 func chineseService(t *testing.T, connect app.Connector) *app.Service {
@@ -113,7 +118,24 @@ func chineseService(t *testing.T, connect app.Connector) *app.Service {
 	return app.NewWithLanguage(connect, language)
 }
 
-func request(t *testing.T, h http.Handler, action string, body any, want int) app.View {
+type selectionPayload struct {
+	Kind       string          `json:"kind"`
+	DisplayID  model.DisplayID `json:"display_id,omitempty"`
+	GroupID    model.GroupID   `json:"group_id,omitempty"`
+	TargetID   model.TargetID  `json:"target_id,omitempty"`
+	Generation uint64          `json:"generation"`
+}
+
+func selectionReq(s *app.Service, group bool) selectionPayload {
+	v := s.Snapshot()
+	choice := selectionPayload{Kind: "display", DisplayID: "left", TargetID: "work", Generation: v.Generation}
+	if group {
+		choice.Kind, choice.DisplayID, choice.GroupID = "group", "", "desk"
+	}
+	return choice
+}
+
+func request(t *testing.T, srv *api.Server, method, path string, body any, want int) app.View {
 	t.Helper()
 	var data []byte
 	if body != nil {
@@ -123,37 +145,35 @@ func request(t *testing.T, h http.Handler, action string, body any, want int) ap
 			t.Fatal(err)
 		}
 	}
-	method := http.MethodPost
-	if action == "status" {
-		method = http.MethodGet
+	r := httptest.NewRequest(method, path, bytes.NewReader(data))
+	if body != nil {
+		r.Header.Set("Content-Type", "application/json")
 	}
-	r := httptest.NewRequest(method, "/client/"+action, bytes.NewReader(data))
-	r.Header.Set("Content-Type", "application/json")
+	if method != http.MethodGet && method != http.MethodHead {
+		r.Header.Set(api.TokenHeader, srv.Token())
+	}
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
+	srv.ServeHTTP(w, r)
 	if w.Code != want {
-		t.Fatalf("%s: status=%d body=%s", action, w.Code, w.Body.String())
-	}
-	var response struct {
-		View  app.View `json:"view"`
-		Error string   `json:"error"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
-		t.Fatal(err)
+		t.Fatalf("%s %s: status=%d want=%d body=%s", method, path, w.Code, want, w.Body.String())
 	}
 	if w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("客户端状态不得缓存")
 	}
-	return response.View
-}
-
-func selection(s *app.Service, group bool) app.Selection {
-	v := s.Snapshot()
-	choice := app.Selection{Kind: "display", DisplayID: "left", TargetID: "work", Generation: v.Generation}
-	if group {
-		choice.Kind, choice.DisplayID, choice.GroupID = "group", "", "desk"
+	if want >= 400 {
+		var errResp api.ErrorResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil || errResp.Error == "" {
+			t.Fatalf("错误响应必须是结构化 JSON：%s", w.Body.String())
+		}
+		return app.View{}
 	}
-	return choice
+	var response struct {
+		View app.View `json:"view"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	return response.View
 }
 
 func completed(t *testing.T, s *app.Service) app.View {
@@ -180,13 +200,13 @@ func TestOverviewContract(t *testing.T) {
 		for _, group := range []bool{false, true} {
 			f := fixture()
 			f.release = make(chan struct{})
-			s, h := connected(t, f)
-			choice := selection(s, group)
-			view := request(t, h, "selection", choice, http.StatusOK)
+			s, srv := connected(t, f)
+			choice := selectionReq(s, group)
+			view := request(t, srv, http.MethodPost, "/api/v1/selection", choice, http.StatusOK)
 			if !view.CanSwitch {
 				t.Fatalf("合法选择不可执行: %s", view.BlockedReason)
 			}
-			view = request(t, h, "switch", choice, http.StatusAccepted)
+			view = request(t, srv, http.MethodPost, "/api/v1/switch", choice, http.StatusAccepted)
 			if !view.Busy || len(view.Results) == 0 || view.Results[0].Label != "等待结果" {
 				t.Fatal("等待状态必须来自共享service")
 			}
@@ -204,24 +224,50 @@ func TestOverviewContract(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("切换未到达共享client")
 			}
-			request(t, h, "switch", choice, http.StatusConflict)
+			request(t, srv, http.MethodPost, "/api/v1/switch", choice, http.StatusConflict)
 			close(f.release)
 			view = completed(t, s)
 			if view.Results[0].Label != "已读回目标输入" || view.Results[0].ManualConfirmed {
 				t.Fatal("读回不等于人工看到画面")
 			}
-			request(t, h, "confirm", map[string]any{"requestID": view.RequestID, "displayID": "left"}, http.StatusOK)
+			request(t, srv, http.MethodPost, "/api/v1/switch/confirm", map[string]any{"request_id": view.RequestID, "display_id": "left"}, http.StatusOK)
 			view = s.Snapshot()
 			if !view.Results[0].ManualConfirmed || view.Results[0].State != "confirmed" {
 				t.Fatal("人工确认只能独立标记，不能篡改读回")
 			}
-			request(t, h, "confirm", map[string]any{"requestID": "old-request", "displayID": "left"}, http.StatusConflict)
+			request(t, srv, http.MethodPost, "/api/v1/switch/confirm", map[string]any{"request_id": "old-request", "display_id": "left"}, http.StatusConflict)
 			f.mu.Lock()
 			count := len(f.requests)
 			f.mu.Unlock()
 			if count != 1 {
 				t.Fatalf("重复发送%d次", count)
 			}
+		}
+	})
+
+	t.Run("写操作缺少CSRF令牌或跨站必须拒绝", func(t *testing.T) {
+		f := fixture()
+		s, srv := connected(t, f)
+		choice, _ := json.Marshal(selectionReq(s, false))
+
+		// 缺少 X-DisplayKVM-Token
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/switch", bytes.NewReader(choice))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden || len(f.requests) != 0 {
+			t.Fatalf("缺少会话令牌必须拒绝：code=%d requests=%d", w.Code, len(f.requests))
+		}
+
+		// 跨站 Origin 即使带令牌也必须拒绝
+		r = httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/switch", bytes.NewReader(choice))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set(api.TokenHeader, srv.Token())
+		r.Header.Set("Origin", "https://evil.example")
+		w = httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden || len(f.requests) != 0 {
+			t.Fatalf("跨站来源必须拒绝：code=%d requests=%d", w.Code, len(f.requests))
 		}
 	})
 
@@ -236,12 +282,12 @@ func TestOverviewContract(t *testing.T) {
 			case "ambiguous":
 				f.devices = append(f.devices, model.Device{BackendID: "another", Identity: model.IdentityHints{Path: "right-path"}})
 			}
-			s, h := connected(t, f)
-			v := request(t, h, "selection", selection(s, true), http.StatusOK)
+			s, srv := connected(t, f)
+			v := request(t, srv, http.MethodPost, "/api/v1/selection", selectionReq(s, true), http.StatusOK)
 			if len(v.Displays) != 2 || v.CanSwitch || v.BlockedReason == "" {
 				t.Fatal("不能隐藏不可用屏或允许猜测映射")
 			}
-			request(t, h, "switch", selection(s, true), http.StatusConflict)
+			request(t, srv, http.MethodPost, "/api/v1/switch", selectionReq(s, true), http.StatusConflict)
 			if len(f.requests) != 0 {
 				t.Fatal("预检失败仍发送了请求")
 			}
@@ -253,7 +299,6 @@ func TestOverviewContract(t *testing.T) {
 			f := fixture()
 			base := f.result
 			failure := model.NewError(model.CodeUnreachable, "副显示器无法确认", errors.New("backend readback timed out"))
-			// 使用非空字段和可重试标记，避免零值相等掩盖原始诊断字段丢失。
 			failure.Field, failure.Retryable = "displays.right", true
 			f.result = func(r model.SwitchRequest) (model.SwitchResult, error) {
 				result, _ := base(r)
@@ -264,8 +309,8 @@ func TestOverviewContract(t *testing.T) {
 				}
 				return result, nil
 			}
-			s, h := connected(t, f)
-			request(t, h, "switch", selection(s, true), http.StatusAccepted)
+			s, srv := connected(t, f)
+			request(t, srv, http.MethodPost, "/api/v1/switch", selectionReq(s, true), http.StatusAccepted)
 			v := completed(t, s)
 			if len(v.Results) != 2 || v.Results[0].State != "confirmed" || v.Results[1].State != string(state) {
 				t.Fatal("逐屏结果丢失")
@@ -290,8 +335,8 @@ func TestOverviewContract(t *testing.T) {
 			result.Displays = result.Displays[:1]
 			return result, errors.New("连接中断")
 		}
-		s, h := connected(t, f)
-		request(t, h, "switch", selection(s, true), http.StatusAccepted)
+		s, srv := connected(t, f)
+		request(t, srv, http.MethodPost, "/api/v1/switch", selectionReq(s, true), http.StatusAccepted)
 		v := completed(t, s)
 		if v.Results[0].State != "confirmed" || v.Results[1].State != "unknown" {
 			t.Fatal("部分证据不能被整体错误覆盖")
@@ -313,20 +358,25 @@ func TestOverviewContract(t *testing.T) {
 			return next, nil
 		})
 		defer s.Close()
-		h := overview.NewHandler(s)
-		request(t, h, "connect", struct{}{}, http.StatusOK)
-		old := selection(s, false)
-		request(t, h, "switch", old, http.StatusAccepted)
+		srv, err := api.NewServer(api.Options{Service: s})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		request(t, srv, http.MethodPost, "/api/v1/reconnect", struct{}{}, http.StatusOK)
+		old := selectionReq(s, false)
+		request(t, srv, http.MethodPost, "/api/v1/switch", old, http.StatusAccepted)
 		v := completed(t, s)
 		if v.Results[0].State != "unknown" {
 			t.Fatal("断线后不能断言未发送")
 		}
-		request(t, h, "connect", struct{}{}, http.StatusOK)
+		request(t, srv, http.MethodPost, "/api/v1/reconnect", struct{}{}, http.StatusOK)
 		v = s.Snapshot()
 		if v.Selection.TargetID != "" || v.Targets[0].Name != "更新后的工作电脑" || v.Generation == old.Generation {
 			t.Fatal("重连必须刷新配置和选择")
 		}
-		request(t, h, "switch", old, http.StatusConflict)
+		request(t, srv, http.MethodPost, "/api/v1/switch", old, http.StatusConflict)
 		if len(first.requests) != 1 || len(next.requests) != 0 {
 			t.Fatal("重连重放了切换")
 		}
@@ -335,7 +385,13 @@ func TestOverviewContract(t *testing.T) {
 	t.Run("离线和配置读取失败不回退空配置", func(t *testing.T) {
 		s := chineseService(t, func() (app.Client, error) { return nil, errors.New("后台未启动") })
 		defer s.Close()
-		v := request(t, overview.NewHandler(s), "connect", struct{}{}, http.StatusServiceUnavailable)
+		srv, err := api.NewServer(api.Options{Service: s})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		request(t, srv, http.MethodPost, "/api/v1/reconnect", struct{}{}, http.StatusServiceUnavailable)
+		v := s.Snapshot()
 		if v.Connected || v.CanSwitch || v.ConnectionMessage == "" {
 			t.Fatal("离线状态不明确")
 		}
@@ -343,7 +399,13 @@ func TestOverviewContract(t *testing.T) {
 		f.configurationError = errors.New("本轮快照不可用")
 		other := chineseService(t, func() (app.Client, error) { return f, nil })
 		defer other.Close()
-		v = request(t, overview.NewHandler(other), "connect", struct{}{}, http.StatusServiceUnavailable)
+		otherSrv, err := api.NewServer(api.Options{Service: other})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer otherSrv.Close()
+		request(t, otherSrv, http.MethodPost, "/api/v1/reconnect", struct{}{}, http.StatusServiceUnavailable)
+		v = other.Snapshot()
 		if v.Connected || len(v.Targets) != 0 || f.enumerations != 0 {
 			t.Fatal("缺失快照不能拼出可操作列表")
 		}
@@ -351,23 +413,33 @@ func TestOverviewContract(t *testing.T) {
 
 	t.Run("切换前发现过期配置不发请求", func(t *testing.T) {
 		f := fixture()
-		s, h := connected(t, f)
+		s, srv := connected(t, f)
 		f.mu.Lock()
 		f.configurationError = errors.New("后台已重启")
 		f.mu.Unlock()
-		request(t, h, "switch", selection(s, false), http.StatusAccepted)
+		request(t, srv, http.MethodPost, "/api/v1/switch", selectionReq(s, false), http.StatusAccepted)
 		v := completed(t, s)
 		if v.Connected || v.Results[0].State != "failed" || len(f.requests) != 0 {
 			t.Fatal("旧快照不得发送至重启后台")
 		}
 	})
 
-	t.Run("窗口托盘与外观复用真实service", func(t *testing.T) {
+	t.Run("窗口托盘与主题外观复用真实service", func(t *testing.T) {
 		f := fixture()
 		f.release = make(chan struct{})
-		s, h := connected(t, f)
+		s, srv := connected(t, f)
 		beforeEnums, beforeConfig := f.enumerations, f.configurations
-		v := request(t, h, "appearance", map[string]string{"mode": "light"}, http.StatusOK)
+
+		body, _ := json.Marshal(map[string]string{"theme": "light"})
+		r := httptest.NewRequest(http.MethodPut, "/api/v1/settings", bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set(api.TokenHeader, srv.Token())
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("主题切换失败: %d %s", w.Code, w.Body.String())
+		}
+		v := s.Snapshot()
 		if v.Appearance != "light" || f.enumerations != beforeEnums || f.configurations != beforeConfig || len(f.requests) != 0 {
 			t.Fatal("外观动作触发后台调用")
 		}
@@ -386,7 +458,7 @@ func TestOverviewContract(t *testing.T) {
 		if err := controller.Activate(context.Background(), action); err != nil {
 			t.Fatal(err)
 		}
-		request(t, h, "switch", selection(s, false), http.StatusConflict)
+		request(t, srv, http.MethodPost, "/api/v1/switch", selectionReq(s, false), http.StatusConflict)
 		close(f.release)
 		completed(t, s)
 		if len(f.requests) != 1 {
@@ -406,12 +478,14 @@ func TestOverviewContract(t *testing.T) {
 	t.Run("取消窗口请求不会撤销或重发已启动动作", func(t *testing.T) {
 		f := fixture()
 		f.release = make(chan struct{})
-		s, h := connected(t, f)
-		data, _ := json.Marshal(selection(s, false))
+		s, srv := connected(t, f)
+		data, _ := json.Marshal(selectionReq(s, false))
 		ctx, cancel := context.WithCancel(context.Background())
-		r := httptest.NewRequest(http.MethodPost, "/client/switch", bytes.NewReader(data)).WithContext(ctx)
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/switch", bytes.NewReader(data)).WithContext(ctx)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set(api.TokenHeader, srv.Token())
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
+		srv.ServeHTTP(w, r)
 		cancel()
 		close(f.release)
 		v := completed(t, s)
@@ -422,11 +496,9 @@ func TestOverviewContract(t *testing.T) {
 
 	t.Run("生产壳实际接线且原生宿主隔离", func(t *testing.T) {
 		checks := map[string][]string{
-			"../../main.go":             {"host.Run(assets,", "//go:embed all:frontend"},
-			"../../app/host/host.go":    {"coreclient.Connect(\"\")", "overview.NewHandler(service)", "tray.NewWithLanguage(service", "SystemTray.New()", "SetMenu(menu)", "BundledAssetFileServer(assets)", "OnShutdown", "ApplicationStarted"},
-			"../../frontend/app.js":     {"/client/", "\"switch\"", "\"selection\"", "\"appearance\"", "\"confirm\"", "\"connect\""},
-			"../../frontend/index.html": {"switch-form", "scope-kind", "target-choice", "display-list", "result-list", "aria-live"},
-			"../../go.mod":              {"require github.com/orzlee/displayKvm v0.0.0", "replace github.com/orzlee/displayKvm => ..", "github.com/wailsapp/wails/v3 v3.1.0"},
+			"../../main.go":          {"host.RunWithOptions(", "api.NewServer(", "uiassets.FS()", "host.NewThemeManager(", "host.NewHotkeyManager(", "host.NewEventBridge()"},
+			"../../app/host/host.go": {"coreclient.Connect(\"\")", "tray.NewWithLanguage(service", "SystemTray.New()", "SetMenu(menu)", "OnShutdown", "ApplicationStarted", "EventDesktopState", "EventDesktopTheme", "EventDesktopHotkeys"},
+			"../../go.mod":           {"require github.com/orzlee/displayKvm v0.0.0", "replace github.com/orzlee/displayKvm => ..", "github.com/wailsapp/wails/v3 v3.1.0"},
 		}
 		for path, snippets := range checks {
 			data, err := os.ReadFile(path)
@@ -439,7 +511,7 @@ func TestOverviewContract(t *testing.T) {
 				}
 			}
 		}
-		for _, path := range []string{"../../app/service.go", "../../app/client/client.go", "../../app/presentation/view.go", "../../views/overview/overview.go", "../../tray/tray.go"} {
+		for _, path := range []string{"../../app/service.go", "../../app/client/client.go", "../../app/presentation/view.go", "../../api/server.go", "../../tray/tray.go"} {
 			data, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)

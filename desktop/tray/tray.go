@@ -10,11 +10,14 @@ import (
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
+const maxQuickSwitchEntries = 4
+
 type Entry struct {
 	Kind      string
 	Label     string
 	Enabled   bool
 	Selection app.Selection
+	Children  []Entry
 }
 
 type Controller struct {
@@ -49,17 +52,209 @@ func (c *Controller) SetStartupAction(open func()) {
 	c.startup = open
 }
 
-func (c *Controller) Entries() []Entry {
-	v := c.service.Snapshot()
-	catalog := c.language.Snapshot()
-	entries := []Entry{{Kind: "show", Label: catalog.Text("tray.show", nil), Enabled: true}}
+func (c *Controller) statusLabel(v app.View, catalog i18n.Catalog) string {
 	status := v.ConnectionMessage
 	if v.Busy {
 		status = catalog.Text("tray.waiting", nil)
 	} else if v.Summary != "" {
 		status = catalog.Text("tray.previous", map[string]string{"status": status, "summary": v.Summary})
 	}
-	entries = append(entries, Entry{Kind: "status", Label: status})
+	return status
+}
+
+// Menu 返回分层分组的原生托盘菜单树：状态头 + 常用快速目标 + 「屏组」子菜单 + 「显示器」子菜单 + 刷新/主窗口/设置/退出。
+func (c *Controller) Menu() []Entry {
+	catalog := c.language.Snapshot()
+	if c.service == nil {
+		entries := []Entry{
+			{Kind: "show", Label: catalog.Text("tray.show", nil), Enabled: true},
+			{Kind: "startup", Label: catalog.Text("tray.settings", nil), Enabled: c.startup != nil},
+			{Kind: "quit", Label: catalog.Text("tray.quit", nil), Enabled: true},
+		}
+		return entries
+	}
+
+	v := c.service.Snapshot()
+	entries := []Entry{
+		{Kind: "status", Label: c.statusLabel(v, catalog), Enabled: false},
+	}
+
+	// 顶层快速切屏项优先展示已就绪的屏组组合；若尚无可用屏组切屏，则回退展示少量可用单屏组合，
+	// 兼顾高频一键切换体验与托盘主菜单的清爽度。
+	quick := c.quickSwitchEntries(v)
+	if len(quick) > 0 {
+		entries = append(entries, Entry{Kind: "separator"})
+		entries = append(entries, quick...)
+	}
+
+	groupsSubmenu := c.buildGroupsSubmenu(v, catalog)
+	displaysSubmenu := c.buildDisplaysSubmenu(v, catalog)
+	if len(groupsSubmenu.Children) > 0 || len(displaysSubmenu.Children) > 0 {
+		entries = append(entries, Entry{Kind: "separator"})
+		if len(groupsSubmenu.Children) > 0 {
+			entries = append(entries, groupsSubmenu)
+		}
+		if len(displaysSubmenu.Children) > 0 {
+			entries = append(entries, displaysSubmenu)
+		}
+	}
+
+	entries = append(entries, Entry{Kind: "separator"})
+	if v.Connected {
+		entries = append(entries, Entry{
+			Kind:    "refresh",
+			Label:   catalog.Text("overview.refresh", nil),
+			Enabled: !v.Busy && !v.Connecting,
+		})
+	} else {
+		entries = append(entries, Entry{
+			Kind:    "connect",
+			Label:   catalog.Text("tray.connect", nil),
+			Enabled: !v.Busy && !v.Connecting,
+		})
+	}
+	entries = append(entries, Entry{Kind: "show", Label: catalog.Text("tray.show", nil), Enabled: true})
+	if c.startup != nil {
+		entries = append(entries, Entry{Kind: "startup", Label: catalog.Text("tray.settings", nil), Enabled: true})
+	}
+	entries = append(entries, Entry{Kind: "quit", Label: catalog.Text("tray.quit", nil), Enabled: true})
+	return entries
+}
+
+func (c *Controller) quickSwitchEntries(v app.View) []Entry {
+	if !v.Connected || len(v.Targets) == 0 {
+		return nil
+	}
+	var quick []Entry
+	for _, group := range v.Groups {
+		for _, target := range v.Targets {
+			choice := app.Selection{Kind: "group", GroupID: model.GroupID(group.ID), TargetID: model.TargetID(target.ID), Generation: v.Generation}
+			if c.service.Preview(choice) == "" {
+				quick = append(quick, Entry{
+					Kind:      "switch",
+					Label:     group.Name + " → " + target.Name,
+					Enabled:   true,
+					Selection: choice,
+				})
+				if len(quick) >= maxQuickSwitchEntries {
+					return quick
+				}
+			}
+		}
+	}
+	if len(quick) > 0 {
+		return quick
+	}
+	for _, display := range v.Displays {
+		for _, target := range v.Targets {
+			choice := app.Selection{Kind: "display", DisplayID: display.ID, TargetID: model.TargetID(target.ID), Generation: v.Generation}
+			if c.service.Preview(choice) == "" {
+				quick = append(quick, Entry{
+					Kind:      "switch",
+					Label:     display.Name + " → " + target.Name,
+					Enabled:   true,
+					Selection: choice,
+				})
+				if len(quick) >= maxQuickSwitchEntries {
+					return quick
+				}
+			}
+		}
+	}
+	return quick
+}
+
+func (c *Controller) buildGroupsSubmenu(v app.View, catalog i18n.Catalog) Entry {
+	submenu := Entry{
+		Kind:    "submenu",
+		Label:   catalog.Text("targets.groups", nil),
+		Enabled: len(v.Groups) > 0,
+	}
+	for _, group := range v.Groups {
+		groupItem := Entry{
+			Kind:    "submenu",
+			Label:   group.Name,
+			Enabled: len(v.Targets) > 0,
+		}
+		if len(v.Targets) == 0 {
+			groupItem.Children = []Entry{{
+				Kind:    "status",
+				Label:   catalog.Text("targets.targets_empty", nil),
+				Enabled: false,
+			}}
+		} else {
+			for _, target := range v.Targets {
+				choice := app.Selection{Kind: "group", GroupID: model.GroupID(group.ID), TargetID: model.TargetID(target.ID), Generation: v.Generation}
+				reason := c.service.Preview(choice)
+				label := target.Name
+				if reason != "" {
+					label = catalog.Text("tray.unavailable", map[string]string{"name": label})
+				}
+				groupItem.Children = append(groupItem.Children, Entry{
+					Kind:      "switch",
+					Label:     label,
+					Enabled:   reason == "",
+					Selection: choice,
+				})
+			}
+		}
+		submenu.Children = append(submenu.Children, groupItem)
+	}
+	return submenu
+}
+
+func (c *Controller) buildDisplaysSubmenu(v app.View, catalog i18n.Catalog) Entry {
+	submenu := Entry{
+		Kind:    "submenu",
+		Label:   catalog.Text("overview.displays", nil),
+		Enabled: len(v.Displays) > 0,
+	}
+	for _, display := range v.Displays {
+		displayItem := Entry{
+			Kind:    "submenu",
+			Label:   display.Name,
+			Enabled: len(v.Targets) > 0,
+		}
+		if len(v.Targets) == 0 {
+			displayItem.Children = []Entry{{
+				Kind:    "status",
+				Label:   catalog.Text("targets.targets_empty", nil),
+				Enabled: false,
+			}}
+		} else {
+			for _, target := range v.Targets {
+				choice := app.Selection{Kind: "display", DisplayID: display.ID, TargetID: model.TargetID(target.ID), Generation: v.Generation}
+				reason := c.service.Preview(choice)
+				label := target.Name
+				if reason != "" {
+					label = catalog.Text("tray.unavailable", map[string]string{"name": label})
+				}
+				displayItem.Children = append(displayItem.Children, Entry{
+					Kind:      "switch",
+					Label:     label,
+					Enabled:   reason == "",
+					Selection: choice,
+				})
+			}
+		}
+		submenu.Children = append(submenu.Children, displayItem)
+	}
+	return submenu
+}
+
+// Entries 保留扁平托盘项投影以兼容既有契约测试；原生托盘渲染使用分组的 Menu()。
+func (c *Controller) Entries() []Entry {
+	catalog := c.language.Snapshot()
+	if c.service == nil {
+		return []Entry{
+			{Kind: "show", Label: catalog.Text("tray.show", nil), Enabled: true},
+			{Kind: "startup", Label: catalog.Text("tray.settings", nil), Enabled: c.startup != nil},
+			{Kind: "quit", Label: catalog.Text("tray.quit", nil), Enabled: true},
+		}
+	}
+	v := c.service.Snapshot()
+	entries := []Entry{{Kind: "show", Label: catalog.Text("tray.show", nil), Enabled: true}}
+	entries = append(entries, Entry{Kind: "status", Label: c.statusLabel(v, catalog)})
 	for _, display := range v.Displays {
 		for _, target := range v.Targets {
 			choice := app.Selection{Kind: "display", DisplayID: display.ID, TargetID: model.TargetID(target.ID), Generation: v.Generation}
@@ -108,8 +303,19 @@ func (c *Controller) Activate(ctx context.Context, entry Entry) error {
 		}
 		return nil
 	case "connect":
+		if c.service == nil {
+			return errors.New(c.language.Snapshot().Text("tray.unknown_action", nil))
+		}
 		return c.service.Reconnect(ctx)
+	case "refresh":
+		if c.service == nil {
+			return errors.New(c.language.Snapshot().Text("tray.unknown_action", nil))
+		}
+		return c.service.Refresh(ctx)
 	case "switch":
+		if c.service == nil {
+			return errors.New(c.language.Snapshot().Text("tray.unknown_action", nil))
+		}
 		// 不信任菜单绘制时的Enabled。后台重连、窗口操作或旧菜单派发可能使它过期，
 		// 必须重新走同一service的代际检查、映射检查和单次请求门禁。
 		return c.service.BeginSwitch(entry.Selection)

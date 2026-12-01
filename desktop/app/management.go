@@ -2,11 +2,14 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"io/fs"
 	"net/http"
 
 	appclient "github.com/orzlee/displayKvm/desktop/app/client"
 	"github.com/orzlee/displayKvm/desktop/i18n"
+	"github.com/orzlee/displayKvm/internal/config"
+	"github.com/orzlee/displayKvm/internal/diagnostics"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -102,3 +105,149 @@ func (s *Service) Management(ctx context.Context, request model.ManagementReques
 	s.changedLocked()
 	return response, err
 }
+
+// ConfigSnapshot 返回当前已连接配置快照的深拷贝及本地代际，供工作台投影屏组成员与目标映射，
+// 避免调用方持有内部切片引用导致数据竞争或误改服务状态。
+func (s *Service) ConfigSnapshot() (config.Config, uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.connected {
+		return config.Config{}, s.generation, false
+	}
+	data, err := json.Marshal(s.cfg)
+	if err != nil {
+		return config.Config{}, s.generation, false
+	}
+	var cloned config.Config
+	if err := json.Unmarshal(data, &cloned); err != nil {
+		return config.Config{}, s.generation, false
+	}
+	return cloned, s.generation, true
+}
+
+// ManagementGeneration 返回当前已记录的后台管理运行代（尚未读取管理快照时为空）。
+func (s *Service) ManagementGeneration() model.RuntimeGeneration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.managementGeneration
+}
+
+// ReadVCP 通过唯一管理通道读取通用 DDC/CI VCP 特性（如亮度/对比度/音量/静音），
+// 严格绑定 ExpectedGeneration 并核验响应与请求 DisplayID/Code 一致。
+func (s *Service) ReadVCP(ctx context.Context, generation model.RuntimeGeneration, req model.VCPReadRequest) (model.VCPResult, model.RuntimeGeneration, error) {
+	if err := req.Validate(); err != nil {
+		return model.VCPResult{}, "", err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return model.VCPResult{}, "", err
+	}
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action:             model.ManagementVCPGet,
+		ExpectedGeneration: generation,
+		Data:               data,
+	})
+	if err != nil {
+		return model.VCPResult{}, "", err
+	}
+	if response.Generation != generation {
+		return model.VCPResult{}, response.Generation, model.NewError(model.CodeInvalidRequest, "后台运行代已变更，请刷新后重试", nil)
+	}
+	var result model.VCPResult
+	if err := model.DecodeJSON(response.Data, &result); err != nil {
+		return model.VCPResult{}, response.Generation, err
+	}
+	if err := result.Validate(); err != nil {
+		return model.VCPResult{}, response.Generation, err
+	}
+	if result.DisplayID != req.DisplayID || result.Code != req.Code {
+		return model.VCPResult{}, response.Generation, model.NewError(model.CodeInvalidRequest, "VCP读回响应与请求的显示器或特性码不一致", nil)
+	}
+	return result, response.Generation, nil
+}
+
+// SetVCP 通过唯一管理通道写入通用 DDC/CI VCP 特性（合法支持 Value=0），
+// 严格绑定 ExpectedGeneration 并核验返回结果契约。
+func (s *Service) SetVCP(ctx context.Context, generation model.RuntimeGeneration, req model.VCPWriteRequest) (model.VCPResult, model.RuntimeGeneration, error) {
+	if err := req.Validate(); err != nil {
+		return model.VCPResult{}, "", err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return model.VCPResult{}, "", err
+	}
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action:             model.ManagementVCPSet,
+		ExpectedGeneration: generation,
+		Data:               data,
+	})
+	if err != nil {
+		return model.VCPResult{}, "", err
+	}
+	if response.Generation != generation {
+		return model.VCPResult{}, response.Generation, model.NewError(model.CodeInvalidRequest, "后台运行代已变更，请刷新后重试", nil)
+	}
+	var result model.VCPResult
+	if err := model.DecodeJSON(response.Data, &result); err != nil {
+		return model.VCPResult{}, response.Generation, err
+	}
+	if err := result.Validate(); err != nil {
+		return model.VCPResult{}, response.Generation, err
+	}
+	if result.DisplayID != req.DisplayID || result.Code != req.Code {
+		return model.VCPResult{}, response.Generation, model.NewError(model.CodeInvalidRequest, "VCP写入响应与请求的显示器或特性码不一致", nil)
+	}
+	return result, response.Generation, nil
+}
+
+// DiagnoseBackend 执行后台整体枚举与后端健康诊断，返回完整 BackendDiagnostic。
+func (s *Service) DiagnoseBackend(ctx context.Context, generation model.RuntimeGeneration) (diagnostics.BackendDiagnostic, model.RuntimeGeneration, error) {
+	data, err := json.Marshal(model.ManagementDiagnoseData{})
+	if err != nil {
+		return diagnostics.BackendDiagnostic{}, "", err
+	}
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action:             model.ManagementDiagnose,
+		ExpectedGeneration: generation,
+		Data:               data,
+	})
+	if err != nil {
+		return diagnostics.BackendDiagnostic{}, "", err
+	}
+	if response.Generation != generation {
+		return diagnostics.BackendDiagnostic{}, response.Generation, model.NewError(model.CodeInvalidRequest, "后台运行代已变更，请刷新后重试", nil)
+	}
+	var result diagnostics.BackendDiagnostic
+	if err := json.Unmarshal(response.Data, &result); err != nil {
+		return diagnostics.BackendDiagnostic{}, response.Generation, model.NewError(model.CodeInvalidRequest, "后台诊断响应格式无效", err)
+	}
+	return result, response.Generation, nil
+}
+
+// DiagnoseDisplay 执行单台显示器的身份、协议能力及可选输入方案读回诊断。
+func (s *Service) DiagnoseDisplay(ctx context.Context, generation model.RuntimeGeneration, displayID model.DisplayID, schemeID model.SchemeID) (diagnostics.Diagnostic, model.RuntimeGeneration, error) {
+	if !model.ValidID(string(displayID)) {
+		return diagnostics.Diagnostic{}, "", model.NewError(model.CodeInvalidRequest, "显示器逻辑ID无效", nil)
+	}
+	data, err := json.Marshal(model.ManagementDiagnoseData{DisplayID: displayID, SchemeID: schemeID})
+	if err != nil {
+		return diagnostics.Diagnostic{}, "", err
+	}
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action:             model.ManagementDiagnose,
+		ExpectedGeneration: generation,
+		Data:               data,
+	})
+	if err != nil {
+		return diagnostics.Diagnostic{}, "", err
+	}
+	if response.Generation != generation {
+		return diagnostics.Diagnostic{}, response.Generation, model.NewError(model.CodeInvalidRequest, "后台运行代已变更，请刷新后重试", nil)
+	}
+	var result diagnostics.Diagnostic
+	if err := json.Unmarshal(response.Data, &result); err != nil || result.Display.ID != displayID {
+		return diagnostics.Diagnostic{}, response.Generation, model.NewError(model.CodeInvalidRequest, "单屏诊断响应格式无效或显示器不匹配", err)
+	}
+	return result, response.Generation, nil
+}
+

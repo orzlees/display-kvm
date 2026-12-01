@@ -2,27 +2,54 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"image"
-	"image/color"
-	"image/draw"
-	"image/png"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"runtime"
+	"sync"
 
 	"github.com/orzlee/displayKvm/desktop/app"
 	"github.com/orzlee/displayKvm/desktop/i18n"
 	"github.com/orzlee/displayKvm/desktop/tray"
-	"github.com/orzlee/displayKvm/desktop/views/overview"
 	coreclient "github.com/orzlee/displayKvm/internal/client"
+	"github.com/orzlee/displayKvm/internal/settings"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 )
+
+const (
+	EventDesktopState    = "desktop:state"
+	EventDesktopLanguage = "desktop:language"
+	EventDesktopTheme    = "desktop:theme"
+	EventDesktopHotkeys  = "desktop:hotkeys"
+)
+
+// EventBridge 在构造 RootHandler 时即可注入上层 API，待 Wails 原生应用创建后绑定至 native.Event.Emit。
+type EventBridge struct {
+	mu   sync.RWMutex
+	emit func(name string, payload any)
+}
+
+func NewEventBridge() *EventBridge { return &EventBridge{} }
+
+func (b *EventBridge) bind(emit func(name string, payload any)) {
+	b.mu.Lock()
+	b.emit = emit
+	b.mu.Unlock()
+}
+
+// EmitEvent 线程安全地向 Wails 原生事件总线发送事件；宿主尚未就绪或已关闭时静默忽略。
+func (b *EventBridge) EmitEvent(name string, payload any) {
+	b.mu.RLock()
+	emit := b.emit
+	b.mu.RUnlock()
+	if emit != nil {
+		emit(name, payload)
+	}
+}
 
 // Page供后续页面注册处理器和内嵌资源；处理器接收同一个service，不另建连接。
 // Route、ResourcePath须各自使用独立前缀，避免未来页面争写main或覆盖手动入口。
@@ -33,28 +60,78 @@ type Page struct {
 	Resources    fs.FS
 }
 
+// RuntimeOptions 描述新版原生宿主的完整装配参数；保留 Run(...) 兼容既有入口。
+type RuntimeOptions struct {
+	Assets               fs.FS
+	RootHandler          func(*app.Service) http.Handler
+	Bridge               *StartupBridge
+	Language             *i18n.Manager
+	Theme                *ThemeManager
+	Hotkeys              *HotkeyManager
+	InitialHotkeys       []settings.HotkeyBinding
+	Events               *EventBridge
+	OnStateSync          func()
+	OnHotkeyStatusChange func([]HotkeyStatus)
+	OnShutdown           func()
+	Pages                []Page
+}
+
 func Run(assets fs.FS, bridge *StartupBridge, language *i18n.Manager, pages ...Page) error {
-	if language == nil {
+	return RunWithOptions(RuntimeOptions{
+		Assets:   assets,
+		Bridge:   bridge,
+		Language: language,
+		Pages:    pages,
+	})
+}
+
+func RunWithOptions(opts RuntimeOptions) error {
+	if opts.Language == nil {
 		return fmt.Errorf("桌面语言管理器未初始化")
 	}
+	language := opts.Language
+	bridge := opts.Bridge
+	theme := opts.Theme
+	if theme == nil {
+		theme = NewThemeManager(ThemeSystem)
+	}
+	hotkeys := opts.Hotkeys
+	if hotkeys == nil {
+		hotkeys = NewHotkeyManager(nil)
+	}
+
 	service := app.NewWithLanguage(func() (app.Client, error) { return coreclient.Connect("") }, language)
 	defer service.Close()
+	_ = service.SetAppearance(theme.Theme())
 	if bridge != nil {
 		bridge.SetLanguage(language)
 	}
-	mux := http.NewServeMux()
-	mux.Handle("/client/", overview.NewHandler(service))
-	for _, page := range pages {
-		if page.Handler != nil {
-			mux.Handle(page.Route, page.Handler(service))
+	hotkeys.SetDispatcher(ServiceHotkeyDispatcher(service))
+
+	var rootHandler http.Handler
+	if opts.RootHandler != nil {
+		rootHandler = opts.RootHandler(service)
+		if rootHandler == nil {
+			return fmt.Errorf("桌面根处理器初始化失败")
 		}
-		if page.Resources != nil {
-			mux.Handle(page.ResourcePath, http.StripPrefix(page.ResourcePath, http.FileServerFS(page.Resources)))
+	} else {
+		mux := http.NewServeMux()
+		for _, page := range opts.Pages {
+			if page.Handler != nil {
+				mux.Handle(page.Route, page.Handler(service))
+			}
+			if page.Resources != nil {
+				mux.Handle(page.ResourcePath, http.StripPrefix(page.ResourcePath, http.FileServerFS(page.Resources)))
+			}
 		}
+		// Wails 保留自身 /wails 路由；内嵌处理器提供 runtime.js 和页面资源。
+		// 不调用 ListenAndServe，不新增端口，更不能把这个路由当成后台连接。
+		if opts.Assets != nil {
+			mux.Handle("/", application.BundledAssetFileServer(opts.Assets))
+		}
+		rootHandler = mux
 	}
-	// Wails 保留自身 /wails 路由；内嵌处理器提供 runtime.js 和页面资源。
-	// 不调用 ListenAndServe，不新增端口，更不能把这个路由当成后台连接。
-	mux.Handle("/", application.BundledAssetFileServer(assets))
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	lifecycle := &windowLifecycle{}
@@ -65,10 +142,17 @@ func Run(assets fs.FS, bridge *StartupBridge, language *i18n.Manager, pages ...P
 			}
 		})
 	}
-	options, windowOptions := launchOptions(os.Args, show)
+	options, windowOptions := launchOptionsForPlatform(os.Args, show, runtime.GOOS, theme)
 	applyLanguageOptions(&options, &windowOptions, language.Snapshot())
-	options.Assets = application.AssetOptions{Handler: mux}
+	options.Assets = application.AssetOptions{Handler: rootHandler}
 	native := application.New(options)
+	if opts.Events != nil {
+		opts.Events.bind(func(name string, payload any) {
+			if ctx.Err() == nil {
+				native.Event.Emit(name, payload)
+			}
+		})
+	}
 	window := native.Window.NewWithOptions(windowOptions)
 	lifecycle.showWindow = func() { window.Show().Focus() }
 	lifecycle.hideWindow = func() { window.Hide() }
@@ -77,7 +161,41 @@ func Run(assets fs.FS, bridge *StartupBridge, language *i18n.Manager, pages ...P
 	lifecycle.navigateWindow = func(route string) { window.SetURL(route) }
 	lifecycle.quitApp = native.Quit
 	window.RegisterHook(events.Common.WindowClosing, lifecycle.closeWindow)
-	native.OnShutdown(func() { lifecycle.quitting.Store(true); cancel(); service.Close() })
+
+	theme.bind(
+		func(colour application.RGBA) {
+			application.InvokeAsync(func() {
+				if ctx.Err() == nil {
+					window.SetBackgroundColour(colour)
+				}
+			})
+		},
+		func(state ThemeState) {
+			if ctx.Err() == nil {
+				native.Event.Emit(EventDesktopTheme, state)
+			}
+		},
+	)
+	hotkeys.SetOnStatusChange(func(statuses []HotkeyStatus) {
+		if ctx.Err() != nil {
+			return
+		}
+		if opts.OnHotkeyStatusChange != nil {
+			opts.OnHotkeyStatusChange(statuses)
+			return
+		}
+		native.Event.Emit(EventDesktopHotkeys, statuses)
+	})
+
+	native.OnShutdown(func() {
+		hotkeys.Close()
+		if opts.OnShutdown != nil {
+			opts.OnShutdown()
+		}
+		lifecycle.quitting.Store(true)
+		cancel()
+		service.Close()
+	})
 	if runtime.GOOS == "darwin" {
 		// Wails默认reopen只Show；由同一恢复入口补上Focus，并取消默认监听，
 		// 确保Dock、Finder或Spotlight再次打开时仍使用唯一的既有窗口。
@@ -98,48 +216,61 @@ func Run(assets fs.FS, bridge *StartupBridge, language *i18n.Manager, pages ...P
 	catalog := language.Snapshot()
 	systemTray.SetLabel(catalog.Text("tray.label", nil))
 	systemTray.SetTooltip(catalog.Text("tray.tooltip", nil))
-	icon, err := trayIcon(runtime.GOOS == "darwin")
-	if err != nil {
-		return fmt.Errorf("编码菜单栏恢复图标失败：%w", err)
-	}
-	if runtime.GOOS == "darwin" {
-		systemTray.SetTemplateIcon(icon)
-	} else {
-		systemTray.SetIcon(icon)
-	}
+	applyTrayIcons(nativeTrayIconTarget{tray: systemTray}, runtime.GOOS)
 	systemTray.OnClick(show)
+
 	menu := application.NewMenu()
+	activateEntry := func(entry tray.Entry) {
+		// 连接读取不能阻塞原生菜单回调；界面动作和后台等待都归同一GUI生命周期。
+		go func() {
+			if err := actions.Activate(ctx, entry); err != nil {
+				log.Printf("执行托盘操作失败：%v", err)
+				show()
+			}
+		}()
+	}
 	updateMenu := func() {
 		// 复用菜单容器，让框架管理已显示旧项的生命周期；旧项即使晚到，仍由
 		// service检查快照代际和当前忙碌状态，不能绕过窗口侧同一请求门禁。
 		menu.Clear()
-		for _, entry := range actions.Entries() {
-			if entry.Kind == "connect" {
-				menu.AddSeparator()
-			}
-			item := menu.Add(entry.Label).SetEnabled(entry.Enabled)
-			if entry.Kind == "status" {
-				continue
-			}
-			item.OnClick(func(*application.Context) {
-				// 连接读取不能阻塞原生菜单回调；界面动作和后台等待都归同一GUI生命周期。
-				go func() {
-					if err := actions.Activate(ctx, entry); err != nil {
-						log.Printf("执行托盘操作失败：%v", err)
-						show()
-					}
-				}()
-			})
-		}
+		populateNativeMenu(menu, actions.Menu(), activateEntry)
 		systemTray.SetMenu(menu)
 	}
 	updateMenu()
+
+	emitState := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if opts.OnStateSync != nil {
+			opts.OnStateSync()
+			return
+		}
+		native.Event.Emit(EventDesktopState, service.Snapshot())
+	}
+
+	// 窗口获得焦点时兜底同步最新状态与系统深浅外观，防止窗口隐藏期间错过事件。
+	window.OnWindowEvent(events.Common.WindowFocus, func(*application.WindowEvent) {
+		if ctx.Err() != nil {
+			return
+		}
+		emitState()
+		theme.SyncSystemTheme(native.Env.IsDarkMode(), false)
+	})
+
+	native.Event.OnApplicationEvent(events.Common.ThemeChanged, func(*application.ApplicationEvent) {
+		if ctx.Err() != nil {
+			return
+		}
+		theme.SyncSystemTheme(native.Env.IsDarkMode(), false)
+	})
+
 	languageUI := languageTarget{
 		setWindowTitle: func(title string) { window.SetTitle(title) },
 		setTrayLabel:   systemTray.SetLabel,
 		setTrayTooltip: systemTray.SetTooltip,
 		updateMenu:     updateMenu,
-		emit:           func(catalog i18n.Catalog) { native.Event.Emit("desktop:language", catalog) },
+		emit:           func(catalog i18n.Catalog) { native.Event.Emit(EventDesktopLanguage, catalog) },
 		execJS:         window.ExecJS,
 	}
 	applyLanguage := func(catalog i18n.Catalog) {
@@ -154,12 +285,26 @@ func Run(assets fs.FS, bridge *StartupBridge, language *i18n.Manager, pages ...P
 		if bridge != nil {
 			bridge.bindNative(ctx, native, window)
 		}
+		// 启动就绪后立即同步一次系统深浅外观，确保“跟随系统”模式底色与当前系统一致。
+		theme.SyncSystemTheme(native.Env.IsDarkMode(), true)
 		application.InvokeAsync(func() {
 			if ctx.Err() == nil {
 				applyLanguage(language.Snapshot())
 			}
 		})
-		go watchHostChanges(ctx, service.Changes(), language, application.InvokeAsync, updateMenu, applyLanguage)
+		hotkeys.Bind(ctx, native.GlobalShortcut)
+		if len(opts.InitialHotkeys) > 0 {
+			hotkeys.Sync(opts.InitialHotkeys)
+		}
+		emitState()
+		go watchHostChanges(ctx, service.Changes(), language, application.InvokeAsync, func() {
+			updateMenu()
+			// 若已通过 EventBridge 接入统一 API Server，则由 API Server 统一向 Wails 与 SSE 推送
+			// 完整工作台快照（避免同一次变更向 Wails 发送两种不同结构的 desktop:state 事件）。
+			if opts.Events == nil {
+				emitState()
+			}
+		}, applyLanguage)
 		go func() {
 			if err := service.Reconnect(ctx); err != nil {
 				log.Printf("首次连接桌面后台失败：%v", err)
@@ -169,23 +314,33 @@ func Run(assets fs.FS, bridge *StartupBridge, language *i18n.Manager, pages ...P
 	return native.Run()
 }
 
-func trayIcon(template bool) ([]byte, error) {
-	icon := image.NewNRGBA(image.Rect(0, 0, 32, 32))
-	stroke := color.NRGBA{R: 141, G: 216, B: 190, A: 255}
-	if template {
-		stroke = color.NRGBA{A: 255}
-	} else {
-		draw.Draw(icon, image.Rect(1, 1, 31, 31), &image.Uniform{C: color.NRGBA{R: 17, G: 35, B: 29, A: 255}}, image.Point{}, draw.Src)
+type nativeTrayIconTarget struct {
+	tray *application.SystemTray
+}
+
+func (t nativeTrayIconTarget) SetTemplateIcon(icon []byte) { t.tray.SetTemplateIcon(icon) }
+func (t nativeTrayIconTarget) SetIcon(icon []byte)         { t.tray.SetIcon(icon) }
+func (t nativeTrayIconTarget) SetDarkModeIcon(icon []byte) { t.tray.SetDarkModeIcon(icon) }
+
+// populateNativeMenu 将分层托盘模型递归映射为 Wails 原生菜单及子菜单。
+func populateNativeMenu(menu *application.Menu, entries []tray.Entry, onActivate func(tray.Entry)) {
+	for _, entry := range entries {
+		entry := entry
+		switch entry.Kind {
+		case "separator":
+			menu.AddSeparator()
+		case "submenu":
+			sub := menu.AddSubmenu(entry.Label)
+			populateNativeMenu(sub, entry.Children, onActivate)
+		case "status":
+			menu.Add(entry.Label).SetEnabled(false)
+		default:
+			item := menu.Add(entry.Label).SetEnabled(entry.Enabled)
+			if onActivate != nil {
+				item.OnClick(func(*application.Context) {
+					onActivate(entry)
+				})
+			}
+		}
 	}
-	for _, rect := range []image.Rectangle{
-		image.Rect(5, 7, 24, 9), image.Rect(5, 9, 7, 21), image.Rect(22, 9, 24, 21), image.Rect(5, 19, 24, 21),
-		image.Rect(14, 21, 16, 26), image.Rect(10, 25, 22, 27), image.Rect(27, 12, 29, 25), image.Rect(24, 24, 29, 26),
-	} {
-		draw.Draw(icon, rect, &image.Uniform{C: stroke}, image.Point{}, draw.Src)
-	}
-	var buffer bytes.Buffer
-	if err := png.Encode(&buffer, icon); err != nil {
-		return nil, err
-	}
-	return buffer.Bytes(), nil
 }

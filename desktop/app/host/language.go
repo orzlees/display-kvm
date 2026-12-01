@@ -41,9 +41,10 @@ func (target languageTarget) apply(catalog i18n.Catalog) error {
 	return nil
 }
 
-// 语言监听独立于后台连接等待。排入主线程的回调再次检查退出上下文，
-// 确保迟到的通知不会重新触碰已关闭窗口或托盘，也不触发新的后台重连。
-func watchHostChanges(ctx context.Context, serviceChanges <-chan struct{}, language *i18n.Manager, dispatch func(func()), updateMenu func(), apply func(i18n.Catalog)) {
+// 语言监听与服务状态推送相互独立。服务状态变更同时触发托盘菜单刷新与 desktop:state
+// 事件推送以取代前端轮询；排入主线程的回调再次检查退出上下文，确保迟到的通知不会
+// 重新触碰已关闭窗口或托盘，也不触发新的后台重连。
+func watchHostChanges(ctx context.Context, serviceChanges <-chan struct{}, language *i18n.Manager, dispatch func(func()), onServiceChange func(), apply func(i18n.Catalog)) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -54,8 +55,8 @@ func watchHostChanges(ctx context.Context, serviceChanges <-chan struct{}, langu
 				continue
 			}
 			dispatch(func() {
-				if ctx.Err() == nil {
-					updateMenu()
+				if ctx.Err() == nil && onServiceChange != nil {
+					onServiceChange()
 				}
 			})
 		case _, open := <-language.Changes():
@@ -63,7 +64,7 @@ func watchHostChanges(ctx context.Context, serviceChanges <-chan struct{}, langu
 				return
 			}
 			dispatch(func() {
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && apply != nil {
 					apply(language.Snapshot())
 				}
 			})

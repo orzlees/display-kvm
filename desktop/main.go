@@ -2,27 +2,99 @@ package main
 
 import (
 	"context"
-	"embed"
 	"errors"
 	"log"
+	"net/http"
 	"os"
+	"sync"
 
+	"github.com/orzlee/displayKvm/desktop/api"
+	"github.com/orzlee/displayKvm/desktop/app"
 	"github.com/orzlee/displayKvm/desktop/app/host"
 	"github.com/orzlee/displayKvm/desktop/i18n"
-	"github.com/orzlee/displayKvm/desktop/views/devices"
-	"github.com/orzlee/displayKvm/desktop/views/rules"
-	"github.com/orzlee/displayKvm/desktop/views/schedules"
+	"github.com/orzlee/displayKvm/desktop/uiassets"
 	"github.com/orzlee/displayKvm/desktop/views/startup"
-	"github.com/orzlee/displayKvm/desktop/views/targets"
 	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/settings"
 )
 
-// 静态页面与框架自带的运行时一起嵌入客户端，运行时不依赖源码目录、
-// 前端开发服务器或 Node；production 构建也不会生成另一份页面或绑定。
-//
-//go:embed all:frontend
-var assets embed.FS
+// hostBridgeAdapter 将 desktop/api.HostBridge 桥接至 Wails 原生宿主主题管理与事件总线。
+// desktop:language 由 host.languageTarget 直接推送，desktop:theme 由 host.ThemeManager
+// 推送带 effective/systemDark 的完整状态，此处跳过重复转发以避免 Wails 同事件双发。
+type hostBridgeAdapter struct {
+	theme  *host.ThemeManager
+	events *host.EventBridge
+}
+
+func (a hostBridgeAdapter) SetTheme(theme string) error {
+	if a.theme == nil {
+		return nil
+	}
+	return a.theme.SetTheme(theme)
+}
+
+func (a hostBridgeAdapter) EmitEvent(name string, payload any) {
+	if a.events == nil {
+		return
+	}
+	switch name {
+	case host.EventDesktopLanguage, host.EventDesktopTheme:
+		return
+	default:
+		a.events.EmitEvent(name, payload)
+	}
+}
+
+// hotkeyBridgeAdapter 将 desktop/app/host.HotkeyManager 适配为 desktop/api.HotkeyBridge。
+type hotkeyBridgeAdapter struct {
+	manager *host.HotkeyManager
+}
+
+func convertHotkeyStatuses(in []host.HotkeyStatus) []api.HotkeyStatus {
+	out := make([]api.HotkeyStatus, 0, len(in))
+	for _, st := range in {
+		out = append(out, api.HotkeyStatus{
+			ID:          st.ID,
+			Accelerator: st.Accelerator,
+			Enabled:     st.Enabled,
+			State:       api.HotkeyStatusState(st.Status),
+			Reason:      st.Message,
+		})
+	}
+	return out
+}
+
+func (a hotkeyBridgeAdapter) Statuses() []api.HotkeyStatus {
+	if a.manager == nil {
+		return []api.HotkeyStatus{}
+	}
+	return convertHotkeyStatuses(a.manager.Statuses())
+}
+
+func (a hotkeyBridgeAdapter) Sync(bindings []settings.HotkeyBinding) []api.HotkeyStatus {
+	if a.manager == nil {
+		return []api.HotkeyStatus{}
+	}
+	return convertHotkeyStatuses(a.manager.Sync(bindings))
+}
+
+func (a hotkeyBridgeAdapter) Pause() error {
+	if a.manager != nil {
+		a.manager.Pause()
+	}
+	return nil
+}
+
+func (a hotkeyBridgeAdapter) Resume() error {
+	if a.manager != nil {
+		a.manager.Resume()
+	}
+	return nil
+}
+
+func (a hotkeyBridgeAdapter) Paused() bool {
+	return a.manager != nil && a.manager.IsPaused()
+}
 
 func main() {
 	var manager startup.Manager
@@ -46,24 +118,40 @@ func main() {
 	if languageErr != nil {
 		log.Printf("读取系统语言失败，跟随系统将使用英文：%v", languageErr)
 	}
-	// 语言只来自已选完整文档，不依赖后台是否在线。首次没有档案或平台不支持自启时使用system；
-	// 损坏或不可读的档案/文档保留诊断，不保存默认值，也不替换用户原文件。
+	// 语言、主题与全局热键只从已选完整文档只读加载，不依赖后台是否在线。
+	// 首次没有档案或平台不支持自启时使用默认值；损坏或不可读的档案/文档只保留诊断，
+	// 不保存默认值，也不替换用户原文件。
 	preference := "system"
+	initialTheme := host.ThemeSystem
+	var initialHotkeys []settings.HotkeyBinding
 	if manager != nil {
 		profile, profileErr := manager.Profile(context.Background())
 		if profileErr != nil {
 			if !errors.Is(profileErr, os.ErrNotExist) {
-				log.Printf("读取语言设置的选中文档位置失败：%v", profileErr)
+				log.Printf("读取选中完整文档位置失败：%v", profileErr)
 			}
 		} else if snapshot, readErr := files.ReadFile(profile.ConfigPath); readErr != nil {
-			log.Printf("读取选中文档的语言设置失败：%v", readErr)
+			log.Printf("读取选中文档的桌面偏好设置失败：%v", readErr)
 		} else {
-			preference = snapshot.Document.Desktop.Language
+			if snapshot.Document.Desktop.Language != "" {
+				preference = snapshot.Document.Desktop.Language
+			}
+			if snapshot.Document.Desktop.Theme != "" {
+				initialTheme = snapshot.Document.Desktop.Theme
+			}
+			initialHotkeys = append([]settings.HotkeyBinding{}, snapshot.Document.Desktop.Hotkeys...)
 		}
 	}
 	language, err := i18n.New(preference, preferred)
 	if err != nil {
 		log.Fatalf("初始化桌面语言失败：%v", err)
+	}
+	theme := host.NewThemeManager(initialTheme)
+	hotkeys := host.NewHotkeyManager(nil)
+	events := host.NewEventBridge()
+	assets, err := uiassets.FS()
+	if err != nil {
+		log.Fatalf("加载桌面前端静态资源失败：%v", err)
 	}
 	appPath, err := host.ApplicationPath()
 	if err != nil {
@@ -71,8 +159,64 @@ func main() {
 	}
 	bridge := host.NewStartupBridge()
 	bridge.SetLanguage(language)
-	startupPage := startup.Page(startup.NewBackend(manager, files, appPath), startup.FileDialogs{Open: bridge.PickFile, Save: bridge.SaveFile})
-	if err := host.Run(assets, bridge, language, host.Page(devices.Page()), host.Page(targets.Page()), host.Page(rules.Page()), host.Page(schedules.Page()), host.Page(startupPage)); err != nil {
+	settingsBackend := startup.NewBackend(manager, files, appPath)
+
+	var (
+		serverMu  sync.RWMutex
+		apiServer *api.Server
+	)
+	currentServer := func() *api.Server {
+		serverMu.RLock()
+		defer serverMu.RUnlock()
+		return apiServer
+	}
+
+	opts := host.RuntimeOptions{
+		Assets:         assets,
+		Bridge:         bridge,
+		Language:       language,
+		Theme:          theme,
+		Hotkeys:        hotkeys,
+		InitialHotkeys: initialHotkeys,
+		Events:         events,
+		RootHandler: func(service *app.Service) http.Handler {
+			srv, srvErr := api.NewServer(api.Options{
+				Service:  service,
+				Settings: settingsBackend,
+				Dialogs:  bridge,
+				Host:     hostBridgeAdapter{theme: theme, events: events},
+				Hotkeys:  hotkeyBridgeAdapter{manager: hotkeys},
+				Assets:   assets,
+			})
+			if srvErr != nil {
+				log.Printf("初始化桌面 API 服务器失败：%v", srvErr)
+				return nil
+			}
+			serverMu.Lock()
+			apiServer = srv
+			serverMu.Unlock()
+			return srv
+		},
+		OnStateSync: func() {
+			if srv := currentServer(); srv != nil {
+				srv.BroadcastState()
+			}
+		},
+		OnHotkeyStatusChange: func(statuses []host.HotkeyStatus) {
+			converted := convertHotkeyStatuses(statuses)
+			if srv := currentServer(); srv != nil {
+				srv.Broadcast(host.EventDesktopHotkeys, converted)
+				return
+			}
+			events.EmitEvent(host.EventDesktopHotkeys, converted)
+		},
+		OnShutdown: func() {
+			if srv := currentServer(); srv != nil {
+				srv.Close()
+			}
+		},
+	}
+	if err := host.RunWithOptions(opts); err != nil {
 		log.Fatalf("启动 DisplayKVM 客户端失败：%v", err)
 	}
 }

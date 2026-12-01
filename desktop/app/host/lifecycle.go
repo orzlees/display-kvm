@@ -1,9 +1,18 @@
 package host
 
 import (
+	"runtime"
 	"sync/atomic"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+)
+
+const (
+	defaultWindowWidth  = 1080
+	defaultWindowHeight = 720
+	minWindowWidth      = 860
+	minWindowHeight     = 580
+	macTitleBarHeight   = 38
 )
 
 // windowLifecycle隔离窗口事件和原生副作用。退出状态同时被窗口钩子和恢复入口读取，
@@ -50,6 +59,10 @@ func (l *windowLifecycle) quit() {
 }
 
 func launchOptions(args []string, restore func()) (application.Options, application.WebviewWindowOptions) {
+	return launchOptionsForPlatform(args, restore, runtime.GOOS, nil)
+}
+
+func launchOptionsForPlatform(args []string, restore func(), goos string, theme *ThemeManager) (application.Options, application.WebviewWindowOptions) {
 	silent := isLoginStart(args)
 	policy := application.ActivationPolicyRegular
 	if silent {
@@ -57,27 +70,53 @@ func launchOptions(args []string, restore func()) (application.Options, applicat
 		// 登录启动改用Accessory且隐藏窗口；手动恢复依靠托盘、reopen和单实例通知。
 		policy = application.ActivationPolicyAccessory
 	}
-	return application.Options{
-		Name: "DisplayKVM", Description: "简洁的显示器切换客户端",
-		Mac: application.MacOptions{
-			ActivationPolicy: policy,
-			// 关闭窗口后继续驻留，退出只由明确的退出操作触发。
-			ApplicationShouldTerminateAfterLastWindowClosed: false,
-		},
-		SingleInstance: &application.SingleInstanceOptions{
-			UniqueID: "com.orzlee.displaykvm.desktop",
-			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
-				// 两种启动共用实例标识。手动再次打开恢复原窗口；重复的登录任务
-				// 只是确认驻留，不能打断用户当前工作或创建第二个长期GUI。
-				if !isLoginStart(data.Args) {
-					restore()
-				}
-			},
-		},
-	}, application.WebviewWindowOptions{
-		Title: "DisplayKVM", Width: 960, Height: 680, MinWidth: 640, MinHeight: 520,
-		BackgroundColour: application.NewRGB(17, 19, 20), URL: "/", Hidden: silent,
+	backgroundColour := LightSurfaceColour
+	if theme != nil {
+		backgroundColour = theme.BackgroundColour()
 	}
+	// Windows 11 Mica 材质在 Wails v3.1.0 中要求 BackgroundTypeTranslucent 才会生效；
+	// macOS 坚持纯公开 API（不启用 -tags private_mac_apis），保持实底色配合 SetBackgroundColour 消除浅色闪黑。
+	backgroundType := application.BackgroundTypeSolid
+	if goos == "windows" {
+		backgroundType = application.BackgroundTypeTranslucent
+	}
+	return application.Options{
+			Name: "DisplayKVM", Description: "简洁的显示器切换客户端",
+			Mac: application.MacOptions{
+				ActivationPolicy: policy,
+				// 关闭窗口后继续驻留，退出只由明确的退出操作触发。
+				ApplicationShouldTerminateAfterLastWindowClosed: false,
+			},
+			SingleInstance: &application.SingleInstanceOptions{
+				UniqueID: "com.orzlee.displaykvm.desktop",
+				OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
+					// 两种启动共用实例标识。手动再次打开恢复原窗口；重复的登录任务
+					// 只是确认驻留，不能打断用户当前工作或创建第二个长期GUI。
+					if !isLoginStart(data.Args) {
+						restore()
+					}
+				},
+			},
+		}, application.WebviewWindowOptions{
+			Title:            "DisplayKVM",
+			Width:            defaultWindowWidth,
+			Height:           defaultWindowHeight,
+			MinWidth:         minWindowWidth,
+			MinHeight:        minWindowHeight,
+			BackgroundType:   backgroundType,
+			BackgroundColour: backgroundColour,
+			URL:              "/",
+			Hidden:           silent,
+			Mac: application.MacWindow{
+				// 仅使用公开 API MacTitleBarHiddenInset，确保无需私有编译标签即可实现融合标题栏。
+				TitleBar:                application.MacTitleBarHiddenInset,
+				InvisibleTitleBarHeight: macTitleBarHeight,
+			},
+			Windows: application.WindowsWindow{
+				Theme:        application.SystemDefault,
+				BackdropType: application.Mica,
+			},
+		}
 }
 
 func isLoginStart(args []string) bool {

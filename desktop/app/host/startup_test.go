@@ -311,10 +311,10 @@ func TestUnifiedSettingsMainConnectsStoreAndBothDialogs(t *testing.T) {
 				backendConnected = storeName != "" && identifier.Name == storeName
 			}
 		}
-		if isSelector(call.Fun, "startup", "Page") && len(call.Args) == 2 {
-			if dialogs, ok := call.Args[1].(*ast.CompositeLit); ok && isSelector(dialogs.Type, "startup", "FileDialogs") {
-				openConnected, saveConnected := false, false
-				for _, element := range dialogs.Elts {
+		if isSelector(call.Fun, "api", "NewServer") && len(call.Args) == 1 {
+			if options, ok := call.Args[0].(*ast.CompositeLit); ok && isSelector(options.Type, "api", "Options") {
+				settingsSet, dialogsSet := false, false
+				for _, element := range options.Elts {
 					field, ok := element.(*ast.KeyValueExpr)
 					if !ok {
 						continue
@@ -324,19 +324,23 @@ func TestUnifiedSettingsMainConnectsStoreAndBothDialogs(t *testing.T) {
 						continue
 					}
 					switch key.Name {
-					case "Open":
-						openConnected = isSelector(field.Value, "bridge", "PickFile")
-					case "Save":
-						saveConnected = isSelector(field.Value, "bridge", "SaveFile")
+					case "Settings":
+						if ident, ok := field.Value.(*ast.Ident); ok && ident.Name != "" {
+							settingsSet = true
+						}
+					case "Dialogs":
+						if ident, ok := field.Value.(*ast.Ident); ok && ident.Name == "bridge" {
+							dialogsSet = true
+						}
 					}
 				}
-				dialogsConnected = openConnected && saveConnected
+				dialogsConnected = settingsSet && dialogsSet
 			}
 		}
 		return true
 	})
 	if !backendConnected || !dialogsConnected {
-		t.Fatalf("启动页必须使用完整文档存储及打开/保存双对话接线：backend=%v dialogs=%v", backendConnected, dialogsConnected)
+		t.Fatalf("主入口必须使用完整文档存储及打开/保存双对话接线：backend=%v dialogs=%v", backendConnected, dialogsConnected)
 	}
 }
 
