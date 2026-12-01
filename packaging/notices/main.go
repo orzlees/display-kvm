@@ -574,10 +574,17 @@ func coreBinaries(runDir string) ([]binaryRecord, error) {
 	return records, nil
 }
 
-func commandEnv(overrides map[string]string) []string {
+func commandEnv(overrides map[string]string, remove ...string) []string {
+	removed := make(map[string]struct{}, len(remove))
+	for _, key := range remove {
+		removed[key] = struct{}{}
+	}
 	var env []string
 	for _, item := range os.Environ() {
 		key, _, _ := strings.Cut(item, "=")
+		if _, drop := removed[key]; drop {
+			continue
+		}
 		if _, replaced := overrides[key]; !replaced {
 			env = append(env, item)
 		}
@@ -603,6 +610,7 @@ func linkedModules(repo, runDir string, record binaryRecord, info *debug.BuildIn
 	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
 	env := map[string]string{"GOENV": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "GOPROXY": "off", "GOSUMDB": "off", "GOFLAGS": "", "GOEXPERIMENT": "", "GOOS": record.GOOS, "GOARCH": record.GOARCH, "CGO_ENABLED": record.CGO, "GOAMD64": "v1", "GOARM64": "v8.0", "GOMODCACHE": filepath.Join(runDir, "cache", "gomod"), "GOCACHE": filepath.Join(runDir, "cache", "build"), "GOTMPDIR": filepath.Join(runDir, "cache", "tmp"), "TMPDIR": filepath.Join(runDir, "cache", "tmp")}
+	var remove []string
 	if record.CGO == "1" && record.GOOS == "darwin" {
 		env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
 		env["CGO_CFLAGS"], env["CGO_LDFLAGS"] = "-mmacosx-version-min=13.0", "-mmacosx-version-min=13.0"
@@ -611,8 +619,12 @@ func linkedModules(repo, runDir string, record binaryRecord, info *debug.BuildIn
 				return nil, errors.New("CGO参数与既有入口不一致")
 			}
 		}
+	} else if record.GOOS != "darwin" {
+		// 非 darwin 目标必须显式剥离宿主可能继承的 macOS 部署与 CGO 标记，
+		// 避免 macOS CI/本地环境下的 -mmacosx-version-min 泄漏给 Linux/Windows 离线 go list。
+		remove = []string{"MACOSX_DEPLOYMENT_TARGET", "CGO_CFLAGS", "CGO_LDFLAGS"}
 	}
-	cmd.Env = commandEnv(env)
+	cmd.Env = commandEnv(env, remove...)
 	data, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError

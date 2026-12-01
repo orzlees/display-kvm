@@ -135,7 +135,8 @@ func (l *DaemonLauncher) isUsableExecutable(path string) bool {
 	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
-	if l.goos != "windows" && info.Mode().Perm()&0o111 == 0 {
+	// Windows 文件系统不提供 POSIX 执行位，仅在非 Windows 宿主且目标非 Windows 时校验 0o111。
+	if runtime.GOOS != "windows" && l.goos != "windows" && info.Mode().Perm()&0o111 == 0 {
 		return false
 	}
 	return true
@@ -204,7 +205,9 @@ func detectSiblingM1DDC(daemonBinary string) string {
 		if err != nil {
 			continue
 		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		// Windows NTFS 元信息始终不设 POSIX 0o111 执行位；真实 Windows 不会进入 darwin 分支，
+		// 此处保留非 Windows 宿主上的严格可执行位约束，仅对 Windows 跨平台模拟单测豁免。
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0) {
 			continue
 		}
 		return candidate

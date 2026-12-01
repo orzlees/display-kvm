@@ -273,7 +273,11 @@ func TestHotkeysAndSettingsRuntimeIsolationAndOverwriteConfirmation(t *testing.T
 	if getSet.Code != http.StatusOK {
 		t.Fatalf("settings get=%d %s", getSet.Code, getSet.Body.String())
 	}
-	if strings.Contains(getSet.Body.String(), toolPath) || strings.Contains(getSet.Body.String(), "tool_path") {
+	encodedToolPath, err := json.Marshal(toolPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(getSet.Body.String(), string(encodedToolPath)) || strings.Contains(getSet.Body.String(), "tool_path") {
 		t.Fatalf("GET /api/v1/settings leaked runtime paths: %s", getSet.Body.String())
 	}
 
@@ -297,8 +301,18 @@ func TestHotkeysAndSettingsRuntimeIsolationAndOverwriteConfirmation(t *testing.T
 
 	// 3. Separate /api/v1/settings/runtime reads & updates runtime paths without touching Desktop settings
 	getRT := doJSON(t, srv, http.MethodGet, "/api/v1/settings/runtime", "", nil)
-	if getRT.Code != http.StatusOK || !strings.Contains(getRT.Body.String(), toolPath) {
+	if getRT.Code != http.StatusOK {
 		t.Fatalf("runtime get failed: %d %s", getRT.Code, getRT.Body.String())
+	}
+	var gotRT struct {
+		Path    string                   `json:"path"`
+		Runtime settings.RuntimeSettings `json:"runtime"`
+	}
+	if err := json.Unmarshal(getRT.Body.Bytes(), &gotRT); err != nil {
+		t.Fatalf("runtime get decode failed: %v body=%s", err, getRT.Body.String())
+	}
+	if gotRT.Path != cfgPath || gotRT.Runtime.ToolPath != toolPath {
+		t.Fatalf("runtime get mismatch: got path=%q tool=%q want path=%q tool=%q", gotRT.Path, gotRT.Runtime.ToolPath, cfgPath, toolPath)
 	}
 	newBusctl := filepath.Join(dir, "busctl")
 	putRT := doJSON(t, srv, http.MethodPut, "/api/v1/settings/runtime", srv.Token(), map[string]any{"busctl_path": newBusctl})

@@ -560,10 +560,14 @@ func TestLinkedModulesLinuxDesktopCGODoesNotInjectDarwinFlags(t *testing.T) {
 	}
 	trace := filepath.Join(run, "query.txt")
 	goPath := filepath.Join(run, "go")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" \"GOOS=$GOOS\" \"GOARCH=$GOARCH\" \"CGO_ENABLED=$CGO_ENABLED\" \"MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-}\" \"CGO_CFLAGS=${CGO_CFLAGS:-}\" > \"$DISPLAYKVM_NOTICE_TEST_TRACE\"\nprintf '%s\\n' \"$DISPLAYKVM_NOTICE_TEST_MODULES\"\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" \"GOOS=$GOOS\" \"GOARCH=$GOARCH\" \"CGO_ENABLED=$CGO_ENABLED\" \"MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-}\" \"CGO_CFLAGS=${CGO_CFLAGS:-}\" \"CGO_LDFLAGS=${CGO_LDFLAGS:-}\" > \"$DISPLAYKVM_NOTICE_TEST_TRACE\"\nprintf '%s\\n' \"$DISPLAYKVM_NOTICE_TEST_MODULES\"\n"
 	if err := os.WriteFile(goPath, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
+	// 显式注入 macOS CI 环境变量，确保无外部环境变量时也能稳定回归验证剥离逻辑。
+	t.Setenv("MACOSX_DEPLOYMENT_TARGET", "13.0")
+	t.Setenv("CGO_CFLAGS", "-mmacosx-version-min=13.0")
+	t.Setenv("CGO_LDFLAGS", "-mmacosx-version-min=13.0")
 	t.Setenv("PATH", run+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("DISPLAYKVM_NOTICE_TEST_TRACE", trace)
 	entry := projectModule + "/desktop"
@@ -591,8 +595,9 @@ func TestLinkedModulesLinuxDesktopCGODoesNotInjectDarwinFlags(t *testing.T) {
 	if !strings.Contains(text, "-tags=production,gtk3") || !strings.Contains(text, "GOOS=linux") || !strings.Contains(text, "CGO_ENABLED=1") {
 		t.Fatalf("Linux 桌面 go list 参数缺失：%s", text)
 	}
-	if strings.Contains(text, "-mmacosx-version-min=13.0") || strings.Contains(text, "MACOSX_DEPLOYMENT_TARGET=13.0") {
-		t.Fatalf("Linux 桌面 go list 不得注入 macOS 部署标记：%s", text)
+	if strings.Contains(text, "-mmacosx-version-min=13.0") || strings.Contains(text, "MACOSX_DEPLOYMENT_TARGET=13.0") ||
+		!strings.Contains(text, "MACOSX_DEPLOYMENT_TARGET=\n") || !strings.Contains(text, "CGO_CFLAGS=\n") || !strings.Contains(text, "CGO_LDFLAGS=\n") {
+		t.Fatalf("Linux 桌面 go list 不得注入或继承 macOS 部署标记：%s", text)
 	}
 }
 

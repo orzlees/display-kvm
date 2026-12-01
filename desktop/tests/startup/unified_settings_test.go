@@ -2,6 +2,7 @@ package startup_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -237,8 +238,18 @@ func TestUnifiedSettingsRuntimeEndpointIsolatesToolPaths(t *testing.T) {
 
 	// /api/v1/settings/runtime 独立读写工具路径，且局部更新不清空未传字段或主题
 	rtGet := doAPI(t, srv, http.MethodGet, "/api/v1/settings/runtime", nil)
-	if rtGet.Code != http.StatusOK || !strings.Contains(rtGet.Body.String(), toolPath) {
+	if rtGet.Code != http.StatusOK {
 		t.Fatalf("runtime get=%d %s", rtGet.Code, rtGet.Body.String())
+	}
+	var gotRT struct {
+		Path    string                   `json:"path"`
+		Runtime settings.RuntimeSettings `json:"runtime"`
+	}
+	if err := json.Unmarshal(rtGet.Body.Bytes(), &gotRT); err != nil {
+		t.Fatalf("解码 runtime 响应失败：%v body=%s", err, rtGet.Body.String())
+	}
+	if gotRT.Path != cfgPath || gotRT.Runtime.ToolPath != toolPath {
+		t.Fatalf("runtime 响应路径不符：got path=%q tool=%q want path=%q tool=%q", gotRT.Path, gotRT.Runtime.ToolPath, cfgPath, toolPath)
 	}
 	rtPut := doAPI(t, srv, http.MethodPut, "/api/v1/settings/runtime", map[string]any{"busctl_path": busctlPath})
 	if rtPut.Code != http.StatusOK {
