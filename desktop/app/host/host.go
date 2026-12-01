@@ -214,6 +214,29 @@ func RunWithOptions(opts RuntimeOptions) error {
 			}
 		})
 	})
+	if opts.DaemonLauncher != nil {
+		launcher := opts.DaemonLauncher
+		actions.SetDaemonActions(
+			func(actionCtx context.Context) error {
+				startCtx, cancelStart := context.WithTimeout(actionCtx, 8*time.Second)
+				defer cancelStart()
+				return launcher.Start(startCtx, service)
+			},
+			func(actionCtx context.Context) error {
+				stopCtx, cancelStop := context.WithTimeout(actionCtx, 8*time.Second)
+				defer cancelStop()
+				_, err := launcher.Stop(stopCtx, service)
+				return err
+			},
+		)
+	} else {
+		actions.SetDaemonActions(nil, func(actionCtx context.Context) error {
+			stopCtx, cancelStop := context.WithTimeout(actionCtx, 8*time.Second)
+			defer cancelStop()
+			_, err := service.StopDaemon(stopCtx)
+			return err
+		})
+	}
 	systemTray := native.SystemTray.New()
 	catalog := language.Snapshot()
 	systemTray.SetLabel(catalog.Text("tray.label", nil))

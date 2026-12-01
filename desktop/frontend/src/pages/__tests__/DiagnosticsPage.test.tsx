@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppProvider } from '../../context/AppContext';
+import { AppProvider, useApp } from '../../context/AppContext';
 import { setToken } from '../../lib/api';
 import type { BootstrapResponse, DiagnosticsStateResponse } from '../../types/api';
 import { DiagnosticsPage } from '../DiagnosticsPage';
@@ -197,5 +197,74 @@ describe('DiagnosticsPage', () => {
       { generation: 'gen-diag-1' },
       { generation: 'gen-diag-1', display_id: 'disp-1' },
     ]);
+  });
+
+  it('shows offline state with start daemon action when disconnected and reloads diagnostics when daemon starts', async () => {
+    let daemonOnline = false;
+    let diagFetches = 0;
+    let startCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        const boot = makeBootstrap();
+        boot.daemon.connected = daemonOnline;
+        boot.workbench.view.connected = daemonOnline;
+        return jsonResponse(boot);
+      }
+      if (url === '/api/v1/daemon/start' && init?.method === 'POST') {
+        startCalls += 1;
+        daemonOnline = true;
+        return jsonResponse(makeBootstrap().workbench);
+      }
+      if (url === '/api/v1/daemon/stop' && init?.method === 'POST') {
+        daemonOnline = false;
+        return jsonResponse({
+          stopped: true,
+          daemon: { connected: false, connecting: false, busy: false, message: 'Offline' },
+        });
+      }
+      if (url === '/api/v1/diagnostics') {
+        diagFetches += 1;
+        return jsonResponse(makeDiagnosticsState());
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    function StopTrigger() {
+      const { stopDaemon } = useApp();
+      return (
+        <button type="button" data-testid="test-stop-daemon" onClick={() => void stopDaemon()}>
+          Stop
+        </button>
+      );
+    }
+
+    render(
+      <AppProvider initialPage="diagnostics">
+        <StopTrigger />
+        <DiagnosticsPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('后台服务已停止')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '一键启动后台服务' })).toBeTruthy();
+    });
+    expect(diagFetches).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: '一键启动后台服务' }));
+    await waitFor(() => {
+      expect(startCalls).toBe(1);
+      expect(diagFetches).toBe(1);
+      expect(screen.getByText('Linux · ddcutil + i2c + udev + logind')).toBeTruthy();
+    });
+
+    // 在线期间手动停止后台后立即切换为离线视图，不残留旧在线诊断卡片
+    fireEvent.click(screen.getByTestId('test-stop-daemon'));
+    await waitFor(() => {
+      expect(screen.queryByText('Linux · ddcutil + i2c + udev + logind')).toBeNull();
+      expect(screen.getByRole('button', { name: '一键启动后台服务' })).toBeTruthy();
+    });
   });
 });

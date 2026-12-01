@@ -21,11 +21,13 @@ type Entry struct {
 }
 
 type Controller struct {
-	service  *app.Service
-	show     func()
-	quit     func()
-	startup  func()
-	language *i18n.Manager
+	service     *app.Service
+	show        func()
+	quit        func()
+	startup     func()
+	startDaemon func(context.Context) error
+	stopDaemon  func(context.Context) error
+	language    *i18n.Manager
 }
 
 func New(service *app.Service, show, quit func()) *Controller {
@@ -50,6 +52,20 @@ func NewWithLanguage(service *app.Service, show, quit func(), language *i18n.Man
 
 func (c *Controller) SetStartupAction(open func()) {
 	c.startup = open
+}
+
+// SetDaemonActions 注入系统托盘启停后台服务的异步回调；两者均允许单独置空以按需显示对应菜单项。
+func (c *Controller) SetDaemonActions(start, stop func(context.Context) error) {
+	c.startDaemon = start
+	c.stopDaemon = stop
+}
+
+func textWithFallback(catalog i18n.Catalog, key, fallback string) string {
+	text := catalog.Text(key, nil)
+	if text == "" || text == key {
+		return fallback
+	}
+	return text
 }
 
 func (c *Controller) statusLabel(v app.View, catalog i18n.Catalog) string {
@@ -106,7 +122,21 @@ func (c *Controller) Menu() []Entry {
 			Label:   catalog.Text("overview.refresh", nil),
 			Enabled: !v.Busy && !v.Connecting,
 		})
+		if c.stopDaemon != nil {
+			entries = append(entries, Entry{
+				Kind:    "stop_daemon",
+				Label:   textWithFallback(catalog, "tray.stop_daemon", "停止后台服务"),
+				Enabled: !v.Busy && !v.Connecting,
+			})
+		}
 	} else {
+		if c.startDaemon != nil {
+			entries = append(entries, Entry{
+				Kind:    "start_daemon",
+				Label:   textWithFallback(catalog, "tray.start_daemon", "启动后台服务"),
+				Enabled: !v.Busy && !v.Connecting,
+			})
+		}
 		entries = append(entries, Entry{
 			Kind:    "connect",
 			Label:   catalog.Text("tray.connect", nil),
@@ -312,6 +342,16 @@ func (c *Controller) Activate(ctx context.Context, entry Entry) error {
 			return errors.New(c.language.Snapshot().Text("tray.unknown_action", nil))
 		}
 		return c.service.Refresh(ctx)
+	case "start_daemon":
+		if c.startDaemon == nil {
+			return errors.New(c.language.Snapshot().Text("tray.unknown_action", nil))
+		}
+		return c.startDaemon(ctx)
+	case "stop_daemon":
+		if c.stopDaemon == nil {
+			return errors.New(c.language.Snapshot().Text("tray.unknown_action", nil))
+		}
+		return c.stopDaemon(ctx)
 	case "switch":
 		if c.service == nil {
 			return errors.New(c.language.Snapshot().Text("tray.unknown_action", nil))

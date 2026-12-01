@@ -8,6 +8,7 @@ import (
 
 	appclient "github.com/orzlee/displayKvm/desktop/app/client"
 	"github.com/orzlee/displayKvm/desktop/i18n"
+	coreclient "github.com/orzlee/displayKvm/internal/client"
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/diagnostics"
 	"github.com/orzlee/displayKvm/internal/model"
@@ -110,6 +111,116 @@ func (s *Service) Management(ctx context.Context, request model.ManagementReques
 	}
 	s.changedLocked()
 	return response, err
+}
+
+// StopDaemon 通过管理通道请求 displaykvmd 后台优雅退出，收到 ACK 后立即将本地服务重置为可恢复离线态。
+// 遵守 s.busy 门禁，不在切换或管理提交在途时强行打断；当前离线时先探测外部后台，不可达则幂等返回 alreadyStopped=true。
+func (s *Service) StopDaemon(ctx context.Context) (bool, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false, s.languageError("app.closed", nil)
+	}
+	if s.busy || s.connecting {
+		s.mu.Unlock()
+		return false, s.languageError("app.wait.operation", nil)
+	}
+	current := s.client
+	wasConnected := s.connected
+	connectFn := s.connect
+	s.busy = true
+	s.changedLocked()
+	s.mu.Unlock()
+
+	bounded, cancel := context.WithTimeout(ctx, model.ResponseTimeout)
+	stopCancel := context.AfterFunc(s.ctx, cancel)
+	defer cancel()
+	defer stopCancel()
+
+	if err := bounded.Err(); err != nil {
+		s.mu.Lock()
+		s.busy = false
+		s.changedLocked()
+		s.mu.Unlock()
+		return false, model.NewError(model.CodeCanceled, "停止后台请求已取消", err)
+	}
+
+	if !wasConnected || current == nil {
+		probe := connectFn
+		if probe == nil {
+			probe = func() (Client, error) { return coreclient.Connect("") }
+		}
+		probed, err := probe()
+		if err != nil {
+			code := model.CodeOf(err)
+			if code == model.CodePermissionDenied || code == model.CodeUnsupportedVersion || code == model.CodeCanceled {
+				s.mu.Lock()
+				s.busy = false
+				s.message, s.messageError = messageForError(err), err
+				s.changedLocked()
+				s.mu.Unlock()
+				return false, err
+			}
+			// 外部后台不可达时清理本地连接/管理状态并幂等返回 alreadyStopped=true。
+			s.mu.Lock()
+			s.busy = false
+			if !s.closed {
+				s.markDisconnectedLocked()
+			}
+			s.mu.Unlock()
+			return true, nil
+		}
+		if probed == nil {
+			s.mu.Lock()
+			s.busy = false
+			if !s.closed {
+				s.markDisconnectedLocked()
+			}
+			s.mu.Unlock()
+			return true, nil
+		}
+		current = probed
+	}
+
+	mc, ok := current.(appclient.ManagementClient)
+	if !ok {
+		err := model.NewError(model.CodeUnsupportedOperation, "当前后台版本不支持客户端远程停止，请升级 displaykvmd 或手动停止后台进程", nil)
+		s.mu.Lock()
+		s.busy = false
+		s.message, s.messageError = messageForError(err), err
+		s.changedLocked()
+		s.mu.Unlock()
+		return false, err
+	}
+
+	response, err := mc.Management(bounded, model.ManagementRequest{Action: model.ManagementActionShutdown})
+	if err == nil {
+		err = response.Validate()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.busy = false
+	if s.closed {
+		return false, s.languageError("app.closed", nil)
+	}
+	if err != nil {
+		if model.CodeOf(err) == model.CodeDaemonUnavailable {
+			s.markDisconnectedLocked()
+			return true, nil
+		}
+		if model.CodeOf(err) == model.CodeUnsupportedOperation {
+			wrapped := model.NewError(model.CodeUnsupportedOperation, "当前后台版本不支持客户端远程停止，请升级 displaykvmd 或手动停止后台进程", err)
+			s.message, s.messageError = messageForError(wrapped), wrapped
+			s.changedLocked()
+			return false, wrapped
+		}
+		s.message, s.messageError = messageForError(err), err
+		s.changedLocked()
+		return false, err
+	}
+	s.markDisconnectedLocked()
+	return false, nil
 }
 
 // DevicesSnapshot 返回当前已连接设备枚举快照的浅拷贝副本，供显示器页在热重载同步后刷新匹配状态。

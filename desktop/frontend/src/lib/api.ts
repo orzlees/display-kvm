@@ -2,6 +2,7 @@ import type {
   ApiErrorPayload,
   AutomationRule,
   BootstrapResponse,
+  DaemonStopResponse,
   DiagnosticsRunResponse,
   DiagnosticsStateResponse,
   DisplayID,
@@ -232,6 +233,13 @@ export const api = {
 
   startDaemon(): Promise<WorkbenchResponse> {
     return requestJSON<WorkbenchResponse>('/api/v1/daemon/start', {
+      method: 'POST',
+      body: {},
+    });
+  },
+
+  stopDaemon(): Promise<DaemonStopResponse> {
+    return requestJSON<DaemonStopResponse>('/api/v1/daemon/stop', {
       method: 'POST',
       body: {},
     });

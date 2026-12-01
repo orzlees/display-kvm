@@ -374,6 +374,20 @@ export interface WorkbenchResponse {
   start_commands: string[];
 }
 
+export interface DaemonStopResponse {
+  stopped?: boolean;
+  already_stopped?: boolean;
+  message?: string;
+  daemon?: DaemonStatus;
+  state?: WorkbenchResponse;
+  // 兼容与 POST /api/v1/daemon/start 对称的 WorkbenchResponse 平铺返回
+  view?: AppView;
+  groups?: WorkbenchGroup[];
+  displays?: WorkbenchDisplay[];
+  unconfigured_count?: number;
+  start_commands?: string[];
+}
+
 export interface SwitchSelectionPayload {
   kind: 'display' | 'group';
   display_id?: DisplayID;

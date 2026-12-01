@@ -1292,3 +1292,156 @@ func TestResidentHotReloadKeepsEndpointAndServesExistingClientThroughBarrier(t *
 		t.Fatalf("常驻热重载前后端点发生变化: before=%+v after=%+v", beforeEndpoint, afterEndpoint)
 	}
 }
+
+func TestManagementShutdownGracefulNoDeadlockAndRejectsWhileApplying(t *testing.T) {
+	t.Run("优雅关闭返回ACK并干净退出释放实例锁", func(t *testing.T) {
+		m, cfg, rules, root, _ := managementFixture(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() {
+			err := m.run(ctx, cfg, rules)
+			closeErr := m.instance.Close()
+			runDone <- errors.Join(err, closeErr)
+		}()
+
+		var connection *client.Client
+		var snapshot model.ManagementSnapshot
+		managementWait(t, func() bool {
+			var err error
+			connection, err = client.Connect(root)
+			if err != nil {
+				return false
+			}
+			resp, err := connection.Management(context.Background(), model.ManagementRequest{Action: model.ManagementSnapshotAction})
+			if err != nil || resp.Snapshot == nil {
+				return false
+			}
+			snapshot = *resp.Snapshot
+			return true
+		})
+
+		// 携带非法 Data 时拒绝且不触发关闭。
+		if _, err := connection.Management(context.Background(), model.ManagementRequest{
+			Action: model.ManagementActionShutdown,
+			Data:   json.RawMessage(`{"unexpected":true}`),
+		}); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("携带负载的 shutdown 应拒绝: %v", err)
+		}
+
+		// 不带 ExpectedGeneration 发送优雅关闭，应立即收到有效 ACK 且不与 operations.Wait 死锁。
+		ack, err := connection.Management(context.Background(), model.ManagementRequest{
+			Action: model.ManagementActionShutdown,
+		})
+		if err != nil {
+			t.Fatalf("shutdown RPC 失败: %v", err)
+		}
+		if ack.Generation != snapshot.Generation {
+			t.Fatalf("shutdown ACK 运行代不符: got=%q want=%q", ack.Generation, snapshot.Generation)
+		}
+
+		select {
+		case err := <-runDone:
+			if err != nil {
+				t.Fatalf("优雅关闭后 run/Close 应返回 nil: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("收到 shutdown 后后台未在限定时间内退出（疑似 operations.Wait 死锁）")
+		}
+
+		// 退出后 endpoint.json 已被清理，且新实例可立即重新获取 instance.lock。
+		if _, err := ipc.LoadEndpoint(root); err == nil {
+			t.Fatal("优雅关闭后 endpoint.json 应已删除")
+		}
+		reacquired, err := ipc.Acquire(root)
+		if err != nil {
+			t.Fatalf("优雅关闭后应已释放 instance.lock: %v", err)
+		}
+		if err := reacquired.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("配置提交应用期间拒绝打断停止且重复关闭幂等", func(t *testing.T) {
+		m, cfg, rules, root, _ := managementFixture(t)
+		drainEntered := make(chan struct{})
+		releaseDrain := make(chan struct{})
+		origDrain := m.drain
+		var once sync.Once
+		m.drain = func(ctx context.Context, service *daemon.Daemon) error {
+			once.Do(func() { close(drainEntered) })
+			select {
+			case <-releaseDrain:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return origDrain(ctx, service)
+		}
+		t.Cleanup(func() {
+			select {
+			case <-releaseDrain:
+			default:
+				close(releaseDrain)
+			}
+		})
+
+		connection, snapshot := managementStart(t, m, cfg, rules, root)
+		encoded, err := encodeManagedConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitID, err := client.NewCommitID(snapshot.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := connection.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementPrepareConfig,
+			ExpectedGeneration: snapshot.Generation,
+			CommitID:           commitID,
+			Data:               encoded,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := connection.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementApplyCommit,
+			ExpectedGeneration: snapshot.Generation,
+			CommitID:           commitID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-drainEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("未进入 ApplyCommit Drain 阶段")
+		}
+
+		// m.applying=true 期间直接调用 management 处理器应返回 CodeBackendUnavailable 拒绝打断。
+		m.mu.Lock()
+		round := m.current
+		m.mu.Unlock()
+		if _, err := m.management(context.Background(), round, model.ManagementRequest{
+			Action: model.ManagementActionShutdown,
+		}); model.CodeOf(err) != model.CodeBackendUnavailable {
+			t.Fatalf("应用配置提交期间 shutdown 必须返回 CodeBackendUnavailable，得到: %v", err)
+		}
+
+		// 放行 ApplyCommit，等待换代完成后验证重复 shutdown 幂等返回当前运行代。
+		close(releaseDrain)
+		managementWait(t, func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return !m.applying && m.current != nil && m.current.generation != snapshot.Generation
+		})
+		m.mu.Lock()
+		newRound := m.current
+		m.shuttingDown = true
+		m.mu.Unlock()
+		resp, err := m.management(context.Background(), newRound, model.ManagementRequest{
+			Action: model.ManagementActionShutdown,
+		})
+		if err != nil || resp.Generation != newRound.generation {
+			t.Fatalf("已在关闭中时 shutdown 应幂等返回当前运行代: resp=%+v err=%v", resp, err)
+		}
+	})
+}

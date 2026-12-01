@@ -58,6 +58,7 @@ func (s *Server) registerWorkbenchRoutes() {
 	s.mux.HandleFunc("POST /api/v1/reconnect", s.handleWorkbenchReconnect)
 	s.mux.HandleFunc("POST /api/v1/refresh", s.handleWorkbenchRefresh)
 	s.mux.HandleFunc("POST /api/v1/daemon/start", s.handleDaemonStart)
+	s.mux.HandleFunc("POST /api/v1/daemon/stop", s.handleDaemonStop)
 }
 
 func (s *Server) workbenchSnapshot() workbenchResponse {
@@ -363,6 +364,111 @@ func (s *Server) handleDaemonStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, http.StatusOK, s.workbenchSnapshot())
+}
+
+type daemonStopResponse struct {
+	workbenchResponse
+	Stopped        bool         `json:"stopped"`
+	AlreadyStopped bool         `json:"already_stopped"`
+	Message        string       `json:"message"`
+	Daemon         daemonStatus `json:"daemon"`
+}
+
+func (s *Server) handleDaemonStop(w http.ResponseWriter, r *http.Request) {
+	if s.service == nil {
+		s.writeError(w, http.StatusServiceUnavailable, &apiError{
+			status:  http.StatusServiceUnavailable,
+			code:    model.CodeDaemonUnavailable,
+			message: "共享后台服务不可用",
+		})
+		return
+	}
+	var empty struct{}
+	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &empty) {
+		return
+	}
+
+	var (
+		alreadyStopped bool
+		err            error
+	)
+	if s.host != nil {
+		alreadyStopped, err = s.host.StopDaemon(r.Context())
+	} else {
+		alreadyStopped, err = s.service.StopDaemon(r.Context())
+	}
+	if err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			s.writeError(w, http.StatusNotImplemented, &apiError{
+				status:  http.StatusNotImplemented,
+				code:    model.CodeUnsupportedOperation,
+				message: "当前宿主未启用内置后台停止能力",
+				cause:   err,
+			})
+			return
+		}
+		if errors.Is(err, app.ErrBusy) {
+			s.writeError(w, http.StatusConflict, &apiError{
+				status:    http.StatusConflict,
+				code:      model.CodeBackendUnavailable,
+				retryable: true,
+				message:   err.Error(),
+				cause:     err,
+			})
+			return
+		}
+		var me *model.Error
+		if errors.As(err, &me) && me != nil {
+			switch me.Code {
+			case model.CodeUnsupportedOperation:
+				msg := me.Message
+				if msg == "" {
+					msg = "当前后台版本不支持客户端远程停止，请升级 displaykvmd 或手动停止后台进程"
+				}
+				s.writeError(w, http.StatusNotImplemented, &apiError{
+					status:  http.StatusNotImplemented,
+					code:    model.CodeUnsupportedOperation,
+					message: msg,
+					cause:   err,
+				})
+				return
+			case model.CodeBackendUnavailable:
+				msg := me.Message
+				if msg == "" {
+					msg = "后台正在执行关键操作，暂不可停止，请稍后重试"
+				}
+				s.writeError(w, http.StatusConflict, &apiError{
+					status:    http.StatusConflict,
+					code:      model.CodeBackendUnavailable,
+					retryable: true,
+					message:   msg,
+					cause:     err,
+				})
+				return
+			}
+		}
+		s.writeError(w, 0, err)
+		return
+	}
+
+	wb := s.workbenchSnapshot()
+	msg := "后台服务已停止"
+	if alreadyStopped {
+		msg = "后台服务当前未运行"
+	}
+	s.writeJSON(w, http.StatusOK, daemonStopResponse{
+		workbenchResponse: wb,
+		Stopped:           true,
+		AlreadyStopped:    alreadyStopped,
+		Message:           msg,
+		Daemon: daemonStatus{
+			Connected:  wb.View.Connected,
+			Connecting: wb.View.Connecting,
+			Busy:       wb.View.Busy,
+			Message:    wb.View.ConnectionMessage,
+			Diagnostic: wb.View.ConnectionDiagnostic,
+		},
+	})
 }
 
 // settleHotReloadCommit 在常驻后台模式下于 ApplyCommit 成功受理后，沿用同一活连接

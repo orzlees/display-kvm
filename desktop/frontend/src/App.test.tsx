@@ -219,6 +219,92 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
     expect(winHeader?.className).toContain('h-[var(--titlebar-height)]');
   });
 
+  it('stops daemon from sidebar online capsule via POST /api/v1/daemon/stop and surfaces backend errors cleanly', async () => {
+    let daemonOnline = true;
+    let stopCalls = 0;
+    let startCalls = 0;
+    let failNextStop = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        const boot = makeBootstrap({
+          daemon: {
+            connected: daemonOnline,
+            connecting: false,
+            busy: false,
+            message: daemonOnline ? '已连接后台' : '后台离线',
+          },
+        });
+        boot.workbench.view.connected = daemonOnline;
+        boot.workbench.view.connectionMessage = daemonOnline ? '已连接后台' : '后台离线';
+        boot.i18n.messages = {
+          ...boot.i18n.messages,
+          'nav.daemon_disconnected': '后台离线',
+          'workbench.stop_daemon': '停止后台服务',
+          'workbench.daemon_stopped': '后台服务已停止',
+          'workbench.start_daemon': '一键启动后台服务',
+          'workbench.start_daemon_short': '启动',
+        };
+        return jsonResponse(boot);
+      }
+      if (url === '/api/v1/daemon/stop' && init?.method === 'POST') {
+        stopCalls += 1;
+        const headers = new Headers(init.headers);
+        expect(headers.get(TOKEN_HEADER)).toBe('test-session-token-123');
+        if (failNextStop) {
+          return jsonResponse({ error: '无法停止外部托管后台', code: 'permission_denied' }, 403);
+        }
+        daemonOnline = false;
+        return jsonResponse({
+          stopped: true,
+          message: '后台服务已停止',
+          daemon: { connected: false, connecting: false, busy: false, message: '后台离线' },
+        });
+      }
+      if (url === '/api/v1/daemon/start' && init?.method === 'POST') {
+        startCalls += 1;
+        daemonOnline = true;
+        const boot = makeBootstrap();
+        return jsonResponse(boot.workbench);
+      }
+      return jsonResponse({});
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('sidebar-stop-daemon')).toBeTruthy();
+    });
+
+    // 在线态点击侧边栏停止按钮 -> 直连 POST /api/v1/daemon/stop（无确认弹窗）
+    fireEvent.click(screen.getByTestId('sidebar-stop-daemon'));
+    await waitFor(() => {
+      expect(stopCalls).toBe(1);
+      expect(screen.getByTestId('sidebar-start-daemon')).toBeTruthy();
+      expect(screen.getAllByText('后台离线').length).toBeGreaterThan(0);
+      expect(screen.getByText('后台服务已停止')).toBeTruthy();
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // 离线态再启动回来，然后验证停止失败时透出后端错误信息
+    fireEvent.click(screen.getByTestId('sidebar-start-daemon'));
+    await waitFor(() => {
+      expect(startCalls).toBe(1);
+      expect(screen.getByTestId('sidebar-stop-daemon')).toBeTruthy();
+    });
+
+    failNextStop = true;
+    fireEvent.click(screen.getByTestId('sidebar-stop-daemon'));
+    await waitFor(() => {
+      expect(stopCalls).toBe(2);
+      expect(screen.getByText('无法停止外部托管后台')).toBeTruthy();
+    });
+    // 失败时维持在线状态
+    expect(screen.getByTestId('sidebar-stop-daemon')).toBeTruthy();
+  });
+
   it('parses unified Go API error envelopes into typed ApiError', async () => {
     setToken('tok-err');
     globalThis.fetch = vi.fn(async () =>

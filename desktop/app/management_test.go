@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"path/filepath"
 	"strings"
@@ -24,11 +25,13 @@ type managementServer struct {
 	root        string
 	instance    *ipc.Instance
 	cfg         config.Config
-	mu          sync.Mutex
-	address     string
-	generation  model.RuntimeGeneration
-	failApply   bool
-	requests    []model.ManagementRequest
+	mu                sync.Mutex
+	address           string
+	generation        model.RuntimeGeneration
+	failApply         bool
+	shutdownErr       error
+	shutdownCount     int
+	requests          []model.ManagementRequest
 	stepEntered chan struct{}
 	stepRelease chan struct{}
 	cancel      context.CancelFunc
@@ -150,6 +153,15 @@ func (s *managementServer) handle(ctx context.Context, request model.Request) mo
 			}
 		case model.ManagementTrialStop:
 			close(release)
+		case model.ManagementActionShutdown:
+			s.mu.Lock()
+			s.shutdownCount++
+			shErr := s.shutdownErr
+			s.mu.Unlock()
+			if shErr != nil {
+				response.Error = ipc.PublicError(shErr)
+				return response
+			}
 		case model.ManagementActionInputTest:
 			var req model.ManagementInputTestRequest
 			if err := model.DecodeJSON(request.Management.Data, &req); err != nil {
@@ -431,4 +443,124 @@ func TestManagementServiceTestDisplayInput(t *testing.T) {
 	if _, _, err := service.TestDisplayInput(context.Background(), snapshot.Generation, "left", model.InputScheme{ID: "bad", Protocol: model.ProtocolLGInputAlt, VCPCode: 0x60, Value: 208}); model.CodeOf(err) != model.CodeInvalidRequest {
 		t.Fatalf("非法方案应被本地拒绝: %v", err)
 	}
+}
+
+func TestManagementServiceStopDaemonAndRecoverableDisconnect(t *testing.T) {
+	t.Run("在线停止重置为可恢复离线态并允许重新连接", func(t *testing.T) {
+		server := newManagementServer(t)
+		service := New(func() (Client, error) { return coreclient.Connect(server.root) })
+		defer service.Close()
+		if err := service.Reconnect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.ManagementSnapshot(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		before := service.Snapshot()
+		if !before.Connected || service.ManagementGeneration() == "" {
+			t.Fatalf("停止前应处于在线且持有运行代状态: %+v gen=%q", before, service.ManagementGeneration())
+		}
+
+		// 清空既有通知，验证 StopDaemon 收到 ACK 后触发 Changes 通知。
+		select {
+		case <-service.Changes():
+		default:
+		}
+
+		alreadyStopped, err := service.StopDaemon(context.Background())
+		if err != nil || alreadyStopped {
+			t.Fatalf("在线 StopDaemon 应返回 alreadyStopped=false, nil，得到 alreadyStopped=%v err=%v", alreadyStopped, err)
+		}
+		select {
+		case <-service.Changes():
+		default:
+			t.Fatal("StopDaemon 收到 ACK 后应立即触发 Changes 通知")
+		}
+
+		after := service.Snapshot()
+		if after.Connected || after.Generation <= before.Generation || service.ManagementGeneration() != "" {
+			t.Fatalf("StopDaemon 后应清理在线态与管理运行代并递增本地代际: before=%+v after=%+v gen=%q", before, after, service.ManagementGeneration())
+		}
+		service.mu.Lock()
+		closed, clientNil := service.closed, service.client == nil
+		service.mu.Unlock()
+		if closed || !clientNil {
+			t.Fatalf("可恢复离线重置必须保持 closed=false 且 client=nil: closed=%v clientNil=%v", closed, clientNil)
+		}
+
+		// 可恢复验证：后续仍可重新 Reconnect。
+		if err := service.Reconnect(context.Background()); err != nil {
+			t.Fatalf("离线重置后应允许重新连接: %v", err)
+		}
+		if !service.Snapshot().Connected {
+			t.Fatal("重新连接后应恢复在线状态")
+		}
+	})
+
+	t.Run("离线探测外部后台与不可达幂等返回", func(t *testing.T) {
+		server := newManagementServer(t)
+		// 尚未 Reconnect（处于离线态），但外部后台正在运行 -> 探测并发送 shutdown。
+		service := New(func() (Client, error) { return coreclient.Connect(server.root) })
+		defer service.Close()
+		alreadyStopped, err := service.StopDaemon(context.Background())
+		if err != nil || alreadyStopped {
+			t.Fatalf("离线探测到外部后台应成功停止: alreadyStopped=%v err=%v", alreadyStopped, err)
+		}
+		server.mu.Lock()
+		count := server.shutdownCount
+		server.mu.Unlock()
+		if count != 1 {
+			t.Fatalf("期望收到 1 次 shutdown RPC，实际 %d", count)
+		}
+
+		// 外部后台不可达时幂等返回 alreadyStopped=true。
+		offlineSvc := New(func() (Client, error) {
+			return nil, model.NewError(model.CodeDaemonUnavailable, "后台未运行", nil)
+		})
+		defer offlineSvc.Close()
+		alreadyStopped, err = offlineSvc.StopDaemon(context.Background())
+		if err != nil || !alreadyStopped {
+			t.Fatalf("外部后台不可达时应返回 alreadyStopped=true, nil: alreadyStopped=%v err=%v", alreadyStopped, err)
+		}
+	})
+
+	t.Run("忙碌门禁与旧版不支持提示", func(t *testing.T) {
+		server := newManagementServer(t)
+		server.stepEntered, server.stepRelease = make(chan struct{}), make(chan struct{})
+		service := New(func() (Client, error) { return coreclient.Connect(server.root) })
+		defer service.Close()
+		if err := service.Reconnect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		stepDone := make(chan error, 1)
+		go func() {
+			_, err := service.Management(context.Background(), model.ManagementRequest{
+				Action:             model.ManagementTrialStep,
+				ExpectedGeneration: "run-one",
+				SessionID:          "session-busy",
+				Confirmed:          true,
+			})
+			stepDone <- err
+		}()
+		select {
+		case <-server.stepEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("未进入试切忙碌阶段")
+		}
+		if _, err := service.StopDaemon(context.Background()); !errors.Is(err, ErrBusy) {
+			t.Fatalf("忙碌期间 StopDaemon 必须返回 ErrBusy，得到: %v", err)
+		}
+		close(server.stepRelease)
+		<-stepDone
+
+		// 旧版外部后台返回 CodeUnsupportedOperation 时返回清晰中文提示。
+		server.mu.Lock()
+		server.shutdownErr = model.NewError(model.CodeUnsupportedOperation, "不支持的管理操作", nil)
+		server.mu.Unlock()
+		_, err := service.StopDaemon(context.Background())
+		if model.CodeOf(err) != model.CodeUnsupportedOperation || !strings.Contains(err.Error(), "升级") {
+			t.Fatalf("旧版不支持应返回明确中文升级/手动停止提示，得到: %v", err)
+		}
+	})
 }

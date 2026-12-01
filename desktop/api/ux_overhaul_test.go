@@ -66,6 +66,122 @@ func TestDaemonStartEndpoint(t *testing.T) {
 	}
 }
 
+func TestDaemonStopEndpoint(t *testing.T) {
+	srv, svc, _, host, _, _ := newTestServer(t)
+
+	// 1. Requires CSRF token
+	unauth := doJSON(t, srv, http.MethodPost, "/api/v1/daemon/stop", "", nil)
+	if unauth.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without token, got %d", unauth.Code)
+	}
+
+	// 2. Success returns stopped=true, already_stopped=false, message, daemon & workbench fields
+	host.mu.Lock()
+	host.stopDaemonFn = func(ctx context.Context) (bool, error) {
+		return svc.StopDaemon(ctx)
+	}
+	host.mu.Unlock()
+	okRec := doJSON(t, srv, http.MethodPost, "/api/v1/daemon/stop", srv.Token(), nil)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("daemon/stop failed: %d %s", okRec.Code, okRec.Body.String())
+	}
+	if host.stopDaemonCnt != 1 {
+		t.Fatalf("expected StopDaemon called once, got %d", host.stopDaemonCnt)
+	}
+	var stopResp struct {
+		Stopped        bool   `json:"stopped"`
+		AlreadyStopped bool   `json:"already_stopped"`
+		Message        string `json:"message"`
+		Daemon         struct {
+			Connected bool `json:"connected"`
+		} `json:"daemon"`
+		View          app.View `json:"view"`
+		StartCommands []string `json:"start_commands"`
+	}
+	if err := json.Unmarshal(okRec.Body.Bytes(), &stopResp); err != nil {
+		t.Fatalf("decode daemon/stop response: %v", err)
+	}
+	if !stopResp.Stopped || stopResp.AlreadyStopped || stopResp.Message == "" || stopResp.View.Connected || stopResp.Daemon.Connected || len(stopResp.StartCommands) == 0 {
+		t.Fatalf("unexpected daemon/stop response: %+v", stopResp)
+	}
+
+	// 3. Already stopped returns 200 with already_stopped=true
+	host.mu.Lock()
+	host.stopDaemonFn = nil
+	host.stopDaemonAlready = true
+	host.stopDaemonErr = nil
+	host.mu.Unlock()
+	alreadyRec := doJSON(t, srv, http.MethodPost, "/api/v1/daemon/stop", srv.Token(), nil)
+	if alreadyRec.Code != http.StatusOK {
+		t.Fatalf("already stopped failed: %d %s", alreadyRec.Code, alreadyRec.Body.String())
+	}
+	var alreadyResp struct {
+		Stopped        bool   `json:"stopped"`
+		AlreadyStopped bool   `json:"already_stopped"`
+		Message        string `json:"message"`
+	}
+	if err := json.Unmarshal(alreadyRec.Body.Bytes(), &alreadyResp); err != nil || !alreadyResp.Stopped || !alreadyResp.AlreadyStopped || alreadyResp.Message == "" {
+		t.Fatalf("unexpected already_stopped response: err=%v resp=%+v", err, alreadyResp)
+	}
+
+	// 4. Busy returns 409 Conflict
+	host.mu.Lock()
+	host.stopDaemonAlready = false
+	host.stopDaemonErr = app.ErrBusy
+	host.mu.Unlock()
+	busyRec := doJSON(t, srv, http.MethodPost, "/api/v1/daemon/stop", srv.Token(), nil)
+	if busyRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on busy, got %d: %s", busyRec.Code, busyRec.Body.String())
+	}
+
+	// 5. Daemon applying commit (CodeBackendUnavailable) returns 409 preserving detail message
+	host.mu.Lock()
+	host.stopDaemonErr = model.NewError(model.CodeBackendUnavailable, "正在应用配置提交落盘，暂不可停止后台，请稍后重试", nil)
+	host.mu.Unlock()
+	applyingRec := doJSON(t, srv, http.MethodPost, "/api/v1/daemon/stop", srv.Token(), nil)
+	if applyingRec.Code != http.StatusConflict || !strings.Contains(applyingRec.Body.String(), "落盘") {
+		t.Fatalf("expected 409 with applying message, got %d: %s", applyingRec.Code, applyingRec.Body.String())
+	}
+
+	// 6. Old external daemon (CodeUnsupportedOperation) returns 501 with clear Chinese upgrade hint
+	host.mu.Lock()
+	host.stopDaemonErr = model.NewError(model.CodeUnsupportedOperation, "当前后台版本不支持客户端远程停止，请升级 displaykvmd 或手动停止后台进程", nil)
+	host.mu.Unlock()
+	oldRec := doJSON(t, srv, http.MethodPost, "/api/v1/daemon/stop", srv.Token(), nil)
+	if oldRec.Code != http.StatusNotImplemented || !strings.Contains(oldRec.Body.String(), "升级") {
+		t.Fatalf("expected 501 with upgrade hint, got %d: %s", oldRec.Code, oldRec.Body.String())
+	}
+
+	// 7. HostBridge ErrUnsupported returns 501
+	host.mu.Lock()
+	host.stopDaemonErr = errors.ErrUnsupported
+	host.mu.Unlock()
+	unsupRec := doJSON(t, srv, http.MethodPost, "/api/v1/daemon/stop", srv.Token(), nil)
+	if unsupRec.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 on ErrUnsupported, got %d: %s", unsupRec.Code, unsupRec.Body.String())
+	}
+
+	// 8. Nil HostBridge falls back safely to Service.StopDaemon without panicking
+	fc := newFakeClient(t)
+	nilSvc := app.New(func() (app.Client, error) { return fc, nil })
+	t.Cleanup(nilSvc.Close)
+	if err := nilSvc.Reconnect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	nilHostSrv, err := api.NewServer(api.Options{Service: nilSvc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nilHostSrv.Close)
+	nilRec := doJSON(t, nilHostSrv, http.MethodPost, "/api/v1/daemon/stop", nilHostSrv.Token(), nil)
+	if nilRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when HostBridge is nil (service fallback), got %d: %s", nilRec.Code, nilRec.Body.String())
+	}
+	if nilSvc.Snapshot().Connected {
+		t.Fatal("expected service disconnected after nil-host daemon/stop")
+	}
+}
+
 func TestDisplayDiagnosticCacheProbeAllHotReloadRetentionAndWorkbenchProjection(t *testing.T) {
 	srv, _, fc, _, _, _ := newTestServer(t)
 	fc.mu.Lock()

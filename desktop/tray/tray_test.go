@@ -189,3 +189,85 @@ func TestGroupedTrayMenuFallbackQuickDisplaysAndOfflineSafety(t *testing.T) {
 		t.Fatal("离线托盘控制器必须安全返回基础菜单项")
 	}
 }
+
+func TestTrayDaemonStartStopMenuEntriesAndActions(t *testing.T) {
+	t.Run("在线态在刷新下方显示停止后台服务并可执行", func(t *testing.T) {
+		svc, _ := connectedService(t, false)
+		ctrl := tray.NewWithLanguage(svc, nil, nil, svc.Language())
+		started, stopped := 0, 0
+		ctrl.SetDaemonActions(
+			func(context.Context) error { started++; return nil },
+			func(context.Context) error { stopped++; return nil },
+		)
+
+		menu := ctrl.Menu()
+		refreshIdx, stopIdx := -1, -1
+		for i, e := range menu {
+			if e.Kind == "refresh" {
+				refreshIdx = i
+			}
+			if e.Kind == "stop_daemon" {
+				stopIdx = i
+			}
+			if e.Kind == "start_daemon" {
+				t.Fatalf("在线态菜单不应出现启动后台服务项：%+v", menu)
+			}
+		}
+		if refreshIdx < 0 || stopIdx != refreshIdx+1 {
+			t.Fatalf("在线态停止后台服务必须紧跟在刷新项下方：refreshIdx=%d stopIdx=%d menu=%+v", refreshIdx, stopIdx, menu)
+		}
+		if !menu[stopIdx].Enabled || menu[stopIdx].Label == "" || menu[stopIdx].Label == "tray.stop_daemon" {
+			t.Fatalf("停止后台服务项应启用且具备有效文案（含中文回退）：%+v", menu[stopIdx])
+		}
+		if err := ctrl.Activate(context.Background(), menu[stopIdx]); err != nil || stopped != 1 || started != 0 {
+			t.Fatalf("激活停止后台服务失败：started=%d stopped=%d err=%v", started, stopped, err)
+		}
+	})
+
+	t.Run("离线态在重新连接上方显示启动后台服务并可执行", func(t *testing.T) {
+		lang, err := i18n.New("zh-CN", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := app.NewWithLanguage(nil, lang)
+		defer svc.Close()
+		ctrl := tray.NewWithLanguage(svc, nil, nil, lang)
+		started, stopped := 0, 0
+		ctrl.SetDaemonActions(
+			func(context.Context) error { started++; return nil },
+			func(context.Context) error { stopped++; return nil },
+		)
+
+		menu := ctrl.Menu()
+		startIdx, connectIdx := -1, -1
+		for i, e := range menu {
+			if e.Kind == "start_daemon" {
+				startIdx = i
+			}
+			if e.Kind == "connect" {
+				connectIdx = i
+			}
+			if e.Kind == "stop_daemon" {
+				t.Fatalf("离线态菜单不应出现停止后台服务项：%+v", menu)
+			}
+		}
+		if connectIdx < 0 || startIdx != connectIdx-1 {
+			t.Fatalf("离线态启动后台服务必须紧贴在重新连接后台上方：startIdx=%d connectIdx=%d menu=%+v", startIdx, connectIdx, menu)
+		}
+		if !menu[startIdx].Enabled || menu[startIdx].Label == "" || menu[startIdx].Label == "tray.start_daemon" {
+			t.Fatalf("启动后台服务项应启用且具备有效文案（含中文回退）：%+v", menu[startIdx])
+		}
+		if err := ctrl.Activate(context.Background(), menu[startIdx]); err != nil || started != 1 || stopped != 0 {
+			t.Fatalf("激活启动后台服务失败：started=%d stopped=%d err=%v", started, stopped, err)
+		}
+
+		// 未注入回调时直接激活返回错误。
+		unwired := tray.NewWithLanguage(svc, nil, nil, lang)
+		if err := unwired.Activate(context.Background(), tray.Entry{Kind: "start_daemon"}); err == nil {
+			t.Fatal("未注入 startDaemon 时不应静默成功")
+		}
+		if err := unwired.Activate(context.Background(), tray.Entry{Kind: "stop_daemon"}); err == nil {
+			t.Fatal("未注入 stopDaemon 时不应静默成功")
+		}
+	})
+}

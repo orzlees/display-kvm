@@ -301,4 +301,66 @@ describe('SettingsPage', () => {
       expect(cancelCalled).toBe(true);
     });
   });
+
+  it('toggles background service running state via settings-daemon-toggle switch without confirmation modal', async () => {
+    let daemonOnline = true;
+    let stopCalls = 0;
+    let startCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        const boot = makeBootstrap();
+        boot.daemon.connected = daemonOnline;
+        boot.workbench.view.connected = daemonOnline;
+        return jsonResponse(boot);
+      }
+      if (url === '/api/v1/settings' && (!init?.method || init.method === 'GET')) {
+        return jsonResponse(makeSettingsResponse());
+      }
+      if (url === '/api/v1/daemon/stop' && init?.method === 'POST') {
+        stopCalls += 1;
+        daemonOnline = false;
+        return jsonResponse({
+          stopped: true,
+          daemon: { connected: false, connecting: false, busy: false, message: 'Offline' },
+        });
+      }
+      if (url === '/api/v1/daemon/start' && init?.method === 'POST') {
+        startCalls += 1;
+        daemonOnline = true;
+        return jsonResponse(makeBootstrap().workbench);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      const toggle = screen.getByTestId('settings-daemon-toggle');
+      expect(toggle.getAttribute('aria-checked')).toBe('true');
+      expect(screen.getByText('运行中')).toBeTruthy();
+    });
+
+    // 开 -> 关：直接调用 POST /api/v1/daemon/stop，不弹确认窗
+    fireEvent.click(screen.getByTestId('settings-daemon-toggle'));
+    await waitFor(() => {
+      expect(stopCalls).toBe(1);
+      expect(screen.getByTestId('settings-daemon-toggle').getAttribute('aria-checked')).toBe('false');
+      expect(screen.getByText('已停止')).toBeTruthy();
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // 关 -> 开：直接调用 POST /api/v1/daemon/start
+    fireEvent.click(screen.getByTestId('settings-daemon-toggle'));
+    await waitFor(() => {
+      expect(startCalls).toBe(1);
+      expect(screen.getByTestId('settings-daemon-toggle').getAttribute('aria-checked')).toBe('true');
+      expect(screen.getByText('运行中')).toBeTruthy();
+    });
+  });
 });

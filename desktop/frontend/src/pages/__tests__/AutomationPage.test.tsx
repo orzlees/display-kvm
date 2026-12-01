@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppProvider } from '../../context/AppContext';
+import { AppProvider, useApp } from '../../context/AppContext';
 import { setToken } from '../../lib/api';
 import type {
   BootstrapResponse,
@@ -443,6 +443,80 @@ describe('AutomationPage', () => {
         kind: 'usb_added',
         usb: { vendor_id: 0x1234, product_id: 0x9999 },
       }),
+    });
+  });
+
+  it('renders offline state with one-click start button when daemon disconnects and reloads on reconnect', async () => {
+    let daemonOnline = false;
+    let rulesFetches = 0;
+    let startCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        const boot = makeBootstrap();
+        boot.daemon.connected = daemonOnline;
+        boot.workbench.view.connected = daemonOnline;
+        return jsonResponse(boot);
+      }
+      if (url === '/api/v1/daemon/start' && init?.method === 'POST') {
+        startCalls += 1;
+        daemonOnline = true;
+        return jsonResponse(makeBootstrap().workbench);
+      }
+      if (url === '/api/v1/daemon/stop' && init?.method === 'POST') {
+        daemonOnline = false;
+        return jsonResponse({
+          stopped: true,
+          daemon: { connected: false, connecting: false, busy: false, message: 'Offline' },
+        });
+      }
+      if (url === '/api/v1/rules') {
+        rulesFetches += 1;
+        return jsonResponse(makeRulesState());
+      }
+      if (url === '/api/v1/schedules') {
+        return jsonResponse(makeSchedulesState());
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    function StopTrigger() {
+      const { stopDaemon } = useApp();
+      return (
+        <button type="button" data-testid="test-stop-daemon" onClick={() => void stopDaemon()}>
+          Stop
+        </button>
+      );
+    }
+
+    render(
+      <AppProvider initialPage="automation">
+        <StopTrigger />
+        <AutomationPage />
+      </AppProvider>,
+    );
+
+    // 初始离线：显示离线提示与一键启动按钮，且不拉取规则接口
+    await waitFor(() => {
+      expect(screen.getByText('Automation backend unavailable')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '一键启动后台服务' })).toBeTruthy();
+    });
+    expect(rulesFetches).toBe(0);
+
+    // 点击一键启动后自动恢复并拉取规则数据
+    fireEvent.click(screen.getByRole('button', { name: '一键启动后台服务' }));
+    await waitFor(() => {
+      expect(startCalls).toBe(1);
+      expect(rulesFetches).toBe(1);
+      expect(screen.getByText('wake-work')).toBeTruthy();
+    });
+
+    // 运行中手动停止后台后立即切回离线态，不滞留旧规则列表
+    fireEvent.click(screen.getByTestId('test-stop-daemon'));
+    await waitFor(() => {
+      expect(screen.queryByText('wake-work')).toBeNull();
+      expect(screen.getByRole('button', { name: '一键启动后台服务' })).toBeTruthy();
     });
   });
 });

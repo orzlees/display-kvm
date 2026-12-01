@@ -76,6 +76,8 @@ type runtimeManager struct {
 	sessions         map[string]*managedSession
 	commits          map[model.RequestID]*managedCommit
 	applying         bool
+	shuttingDown     bool
+	shutdownCh       chan struct{}
 	operations       sync.WaitGroup
 	requests         chan *managedCommit
 	drain            func(context.Context, *daemon.Daemon) error
@@ -88,7 +90,7 @@ type runtimeManager struct {
 func newRuntimeManager(opts options, instance *ipc.Instance, selected backend.Backend, schedules []scheduler.Schedule) *runtimeManager {
 	return &runtimeManager{opts: opts, instance: instance, selected: selected, schedules: cloneSchedules(schedules),
 		sessions: make(map[string]*managedSession), commits: make(map[model.RequestID]*managedCommit),
-		requests: make(chan *managedCommit, 1), registerSources: registerPlatformSources,
+		shutdownCh: make(chan struct{}, 1), requests: make(chan *managedCommit, 1), registerSources: registerPlatformSources,
 		drain: func(ctx context.Context, service *daemon.Daemon) error { return service.Drain(ctx) }}
 }
 
@@ -265,6 +267,23 @@ func (m *runtimeManager) run(ctx context.Context, cfg config.Config, rules []aut
 	for {
 		select {
 		case <-ctx.Done():
+			cancelServer()
+			_ = listener.Close()
+			m.closeRound(round)
+			err := <-round.done
+			round.previewWG.Wait()
+			m.operations.Wait()
+			<-serverExited
+			if err == context.Canceled {
+				return nil
+			}
+			return err
+		case <-m.shutdownCh:
+			// 先排空当前已受理响应（含 shutdown ACK 自身写帧），再关闭监听与运行代，
+			// 保证客户端可靠收到响应帧且 defer instance.Close 干净删除 endpoint.json 并释放 instance.lock。
+			drainCtx, finishDrain := context.WithTimeout(ctx, model.MaxRequestTimeout+model.ResponseTimeout)
+			_ = m.drain(drainCtx, round.service)
+			finishDrain()
 			cancelServer()
 			_ = listener.Close()
 			m.closeRound(round)
@@ -629,7 +648,37 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 		m.mu.Unlock()
 		return response, nil
 	}
-	if m.current != round || round.closing || m.applying && request.Action != model.ManagementTrialStop {
+	if request.Action == model.ManagementActionShutdown {
+		if len(request.Data) != 0 {
+			m.mu.Unlock()
+			return response, managementError("data", "停止后台操作不接受负载")
+		}
+		// 正在应用配置提交落盘时拒绝打断，避免磁盘原子替换与运行代重建处于半途状态。
+		if m.applying {
+			m.mu.Unlock()
+			return response, model.NewError(model.CodeBackendUnavailable, "正在应用配置提交落盘，暂不可停止后台，请稍后重试", nil)
+		}
+		if m.shuttingDown {
+			m.mu.Unlock()
+			return response, nil
+		}
+		if m.current != round || round.closing {
+			m.mu.Unlock()
+			return response, model.NewError(model.CodeBackendUnavailable, "运行代正在关停或已更换，请重新连接后查询", nil)
+		}
+		// 在 operations.Add(1) 之前登记关闭并异步通知主循环，防止 run() 等待 operations.Wait() 时与本请求自锁；
+		// 同时不在 handler 内同步 cancel serverCtx，由主循环先 Drain 确保 TCP 响应帧写出完毕。
+		m.shuttingDown = true
+		if m.shutdownCh != nil {
+			select {
+			case m.shutdownCh <- struct{}{}:
+			default:
+			}
+		}
+		m.mu.Unlock()
+		return response, nil
+	}
+	if m.current != round || round.closing || m.shuttingDown || m.applying && request.Action != model.ManagementTrialStop {
 		m.mu.Unlock()
 		return response, model.NewError(model.CodeBackendUnavailable, "运行代正在关停或已更换，请重新连接后查询", nil)
 	}

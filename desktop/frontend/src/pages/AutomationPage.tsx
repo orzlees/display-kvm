@@ -3,6 +3,7 @@ import {
   CalendarClock,
   FlaskConical,
   History,
+  Play,
   RefreshCw,
   WifiOff,
   Zap,
@@ -29,7 +30,7 @@ import { SimulatorTab } from './ops/SimulatorTab';
 type AutomationTabId = 'rules' | 'schedules' | 'records' | 'simulator';
 
 export function AutomationPage() {
-  const { t, navigate, toast } = useApp();
+  const { daemon, loading: appLoading, startDaemon, startingDaemon, reconnect, t, toast } = useApp();
 
   const [activeTab, setActiveTab] = useState<AutomationTabId>('rules');
   const [loading, setLoading] = useState(true);
@@ -74,8 +75,16 @@ export function AutomationPage() {
   }, []);
 
   useEffect(() => {
+    if (appLoading) return;
+    if (!daemon.connected) {
+      setLoading(false);
+      setRulesState(null);
+      setSchedulesState(null);
+      setErrorText('');
+      return;
+    }
     void loadAll();
-  }, [loadAll]);
+  }, [appLoading, daemon.connected, loadAll]);
 
   const handleRefreshTab = async () => {
     try {
@@ -121,7 +130,7 @@ export function AutomationPage() {
     },
   ];
 
-  const isDisconnected = !loading && !rulesState && !schedulesState;
+  const isDisconnected = !daemon.connected || (!loading && !rulesState && !schedulesState);
 
   return (
     <section data-page="automation" className="space-y-5">
@@ -135,6 +144,7 @@ export function AutomationPage() {
           <Button
             size="sm"
             variant="secondary"
+            disabled={!daemon.connected || loading}
             icon={<RefreshCw className="h-3.5 w-3.5" />}
             onClick={() => void loadAll()}
           >
@@ -150,7 +160,7 @@ export function AutomationPage() {
         onChange={setActiveTab}
       />
 
-      {loading ? (
+      {appLoading || loading ? (
         <div className="space-y-3">
           <SkeletonCard lines={3} />
           <SkeletonCard lines={4} />
@@ -159,15 +169,26 @@ export function AutomationPage() {
         <EmptyState
           icon={<WifiOff className="h-5 w-5" />}
           title={t('rules.disconnected', 'Automation backend unavailable')}
-          description={errorText || t('rules.reconnect_hint', 'Reconnect to displaykvmd from Workbench, then refresh.')}
+          description={
+            errorText ||
+            t(
+              'automation.offline_desc',
+              '启动 displaykvmd 后台服务后，即可配置和管理自动化事件规则与定时任务。',
+            )
+          }
           action={
-            <Button variant="primary" onClick={() => navigate('workbench')}>
-              {t('nav.workbench', 'Workbench')}
+            <Button
+              variant="primary"
+              loading={startingDaemon || daemon.connecting}
+              icon={<Play className="h-3.5 w-3.5" />}
+              onClick={() => void startDaemon().catch(() => {})}
+            >
+              {t('workbench.start_daemon', '一键启动后台服务')}
             </Button>
           }
           secondaryAction={
-            <Button variant="secondary" onClick={() => void loadAll()}>
-              {t('common.retry', 'Retry')}
+            <Button variant="secondary" onClick={() => void reconnect().catch(() => {})}>
+              {t('workbench.reconnect', 'Reconnect')}
             </Button>
           }
         />

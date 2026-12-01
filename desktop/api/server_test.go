@@ -536,11 +536,15 @@ func vcpKey(id model.DisplayID, code uint8) string {
 }
 
 type fakeHost struct {
-	mu             sync.Mutex
-	themes         []string
-	events         []string
-	startDaemonCnt int
-	startDaemonErr error
+	mu                sync.Mutex
+	themes            []string
+	events            []string
+	startDaemonCnt    int
+	startDaemonErr    error
+	stopDaemonCnt     int
+	stopDaemonAlready bool
+	stopDaemonErr     error
+	stopDaemonFn      func(context.Context) (bool, error)
 }
 
 func (h *fakeHost) SetTheme(theme string) error {
@@ -561,6 +565,19 @@ func (h *fakeHost) StartDaemon(_ context.Context) error {
 	defer h.mu.Unlock()
 	h.startDaemonCnt++
 	return h.startDaemonErr
+}
+
+func (h *fakeHost) StopDaemon(ctx context.Context) (bool, error) {
+	h.mu.Lock()
+	h.stopDaemonCnt++
+	fn := h.stopDaemonFn
+	already := h.stopDaemonAlready
+	err := h.stopDaemonErr
+	h.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return already, err
 }
 
 type fakeHotkeys struct {

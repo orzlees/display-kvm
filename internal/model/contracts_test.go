@@ -51,6 +51,15 @@ func TestManagementProtocolAndGenerationContracts(t *testing.T) {
 	if err := unknown.Validate(); err != nil || unknown.Commit.Saved != nil || unknown.Commit.Effective != nil {
 		t.Fatalf("未知不能伪称已保存或失败: %+v %v", unknown, err)
 	}
+	shutdown := model.ManagementRequest{Action: model.ManagementActionShutdown}
+	if err := shutdown.Validate(); err != nil {
+		t.Fatalf("shutdown不应强制要求ExpectedGeneration: %v", err)
+	}
+	shutdownWire := probe
+	shutdownWire.Operation, shutdownWire.Management = model.OperationManagement, &shutdown
+	if err := shutdownWire.Validate(); err != nil {
+		t.Fatalf("合法shutdown请求应通过协议校验: %v", err)
+	}
 }
 
 func TestSwitchRequestRejectsAmbiguousSelection(t *testing.T) {

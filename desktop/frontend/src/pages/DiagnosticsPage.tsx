@@ -10,6 +10,7 @@ import {
   Monitor,
   Play,
   RefreshCw,
+  WifiOff,
 } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
 import { Badge, Button, Card, CardHeader, EmptyState, SkeletonCard } from '../components/ui';
@@ -69,7 +70,8 @@ function hasDisplayIssues(diag: HardwareDiagnostic): boolean {
 }
 
 export function DiagnosticsPage() {
-  const { t, locale, toast } = useApp();
+  const { daemon, loading: appLoading, startDaemon, startingDaemon, reconnect, t, locale, toast } =
+    useApp();
 
   const [loading, setLoading] = useState(true);
   const [state, setState] = useState<DiagnosticsStateResponse | null>(null);
@@ -93,8 +95,14 @@ export function DiagnosticsPage() {
   }, [toast]);
 
   useEffect(() => {
+    if (appLoading) return;
+    if (!daemon.connected) {
+      setLoading(false);
+      setState(null);
+      return;
+    }
     void loadDiagnostics();
-  }, [loadDiagnostics]);
+  }, [appLoading, daemon.connected, loadDiagnostics]);
 
   const handleRunBackend = async () => {
     setRunningBackend(true);
@@ -209,7 +217,7 @@ export function DiagnosticsPage() {
               variant="secondary"
               icon={<RefreshCw className="h-3.5 w-3.5" />}
               onClick={() => void loadDiagnostics()}
-              disabled={loading}
+              disabled={loading || !daemon.connected}
             >
               {t('common.refresh', 'Refresh')}
             </Button>
@@ -226,7 +234,7 @@ export function DiagnosticsPage() {
               size="sm"
               variant="primary"
               loading={runningBackend}
-              disabled={!state?.connected}
+              disabled={!daemon.connected || !state?.connected}
               icon={<Play className="h-3.5 w-3.5" />}
               onClick={() => void handleRunBackend()}
             >
@@ -236,11 +244,35 @@ export function DiagnosticsPage() {
         }
       />
 
-      {loading ? (
+      {appLoading || loading ? (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <SkeletonCard lines={4} />
           <SkeletonCard lines={4} />
         </div>
+      ) : !daemon.connected || state?.connected === false ? (
+        <EmptyState
+          icon={<WifiOff className="h-5 w-5" />}
+          title={t('diagnostics.offline_title', '后台服务已停止')}
+          description={t(
+            'diagnostics.offline_desc',
+            '启动 displaykvmd 后台服务后，即可检测显示器硬件连接、平台事件能力与定时引擎状态。',
+          )}
+          action={
+            <Button
+              variant="primary"
+              loading={startingDaemon || daemon.connecting}
+              icon={<Play className="h-3.5 w-3.5" />}
+              onClick={() => void startDaemon().catch(() => {})}
+            >
+              {t('workbench.start_daemon', '一键启动后台服务')}
+            </Button>
+          }
+          secondaryAction={
+            <Button variant="secondary" onClick={() => void reconnect().catch(() => {})}>
+              {t('workbench.reconnect', 'Reconnect')}
+            </Button>
+          }
+        />
       ) : !state ? (
         <EmptyState
           icon={<Activity className="h-5 w-5" />}

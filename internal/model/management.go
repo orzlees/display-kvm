@@ -30,6 +30,7 @@ const (
 	ManagementVCPGet             ManagementAction = "vcp_get"
 	ManagementVCPSet             ManagementAction = "vcp_set"
 	ManagementActionInputTest    ManagementAction = "input_test"
+	ManagementActionShutdown     ManagementAction = "shutdown"
 )
 
 // Data的唯一线格式如下，所有字段由对应操作严格解码，不接受其他包裹层：
@@ -61,6 +62,7 @@ const (
 // vcp_set: VCPWriteRequest（允许Value=0）；响应Data为VCPResult（含Value与SentAt）。
 // input_test: ManagementInputTestRequest；响应Data为ManagementInputTestResponse。
 // 三者均校验ExpectedGeneration，保证DisplayID绑定读取时的配置代次。
+// shutdown: 无Data，不强制校验ExpectedGeneration，触发后台优雅停止并立即返回当前运行代ACK。
 type ManagementRequest struct {
 	Action             ManagementAction  `json:"action"`
 	ExpectedGeneration RuntimeGeneration `json:"expected_generation,omitempty"`
@@ -314,7 +316,7 @@ type CommitStatus struct {
 
 func (r ManagementRequest) Validate() error {
 	switch r.Action {
-	case ManagementSnapshotAction, ManagementCommitStatus:
+	case ManagementSnapshotAction, ManagementCommitStatus, ManagementActionShutdown:
 	case ManagementDiagnose, ManagementCalibrationBegin, ManagementTrialBegin,
 		ManagementTrialStep, ManagementTrialStop, ManagementPrepareConfig,
 		ManagementPrepareRules, ManagementPrepareCalibration, ManagementApplyCommit,

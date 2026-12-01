@@ -59,7 +59,19 @@ function loginStateSummary(
 }
 
 export function SettingsPage() {
-  const { theme, setTheme, language, setLanguage, t, toast } = useApp();
+  const {
+    theme,
+    setTheme,
+    language,
+    setLanguage,
+    daemon,
+    startDaemon,
+    stopDaemon,
+    startingDaemon,
+    stoppingDaemon,
+    t,
+    toast,
+  } = useApp();
 
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [savingStartup, setSavingStartup] = useState<'service' | 'desktop' | null>(null);
@@ -109,6 +121,16 @@ export function SettingsPage() {
     setRuntimeOpen(nextOpen);
     if (nextOpen && !runtimeState && !runtimeLoading) {
       void loadRuntimeSettings();
+    }
+  };
+
+  const daemonTransitioning = startingDaemon || stoppingDaemon || daemon.connecting;
+
+  const handleToggleDaemon = async (nextRunning: boolean) => {
+    if (nextRunning) {
+      await startDaemon().catch(() => {});
+    } else {
+      await stopDaemon();
     }
   };
 
@@ -320,7 +342,45 @@ export function SettingsPage() {
         />
       </Card>
 
-      {/* 3. 开机自启（后台服务与桌面客户端独立开关） */}
+      {/* 3. 后台服务运行状态（当前启停，独立于下方开机自启配置） */}
+      <Card>
+        <CardHeader
+          className="mb-0"
+          title={
+            <span className="inline-flex flex-wrap items-center gap-2">
+              <span>{t('settings.daemon.title', '后台服务运行状态')}</span>
+              <Badge
+                tone={daemonTransitioning ? 'warning' : daemon.connected ? 'success' : 'neutral'}
+                dot
+                pulse={daemonTransitioning}
+                size="sm"
+              >
+                {daemonTransitioning
+                  ? t('settings.daemon.status_transitioning', '切换中')
+                  : daemon.connected
+                    ? t('settings.daemon.status_running', '运行中')
+                    : t('settings.daemon.status_stopped', '已停止')}
+              </Badge>
+            </span>
+          }
+          description={t(
+            'settings.daemon.hint',
+            '关闭后台将暂停切屏控制、全局快捷键与自动规则/日程（不影响开机自启配置；仅关闭桌面窗口或退出桌面程序不会停止后台）。',
+          )}
+          action={
+            <Switch
+              id="settings-daemon-toggle"
+              data-testid="settings-daemon-toggle"
+              aria-label={t('settings.daemon.title', '后台服务运行状态')}
+              checked={daemon.connected}
+              disabled={daemonTransitioning}
+              onChange={(checked) => void handleToggleDaemon(checked)}
+            />
+          }
+        />
+      </Card>
+
+      {/* 4. 开机自启（后台服务与桌面客户端独立开关） */}
       <Card>
         <CardHeader
           title={t('settings.ui.autostart_title', 'Login Autostart')}

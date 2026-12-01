@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	coreclient "github.com/orzlee/displayKvm/internal/client"
 	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
@@ -27,19 +28,28 @@ type DaemonReconnector interface {
 	Reconnect(ctx context.Context) error
 }
 
+// DaemonStopper 抽象共享后台服务的优雅停止接口，*app.Service 直接满足此契约。
+type DaemonStopper interface {
+	StopDaemon(ctx context.Context) (alreadyStopped bool, err error)
+}
+
 // DaemonLauncher 负责按需定位并拉起随包（或 PATH 中）的 displaykvmd 后台进程，
 // 并在缺失配置时自动初始化合法的最小 settings.json，彻底消除用户手工命令行启动门槛。
 type DaemonLauncher struct {
 	mu       sync.Mutex
 	profiles DaemonProfileReader
 
-	goos         string
-	executable   func() (string, error)
-	lookPath     func(string) (string, error)
-	homeDir      func() (string, error)
-	spawn        func(binary, settingsPath string) error
-	pollTimeout  time.Duration
-	pollBackoffs []time.Duration
+	goos             string
+	executable       func() (string, error)
+	lookPath         func(string) (string, error)
+	homeDir          func() (string, error)
+	spawn            func(binary, settingsPath string) error
+	pollTimeout      time.Duration
+	pollBackoffs     []time.Duration
+	stopPollTimeout  time.Duration
+	stopPollBackoffs []time.Duration
+	stopSettleDelay  time.Duration
+	isDaemonGone     func() bool
 }
 
 // NewDaemonLauncher 构造随包后台启动器；profiles 允许为 nil（不支持自启或无档案时回退至默认配置路径）。
@@ -60,6 +70,17 @@ func NewDaemonLauncher(profiles DaemonProfileReader) *DaemonLauncher {
 			350 * time.Millisecond,
 			500 * time.Millisecond,
 		},
+		stopPollTimeout: 6 * time.Second,
+		stopPollBackoffs: []time.Duration{
+			50 * time.Millisecond,
+			100 * time.Millisecond,
+			150 * time.Millisecond,
+			200 * time.Millisecond,
+			300 * time.Millisecond,
+			500 * time.Millisecond,
+		},
+		stopSettleDelay: 25 * time.Millisecond,
+		isDaemonGone:    defaultIsDaemonGone,
 	}
 }
 
@@ -265,6 +286,102 @@ func (l *DaemonLauncher) backoffForAttempt(attempt int) time.Duration {
 		return l.pollBackoffs[attempt]
 	}
 	return l.pollBackoffs[len(l.pollBackoffs)-1]
+}
+
+// Stop 与 Start 共用同一互斥锁：先通过共享服务发送优雅停止指令；若后台此前处于运行态，
+// 则以短退避轮询（上限 6s）确认私有端点消失（后台已完成清理并释放 instance.lock）后再返回，
+// 避免用户连点「停止 → 启动」撞上独占实例锁。
+func (l *DaemonLauncher) Stop(ctx context.Context, service DaemonStopper) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if service == nil {
+		return false, model.NewError(model.CodeBackendUnavailable, "共享后台服务未初始化", nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, model.NewError(model.CodeCanceled, "停止后台前请求已取消", err)
+	}
+	alreadyStopped, err := service.StopDaemon(ctx)
+	if err != nil {
+		return false, err
+	}
+	if alreadyStopped {
+		return true, nil
+	}
+
+	probe := l.isDaemonGone
+	if probe == nil {
+		probe = defaultIsDaemonGone
+	}
+	if probe() {
+		return false, l.settleStopLock(ctx)
+	}
+
+	timeout := l.stopPollTimeout
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	attempt := 0
+	for {
+		delay := l.stopBackoffForAttempt(attempt)
+		attempt++
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		if delay > remaining {
+			delay = remaining
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, model.NewError(model.CodeCanceled, "等待后台停止已取消", ctx.Err())
+		case <-timer.C:
+		}
+		if probe() {
+			return false, l.settleStopLock(ctx)
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+	}
+	return false, model.NewError(model.CodeTimeout, "已发送停止指令，但等待后台进程退出释放锁超时，请稍后重试", context.DeadlineExceeded)
+}
+
+func (l *DaemonLauncher) stopBackoffForAttempt(attempt int) time.Duration {
+	if len(l.stopPollBackoffs) == 0 {
+		return 150 * time.Millisecond
+	}
+	if attempt < len(l.stopPollBackoffs) {
+		return l.stopPollBackoffs[attempt]
+	}
+	return l.stopPollBackoffs[len(l.stopPollBackoffs)-1]
+}
+
+func (l *DaemonLauncher) settleStopLock(ctx context.Context) error {
+	if l.stopSettleDelay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(l.stopSettleDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return model.NewError(model.CodeCanceled, "等待后台释放实例锁已取消", ctx.Err())
+	case <-timer.C:
+		return nil
+	}
+}
+
+// defaultIsDaemonGone 通过私有端点发现检测后台是否已完成退场清理。
+// displaykvmd 在 runtimeManager.run 完全退出后才在 defer instance.Close 中删除 endpoint.json 并释放 instance.lock。
+func defaultIsDaemonGone() bool {
+	_, err := coreclient.Connect("")
+	if err == nil {
+		return false
+	}
+	return model.CodeOf(err) == model.CodeDaemonUnavailable
 }
 
 func spawnDetachedDaemon(binary, settingsPath string) error {

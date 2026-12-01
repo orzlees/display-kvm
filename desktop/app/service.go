@@ -76,6 +76,23 @@ func (s *Service) changedLocked() {
 	}
 }
 
+// markDisconnectedLocked 将服务切回可恢复的离线状态：清空活跃连接与管理运行代、
+// 递增本地代际以作废旧选择并触发前端与托盘刷新，同时保持 s.closed=false 以便后续重启或重连。
+func (s *Service) markDisconnectedLocked() {
+	s.connected = false
+	s.client = nil
+	s.managementGeneration = ""
+	s.managementSnapshot = nil
+	s.managementCommit = nil
+	s.generation++
+	s.selection = Selection{Kind: "display", Generation: s.generation}
+	s.connectionMessage = i18n.Message{Key: "app.connection.disconnected"}
+	s.connectionError = nil
+	s.message = i18n.Message{}
+	s.messageError = nil
+	s.changedLocked()
+}
+
 func (s *Service) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

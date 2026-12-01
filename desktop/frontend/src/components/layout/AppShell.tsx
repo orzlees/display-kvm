@@ -7,6 +7,7 @@ import {
   Loader2,
   Monitor,
   Play,
+  Power,
   RefreshCw,
   Settings,
   Workflow,
@@ -76,6 +77,8 @@ export function AppShell({ children }: AppShellProps) {
     refresh,
     startDaemon,
     startingDaemon,
+    stopDaemon,
+    stoppingDaemon,
     toasts,
     dismissToast,
   } = useApp();
@@ -87,8 +90,10 @@ export function AppShell({ children }: AppShellProps) {
   const conflictCount = hotkeys.filter((h) => h.state === 'conflict').length;
   const unconfiguredCount = workbench?.unconfigured_count ?? 0;
 
+  const daemonTransitioning = startingDaemon || stoppingDaemon || daemon.connecting;
+
   const statusTone =
-    daemon.connecting || startingDaemon
+    daemonTransitioning
       ? 'warning'
       : daemon.connected
         ? daemon.busy
@@ -97,13 +102,15 @@ export function AppShell({ children }: AppShellProps) {
         : 'danger';
 
   const statusLabel =
-    daemon.connecting || startingDaemon
-      ? t('nav.daemon_connecting', 'Connecting…')
-      : daemon.connected
-        ? daemon.busy
-          ? t('nav.daemon_busy', 'Switching…')
-          : t('nav.daemon_connected', 'Service Online')
-        : t('nav.daemon_disconnected', 'Service Offline');
+    stoppingDaemon
+      ? t('nav.daemon_stopping', 'Stopping…')
+      : daemon.connecting || startingDaemon
+        ? t('nav.daemon_connecting', 'Connecting…')
+        : daemon.connected
+          ? daemon.busy
+            ? t('nav.daemon_busy', 'Switching…')
+            : t('nav.daemon_connected', 'Service Online')
+          : t('nav.daemon_disconnected', 'Service Offline');
 
   const statusDotClass =
     statusTone === 'success'
@@ -244,29 +251,46 @@ export function AppShell({ children }: AppShellProps) {
               </span>
             </button>
             {daemon.connected ? (
-              <button
-                type="button"
-                onClick={handleStatusAction}
-                disabled={daemon.connecting || daemon.busy}
-                aria-label={t('common.refresh', 'Refresh')}
-                title={t('common.refresh', 'Refresh')}
-                className="p-1 rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-40 cursor-pointer transition-colors"
-              >
-                <RefreshCw
-                  className={['h-3.5 w-3.5', daemon.connecting ? 'animate-spin' : ''].join(' ')}
-                />
-              </button>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleStatusAction}
+                  disabled={daemonTransitioning || daemon.busy}
+                  aria-label={t('common.refresh', 'Refresh')}
+                  title={t('common.refresh', 'Refresh')}
+                  className="p-1 rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-40 cursor-pointer transition-colors"
+                >
+                  <RefreshCw
+                    className={['h-3.5 w-3.5', daemon.connecting ? 'animate-spin' : ''].join(' ')}
+                  />
+                </button>
+                <button
+                  type="button"
+                  data-testid="sidebar-stop-daemon"
+                  onClick={() => void stopDaemon()}
+                  disabled={daemonTransitioning}
+                  aria-label={t('workbench.stop_daemon', '停止后台服务')}
+                  title={t('workbench.stop_daemon', '停止后台服务')}
+                  className="p-1 rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] disabled:opacity-40 cursor-pointer transition-colors"
+                >
+                  {stoppingDaemon ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
                 data-testid="sidebar-start-daemon"
                 onClick={handleStatusAction}
-                disabled={startingDaemon || daemon.connecting}
+                disabled={daemonTransitioning}
                 aria-label={t('workbench.start_daemon', '一键启动后台服务')}
                 title={t('workbench.start_daemon', '一键启动后台服务')}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-[var(--radius-sm)] bg-[var(--accent)] text-[var(--text-inverse)] hover:opacity-90 disabled:opacity-50 text-[11px] font-medium cursor-pointer transition-opacity shrink-0"
               >
-                {startingDaemon || daemon.connecting ? (
+                {daemonTransitioning ? (
                   <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                 ) : (
                   <Play className="h-3 w-3" aria-hidden="true" />

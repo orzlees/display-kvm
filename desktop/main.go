@@ -54,6 +54,13 @@ func (a hostBridgeAdapter) StartDaemon(ctx context.Context) error {
 	return a.launcher.Start(ctx, a.service)
 }
 
+func (a hostBridgeAdapter) StopDaemon(ctx context.Context) (bool, error) {
+	if a.launcher == nil || a.service == nil {
+		return false, errors.ErrUnsupported
+	}
+	return a.launcher.Stop(ctx, a.service)
+}
+
 // hotkeyBridgeAdapter 将 desktop/app/host.HotkeyManager 适配为 desktop/api.HotkeyBridge。
 type hotkeyBridgeAdapter struct {
 	manager *host.HotkeyManager

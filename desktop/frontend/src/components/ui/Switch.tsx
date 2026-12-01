@@ -9,6 +9,8 @@ export interface SwitchProps {
   size?: 'sm' | 'md';
   id?: string;
   className?: string;
+  'data-testid'?: string;
+  'aria-label'?: string;
 }
 
 export function Switch({
@@ -20,6 +22,8 @@ export function Switch({
   size = 'md',
   id,
   className = '',
+  'data-testid': testId,
+  'aria-label': ariaLabel,
 }: SwitchProps) {
   const autoId = useId();
   const switchId = id || autoId;
@@ -38,6 +42,8 @@ export function Switch({
   const control = (
     <button
       id={switchId}
+      data-testid={testId}
+      aria-label={ariaLabel}
       type="button"
       role="switch"
       aria-checked={checked}

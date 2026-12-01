@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/loginstart"
+	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
 )
 
@@ -235,4 +236,145 @@ func TestDaemonLauncherStartAlreadyReachableSkipsSpawn(t *testing.T) {
 	if got := spawnCount.Load(); got != 0 {
 		t.Fatalf("expected 0 spawns when daemon already reachable, got %d", got)
 	}
+}
+
+type fakeStopper struct {
+	mu             sync.Mutex
+	calls          int
+	alreadyStopped bool
+	err            error
+	onStop         func(ctx context.Context) (bool, error)
+}
+
+func (f *fakeStopper) StopDaemon(ctx context.Context) (bool, error) {
+	f.mu.Lock()
+	f.calls++
+	fn := f.onStop
+	already := f.alreadyStopped
+	err := f.err
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return already, err
+}
+
+func TestDaemonLauncherStopPollsAndSerializesWithStart(t *testing.T) {
+	t.Run("Stop轮询确认退出并阻塞并发Start直至锁释放", func(t *testing.T) {
+		home := t.TempDir()
+		binDir := t.TempDir()
+		binName := "displaykvmd"
+		if runtime.GOOS == "windows" {
+			binName = "displaykvmd.exe"
+		}
+		writeFakeExecutable(t, filepath.Join(binDir, binName))
+
+		var (
+			probeCalls  atomic.Int32
+			daemonGone  atomic.Bool
+			spawnedOnce atomic.Bool
+			eventsMu    sync.Mutex
+			events      []string
+		)
+		record := func(ev string) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+		}
+
+		stopEntered := make(chan struct{})
+		releaseExit := make(chan struct{})
+
+		launcher := NewDaemonLauncher(nil)
+		launcher.executable = func() (string, error) { return filepath.Join(binDir, "DisplayKVM"), nil }
+		launcher.homeDir = func() (string, error) { return home, nil }
+		launcher.pollTimeout = 2 * time.Second
+		launcher.pollBackoffs = []time.Duration{5 * time.Millisecond}
+		launcher.stopPollTimeout = 2 * time.Second
+		launcher.stopPollBackoffs = []time.Duration{5 * time.Millisecond}
+		launcher.stopSettleDelay = 0
+		launcher.isDaemonGone = func() bool {
+			if probeCalls.Add(1) == 1 {
+				close(stopEntered)
+			}
+			return daemonGone.Load()
+		}
+		launcher.spawn = func(string, string) error {
+			record("spawn")
+			spawnedOnce.Store(true)
+			return nil
+		}
+
+		stopper := &fakeStopper{}
+		reconn := &fakeReconnector{failCount: 1}
+
+		stopDone := make(chan error, 1)
+		go func() {
+			already, err := launcher.Stop(context.Background(), stopper)
+			if err == nil && already {
+				err = errors.New("expected alreadyStopped=false")
+			}
+			record("stop-done")
+			stopDone <- err
+		}()
+
+		select {
+		case <-stopEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Stop 未进入退场轮询")
+		}
+
+		// 在 Stop 尚未确认后台退出前并发触发 Start，Start 必须被 l.mu 阻塞直到 Stop 完成。
+		startDone := make(chan error, 1)
+		go func() {
+			startDone <- launcher.Start(context.Background(), reconn)
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		if spawnedOnce.Load() {
+			t.Fatal("Stop 尚未确认后台释放锁前，Start 不得抢先拉起新后台")
+		}
+
+		// 模拟旧后台删除 endpoint.json 并释放锁。
+		daemonGone.Store(true)
+		close(releaseExit)
+
+		if err := <-stopDone; err != nil {
+			t.Fatalf("Stop 失败: %v", err)
+		}
+		if err := <-startDone; err != nil {
+			t.Fatalf("Start 失败: %v", err)
+		}
+		eventsMu.Lock()
+		gotEvents := append([]string(nil), events...)
+		eventsMu.Unlock()
+		if len(gotEvents) < 2 || gotEvents[0] != "stop-done" || gotEvents[1] != "spawn" {
+			t.Fatalf("停止与启动互斥顺序错误，期望 stop-done 先于 spawn，得到: %v", gotEvents)
+		}
+	})
+
+	t.Run("已停止跳过轮询与退出超时返回CodeTimeout", func(t *testing.T) {
+		var probeCalls atomic.Int32
+		launcher := NewDaemonLauncher(nil)
+		launcher.stopPollTimeout = 40 * time.Millisecond
+		launcher.stopPollBackoffs = []time.Duration{10 * time.Millisecond}
+		launcher.stopSettleDelay = 0
+		launcher.isDaemonGone = func() bool {
+			probeCalls.Add(1)
+			return false
+		}
+
+		already, err := launcher.Stop(context.Background(), &fakeStopper{alreadyStopped: true})
+		if err != nil || !already {
+			t.Fatalf("alreadyStopped=true 应直接成功: already=%v err=%v", already, err)
+		}
+		if probeCalls.Load() != 0 {
+			t.Fatalf("alreadyStopped=true 不应轮询退出探测，实际调用 %d 次", probeCalls.Load())
+		}
+
+		_, err = launcher.Stop(context.Background(), &fakeStopper{alreadyStopped: false})
+		if model.CodeOf(err) != model.CodeTimeout {
+			t.Fatalf("后台持续不退出时应返回 CodeTimeout，得到: %v", err)
+		}
+	})
 }

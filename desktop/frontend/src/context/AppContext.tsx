@@ -53,6 +53,8 @@ export interface AppContextValue {
   reconnect: (opts?: { silent?: boolean }) => Promise<WorkbenchResponse>;
   startDaemon: (opts?: { silent?: boolean }) => Promise<WorkbenchResponse>;
   startingDaemon: boolean;
+  stopDaemon: (opts?: { silent?: boolean }) => Promise<boolean>;
+  stoppingDaemon: boolean;
   reloadBootstrap: () => Promise<void>;
   setWorkbench: React.Dispatch<React.SetStateAction<WorkbenchResponse | null>>;
   setHotkeys: React.Dispatch<React.SetStateAction<HotkeyStatus[]>>;
@@ -153,6 +155,7 @@ export interface AppProviderProps {
 export function AppProvider({ children, initialPage }: AppProviderProps) {
   const [loading, setLoading] = useState(true);
   const [startingDaemon, setStartingDaemon] = useState(false);
+  const [stoppingDaemon, setStoppingDaemon] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [bootstrapData, setBootstrapData] = useState<BootstrapResponse | null>(null);
   const [workbench, setWorkbench] = useState<WorkbenchResponse | null>(null);
@@ -178,6 +181,10 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
   const toastTimers = useRef<Map<string, number>>(new Map());
   const catalogRef = useRef<I18nCatalog>(catalog);
   catalogRef.current = catalog;
+  const workbenchRef = useRef<WorkbenchResponse | null>(workbench);
+  workbenchRef.current = workbench;
+  // 互斥锁：确保 startDaemon 与 stopDaemon 不可重入，避免快速连点导致状态错乱
+  const daemonTransitionRef = useRef<'start' | 'stop' | null>(null);
 
   const resolvedTheme = useMemo(
     () => resolveEffectiveTheme(theme, systemDark),
@@ -378,11 +385,29 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
 
   const startDaemon = useCallback(
     async (opts?: { silent?: boolean }): Promise<WorkbenchResponse> => {
+      if (daemonTransitionRef.current !== null) {
+        return workbenchRef.current as WorkbenchResponse;
+      }
+      daemonTransitionRef.current = 'start';
       setStartingDaemon(true);
       try {
         const next = await api.startDaemon();
         if (next && typeof next === 'object' && 'view' in next && next.view) {
           setWorkbench(next);
+          setBootstrapData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  daemon: {
+                    connected: next.view.connected,
+                    connecting: next.view.connecting,
+                    busy: next.view.busy,
+                    message: next.view.connectionMessage,
+                    diagnostic: next.view.connectionDiagnostic,
+                  },
+                }
+              : prev,
+          );
         }
         setError(null);
         if (!opts?.silent) {
@@ -398,7 +423,143 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
         }
         throw apiErr;
       } finally {
+        daemonTransitionRef.current = null;
         setStartingDaemon(false);
+      }
+    },
+    [toast],
+  );
+
+  const stopDaemon = useCallback(
+    async (opts?: { silent?: boolean }): Promise<boolean> => {
+      if (daemonTransitionRef.current !== null) {
+        return false;
+      }
+      daemonTransitionRef.current = 'stop';
+      setStoppingDaemon(true);
+      try {
+        const resp = await api.stopDaemon();
+        const returnedWorkbench: WorkbenchResponse | null =
+          resp?.state && isWorkbenchResponse(resp.state)
+            ? resp.state
+            : resp && isWorkbenchResponse(resp as WorkbenchResponse)
+              ? (resp as WorkbenchResponse)
+              : null;
+
+        const isStopped =
+          typeof resp?.stopped === 'boolean'
+            ? resp.stopped
+            : returnedWorkbench?.view
+              ? !returnedWorkbench.view.connected
+              : resp?.daemon
+                ? !resp.daemon.connected
+                : true;
+
+        if (!isStopped) {
+          if (!opts?.silent) {
+            const msg =
+              resp?.message ||
+              catalogRef.current.messages['error.internal'] ||
+              '未能停止后台服务';
+            toast({ title: msg, tone: 'warning' });
+          }
+          return false;
+        }
+
+        const offlineMessage =
+          resp?.daemon?.message ||
+          resp?.message ||
+          returnedWorkbench?.view?.connectionMessage ||
+          catalogRef.current.messages['nav.daemon_disconnected'] ||
+          '后台离线';
+
+        const nextDaemon: DaemonStatus = resp?.daemon ?? {
+          connected: false,
+          connecting: false,
+          busy: false,
+          message: offlineMessage,
+          diagnostic: returnedWorkbench?.view?.connectionDiagnostic,
+        };
+
+        if (returnedWorkbench) {
+          setWorkbench({
+            ...returnedWorkbench,
+            view: {
+              ...returnedWorkbench.view,
+              connected: false,
+              connecting: false,
+              busy: false,
+            },
+          });
+        } else {
+          setWorkbench((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  view: {
+                    ...prev.view,
+                    connected: false,
+                    connecting: false,
+                    busy: false,
+                    connectionMessage: nextDaemon.message,
+                    connectionDiagnostic: nextDaemon.diagnostic,
+                  },
+                }
+              : prev,
+          );
+        }
+
+        setBootstrapData((prev) =>
+          prev
+            ? {
+                ...prev,
+                daemon: {
+                  ...nextDaemon,
+                  connected: false,
+                  connecting: false,
+                  busy: false,
+                },
+              }
+            : prev,
+        );
+        setError(null);
+
+        // 若后端未在 stop 响应中内联完整工作台快照，则后台刷新一次 bootstrap 以同步 start_commands 等离线信息；
+        // 仅当刷新结果同样为离线态且未发起新启动时应用，避免竞态或静态测试桩将离线态覆盖回在线。
+        if (!returnedWorkbench) {
+          void api
+            .bootstrap()
+            .then((fresh) => {
+              if (
+                daemonTransitionRef.current === null &&
+                !fresh.daemon?.connected &&
+                !fresh.workbench?.view?.connected
+              ) {
+                setBootstrapData(fresh);
+                setWorkbench(fresh.workbench);
+                setHotkeys(fresh.hotkeys || []);
+              }
+            })
+            .catch(() => {});
+        }
+
+        if (!opts?.silent) {
+          const msg = resp?.already_stopped
+            ? catalogRef.current.messages['workbench.daemon_already_stopped'] || '后台服务未在运行'
+            : catalogRef.current.messages['workbench.daemon_stopped'] || '后台服务已停止';
+          toast({ title: msg, tone: resp?.already_stopped ? 'info' : 'success', duration: 2600 });
+        }
+        return true;
+      } catch (err) {
+        const apiErr =
+          err instanceof ApiError ? err : new ApiError(0, { code: 'transport', error: String(err) });
+        if (!opts?.silent) {
+          toast({ title: apiErr.message, tone: 'danger' });
+        }
+        return false;
+      } finally {
+        daemonTransitionRef.current = null;
+        setStoppingDaemon(false);
       }
     },
     [toast],
@@ -498,6 +659,8 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
       reconnect,
       startDaemon,
       startingDaemon,
+      stopDaemon,
+      stoppingDaemon,
       reloadBootstrap,
       setWorkbench,
       setHotkeys,
@@ -525,6 +688,8 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
       reconnect,
       startDaemon,
       startingDaemon,
+      stopDaemon,
+      stoppingDaemon,
       reloadBootstrap,
       setTheme,
       setLanguage,

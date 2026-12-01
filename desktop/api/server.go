@@ -44,6 +44,7 @@ type HostBridge interface {
 	SetTheme(theme string) error
 	EmitEvent(name string, payload any)
 	StartDaemon(ctx context.Context) error
+	StopDaemon(ctx context.Context) (alreadyStopped bool, err error)
 }
 
 // HotkeyStatusState 描述单条全局快捷键在当前操作系统上的实时注册状态。

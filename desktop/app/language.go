@@ -25,6 +25,9 @@ func NewWithLanguage(connect Connector, language *i18n.Manager) *Service {
 
 func (s *Service) Language() *i18n.Manager { return s.language }
 
+// ErrBusy 标识共享桌面服务当前存在切换、刷新或管理提交等在途操作，禁止并发打断。
+var ErrBusy = errors.New("operation in progress")
+
 // languageError保存本地门禁的语义。后台错误仍原样返回，不能因翻译破坏errors.Is/As。
 // reason仅用于带显示器名称等上下文的嵌套诊断，读取快照时才生成其当前语言文字。
 type languageError struct {
@@ -38,6 +41,13 @@ func (e *languageError) Error() string {
 }
 
 func (e *languageError) Unwrap() error { return e.reason }
+
+func (e *languageError) Is(target error) bool {
+	if target == ErrBusy {
+		return e.message.Key == "app.wait.operation" || e.message.Key == "app.wait.refresh" || e.message.Key == "app.wait.switch"
+	}
+	return false
+}
 
 func (s *Service) languageError(key string, values map[string]string) error {
 	return &languageError{message: i18n.Message{Key: key, Values: values}, language: s.language}

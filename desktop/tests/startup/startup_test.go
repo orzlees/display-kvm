@@ -141,6 +141,10 @@ func (h *hostStub) StartDaemon(context.Context) error {
 	return nil
 }
 
+func (h *hostStub) StopDaemon(context.Context) (bool, error) {
+	return false, nil
+}
+
 type hotkeyBridgeStub struct {
 	paused    bool
 	conflicts map[string]string
