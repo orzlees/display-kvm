@@ -329,3 +329,40 @@ func TestNVIDIALGReadUnsupportedAndStandardVCPUnaffected(t *testing.T) {
 		t.Fatalf("NVIDIA环境标准提交回归：%+v %v", receipt, err)
 	}
 }
+
+func TestNVIDIALGMultiExtensionEDID384And512(t *testing.T) {
+	for _, extensions := range []int{2, 3} {
+		t.Run(fmt.Sprintf("%dB-valid", 128*(extensions+1)), func(t *testing.T) {
+			edid := testEDID(5, extensions)
+			f := newFakeNVIDIANativeAPI()
+			f.registry = append([]byte(nil), edid...)
+			f.nv.edids[fakeNVAPIOutput{47, 8}] = append([]byte(nil), edid...)
+			b := New(newNativeTransport(f))
+			device := enumerateOne(t, b)
+			receipt, err := b.SetInput(context.Background(), device, lgScheme())
+			if err != nil || receipt.SentAt.IsZero() || len(f.nv.writes) != 1 || f.nv.closed != f.nvOpens {
+				t.Fatalf("NVIDIA %dB 多扩展块EDID应允许LG提交：receipt=%+v err=%v writes=%v", len(edid), receipt, err, f.nv.writes)
+			}
+		})
+	}
+	for _, kind := range []string{"missing-third-block", "bad-extension-checksum"} {
+		t.Run(kind, func(t *testing.T) {
+			edid := testEDID(6, 3)
+			f := newFakeNVIDIANativeAPI()
+			f.registry = append([]byte(nil), edid...)
+			if kind == "missing-third-block" {
+				f.nv.edids[fakeNVAPIOutput{47, 8}] = append([]byte(nil), edid[:384]...)
+			} else {
+				corrupted := append([]byte(nil), edid...)
+				corrupted[400]++
+				f.nv.edids[fakeNVAPIOutput{47, 8}] = corrupted
+			}
+			b := New(newNativeTransport(f))
+			device := enumerateOne(t, b)
+			receipt, err := b.SetInput(context.Background(), device, lgScheme())
+			if err == nil || !receipt.SentAt.IsZero() || len(f.nv.writes) != 0 || f.nv.closed != f.nvOpens {
+				t.Fatalf("NVIDIA多扩展块缺块或坏校验未拒写：receipt=%+v err=%v writes=%v", receipt, err, f.nv.writes)
+			}
+		})
+	}
+}

@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/orzlee/displayKvm/internal/automation"
+	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -116,6 +119,118 @@ func TestCapabilitiesMissingPermissionAndUnsupported(t *testing.T) {
 	caps, _ = s.Capabilities(context.Background())
 	if caps[0].Available || !strings.Contains(caps[0].Reason, "udev服务缺席") {
 		t.Fatal(caps)
+	}
+}
+
+func TestCapabilitiesFilterFieldsAlignWithRuleValidation(t *testing.T) {
+	caps := capabilitySet(nil, nil)
+	byKind := make(map[model.EventKind]model.EventCapability, len(caps))
+	for _, c := range caps {
+		if err := c.Validate(); err != nil {
+			t.Fatalf("能力声明违反公共契约: %+v %v", c, err)
+		}
+		byKind[c.Kind] = c
+	}
+	wantFields := map[model.EventKind][]string{
+		model.EventUSBAdded:       {"source", "usb.vendor_id", "usb.product_id", "usb.serial", "usb.path"},
+		model.EventUSBRemoved:     {"source", "usb.vendor_id", "usb.product_id", "usb.serial", "usb.path"},
+		model.EventSessionStarted: {"source", "attributes.session_id"},
+		model.EventResume:         {"source"},
+	}
+	for kind, want := range wantFields {
+		got, ok := byKind[kind]
+		if !ok || !got.Available || !reflect.DeepEqual(got.FilterFields, want) {
+			t.Fatalf("事件 %s 筛选字段与跨包契约不一致: got=%+v want=%v", kind, got, want)
+		}
+	}
+
+	// 跨包校验：把每个声明的 FilterFields 构造成真实 automation.Rule，
+	// 确保既能通过 automation.ValidateRules，也完全落在能力声明的字段集合内。
+	cfg := config.Config{
+		Version:      config.CurrentVersion,
+		Displays:     []model.Display{{ID: "main", Name: "主屏"}},
+		InputSchemes: []model.InputScheme{{ID: "dp", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 15}},
+		Targets:      []model.Target{{ID: "pc", Inputs: []model.TargetInput{{DisplayID: "main", SchemeID: "dp"}}}},
+	}
+	vid, pid := uint16(0x1234), uint16(0x5678)
+	rules := []automation.Rule{
+		{
+			ID: "usb-add", Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventUSBAdded,
+				Source: "linux",
+				USB:    &automation.USBMatch{VendorID: &vid, ProductID: &pid, Serial: "SN1", Path: "/devices/usb1/1-2"},
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+		{
+			ID: "usb-rm", Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventUSBRemoved,
+				Source: "linux",
+				USB:    &automation.USBMatch{VendorID: &vid, ProductID: &pid, Serial: "SN1", Path: "/devices/usb1/1-2"},
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+		{
+			ID: "session-start", Enabled: true,
+			When: automation.Condition{
+				Kind:       model.EventSessionStarted,
+				Source:     "linux",
+				Attributes: map[string]string{"session_id": "c1"},
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+		{
+			ID: "resume", Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventResume,
+				Source: "linux",
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+	}
+	if err := automation.ValidateRules(cfg, rules); err != nil {
+		t.Fatalf("按 Linux FilterFields 构造的规则未通过校验: %v", err)
+	}
+	for _, rule := range rules {
+		cap := byKind[rule.When.Kind]
+		allowed := make(map[string]bool, len(cap.FilterFields))
+		for _, field := range cap.FilterFields {
+			allowed[field] = true
+		}
+		used := make([]string, 0, len(cap.FilterFields))
+		if rule.When.Source != "" {
+			used = append(used, "source")
+		}
+		if rule.When.Name != "" {
+			used = append(used, "name")
+		}
+		if usb := rule.When.USB; usb != nil {
+			if usb.VendorID != nil {
+				used = append(used, "usb.vendor_id")
+			}
+			if usb.ProductID != nil {
+				used = append(used, "usb.product_id")
+			}
+			if usb.Serial != "" {
+				used = append(used, "usb.serial")
+			}
+			if usb.Path != "" {
+				used = append(used, "usb.path")
+			}
+		}
+		for key := range rule.When.Attributes {
+			used = append(used, "attributes."+key)
+		}
+		for _, field := range used {
+			if !allowed[field] {
+				t.Fatalf("规则 %s 使用字段 %s 未包含在能力 FilterFields=%v 中", rule.ID, field, cap.FilterFields)
+			}
+		}
+		if len(used) != len(cap.FilterFields) {
+			t.Fatalf("规则 %s 未覆盖全部 FilterFields: used=%v cap=%v", rule.ID, used, cap.FilterFields)
+		}
 	}
 }
 

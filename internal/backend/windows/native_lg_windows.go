@@ -194,7 +194,7 @@ func (p *winEDIDProcedures) readMonitorEDID(key uintptr) ([]byte, error) {
 	if uint32(status) != 0 {
 		return nil, nativeError("RegQueryValueExW(EDID长度)", syscall.Errno(uint32(status)))
 	}
-	if kind != 3 || length < 128 || length > 256 {
+	if kind != 3 || length < 128 || length > maxLGEDIDBytes || length%128 != 0 {
 		return nil, lgUnsupported("Windows实例EDID类型、完整长度或扩展块范围不受支持")
 	}
 	buffer := make([]byte, int(length))

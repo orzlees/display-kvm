@@ -1,0 +1,107 @@
+name: 跨平台 Go 单测与静态检查
+
+"on":
+  push:
+    branches: ['main', 'master']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOENV: 'off'
+  GOWORK: 'off'
+  GOTOOLCHAIN: local
+  GOFLAGS: '-mod=readonly'
+  GO_VERSION: '^1.26.10'
+
+jobs:
+  go-test:
+    name: Go test & vet (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+          cache: false
+
+      - name: Linux 测试与静态检查
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          go env GOVERSION
+          # 显式列出模块内业务包路径，避免根目录 ./... 被本地忽略快照或非产品目录干扰。
+          go test -count=1 ./cmd/... ./internal/... ./packaging/...
+          go vet ./cmd/... ./internal/... ./packaging/...
+          # Linux 无头 runner 不安装 GTK/WebKit 开发头，使用 Wails purego 标签验证桌面 Go 契约测试。
+          go -C desktop test -tags purego -count=1 ./...
+          go -C desktop vet -tags purego ./...
+
+      - name: macOS 测试与静态检查（含 CGO）
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CGO_ENABLED: '1'
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          CGO_CFLAGS: '-mmacosx-version-min=13.0'
+          CGO_LDFLAGS: '-mmacosx-version-min=13.0'
+        run: |
+          set -euo pipefail
+          go env GOVERSION
+          go test -count=1 ./cmd/... ./internal/... ./packaging/...
+          go vet ./cmd/... ./internal/... ./packaging/...
+          go -C desktop test -count=1 ./...
+          go -C desktop vet ./...
+
+      - name: Windows 测试与静态检查
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go env GOVERSION
+          # GitHub Windows runner 默认临时目录可能不满足 settingslock 祖先安全校验，
+          # 为当前测试进程在 LocalAppData 下分配独占临时目录并在结束后还原清理。
+          $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+          $testTempRoot = Join-Path $localAppData ('displaykvm-ci-tests-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $testTempRoot | Out-Null
+          $origTemp = $env:TEMP
+          $origTmp = $env:TMP
+          $origGoTmpDir = $env:GOTMPDIR
+          try {
+            $env:TEMP = $testTempRoot
+            $env:TMP = $testTempRoot
+            $env:GOTMPDIR = $testTempRoot
+            # packaging/notices 为 POSIX 离线打包工具（含 POSIX 执行位及 sh fixture），Windows 仅测试产品核心与桌面模块。
+            go test -count=1 ./cmd/... ./internal/...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            # Windows Win32 syscall 封装存在既有 uintptr->unsafe.Pointer 转换，跳过 unsafeptr 检查其余 vet 规则。
+            go vet -unsafeptr=false ./cmd/... ./internal/... ./packaging/...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            go -C desktop test -count=1 ./...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            go -C desktop vet ./...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $env:TEMP = $origTemp
+            $env:TMP = $origTmp
+            $env:GOTMPDIR = $origGoTmpDir
+            Remove-Item -LiteralPath $testTempRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }

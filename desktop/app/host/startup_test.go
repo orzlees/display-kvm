@@ -6,8 +6,11 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/orzlee/displayKvm/desktop/i18n"
 )
 
 func TestStartupBridgeRejectsUnknownFieldAndUnboundHost(t *testing.T) {
@@ -334,5 +337,95 @@ func TestUnifiedSettingsMainConnectsStoreAndBothDialogs(t *testing.T) {
 	})
 	if !backendConnected || !dialogsConnected {
 		t.Fatalf("启动页必须使用完整文档存储及打开/保存双对话接线：backend=%v dialogs=%v", backendConnected, dialogsConnected)
+	}
+}
+
+func TestCrossPlatformDialogFiltersAndWindowsDirectoryFallback(t *testing.T) {
+	language, err := i18n.New("en", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := language.Snapshot()
+
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		openConfig := openDialogOptionsForOS(catalog, "config", goos)
+		if len(openConfig.Filters) == 0 || openConfig.Filters[0].Pattern != "*.json" {
+			t.Fatalf("%s 打开配置面板必须包含 *.json 过滤器：%+v", goos, openConfig.Filters)
+		}
+		openTool := openDialogOptionsForOS(catalog, "tool", goos)
+		if len(openTool.Filters) != 0 {
+			t.Fatalf("%s 打开控制程序面板不应限制 *.json：%+v", goos, openTool.Filters)
+		}
+	}
+
+	root := t.TempDir()
+	existingDir := filepath.Join(root, "existing")
+	if err := os.Mkdir(existingDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	missingDir := filepath.Join(root, "does-not-exist")
+
+	winExisting := saveDialogOptionsForOS(catalog, filepath.Join(existingDir, "settings.json"), "windows")
+	if winExisting.Directory != existingDir || winExisting.Filename != "settings.json" {
+		t.Fatalf("Windows 已存在目录必须保留：%+v", winExisting)
+	}
+	if len(winExisting.Filters) < 2 || winExisting.Filters[0].Pattern != "*.json" || winExisting.Filters[1].Pattern != "*.*" {
+		t.Fatalf("Windows 保存面板过滤器不符合预期：%+v", winExisting.Filters)
+	}
+
+	winMissing := saveDialogOptionsForOS(catalog, filepath.Join(missingDir, "settings.json"), "windows")
+	if winMissing.Directory != "" || winMissing.Filename != "settings.json" {
+		t.Fatalf("Windows 不存在的建议目录必须回退为空目录：%+v", winMissing)
+	}
+
+	darwinMissing := saveDialogOptionsForOS(catalog, filepath.Join(missingDir, "settings.json"), "darwin")
+	if darwinMissing.Directory != missingDir || len(darwinMissing.Filters) != 1 || darwinMissing.Filters[0].Pattern != "*.json" {
+		t.Fatalf("macOS 保存面板选项不符合预期：%+v", darwinMissing)
+	}
+
+	linuxMissing := saveDialogOptionsForOS(catalog, filepath.Join(missingDir, "settings.json"), "linux")
+	if linuxMissing.Directory != missingDir || len(linuxMissing.Filters) < 1 || linuxMissing.Filters[0].Pattern != "*.json" {
+		t.Fatalf("Linux 保存面板选项不符合预期：%+v", linuxMissing)
+	}
+}
+
+func TestNormalizeNativeSelectionHandlesWindowsCancel(t *testing.T) {
+	cancelErr := errors.New("cancelled by user")
+	if path, err := normalizeNativeSelection("windows", "", cancelErr); path != "" || err != nil {
+		t.Fatalf("Windows 用户取消必须归一化为空路径且无错误：path=%q err=%v", path, err)
+	}
+	otherErr := errors.New("COM initialization failed")
+	if _, err := normalizeNativeSelection("windows", "", otherErr); !errors.Is(err, otherErr) {
+		t.Fatalf("Windows 真实错误不能被误判为取消：%v", err)
+	}
+	if _, err := normalizeNativeSelection("darwin", "", cancelErr); !errors.Is(err, cancelErr) {
+		t.Fatalf("非 Windows 平台不应吞掉原生错误：%v", err)
+	}
+}
+
+func TestMainDegradesGracefullyOnUnsupportedLoginStart(t *testing.T) {
+	source, err := parser.ParseFile(token.NewFileSet(), "../../main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasErrUnsupportedCheck := false
+	hasManagerNilGuard := false
+	ast.Inspect(source, func(node ast.Node) bool {
+		if sel, ok := node.(*ast.SelectorExpr); ok {
+			if ident, ok := sel.X.(*ast.Ident); ok && ident.Name == "errors" && sel.Sel.Name == "ErrUnsupported" {
+				hasErrUnsupportedCheck = true
+			}
+		}
+		if bin, ok := node.(*ast.BinaryExpr); ok && bin.Op == token.NEQ {
+			left, lok := bin.X.(*ast.Ident)
+			right, rok := bin.Y.(*ast.Ident)
+			if lok && rok && left.Name == "manager" && right.Name == "nil" {
+				hasManagerNilGuard = true
+			}
+		}
+		return true
+	})
+	if !hasErrUnsupportedCheck || !hasManagerNilGuard {
+		t.Fatalf("main.go 必须检查 errors.ErrUnsupported 并在调用 Profile 前保护 manager != nil：unsupported=%v guard=%v", hasErrUnsupportedCheck, hasManagerNilGuard)
 	}
 }

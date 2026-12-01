@@ -25,9 +25,18 @@ import (
 var assets embed.FS
 
 func main() {
-	manager, err := loginstart.New(loginstart.Options{})
+	var manager startup.Manager
+	loginManager, err := loginstart.New(loginstart.Options{})
 	if err != nil {
-		log.Fatalf("初始化登录启动管理失败：%v", err)
+		if errors.Is(err, errors.ErrUnsupported) {
+			// 未实现登录启动管理的平台优雅降级：必须保持 startup.Manager 接口为无类型 nil，
+			// 避免传入 (*loginstart.Manager)(nil) 导致下游 b.manager == nil 判空失效。
+			log.Printf("当前平台不支持登录启动管理，已降级启动：%v", err)
+		} else {
+			log.Fatalf("初始化登录启动管理失败：%v", err)
+		}
+	} else {
+		manager = loginManager
 	}
 	files, err := settings.NewStore(settings.Options{})
 	if err != nil {
@@ -37,18 +46,20 @@ func main() {
 	if languageErr != nil {
 		log.Printf("读取系统语言失败，跟随系统将使用英文：%v", languageErr)
 	}
-	// 语言只来自已选完整文档，不依赖后台是否在线。首次没有档案时使用system；
+	// 语言只来自已选完整文档，不依赖后台是否在线。首次没有档案或平台不支持自启时使用system；
 	// 损坏或不可读的档案/文档保留诊断，不保存默认值，也不替换用户原文件。
 	preference := "system"
-	profile, profileErr := manager.Profile(context.Background())
-	if profileErr != nil {
-		if !errors.Is(profileErr, os.ErrNotExist) {
-			log.Printf("读取语言设置的选中文档位置失败：%v", profileErr)
+	if manager != nil {
+		profile, profileErr := manager.Profile(context.Background())
+		if profileErr != nil {
+			if !errors.Is(profileErr, os.ErrNotExist) {
+				log.Printf("读取语言设置的选中文档位置失败：%v", profileErr)
+			}
+		} else if snapshot, readErr := files.ReadFile(profile.ConfigPath); readErr != nil {
+			log.Printf("读取选中文档的语言设置失败：%v", readErr)
+		} else {
+			preference = snapshot.Document.Desktop.Language
 		}
-	} else if snapshot, readErr := files.ReadFile(profile.ConfigPath); readErr != nil {
-		log.Printf("读取选中文档的语言设置失败：%v", readErr)
-	} else {
-		preference = snapshot.Document.Desktop.Language
 	}
 	language, err := i18n.New(preference, preferred)
 	if err != nil {

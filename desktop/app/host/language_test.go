@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -91,6 +92,9 @@ func TestSettingsProductDialogCatalogUpdatesAndInstancesRemainIndependent(t *tes
 	before := bridge.dialogCatalog()
 	open := openDialogOptions(before, "config")
 	directory := filepath.Join(t.TempDir(), "Settings Folder")
+	if err := os.Mkdir(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
 	save := saveDialogOptions(before, filepath.Join(directory, "settings.json"))
 	if open.Title != before.Text("host.dialog.open.config.title", nil) || open.Message != before.Text("host.dialog.open.config.message", nil) || open.ButtonText != before.Text("host.dialog.open.button", nil) {
 		t.Fatal("打开面板的应用标题、消息和按钮必须来自同一Catalog")

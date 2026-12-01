@@ -164,12 +164,21 @@ func (q *Queue) executeDisplay(ctx context.Context, action action, device model.
 		return result
 	}
 	if !caps.CanReadInput {
-		result.Error = model.NewError(model.CodeUnsupportedOperation, "切换已发送，但后端不支持输入读回，无法确认", nil)
+		// 已取得有效发送回执且设备/协议本身不支持读回（如只写私有通路），语义上为已发送而非未知失败。
+		result.State = model.StateSent
+		result.Error = nil
 		return result
 	}
 	observation, err := q.readObservation(ctx, device, action.scheme)
 	retainObservation(&result, observation)
 	if err != nil {
+		// 切走输入源后显示器常断开当前主机 DDC 通道，导致写后读回返回不可达或不支持；
+		// 在无超时/取消且已有有效 SentAt 时记为 StateSent 并保留历史观测，其余传输异常仍保持 StateUnknown。
+		if code := model.CodeOf(err); (code == model.CodeUnsupportedOperation || code == model.CodeUnreachable) && ctx.Err() == nil {
+			result.State = model.StateSent
+			result.Error = nil
+			return result
+		}
 		result.Error = operationError(err)
 		return result
 	}

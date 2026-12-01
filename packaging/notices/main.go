@@ -14,6 +14,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/version"
 	"io"
 	"io/fs"
 	"os"
@@ -27,8 +28,12 @@ import (
 	"time"
 )
 
-const toolchain = "go1.27.3"
+const minToolchain = "go1.26.10"
 const projectModule = "github.com/orzlee/displayKvm"
+
+// toolchain 记录本次构建与校验使用的实际 Go 工具链版本；默认取 runtime.Version()，
+// run() 入口通过 validateToolchain 强制核验 >= go1.26.10 及可选 DISPLAYKVM_GO_VERSION 覆盖。
+var toolchain = runtime.Version()
 
 type licenseFile struct {
 	File   string `json:"file"`
@@ -199,13 +204,15 @@ func run() error {
 	if string(owner) != expectedOwner {
 		return errors.New("运行目录身份不匹配")
 	}
-	if runtime.Version() != toolchain {
-		return errors.New("辅助程序必须由Go1.27.3构建")
-	}
 	actual, err := exec.Command("go", "env", "GOVERSION").Output()
-	if err != nil || strings.TrimSpace(string(actual)) != toolchain {
-		return errors.New("当前Go与实际二进制工具链必须一致为Go1.27.3")
+	if err != nil {
+		return fmt.Errorf("无法读取当前Go工具链版本：%w", err)
 	}
+	verifiedToolchain, err := validateToolchain(runtime.Version(), string(actual), os.Getenv("DISPLAYKVM_GO_VERSION"))
+	if err != nil {
+		return err
+	}
+	toolchain = verifiedToolchain
 	switch os.Args[1] {
 	case "record-core":
 		if !validLabel(*version) {
@@ -391,7 +398,80 @@ func publicModule(module debug.Module) moduleRecord {
 	return r
 }
 
+func validateToolchain(runtimeVer, goEnvVer, override string) (string, error) {
+	runtimeVer = strings.TrimSpace(runtimeVer)
+	goEnvVer = strings.TrimSpace(goEnvVer)
+	override = strings.TrimSpace(override)
+	if !version.IsValid(runtimeVer) || version.Compare(runtimeVer, minToolchain) < 0 {
+		return "", fmt.Errorf("辅助程序必须由 Go >= %s 构建（当前：%s）", minToolchain, runtimeVer)
+	}
+	if !version.IsValid(goEnvVer) || version.Compare(goEnvVer, minToolchain) < 0 {
+		return "", fmt.Errorf("当前Go工具链必须 >= %s（当前：%s）", minToolchain, goEnvVer)
+	}
+	if runtimeVer != goEnvVer {
+		return "", fmt.Errorf("当前Go（%s）与辅助程序实际构建工具链（%s）不一致", goEnvVer, runtimeVer)
+	}
+	if override != "" {
+		expected := override
+		if !strings.HasPrefix(expected, "go") {
+			expected = "go" + expected
+		}
+		if !version.IsValid(expected) || version.Compare(expected, minToolchain) < 0 {
+			return "", fmt.Errorf("DISPLAYKVM_GO_VERSION 无效或低于 %s（当前：%s）", minToolchain, override)
+		}
+		if goEnvVer != expected {
+			return "", fmt.Errorf("当前Go工具链（%s）与 DISPLAYKVM_GO_VERSION（%s）不符", goEnvVer, expected)
+		}
+	}
+	return goEnvVer, nil
+}
+
+func allowedCoreCGO(goos, program string) []string {
+	// macOS 本机架构构建的 displaykvmd 允许启用 CGO=1 以保留 IOKit USB/唤醒事件，
+	// 交叉编译时为 CGO=0；其他平台及 displaykvm CLI 严格要求 CGO=0。
+	if goos == "darwin" && program == "displaykvmd" {
+		return []string{"0", "1"}
+	}
+	return []string{"0"}
+}
+
+func validateBinaryBuildInfo(info *debug.BuildInfo, entry, goos, goarch string, allowedCGO []string, tags string) (string, map[string]string, error) {
+	settings := make(map[string]string)
+	for _, setting := range info.Settings {
+		settings[setting.Key] = setting.Value
+	}
+	actualCGO := settings["CGO_ENABLED"]
+	cgoAllowed := false
+	for _, candidate := range allowedCGO {
+		if actualCGO == candidate {
+			cgoAllowed = true
+			break
+		}
+	}
+	if info.GoVersion != toolchain || info.Path != entry || settings["GOOS"] != goos || settings["GOARCH"] != goarch || !cgoAllowed || settings["-tags"] != tags || settings["-trimpath"] != "true" {
+		return "", nil, errors.New("二进制工具链、入口、目标、CGO、标签或trimpath与构建契约不符")
+	}
+	if actualCGO == "1" {
+		if goos != "darwin" {
+			return "", nil, errors.New("仅darwin目标允许启用CGO")
+		}
+		for _, key := range []string{"CGO_CFLAGS", "CGO_LDFLAGS"} {
+			if value, ok := settings[key]; ok && value != "-mmacosx-version-min=13.0" {
+				return "", nil, errors.New("CGO参数与构建契约不符")
+			}
+		}
+	}
+	if info.Main.Path != projectModule && info.Main.Path != projectModule+"/desktop" {
+		return "", nil, errors.New("二进制不属于项目模块")
+	}
+	return actualCGO, settings, nil
+}
+
 func inspect(path, publicPath, entry, goos, goarch, cgo, tags string) (binaryRecord, *debug.BuildInfo, error) {
+	return inspectWithAllowedCGO(path, publicPath, entry, goos, goarch, []string{cgo}, tags)
+}
+
+func inspectWithAllowedCGO(path, publicPath, entry, goos, goarch string, allowedCGO []string, tags string) (binaryRecord, *debug.BuildInfo, error) {
 	hash, err := digest(path)
 	if err != nil {
 		return binaryRecord{}, nil, err
@@ -400,17 +480,11 @@ func inspect(path, publicPath, entry, goos, goarch, cgo, tags string) (binaryRec
 	if err != nil {
 		return binaryRecord{}, nil, err
 	}
-	settings := make(map[string]string)
-	for _, setting := range info.Settings {
-		settings[setting.Key] = setting.Value
+	actualCGO, settings, err := validateBinaryBuildInfo(info, entry, goos, goarch, allowedCGO, tags)
+	if err != nil {
+		return binaryRecord{}, nil, err
 	}
-	if info.GoVersion != toolchain || info.Path != entry || settings["GOOS"] != goos || settings["GOARCH"] != goarch || settings["CGO_ENABLED"] != cgo || settings["-tags"] != tags || settings["-trimpath"] != "true" {
-		return binaryRecord{}, nil, errors.New("二进制工具链、入口、目标、CGO、标签或trimpath与构建契约不符")
-	}
-	if info.Main.Path != projectModule && info.Main.Path != projectModule+"/desktop" {
-		return binaryRecord{}, nil, errors.New("二进制不属于项目模块")
-	}
-	r := binaryRecord{File: filepath.ToSlash(publicPath), SHA256: hash, GoVersion: info.GoVersion, Entry: info.Path, GOOS: goos, GOARCH: goarch, CGO: cgo, Tags: tags, Main: publicModule(info.Main), Settings: make(map[string]string), Dependencies: []moduleRecord{}}
+	r := binaryRecord{File: filepath.ToSlash(publicPath), SHA256: hash, GoVersion: info.GoVersion, Entry: info.Path, GOOS: goos, GOARCH: goarch, CGO: actualCGO, Tags: tags, Main: publicModule(info.Main), Settings: make(map[string]string), Dependencies: []moduleRecord{}}
 	// 只导出固定白名单，编译器选项中的本机目录或个人环境不会进入可分发清单。
 	for _, key := range []string{"-buildmode", "-compiler", "-trimpath", "-tags", "GOOS", "GOARCH", "CGO_ENABLED", "GOAMD64", "GOARM64", "vcs", "vcs.revision", "vcs.time", "vcs.modified"} {
 		if value, ok := settings[key]; ok {
@@ -454,7 +528,7 @@ func coreBinaries(runDir string) ([]binaryRecord, error) {
 				suffix = ".exe"
 			}
 			rel := filepath.Join("bin", target.Name(), program+suffix)
-			r, _, err := inspect(filepath.Join(runDir, rel), rel, projectModule+"/cmd/"+program, parts[0], parts[1], "0", "")
+			r, _, err := inspectWithAllowedCGO(filepath.Join(runDir, rel), rel, projectModule+"/cmd/"+program, parts[0], parts[1], allowedCoreCGO(parts[0], program), "")
 			if err != nil {
 				return nil, err
 			}
@@ -498,7 +572,7 @@ func linkedModules(repo, runDir string, record binaryRecord, info *debug.BuildIn
 		env["CGO_CFLAGS"], env["CGO_LDFLAGS"] = "-mmacosx-version-min=13.0", "-mmacosx-version-min=13.0"
 		for _, setting := range info.Settings {
 			if (setting.Key == "CGO_CFLAGS" || setting.Key == "CGO_LDFLAGS") && setting.Value != "-mmacosx-version-min=13.0" {
-				return nil, errors.New("桌面CGO参数与既有入口不一致")
+				return nil, errors.New("CGO参数与既有入口不一致")
 			}
 		}
 	}

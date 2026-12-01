@@ -16,23 +16,28 @@ const displayFixture = "Display 1\n   I2C bus: /dev/i2c-7\n   DRM connector: car
 const displayFixture302 = "Display 1\n   I2C bus: /dev/i2c-7\n   drm_connector_id: -1\n   Monitor: DEL:DELL P2411H:SERIAL7\n"
 
 func TestParseDisplays302SourceFormatAndAbnormalFields(t *testing.T) {
-	for _, text := range []string{displayFixture302, strings.ReplaceAll(displayFixture302, "   drm_connector_id:", "   DRM connector: card0-DP-1\n   drm_connector_id:")} {
+	for _, text := range []string{
+		displayFixture302,
+		strings.ReplaceAll(displayFixture302, "   drm_connector_id:", "   DRM connector: card0-DP-1\n   drm_connector_id:"),
+		strings.ReplaceAll(displayFixture302, "   drm_connector_id: -1\n", ""),
+		strings.ReplaceAll(displayFixture, "   drm_connector_id: 95\n", ""),
+		displayFixture302 + "   Future field: value\n   MCCS version: 2.2\n",
+	} {
 		devices, err := parseDisplays(CommandOutput{Stdout: text})
 		if err != nil || len(devices) != 1 || devices[0] != fixtureDevice() {
-			t.Fatalf("3.0.2源码格式应复用既有解析：%+v %v", devices, err)
+			t.Fatalf("合法 2.x/3.x 格式（含可选 drm_connector_id 及未知辅助字段）应解析成功：%+v %v", devices, err)
 		}
 	}
 	for _, text := range []string{
-		strings.ReplaceAll(displayFixture302, "   drm_connector_id: -1\n", ""),
 		strings.ReplaceAll(displayFixture302, "drm_connector_id: -1", "drm_connector_id: -2"),
 		strings.ReplaceAll(displayFixture302, "drm_connector_id: -1", "drm_connector_id: unknown"),
 		strings.ReplaceAll(displayFixture302, "   Monitor:", "   DRM connector: card0/DP-1\n   Monitor:"),
-		displayFixture302 + "   Future field: value\n",
 		displayFixture302 + "   drm_connector_id: 95\n",
+		displayFixture302 + "   : empty-key\n",
 	} {
 		devices, err := parseDisplays(CommandOutput{Stdout: text})
 		if model.CodeOf(err) != model.CodeTransport || len(devices) != 0 {
-			t.Fatalf("异常3.0.2字段不得返回部分设备：%+v %v", devices, err)
+			t.Fatalf("异常关键字段不得返回部分设备：%+v %v", devices, err)
 		}
 	}
 }
@@ -62,7 +67,6 @@ func TestParseDisplaysRejectsAmbiguousAndMalformedOutput(t *testing.T) {
 		{"unknown_line", displayFixture + "unrecognized output\n", model.CodeTransport},
 		{"missing_bus", strings.ReplaceAll(displayFixture, "   I2C bus: /dev/i2c-7\n", ""), model.CodeTransport},
 		{"missing_monitor", strings.ReplaceAll(displayFixture, "   Monitor: DEL:DELL P2411H:SERIAL7\n", ""), model.CodeTransport},
-		{"missing_connector_id", strings.ReplaceAll(displayFixture, "   drm_connector_id: 95\n", ""), model.CodeTransport},
 		{"bad_bus", strings.ReplaceAll(displayFixture, "/dev/i2c-7", "/dev/i2c-7;reboot"), model.CodeTransport},
 		{"large_bus", strings.ReplaceAll(displayFixture, "/dev/i2c-7", "/dev/i2c-256"), model.CodeTransport},
 		{"duplicate_bus", displayFixture + strings.ReplaceAll(displayFixture, "Display 1", "Display 2"), model.CodeIdentityAmbiguous},

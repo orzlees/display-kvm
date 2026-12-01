@@ -236,6 +236,53 @@ func TestSwitchPreservesSelectionTimeoutAndEvidence(t *testing.T) {
 	}
 }
 
+func TestSwitchStateSentReturnsExitOKWithHistoricalObservation(t *testing.T) {
+	oldValue := uint16(3)
+	oldTime := fixedTime.Add(-time.Minute)
+	confirmedValue := uint16(17)
+	f := &fakeClient{
+		cfg: fixtureConfig(),
+		switchFn: func(_ context.Context, request model.SwitchRequest) (model.SwitchResult, error) {
+			sent := fixedTime
+			return model.SwitchResult{
+				RequestID: request.ID,
+				Displays: []model.DisplayResult{
+					{
+						DisplayID:    "left",
+						State:        model.StateSent,
+						DesiredValue: 17,
+						SentAt:       &sent,
+						Observation:  &model.InputObservation{Value: &oldValue, ObservedAt: oldTime},
+					},
+					{
+						DisplayID:    "right",
+						State:        model.StateConfirmed,
+						DesiredValue: 17,
+						SentAt:       &sent,
+						Observation:  &model.InputObservation{Value: &confirmedValue, ObservedAt: sent},
+					},
+				},
+			}, nil
+		},
+	}
+	got := invoke(context.Background(), f, "--json", "switch", "--target", "work")
+	if got.code != ExitOK || len(f.requests) != 1 {
+		t.Fatalf("StateSent 场景应返回退出码 0: %+v", got)
+	}
+	envelope := decodeEnvelope(t, got.out)
+	if string(envelope["ok"]) != "true" || string(envelope["error"]) != "null" {
+		t.Fatalf("StateSent 外壳应报告成功且无错误: %s", got.out)
+	}
+	var data model.SwitchResult
+	if err := json.Unmarshal(envelope["data"], &data); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Displays) != 2 || data.Displays[0].State != model.StateSent || data.Displays[0].Error != nil ||
+		data.Displays[0].Observation == nil || *data.Displays[0].Observation.Value != oldValue || !data.Displays[0].Observation.ObservedAt.Equal(oldTime) {
+		t.Fatalf("StateSent 未保留历史观测或错误字段异常: %+v", data)
+	}
+}
+
 func TestSwitchNeverTreatsPartialOrMismatchedResultsAsSuccess(t *testing.T) {
 	cases := []struct {
 		name   string

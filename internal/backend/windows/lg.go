@@ -7,9 +7,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"sync"
+	"unsafe"
 
 	"github.com/orzlee/displayKvm/internal/model"
 )
+
+// maxLGEDIDBytes 允许基础块加最多 31 个 128B 扩展块（共 4096 字节），
+// 覆盖 4K/HDR/DisplayID LG 显示器常见的 384B/512B+ 多扩展块 EDID，同时维持有界内存上限。
+const maxLGEDIDBytes = 4096
 
 // 可选接口不扩充标准Transport，已有标准fake和不支持厂商命令的传输无需实现。
 // 只暴露已审核的LG输入提交，不允许调用方指定地址、操作码或任意I²C报文。
@@ -52,15 +57,15 @@ func lgInputPacket(value uint16) ([8]byte, error) {
 	return packet, nil
 }
 
-// ADL首块最多返回256字节。仅接受包含全部扩展块且校验正确的EDID；更多扩展块
-// 在没有明确块索引语义证据时保守拒绝，不能用前128字节匹配或猜测其余内容。
-// 注册表EDID属于Windows实例缓存，可能受覆盖或过期影响，不宣称它是实时读屏结果。
+// validatedLGEDID 严格核验完整 EDID：总长度 128..4096 且为 128 字节整数倍、
+// 8 字节基础块头、扩展块计数与总长度一致，以及每一个 128B 块校验和为 0。
+// 不允许用基础块前缀代替完整 EDID 匹配，避免多屏或扩展块缺失导致误绑。
 func validatedLGEDID(data []byte) ([]byte, error) {
-	if len(data) < 128 || len(data) > 256 || !bytes.Equal(data[:8], []byte{0, 255, 255, 255, 255, 255, 255, 0}) {
+	if len(data) < 128 || len(data) > maxLGEDIDBytes || len(data)%128 != 0 || !bytes.Equal(data[:8], []byte{0, 255, 255, 255, 255, 255, 255, 0}) {
 		return nil, lgUnsupported("缺少可完整核验的EDID基础块")
 	}
 	if expected := (int(data[126]) + 1) * 128; expected != len(data) {
-		return nil, lgUnsupported("EDID扩展块不完整或超出已核验ADL首块范围")
+		return nil, lgUnsupported("EDID扩展块不完整或与声明长度不匹配")
 	}
 	for start := 0; start < len(data); start += 128 {
 		var checksum byte
@@ -72,6 +77,46 @@ func validatedLGEDID(data []byte) ([]byte, error) {
 		}
 	}
 	return append([]byte(nil), data...), nil
+}
+
+// readADLEDIDBlocks 按基础块 data[126] 声明的扩展块总数循环拉取后续 ADL EDID 块并拼接，
+// 避免仅读 block 0（最多 256B）截断或误拒 384B/512B+ 4K/HDR/DisplayID LG 显示器。
+func readADLEDIDBlocks(fetch func(block int32) (adlEDIDData, error)) ([]byte, error) {
+	first, err := fetch(0)
+	if err != nil {
+		return nil, err
+	}
+	expectedSize := int32(unsafe.Sizeof(adlEDIDData{}))
+	if first.Size != expectedSize || first.DataSize < 128 || first.DataSize > int32(len(first.Data)) || first.DataSize%128 != 0 || first.Block != 0 || first.Flag != 0 {
+		return nil, lgUnsupported("ADL首块EDID长度或返回标记无法可靠解释")
+	}
+	if !bytes.Equal(first.Data[:8], []byte{0, 255, 255, 255, 255, 255, 255, 0}) {
+		return nil, lgUnsupported("缺少可完整核验的EDID基础块")
+	}
+	totalBytes := (int(first.Data[126]) + 1) * 128
+	if totalBytes > maxLGEDIDBytes {
+		return nil, lgUnsupported("EDID扩展块数量超出安全上限")
+	}
+	result := make([]byte, 0, totalBytes)
+	result = append(result, first.Data[:first.DataSize]...)
+	if len(result) > totalBytes {
+		return nil, lgUnsupported("ADL首块EDID长度超过基础块声明的扩展块总数")
+	}
+	for len(result) < totalBytes {
+		nextBlock := int32(len(result) / 128)
+		chunk, err := fetch(nextBlock)
+		if err != nil {
+			return nil, err
+		}
+		if chunk.Size != expectedSize || chunk.DataSize < 128 || chunk.DataSize > int32(len(chunk.Data)) || chunk.DataSize%128 != 0 || chunk.Block != nextBlock || chunk.Flag != 0 {
+			return nil, lgUnsupported("ADL扩展块EDID长度或返回标记无法可靠解释")
+		}
+		if len(result)+int(chunk.DataSize) > totalBytes {
+			return nil, lgUnsupported("ADL扩展块EDID长度超过基础块声明总数")
+		}
+		result = append(result, chunk.Data[:chunk.DataSize]...)
+	}
+	return result, nil
 }
 
 func lgEDIDHash(data []byte) string { hash := sha256.Sum256(data); return hex.EncodeToString(hash[:]) }

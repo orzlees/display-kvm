@@ -3,6 +3,39 @@ set -eu
 umask 077
 root=$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)
 die() { printf '%s\n' "$*" >&2; exit 1; }
+check_go_version() {
+    actual_go=$(go env GOVERSION)
+    case "$actual_go" in
+        go[0-9]*) ;;
+        *) die "无法识别实际Go工具链版本：$actual_go" ;;
+    esac
+    ver_body=${actual_go#go}
+    major=${ver_body%%.*}
+    rest=${ver_body#*.}
+    [ "$rest" != "$ver_body" ] || die "Go工具链版本格式无效：$actual_go"
+    minor=${rest%%[!0-9]*}
+    patch=0
+    case "$rest" in
+        *.*)
+            patch_rest=${rest#*.}
+            patch=${patch_rest%%[!0-9]*}
+            ;;
+    esac
+    case "$major" in ''|*[!0-9]*) die "Go主版本无效：$actual_go" ;; esac
+    case "$minor" in ''|*[!0-9]*) die "Go次版本无效：$actual_go" ;; esac
+    case "$patch" in ''|*[!0-9]*) patch=0 ;; esac
+    if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
+        die "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）"
+    fi
+    if [ -n "${DISPLAYKVM_GO_VERSION:-}" ]; then
+        expected_go=$DISPLAYKVM_GO_VERSION
+        case "$expected_go" in
+            go*) ;;
+            *) expected_go="go$expected_go" ;;
+        esac
+        [ "$actual_go" = "$expected_go" ] || die "当前Go工具链（$actual_go）与DISPLAYKVM_GO_VERSION（$expected_go）不符"
+    fi
+}
 target=
 version=
 run_id=
@@ -26,7 +59,7 @@ done
 # 运行编号独占，失败现场不清理；链接拒绝逻辑及原始字节核验继续由notices统一负责。
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS= GOEXPERIMENT=
 export CGO_ENABLED=0 GOAMD64=v1 GOARM64=v8.0
-[ "$(go env GOVERSION)" = go1.27.3 ] || die '必须使用实际Go1.27.3工具链'
+check_go_version
 [ ! -L "$root/build" ] && [ ! -L "$root/build/out" ] || die '构建输出不得为符号链接'
 if [ ! -e "$root/build/out" ]; then mkdir "$root/build/out"; fi
 run=$root/build/out/$run_id

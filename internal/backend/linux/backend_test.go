@@ -174,13 +174,20 @@ func TestBackendMalformedEnumerationCannotLeadToWrite(t *testing.T) {
 }
 
 func TestBackendVersionAndAvailabilityFailBeforeDetect(t *testing.T) {
-	for _, version := range []string{"3.0.1\n", "3.0.3\n", "2.2.7-dev\n", "3.0.2-dev\n", "ddcutil 2.2.7\n", "ddcutil 3.0.2\n", ""} {
+	for _, version := range []string{"2.0.0\n", "2.1.4\n", "2.2.7\n", "2.2.7-dev\n", "3.0.1\n", "3.0.2\n", "3.0.3\n"} {
+		runner := &fakeRunner{version: strings.TrimSpace(version)}
+		devices, err := newTestBackend(t, runner).Enumerate(context.Background())
+		if err != nil || len(devices) != 1 || len(runner.calls) != 2 {
+			t.Fatalf("语义化主版本 >= 2 的 ddcutil 应通过版本检查：%q devices=%+v err=%v calls=%+v", version, devices, err, runner.calls)
+		}
+	}
+	for _, version := range []string{"0.9.9\n", "1.4.1\n", "1.99.0\n", "ddcutil 2.2.7\n", "ddcutil 3.0.2\n", "v2.2.7\n", "2.2\n", "2\n", "2.2.x\n", "2.2.7 extra\n", ""} {
 		runner := &fakeRunner{run: func(context.Context, string, ...string) (CommandOutput, error) {
 			return CommandOutput{Stdout: version}, nil
 		}}
 		_, err := newTestBackend(t, runner).Enumerate(context.Background())
 		if model.CodeOf(err) != model.CodeUnsupportedVersion || len(runner.calls) != 1 {
-			t.Fatalf("未核对版本不得继续硬件命令：%q %v %+v", version, err, runner.calls)
+			t.Fatalf("主版本 < 2 或无法解析的版本不得继续硬件命令：%q %v %+v", version, err, runner.calls)
 		}
 	}
 	for _, path := range []string{"", "ddcutil", "./ddcutil", "/usr/bin/ddcutil\x00"} {

@@ -230,7 +230,7 @@ func TestLGMappingRejectsMissingDuplicateContradictoryEvidence(t *testing.T) {
 			case "incomplete-edid":
 				f.registry = f.registry[:128]
 			case "too-many-blocks":
-				f.registry = testEDID(1, 2)
+				f.registry = testEDID(1, 32)
 			case "edid-mismatch":
 				s.edids[19] = testEDID(2, 1)
 			case "nonlocal":
@@ -328,18 +328,111 @@ func TestLGArchitectureDriverFailureCancellationAndCleanup(t *testing.T) {
 }
 
 func TestCompleteEDIDValidation(t *testing.T) {
-	for _, blocks := range []int{0, 1} {
+	for _, blocks := range []int{0, 1, 2, 3, 31} {
 		data := testEDID(1, blocks)
 		got, err := validatedLGEDID(data)
 		if err != nil || !bytes.Equal(got, data) {
-			t.Fatalf("完整有效EDID被误拒：%v", err)
+			t.Fatalf("完整有效EDID（%d字节）被误拒：%v", len(data), err)
 		}
 	}
-	for _, data := range [][]byte{nil, make([]byte, 128), testEDID(1, 1)[:128], append(testEDID(1, 0), 0), testEDID(1, 2)} {
+	badBlock2 := testEDID(1, 2)
+	badBlock2[300]++
+	badBlock3 := testEDID(1, 3)
+	badBlock3[400]++
+	for _, data := range [][]byte{
+		nil,
+		make([]byte, 128),
+		testEDID(1, 1)[:128],
+		testEDID(1, 2)[:256],
+		testEDID(1, 3)[:384],
+		append(testEDID(1, 0), 0),
+		testEDID(1, 32),
+		badBlock2,
+		badBlock3,
+	} {
 		if _, err := validatedLGEDID(data); err == nil {
 			t.Fatalf("错误EDID未拒绝：len=%d", len(data))
 		}
 	}
+}
+
+func TestADLEDIDMultiBlockAssemblyAndLGSubmit(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		extensions int
+		chunkBytes int
+		wantCalls  []int32
+	}{
+		{"384B-256+128", 2, 256, []int32{0, 2}},
+		{"384B-128x3", 2, 128, []int32{0, 1, 2}},
+		{"512B-256+256", 3, 256, []int32{0, 2}},
+		{"512B-128x4", 3, 128, []int32{0, 1, 2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := testEDID(7, tc.extensions)
+			var calls []int32
+			got, err := readADLEDIDBlocks(func(block int32) (adlEDIDData, error) {
+				calls = append(calls, block)
+				offset := int(block) * 128
+				size := tc.chunkBytes
+				if offset+size > len(full) {
+					size = len(full) - offset
+				}
+				var chunk adlEDIDData
+				chunk.Size = int32(unsafe.Sizeof(chunk))
+				chunk.Block = block
+				chunk.DataSize = int32(size)
+				copy(chunk.Data[:size], full[offset:offset+size])
+				return chunk, nil
+			})
+			if err != nil || !bytes.Equal(got, full) {
+				t.Fatalf("ADL多块拼接失败：err=%v len=%d want=%d", err, len(got), len(full))
+			}
+			if len(calls) != len(tc.wantCalls) {
+				t.Fatalf("ADL块读取次序不符：got=%v want=%v", calls, tc.wantCalls)
+			}
+			for i := range calls {
+				if calls[i] != tc.wantCalls[i] {
+					t.Fatalf("ADL块索引不符：got=%v want=%v", calls, tc.wantCalls)
+				}
+			}
+			if _, err := validatedLGEDID(got); err != nil {
+				t.Fatalf("拼接后的完整EDID未通过校验：%v", err)
+			}
+
+			// 端到端验证 384B/512B EDID 可通过 LG ADL 路径完成提交。
+			f := newFakeLGNativeAPI()
+			f.registry = append([]byte(nil), full...)
+			f.session.edids[19] = append([]byte(nil), full...)
+			b := New(newNativeTransport(f))
+			device := enumerateOne(t, b)
+			receipt, err := b.SetInput(context.Background(), device, lgScheme())
+			if err != nil || receipt.SentAt.IsZero() || len(f.session.writes) != 1 {
+				t.Fatalf("多扩展块EDID（%dB）LG提交失败：receipt=%+v err=%v", len(full), receipt, err)
+			}
+		})
+	}
+
+	t.Run("reject-bad-extension-chunk", func(t *testing.T) {
+		full := testEDID(9, 2)
+		_, err := readADLEDIDBlocks(func(block int32) (adlEDIDData, error) {
+			var chunk adlEDIDData
+			chunk.Size = int32(unsafe.Sizeof(chunk))
+			chunk.Block = block
+			if block == 0 {
+				chunk.DataSize = 256
+				copy(chunk.Data[:256], full[:256])
+				return chunk, nil
+			}
+			// 剩余仅 128B 却返回 256B，必须拒绝越界块。
+			chunk.DataSize = 256
+			copy(chunk.Data[:128], full[256:384])
+			return chunk, nil
+		})
+		if model.CodeOf(err) != model.CodeUnsupportedOperation {
+			t.Fatalf("异常扩展块长度未拒绝：%v", err)
+		}
+	})
 }
 
 func TestADLDisplayAllocationAlwaysFreedAndCopied(t *testing.T) {

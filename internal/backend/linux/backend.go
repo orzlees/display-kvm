@@ -22,7 +22,29 @@ import (
 // SupportedDDCUtilVersion是已核对的外部CLI输出基线，不是自动安装或分发要求。
 // 2.2.7-release的COPYING为GPLv2，main.c标注GPL-2.0-or-later；
 // 本包只经标准库启动外部进程，不导入上游代码或链接库，不据此外推分发许可结论。
-const SupportedDDCUtilVersion = "2.2.7"
+const (
+	SupportedDDCUtilVersion = "2.2.7"
+	minDDCUtilMajorVersion  = 2
+)
+
+var ddcutilVersionPattern = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+][0-9A-Za-z.-]+)?$`)
+
+// checkDDCUtilVersion 接受语义化主版本 >= 2 的 ddcutil --terse --version 输出，
+// 兼容各 Linux 发行版自带的 2.x/3.x 版本，同时对无法解析的异常输出保持失败。
+func checkDDCUtilVersion(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	matches := ddcutilVersionPattern.FindStringSubmatch(trimmed)
+	if matches == nil {
+		return model.NewError(model.CodeUnsupportedVersion, "ddcutil版本输出无法解析，需要2.0.0及以上语义化版本", fmt.Errorf("版本输出=%q", raw))
+	}
+	major, errMajor := strconv.Atoi(matches[1])
+	_, errMinor := strconv.Atoi(matches[2])
+	_, errPatch := strconv.Atoi(matches[3])
+	if errMajor != nil || errMinor != nil || errPatch != nil || major < minDDCUtilMajorVersion {
+		return model.NewError(model.CodeUnsupportedVersion, "ddcutil需要主版本2及以上，请核对外部工具版本", fmt.Errorf("版本输出=%q", raw))
+	}
+	return nil
+}
 
 type Backend struct {
 	toolPath string
@@ -64,12 +86,8 @@ func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 仅精确接受既有基线和已核对同构字段的3.0.2，不能按版本大小推断未来输出兼容。
-	// --version的真实字节及写入回执仍需实机确认，带前缀、开发后缀或诊断的输出保持失败。
-	switch strings.TrimSpace(version.Stdout) {
-	case SupportedDDCUtilVersion, "3.0.2":
-	default:
-		return nil, model.NewError(model.CodeUnsupportedVersion, "ddcutil仅适配2.2.7基线与3.0.2源码格式，请核对外部工具版本", fmt.Errorf("版本输出=%q", version.Stdout))
+	if err := checkDDCUtilVersion(version.Stdout); err != nil {
+		return nil, err
 	}
 	output, err := b.run(ctx, "枚举显示器", "detect", "--brief")
 	if err != nil {

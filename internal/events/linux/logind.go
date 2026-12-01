@@ -52,6 +52,17 @@ func (s *Source) property(ctx context.Context, object, property string) ([]byte,
 	return s.runner.run(ctx, s.config.BusctlPath, "--system", "--json=short", "--no-pager", "--auto-start=no", "--timeout=5s", "get-property", loginService, object, loginSession, property)
 }
 
+func checkBusctlVersion(data []byte) error {
+	parts := strings.Fields(string(data))
+	if len(parts) < 2 || parts[0] != "systemd" {
+		return model.NewError(model.CodeUnsupportedVersion, "busctl监控及就绪协议要求systemd 252及以上版本", nil)
+	}
+	if _, err := parseSystemdMajor(parts[1]); err != nil {
+		return model.NewError(model.CodeUnsupportedVersion, "busctl监控及就绪协议要求systemd 252及以上版本", err)
+	}
+	return nil
+}
+
 func (s *Source) probeLogind(ctx context.Context) (*logindIdentity, error) {
 	if err := validCommandPath(s.config.BusctlPath); err != nil {
 		return nil, err
@@ -60,9 +71,8 @@ func (s *Source) probeLogind(ctx context.Context) (*logindIdentity, error) {
 	if err != nil {
 		return nil, err
 	}
-	parts := strings.Fields(string(version))
-	if len(parts) < 2 || parts[0] != "systemd" || (parts[1] != "257" && parts[1] != "258") {
-		return nil, model.NewError(model.CodeUnsupportedVersion, "busctl监控及就绪协议仅核查systemd 257/258", nil)
+	if err := checkBusctlVersion(version); err != nil {
+		return nil, err
 	}
 	data, err := s.bus(ctx, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", "s", loginService)
 	if err != nil {

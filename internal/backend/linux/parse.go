@@ -62,7 +62,9 @@ func parseDisplays(output CommandOutput) ([]model.Device, error) {
 		if !block.valid {
 			return nil
 		}
-		if block.bus == "" || !block.monitorSeen || !block.idSeen {
+		// 部分 ddcutil 2.x/3.x 版本或无 DRM 关联环境可能省略 drm_connector_id，
+		// 只要具备有效 I2C bus 与 Monitor 身份字段即满足选屏所需事实。
+		if block.bus == "" || !block.monitorSeen {
 			return invalidOutput("枚举显示器，设备字段缺失", output, nil)
 		}
 		devices = append(devices, model.Device{
@@ -108,8 +110,9 @@ func parseDisplays(output CommandOutput) ([]model.Device, error) {
 			return nil, invalidOutput("枚举显示器，字段缺少设备头", output, nil)
 		}
 		key, value, found := strings.Cut(line, ":")
+		key = strings.TrimSpace(key)
 		value = strings.TrimSpace(value)
-		if !found {
+		if !found || key == "" {
 			return nil, invalidOutput("枚举显示器，未知行", output, nil)
 		}
 		switch key {
@@ -146,7 +149,9 @@ func parseDisplays(output CommandOutput) ([]model.Device, error) {
 				return nil, invalidOutput("枚举显示器，影子设备关联无效", output, nil)
 			}
 		default:
-			return nil, invalidOutput("枚举显示器，未知字段", output, nil)
+			// 忽略 ddcutil 2.x/3.x 在 detect --brief 中新增的非关键 key: value 辅助字段，
+			// 保持关键身份字段（I2C bus / Monitor / DRM connector / drm_connector_id）严格校验。
+			continue
 		}
 	}
 	if err := finish(); err != nil {

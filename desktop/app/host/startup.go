@@ -58,25 +58,70 @@ func (b *StartupBridge) dialogError(key string, values map[string]string, cause 
 	return &dialogError{message: b.dialogCatalog().Text(key, values), cause: cause}
 }
 
+func jsonDialogFilters(goos string) []application.FileFilter {
+	filters := []application.FileFilter{
+		{DisplayName: "JSON (*.json)", Pattern: "*.json"},
+	}
+	// Windows cfd 和 Linux GTK 忽略 AllowOtherFileTypes，需显式附带“所有文件”筛选项；
+	// macOS 的 OpenPanelDelegate 会把所有 Pattern 按扩展名拼接匹配，不能追加通配项。
+	switch goos {
+	case "windows":
+		filters = append(filters, application.FileFilter{DisplayName: "All Files (*.*)", Pattern: "*.*"})
+	case "linux":
+		filters = append(filters, application.FileFilter{DisplayName: "All Files (*)", Pattern: "*"})
+	}
+	return filters
+}
+
 // 原生选项集中表达应用拥有的文案和文件边界，便于无GUI核对；所有文字必须
 // 来自同一次快照，不能在Title、Message和ButtonText之间重新取不同代际。
 func openDialogOptions(catalog i18n.Catalog, kind string) application.OpenFileDialogOptions {
-	return application.OpenFileDialogOptions{
+	return openDialogOptionsForOS(catalog, kind, runtime.GOOS)
+}
+
+func openDialogOptionsForOS(catalog i18n.Catalog, kind, goos string) application.OpenFileDialogOptions {
+	options := application.OpenFileDialogOptions{
 		Title:          catalog.Text("host.dialog.open."+kind+".title", nil),
 		Message:        catalog.Text("host.dialog.open."+kind+".message", nil),
 		ButtonText:     catalog.Text("host.dialog.open.button", nil),
 		CanChooseFiles: true, AllowsOtherFileTypes: true,
 	}
+	if kind == "config" {
+		options.Filters = jsonDialogFilters(goos)
+	}
+	return options
 }
 
 func saveDialogOptions(catalog i18n.Catalog, suggestedPath string) application.SaveFileDialogOptions {
+	return saveDialogOptionsForOS(catalog, suggestedPath, runtime.GOOS)
+}
+
+func saveDialogOptionsForOS(catalog i18n.Catalog, suggestedPath, goos string) application.SaveFileDialogOptions {
+	directory := filepath.Dir(suggestedPath)
+	// Windows Common File Dialog (cfd) 在打开前会 os.Stat(Folder)，首次运行尚未创建
+	// 建议目录时直接报错；目录不存在或非目录时回退为空，由系统采用默认目录。
+	if goos == "windows" && directory != "" {
+		if info, err := os.Stat(directory); err != nil || !info.IsDir() {
+			directory = ""
+		}
+	}
 	return application.SaveFileDialogOptions{
 		Title:      catalog.Text("host.dialog.save.title", nil),
 		Message:    catalog.Text("host.dialog.save.message", nil),
 		ButtonText: catalog.Text("host.dialog.save.button", nil),
-		Directory:  filepath.Dir(suggestedPath), Filename: filepath.Base(suggestedPath),
+		Directory:  directory, Filename: filepath.Base(suggestedPath),
+		Filters:              jsonDialogFilters(goos),
 		CanCreateDirectories: true, AllowOtherFileTypes: true,
 	}
+}
+
+// Windows 下 Wails v3.1.0 封装的 cfd 在用户点取消时返回内部哨兵错误 "cancelled by user"，
+// 而 macOS/Linux 返回 ("", nil)。统一转换为 ("", nil)，使上层保持一致的 canceled=true 语义。
+func normalizeNativeSelection(goos, path string, err error) (string, error) {
+	if goos == "windows" && err != nil && err.Error() == "cancelled by user" {
+		return "", nil
+	}
+	return path, err
 }
 
 func (b *StartupBridge) bind(ctx context.Context, pick, save func(context.Context, string) (string, error)) {
@@ -87,9 +132,6 @@ func (b *StartupBridge) bind(ctx context.Context, pick, save func(context.Contex
 
 func (b *StartupBridge) bindNative(ctx context.Context, native *application.App, window application.Window) {
 	b.bind(ctx, func(pickCtx context.Context, kind string) (string, error) {
-		if runtime.GOOS != "darwin" {
-			return "", b.dialogError("host.dialog.error.unsupported_open", map[string]string{"platform": runtime.GOOS}, nil)
-		}
 		var dialog *application.OpenFileDialogStruct
 		var prepareErr error
 		application.InvokeSync(func() {
@@ -106,13 +148,11 @@ func (b *StartupBridge) bindNative(ctx context.Context, native *application.App,
 		if prepareErr != nil {
 			return "", prepareErr
 		}
-		// v3.1.0内部把原生show派发至主线程，再等待异步选择结果。
+		// v3.1.0在三端均于Prompt内部把原生show派发至UI主线程，再等待选择结果。
 		// 此处必须留在请求协程，不能在主线程阻塞结果回调。
-		return dialog.PromptForSingleSelection()
+		path, err := dialog.PromptForSingleSelection()
+		return normalizeNativeSelection(runtime.GOOS, path, err)
 	}, func(saveCtx context.Context, suggestedPath string) (string, error) {
-		if runtime.GOOS != "darwin" {
-			return "", b.dialogError("host.dialog.error.unsupported_save", map[string]string{"platform": runtime.GOOS}, nil)
-		}
 		var dialog *application.SaveFileDialogStruct
 		var prepareErr error
 		application.InvokeSync(func() {
@@ -133,7 +173,8 @@ func (b *StartupBridge) bindNative(ctx context.Context, native *application.App,
 		}
 		// 与打开对话框相同，v3.1.0在Prompt内部派发show并等待异步结果；
 		// 只能在请求协程等待，避免阻塞主线程上的原生关闭回调。
-		return dialog.PromptForSingleSelection()
+		path, err := dialog.PromptForSingleSelection()
+		return normalizeNativeSelection(runtime.GOOS, path, err)
 	})
 }
 

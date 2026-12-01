@@ -19,10 +19,52 @@ type udevRecord struct {
 	identified bool
 }
 
+const minSystemdMajorVersion = 252
+
+func isASCIIUint(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSystemdMajor 解析 systemd 主版本号（兼容 "252" 与 "255.4" 形式）。
+// Debian 12 / Ubuntu 24.04 及更新发行版均已提供 >= 252 的 udevadm/busctl 就绪协议，
+// 放宽为主版本 >= 252 可避免主流 Linux 发行版因非 257/258 被误拒。
+func parseSystemdMajor(token string) (int, error) {
+	majorStr, rest, hasDot := strings.Cut(token, ".")
+	if !isASCIIUint(majorStr) {
+		return 0, model.NewError(model.CodeUnsupportedVersion, "systemd版本格式无效", nil)
+	}
+	if hasDot {
+		for _, segment := range strings.Split(rest, ".") {
+			if !isASCIIUint(segment) {
+				return 0, model.NewError(model.CodeUnsupportedVersion, "systemd版本格式无效", nil)
+			}
+			if _, err := strconv.Atoi(segment); err != nil {
+				return 0, model.NewError(model.CodeUnsupportedVersion, "systemd版本格式无效", err)
+			}
+		}
+	}
+	major, err := strconv.Atoi(majorStr)
+	if err != nil {
+		return 0, model.NewError(model.CodeUnsupportedVersion, "systemd版本格式无效", err)
+	}
+	if major < minSystemdMajorVersion {
+		return 0, model.NewError(model.CodeUnsupportedVersion, "需要systemd 252及以上版本", nil)
+	}
+	return major, nil
+}
+
 func checkUdevVersion(data []byte) error {
 	v := strings.TrimSpace(string(data))
-	if v != "257" && v != "258" {
-		return model.NewError(model.CodeUnsupportedVersion, "udevadm就绪协议仅核查systemd 257/258", nil)
+	if _, err := parseSystemdMajor(v); err != nil {
+		return model.NewError(model.CodeUnsupportedVersion, "udevadm就绪协议要求systemd 252及以上版本", err)
 	}
 	return nil
 }

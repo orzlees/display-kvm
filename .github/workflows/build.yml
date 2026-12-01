@@ -31,6 +31,7 @@ env:
   GOWORK: 'off'
   GOTOOLCHAIN: local
   GOFLAGS: '-mod=readonly'
+  GO_VERSION: '^1.26.10'
   # 与desktop/go.mod现有锁定版本一致；显式预取阶段结束后构建入口统一离线。
   DESKTOP_MODULES: github.com/wailsapp/wails/v3@v3.1.0 github.com/coder/websocket@v1.8.15 github.com/ebitengine/purego@v0.11.3 github.com/go-ole/go-ole@v1.3.0 github.com/godbus/dbus/v5@v5.2.4 golang.org/x/sys@v0.49.0 golang.org/x/term@v0.47.0
 
@@ -141,6 +142,86 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  linux-test:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+          cache: false
+      - name: Linux核心与桌面无屏单测及静态检查
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          actual_go=$(go env GOVERSION)
+          [[ "$actual_go" =~ ^go([0-9]+)\.([0-9]+)(\.([0-9]+))? ]] || { echo "无法识别Go版本：$actual_go" >&2; exit 1; }
+          major=${BASH_REMATCH[1]}
+          minor=${BASH_REMATCH[2]}
+          patch=${BASH_REMATCH[4]:-0}
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
+            echo "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）" >&2
+            exit 1
+          fi
+          export GOMODCACHE="$PWD/desktop/.cache/gomod" GOCACHE="$PWD/desktop/.cache/build"
+          export GOTMPDIR="$PWD/desktop/.cache/tmp" TMPDIR="$PWD/desktop/.cache/tmp"
+          mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
+          GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go -C desktop mod download $DESKTOP_MODULES
+          export GOPROXY=off GOSUMDB=off
+          go test -count=1 ./cmd/... ./internal/... ./packaging/...
+          go vet ./cmd/... ./internal/... ./packaging/...
+          # Linux 无头 runner 不安装 GTK/WebKit 开发头，桌面契约测试使用 Wails purego 标签执行。
+          go -C desktop test -tags purego -count=1 ./...
+          go -C desktop vet -tags purego ./...
+
+  macos-test:
+    needs: prepare
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+          cache: false
+      - name: macOS核心（含CGO）与桌面单测及静态检查
+        shell: bash
+        env:
+          CGO_ENABLED: '1'
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          CGO_CFLAGS: '-mmacosx-version-min=13.0'
+          CGO_LDFLAGS: '-mmacosx-version-min=13.0'
+        run: |
+          set -euo pipefail
+          actual_go=$(go env GOVERSION)
+          [[ "$actual_go" =~ ^go([0-9]+)\.([0-9]+)(\.([0-9]+))? ]] || { echo "无法识别Go版本：$actual_go" >&2; exit 1; }
+          major=${BASH_REMATCH[1]}
+          minor=${BASH_REMATCH[2]}
+          patch=${BASH_REMATCH[4]:-0}
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
+            echo "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）" >&2
+            exit 1
+          fi
+          export GOMODCACHE="$PWD/desktop/.cache/gomod" GOCACHE="$PWD/desktop/.cache/build"
+          export GOTMPDIR="$PWD/desktop/.cache/tmp" TMPDIR="$PWD/desktop/.cache/tmp"
+          mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
+          GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go -C desktop mod download $DESKTOP_MODULES
+          export GOPROXY=off GOSUMDB=off
+          go test -count=1 ./cmd/... ./internal/... ./packaging/...
+          go vet ./cmd/... ./internal/... ./packaging/...
+          go -C desktop test -count=1 ./...
+          go -C desktop vet ./...
+
   windows-native:
     needs: prepare
     strategy:
@@ -159,7 +240,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.3'
+          go-version: ${{ env.GO_VERSION }}
           architecture: ${{ matrix.arch }}
           check-latest: false
           cache: false
@@ -179,9 +260,25 @@ jobs:
               $stepReason = 'toolchain-host-mismatch'
               throw '必须使用对应架构的原生Windows工具链'
             }
-            if ((go env GOVERSION) -ne 'go1.27.3') {
+            $actualGo = (go env GOVERSION).Trim()
+            if ($actualGo -notmatch '^go(\d+)\.(\d+)(?:\.(\d+))?') {
               $stepReason = 'toolchain-version-mismatch'
-              throw '工具链版本不符'
+              throw "无法识别工具链版本：$actualGo"
+            }
+            $goMajor = [int]$Matches[1]
+            $goMinor = [int]$Matches[2]
+            $goPatch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+            if ($goMajor -lt 1 -or ($goMajor -eq 1 -and $goMinor -lt 26) -or ($goMajor -eq 1 -and $goMinor -eq 26 -and $goPatch -lt 10)) {
+              $stepReason = 'toolchain-version-mismatch'
+              throw "必须使用 Go >= go1.26.10 工具链（当前：$actualGo）"
+            }
+            if ($env:DISPLAYKVM_GO_VERSION) {
+              $expectedGo = $env:DISPLAYKVM_GO_VERSION.Trim()
+              if (-not $expectedGo.StartsWith('go')) { $expectedGo = 'go' + $expectedGo }
+              if ($actualGo -ne $expectedGo) {
+                $stepReason = 'toolchain-version-mismatch'
+                throw "工具链版本（$actualGo）与 DISPLAYKVM_GO_VERSION（$expectedGo）不符"
+              }
             }
             # PowerShell生成Windows绝对缓存路径；不复用Git Bash的/c/...路径。
             $env:GOMODCACHE = Join-Path $env:GITHUB_WORKSPACE 'desktop/.cache/gomod'
@@ -325,6 +422,17 @@ jobs:
                 catch { Write-Host '::error::无法生成root测试摘要；完整输出见当前步骤日志。' }
                 finally { exit $rootTestExitCode }
               }
+              $stepPhase = 'root-vet'
+              # Windows Win32 syscall 封装存在历史 uintptr->unsafe.Pointer 转换，这里跳过 unsafeptr 检查其余 vet 规则。
+              go vet -unsafeptr=false ./cmd/... ./internal/... ./packaging/... 2>&1 | Tee-Object -FilePath $rootTestLog -Append
+              $rootVetExitCode = $LASTEXITCODE
+              if ($rootVetExitCode -ne 0) {
+                $failedPhase = $stepPhase
+                $failedReason = 'go-vet-failed'
+                try { Write-TestFailureAnnotation 'root-vet' $rootTestLog $rootVetExitCode }
+                catch { Write-Host '::error::无法生成root vet摘要；完整输出见当前步骤日志。' }
+                finally { exit $rootVetExitCode }
+              }
               $stepPhase = 'desktop-tests'
               go -C desktop test ./... -count=1 2>&1 | Tee-Object -FilePath $desktopTestLog
               $desktopTestExitCode = $LASTEXITCODE
@@ -334,6 +442,16 @@ jobs:
                 try { Write-TestFailureAnnotation 'desktop' $desktopTestLog $desktopTestExitCode }
                 catch { Write-Host '::error::无法生成desktop测试摘要；完整输出见当前步骤日志。' }
                 finally { exit $desktopTestExitCode }
+              }
+              $stepPhase = 'desktop-vet'
+              go -C desktop vet ./... 2>&1 | Tee-Object -FilePath $desktopTestLog -Append
+              $desktopVetExitCode = $LASTEXITCODE
+              if ($desktopVetExitCode -ne 0) {
+                $failedPhase = $stepPhase
+                $failedReason = 'go-vet-failed'
+                try { Write-TestFailureAnnotation 'desktop-vet' $desktopTestLog $desktopVetExitCode }
+                catch { Write-Host '::error::无法生成desktop vet摘要；完整输出见当前步骤日志。' }
+                finally { exit $desktopVetExitCode }
               }
               $testsSucceeded = $true
             } catch {
@@ -420,8 +538,8 @@ jobs:
           }
 
   core:
-    # 缺任一Linux原生物料或Windows原生测试失败，完整六平台候选不能开始。
-    needs: [prepare, linux-tools, windows-native]
+    # 缺任一Linux原生物料或任一平台测试失败，完整六平台候选不能开始。
+    needs: [prepare, linux-tools, linux-test, macos-test, windows-native]
     runs-on: macos-26
     env:
       BUILD_VERSION: ${{ needs.prepare.outputs.version }}
@@ -434,7 +552,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.3'
+          go-version: ${{ env.GO_VERSION }}
           check-latest: false
           cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -481,7 +599,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.3'
+          go-version: ${{ env.GO_VERSION }}
           check-latest: false
           cache: false
       - name: 显式预取锁定桌面依赖
@@ -522,7 +640,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.3'
+          go-version: ${{ env.GO_VERSION }}
           check-latest: false
           cache: false
       - name: 确认原生arm64并显式预取锁定依赖

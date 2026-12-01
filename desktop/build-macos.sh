@@ -4,6 +4,40 @@ umask 077
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
+check_go_version() {
+  actual_go=$(go env GOVERSION)
+  case "$actual_go" in
+    go[0-9]*) ;;
+    *) die "无法识别实际Go工具链版本：$actual_go" ;;
+  esac
+  ver_body=${actual_go#go}
+  major=${ver_body%%.*}
+  rest=${ver_body#*.}
+  [ "$rest" != "$ver_body" ] || die "Go工具链版本格式无效：$actual_go"
+  minor=${rest%%[!0-9]*}
+  patch=0
+  case "$rest" in
+    *.*)
+      patch_rest=${rest#*.}
+      patch=${patch_rest%%[!0-9]*}
+      ;;
+  esac
+  case "$major" in ''|*[!0-9]*) die "Go主版本无效：$actual_go" ;; esac
+  case "$minor" in ''|*[!0-9]*) die "Go次版本无效：$actual_go" ;; esac
+  case "$patch" in ''|*[!0-9]*) patch=0 ;; esac
+  if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
+    die "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）"
+  fi
+  if [ -n "${DISPLAYKVM_GO_VERSION:-}" ]; then
+    expected_go=$DISPLAYKVM_GO_VERSION
+    case "$expected_go" in
+      go*) ;;
+      *) expected_go="go$expected_go" ;;
+    esac
+    [ "$actual_go" = "$expected_go" ] || die "当前Go工具链（$actual_go）与DISPLAYKVM_GO_VERSION（$expected_go）不符"
+  fi
+}
+
 # 与核心构建一样拒绝每层符号链接，包括尚不存在目标的父目录和断链。
 # 检查后仍由mkdir独占新应用目录，不能覆盖旧产物或借链接写到项目外。
 no_links() {
@@ -89,7 +123,7 @@ export GOSUMDB=off
 export CGO_ENABLED=1
 export GOOS=darwin
 export GOAMD64=v1 GOARM64=v8.0
-[ "$(go env GOVERSION)" = go1.27.3 ] || die '必须使用实际本机Go1.27.3工具链'
+check_go_version
 GOARCH=$(go env GOHOSTARCH)
 export GOARCH
 [ "$GOARCH" = arm64 ] || die '此桌面与m1ddc候选仅支持原生macOS arm64构建'
@@ -101,11 +135,9 @@ native_sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
 case "$native_clang" in /*) ;; *) die 'clang必须来自已准备的Apple工具链绝对路径' ;; esac
 case "$native_sdk" in /*) ;; *) die 'macOS SDK必须是已准备的绝对路径' ;; esac
 [ -x "$native_clang" ] && [ -d "$native_sdk" ] || die '已选择的clang或macOS SDK不可用'
-# 本机产物使用 Go 1.27.3；Go 1.27 官方最低为 macOS 13，Wails 模板的
-# 12.0 目标不能降低 Go 对象的实际要求。C、链接和 Info.plist 必须同为 13，
-# 避免对象按 13 编译却按 12 链接的警告，以及错误声明可在 macOS 12 运行。
-# 此限制针对当前应用包，不改变 go.mod 的最低 Go 版本或承诺其他系统兼容。
-# 官方依据：https://go.dev/doc/go1.27 （Ports / Darwin、Linker）。
+# Go 1.27+ 官方最低支持为 macOS 13，Wails 模板的 12.0 目标不能降低 Go 对象的实际要求。
+# C、链接和 Info.plist 必须同为 13，避免对象按 13 编译却按 12 链接的警告，以及错误声明可在 macOS 12 运行。
+# 此限制针对当前应用包，不改变 go.mod 的最低 Go 版本（go1.26.10）或承诺其他系统兼容。
 export CGO_CFLAGS='-mmacosx-version-min=13.0'
 export CGO_LDFLAGS='-mmacosx-version-min=13.0'
 export MACOSX_DEPLOYMENT_TARGET=13.0

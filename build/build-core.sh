@@ -3,6 +3,39 @@ set -eu
 umask 077
 root=$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)
 die() { printf '%s\n' "$*" >&2; exit 1; }
+check_go_version() {
+    actual_go=$(go env GOVERSION)
+    case "$actual_go" in
+        go[0-9]*) ;;
+        *) die "无法识别实际Go工具链版本：$actual_go" ;;
+    esac
+    ver_body=${actual_go#go}
+    major=${ver_body%%.*}
+    rest=${ver_body#*.}
+    [ "$rest" != "$ver_body" ] || die "Go工具链版本格式无效：$actual_go"
+    minor=${rest%%[!0-9]*}
+    patch=0
+    case "$rest" in
+        *.*)
+            patch_rest=${rest#*.}
+            patch=${patch_rest%%[!0-9]*}
+            ;;
+    esac
+    case "$major" in ''|*[!0-9]*) die "Go主版本无效：$actual_go" ;; esac
+    case "$minor" in ''|*[!0-9]*) die "Go次版本无效：$actual_go" ;; esac
+    case "$patch" in ''|*[!0-9]*) patch=0 ;; esac
+    if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
+        die "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）"
+    fi
+    if [ -n "${DISPLAYKVM_GO_VERSION:-}" ]; then
+        expected_go=$DISPLAYKVM_GO_VERSION
+        case "$expected_go" in
+            go*) ;;
+            *) expected_go="go$expected_go" ;;
+        esac
+        [ "$actual_go" = "$expected_go" ] || die "当前Go工具链（$actual_go）与DISPLAYKVM_GO_VERSION（$expected_go）不符"
+    fi
+}
 target=all
 version=
 run_id=
@@ -41,7 +74,7 @@ esac
 # 禁止读取个人Go配置、隐式下载或继承构建标签，确保工件与许可查询使用同一契约。
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS= GOEXPERIMENT=
 export CGO_ENABLED=0 GOAMD64=v1 GOARM64=v8.0
-[ "$(go env GOVERSION)" = go1.27.3 ] || die '必须使用实际Go1.27.3工具链'
+check_go_version
 [ ! -L "$root/build" ] || die 'build不得为符号链接'
 if [ ! -e "$root/build/out" ] && [ ! -L "$root/build/out" ]; then mkdir "$root/build/out"; fi
 [ -d "$root/build/out" ] && [ ! -L "$root/build/out" ] || die '输出根目录无效'
@@ -62,7 +95,16 @@ for item in $targets; do
     suffix=
     [ "$os" != windows ] || suffix=.exe
     for program in displaykvm displaykvmd; do
-        GOOS=$os GOARCH=$arch go build -mod=readonly -trimpath -buildvcs=false -o "$run/bin/$item/$program$suffix" "./cmd/$program"
+        if [ "$host_os" = darwin ] && [ "$os" = darwin ] && [ "$arch" = "$host_arch" ] && [ "$program" = displaykvmd ]; then
+            # macOS 本机架构构建 displaykvmd 启用 CGO，以保留 IOKit USB/唤醒事件能力；
+            # 部署目标固定为 13.0，与桌面应用包及 Go 1.27+ macOS 最低支持保持一致。
+            GOOS=$os GOARCH=$arch CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=13.0 \
+                CGO_CFLAGS='-mmacosx-version-min=13.0' CGO_LDFLAGS='-mmacosx-version-min=13.0' \
+                go build -mod=readonly -trimpath -buildvcs=false -o "$run/bin/$item/$program$suffix" "./cmd/$program"
+        else
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 \
+                go build -mod=readonly -trimpath -buildvcs=false -o "$run/bin/$item/$program$suffix" "./cmd/$program"
+        fi
     done
 done
 if [ -n "$linux_tools_run_id" ]; then

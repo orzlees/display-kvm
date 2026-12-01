@@ -296,41 +296,70 @@ func TestPartialFailureAndUncertainSubmission(t *testing.T) {
 }
 
 func TestLostChannelRetainsOldObservationAndBoundsReadRetries(t *testing.T) {
-	f := &fakeBackend{}
-	oldTime := time.Now().Add(-time.Minute)
-	f.readHook = func(ctx context.Context, d model.Device, s model.InputScheme, call int) (model.InputObservation, error) {
-		if call == 1 {
-			value := uint16(3)
-			return model.InputObservation{Value: &value, ObservedAt: oldTime}, nil
-		}
-		err := model.NewError(model.CodeUnreachable, "切走后通道不可达", nil)
-		err.Retryable = true
-		return model.InputObservation{}, err
-	}
-	q := newTestQueue(t, f, switchConfig())
-	result := checkedSwitch(t, q, onlyLeft("lost"))
-	d := result.Displays[0]
-	if d.State != model.StateUnknown || d.SentAt == nil || d.Error.Code != model.CodeUnreachable || d.Observation == nil || *d.Observation.Value != 3 || !d.Observation.ObservedAt.Equal(oldTime) {
-		t.Fatalf("失联未保留未知和历史事实: %+v", d)
-	}
-	if f.reads["/left"] != 4 || writeCount(f) != 1 {
-		t.Fatal("读重试未限制为初次加两次，或发生额外写入")
+	for _, tc := range []struct {
+		name      string
+		code      model.ErrorCode
+		retryable bool
+		wantState model.ExecutionState
+		wantReads int
+	}{
+		{"unreachable", model.CodeUnreachable, true, model.StateSent, 4},
+		{"unsupported_readback", model.CodeUnsupportedOperation, false, model.StateSent, 2},
+		{"transport_error", model.CodeTransport, true, model.StateUnknown, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeBackend{}
+			oldTime := time.Now().Add(-time.Minute)
+			f.readHook = func(ctx context.Context, d model.Device, s model.InputScheme, call int) (model.InputObservation, error) {
+				if call == 1 {
+					value := uint16(3)
+					return model.InputObservation{Value: &value, ObservedAt: oldTime}, nil
+				}
+				err := model.NewError(tc.code, "写后读回失败", nil)
+				err.Retryable = tc.retryable
+				return model.InputObservation{}, err
+			}
+			q := newTestQueue(t, f, switchConfig())
+			result := checkedSwitch(t, q, onlyLeft(model.RequestID("lost-"+tc.name)))
+			d := result.Displays[0]
+			if d.State != tc.wantState || d.SentAt == nil || d.Observation == nil || *d.Observation.Value != 3 || !d.Observation.ObservedAt.Equal(oldTime) {
+				t.Fatalf("写后读回状态或历史事实不符: %+v", d)
+			}
+			if tc.wantState == model.StateSent && d.Error != nil {
+				t.Fatalf("StateSent 不应附带错误: %+v", d)
+			}
+			if tc.wantState == model.StateUnknown && (d.Error == nil || d.Error.Code != tc.code) {
+				t.Fatalf("未知传输异常应保留错误码: %+v", d)
+			}
+			if f.reads["/left"] != tc.wantReads || writeCount(f) != 1 {
+				t.Fatalf("读重试次数不符或发生额外写入: reads=%d want=%d writes=%d", f.reads["/left"], tc.wantReads, writeCount(f))
+			}
+		})
 	}
 }
 
 func TestConfirmationRequiresFreshMatchingObservation(t *testing.T) {
-	for _, mode := range []string{"stale", "different", "no_read", "zero_receipt"} {
+	for _, mode := range []string{"stale", "different", "no_read", "zero_receipt", "read_timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			f := &fakeBackend{}
-			if mode == "no_read" {
+			switch mode {
+			case "no_read":
 				f.capsHook = func(model.Device) (model.DeviceCapabilities, error) {
 					return model.DeviceCapabilities{Protocols: []model.InputProtocol{model.ProtocolVCP}}, nil
 				}
-			} else if mode == "zero_receipt" {
+			case "zero_receipt":
 				f.writeHook = func(context.Context, model.Device, model.InputScheme) (model.WriteReceipt, error) {
 					return model.WriteReceipt{}, nil
 				}
-			} else {
+			case "read_timeout":
+				f.readHook = func(ctx context.Context, d model.Device, s model.InputScheme, call int) (model.InputObservation, error) {
+					if call == 1 {
+						value := uint16(5)
+						return model.InputObservation{Value: &value, ObservedAt: time.Now().Add(-time.Minute)}, nil
+					}
+					return model.InputObservation{}, context.DeadlineExceeded
+				}
+			default:
 				f.readHook = func(ctx context.Context, d model.Device, s model.InputScheme, call int) (model.InputObservation, error) {
 					value, observed := s.Value, time.Now()
 					if mode == "stale" {
@@ -343,10 +372,17 @@ func TestConfirmationRequiresFreshMatchingObservation(t *testing.T) {
 			}
 			q := newTestQueue(t, f, switchConfig())
 			result := checkedSwitch(t, q, onlyLeft(model.RequestID(mode)))
-			if result.Displays[0].State != model.StateUnknown || writeCount(f) != 1 {
+			d := result.Displays[0]
+			if mode == "no_read" {
+				if d.State != model.StateSent || d.Error != nil || d.SentAt == nil || writeCount(f) != 1 {
+					t.Fatalf("不支持读回且获有效写回执应为 StateSent: %+v", result)
+				}
+				return
+			}
+			if d.State != model.StateUnknown || d.Error == nil || writeCount(f) != 1 {
 				t.Fatalf("不足证据被确认或重发: %+v", result)
 			}
-			if mode == "zero_receipt" && result.Displays[0].SentAt != nil {
+			if mode == "zero_receipt" && d.SentAt != nil {
 				t.Fatal("零回执被补造发送证据")
 			}
 		})

@@ -7,14 +7,14 @@ import (
 )
 
 func TestUdevVersionReadinessCompatibility(t *testing.T) {
-	for _, v := range []string{"257\n", "258\n"} {
+	for _, v := range []string{"252\n", "255\n", "255.4\n", "257\n", "258\n", "259\n", "260\n"} {
 		if err := checkUdevVersion([]byte(v)); err != nil {
-			t.Fatal(err)
+			t.Fatalf("systemd >= 252 应通过版本校验: %q %v", v, err)
 		}
 	}
-	for _, v := range []string{"256\n", "259\n", "garbage"} {
+	for _, v := range []string{"251\n", "249\n", "0\n", "", "garbage", "252.\n", "v252\n", "252 extra\n"} {
 		if err := checkUdevVersion([]byte(v)); model.CodeOf(err) != model.CodeUnsupportedVersion {
-			t.Fatalf("未核查版本被默认支持: %q %v", v, err)
+			t.Fatalf("低于252或无效版本未拒绝: %q %v", v, err)
 		}
 	}
 }

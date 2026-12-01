@@ -6,6 +6,34 @@ import (
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
+func TestBusctlSystemdVersionCompatibility(t *testing.T) {
+	for _, v := range []string{
+		"systemd 252 (252.30-1~deb12u2)\n",
+		"systemd 255 (255.4-1ubuntu8)\n+PAM +AUDIT\n",
+		"systemd 255.4\n",
+		"systemd 257\n",
+		"systemd 258 (258.1)\n",
+		"systemd 259\n",
+	} {
+		if err := checkBusctlVersion([]byte(v)); err != nil {
+			t.Fatalf("systemd >= 252 的 busctl 应通过版本校验: %q %v", v, err)
+		}
+	}
+	for _, v := range []string{
+		"systemd 251 (251.1)\n",
+		"systemd 249\n",
+		"dbus 258\n",
+		"systemd\n",
+		"systemd garbage\n",
+		"systemd 252.\n",
+		"",
+	} {
+		if err := checkBusctlVersion([]byte(v)); model.CodeOf(err) != model.CodeUnsupportedVersion {
+			t.Fatalf("低于252或无效 busctl 版本未拒绝: %q %v", v, err)
+		}
+	}
+}
+
 func TestLogindSignalsUseSystemOwnerAndRealSemantics(t *testing.T) {
 	owner := ":1.9"
 	for _, c := range []struct {

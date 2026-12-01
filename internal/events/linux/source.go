@@ -79,12 +79,14 @@ func capabilitySet(usbErr, sessionErr error) []model.EventCapability {
 		}
 		return c
 	}
-	usbFields := []string{"vendor_id", "product_id", "serial", "path"}
+	// 筛选字段须携带统一命名空间前缀（source / usb.* / attributes.*），与规则校验及 macOS/Windows 来源对齐，
+	// 避免桌面端与规则校验将合法的 Linux USB/会话筛选条件误拒为不支持字段。
+	usbFields := []string{"source", "usb.vendor_id", "usb.product_id", "usb.serial", "usb.path"}
 	caps := []model.EventCapability{
 		capability(model.EventUSBAdded, usbErr, append([]string(nil), usbFields...)),
 		capability(model.EventUSBRemoved, usbErr, append([]string(nil), usbFields...)),
-		capability(model.EventSessionStarted, sessionErr, []string{"session_id"}),
-		capability(model.EventResume, sessionErr, nil),
+		capability(model.EventSessionStarted, sessionErr, []string{"source", "attributes.session_id"}),
+		capability(model.EventResume, sessionErr, []string{"source"}),
 		{Kind: model.EventCustom, Reason: "本来源不支持自定义、锁屏、解锁或显示热插拔事件；不会用USB或会话事件替代"},
 		{Kind: model.EventTimer, Reason: "定时事件由调度器提供，Linux通知来源不产生此事件"},
 	}

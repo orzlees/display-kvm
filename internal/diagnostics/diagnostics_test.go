@@ -396,8 +396,8 @@ func TestA02LostReadbackKeepsOriginalObservationAndNeverClaimsPictureSuccess(t *
 		t.Fatal(err)
 	}
 	result := progress.Results[0].Displays[0]
-	if result.State != model.StateUnknown || result.SentAt == nil || result.Observation == nil || !result.Observation.ObservedAt.Equal(oldAt) {
-		t.Fatalf("发送后失联须保留未知、发送证据及旧观测时间: %+v", result)
+	if result.State != model.StateSent || result.Error != nil || result.SentAt == nil || result.Observation == nil || !result.Observation.ObservedAt.Equal(oldAt) {
+		t.Fatalf("发送后失联须保留已发送、无错误、发送证据及旧观测时间，不得升格为已确认: %+v", result)
 	}
 	for _, state := range []model.ExecutionState{model.StateSent, model.StateConfirmed, model.StateUnknown} {
 		result.State = state

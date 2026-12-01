@@ -38,7 +38,7 @@ func TestLoginStartProfileStrictStructure(t *testing.T) {
 }
 
 func TestLoginStartUnsupportedHasClassifiableError(t *testing.T) {
-	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		t.Skip("仅验证其它平台的不支持边界")
 	}
 	_, err := New(Options{})
