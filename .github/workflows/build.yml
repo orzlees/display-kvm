@@ -81,6 +81,136 @@ jobs:
           fi
           printf 'version=%s\ncommit=%s\npublish=%s\ntag=%s\n' "$version" "$commit" "$publish" "$tag" >> "$GITHUB_OUTPUT"
 
+  frontend-build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'desktop/frontend/package-lock.json'
+      - name: 前端依赖安装、类型检查、单元测试与生产构建
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix desktop/frontend ci
+          npm --prefix desktop/frontend run typecheck
+          npm --prefix desktop/frontend test -- --run
+          npm --prefix desktop/frontend run build
+          test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
+      - name: 生成前端第三方许可清单并打包 frontend-dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-transfer/frontend-dist
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const frontendRoot = path.resolve('desktop/frontend');
+          const lockPath = path.join(frontendRoot, 'package-lock.json');
+          const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          const entries = [];
+
+          for (const [pkgPath, meta] of Object.entries(lock.packages || {})) {
+            if (pkgPath === '') continue;
+            const segments = pkgPath.split('node_modules/');
+            const inferredName = segments[segments.length - 1];
+            const pkgDir = path.join(frontendRoot, pkgPath);
+            let license = meta.license || '';
+            const licenseFiles = [];
+
+            if (fs.existsSync(pkgDir) && fs.statSync(pkgDir).isDirectory()) {
+              if (!license) {
+                const pkgJsonPath = path.join(pkgDir, 'package.json');
+                if (fs.existsSync(pkgJsonPath)) {
+                  const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+                  if (typeof pkgJson.license === 'string') {
+                    license = pkgJson.license;
+                  } else if (pkgJson.license && typeof pkgJson.license.type === 'string') {
+                    license = pkgJson.license.type;
+                  }
+                }
+              }
+              for (const dirent of fs.readdirSync(pkgDir, { withFileTypes: true })) {
+                if (!dirent.isFile()) continue;
+                const upper = dirent.name.toUpperCase();
+                if (
+                  upper.startsWith('LICENSE') ||
+                  upper.startsWith('LICENCE') ||
+                  upper.startsWith('COPYING') ||
+                  upper.startsWith('NOTICE')
+                ) {
+                  licenseFiles.push(dirent.name);
+                }
+              }
+              licenseFiles.sort();
+            }
+
+            entries.push({
+              name: meta.name || inferredName,
+              version: meta.version || '',
+              path: pkgPath,
+              license,
+              dev: Boolean(meta.dev),
+              optional: Boolean(meta.optional),
+              resolved: meta.resolved || '',
+              integrity: meta.integrity || '',
+              license_files: licenseFiles,
+            });
+          }
+
+          entries.sort((a, b) =>
+            Number(a.dev) - Number(b.dev) ||
+            a.name.localeCompare(b.name) ||
+            a.version.localeCompare(b.version) ||
+            a.path.localeCompare(b.path)
+          );
+
+          const runtimeEntries = entries.filter((item) => !item.dev);
+          if (runtimeEntries.length === 0) {
+            throw new Error('frontend-licenses: 未发现运行时前端依赖');
+          }
+          for (const item of runtimeEntries) {
+            if (!item.license) {
+              throw new Error(`frontend-licenses: 运行时依赖缺少 license 声明：${item.name}@${item.version}`);
+            }
+          }
+
+          const manifest = {
+            schema_version: 1,
+            source: 'desktop/frontend/package-lock.json',
+            runtime_dependency_count: runtimeEntries.length,
+            total_locked_packages: entries.length,
+            packages: entries,
+          };
+          fs.writeFileSync(
+            'ci-transfer/frontend-dist/frontend-licenses.json',
+            JSON.stringify(manifest, null, 2) + '\n',
+            'utf8'
+          );
+          NODE
+          # 确认产物目录不含符号链接，打包后交由下游离线 Go 构建解包至 desktop/uiassets/dist。
+          if find desktop/uiassets/dist -type l | grep -q .; then
+            echo 'desktop/uiassets/dist 包含符号链接，拒绝打包' >&2
+            exit 1
+          fi
+          tar -czf ci-transfer/frontend-dist/frontend-dist.tar.gz -C desktop/uiassets/dist .
+      - name: 上传前端构建产物与第三方许可清单
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: frontend-dist
+          path: |
+            ci-transfer/frontend-dist/frontend-dist.tar.gz
+            ci-transfer/frontend-dist/frontend-licenses.json
+          if-no-files-found: error
+          retention-days: 14
+
   linux-tools:
     needs: prepare
     strategy:
@@ -538,8 +668,8 @@ jobs:
           }
 
   core:
-    # 缺任一Linux原生物料或任一平台测试失败，完整六平台候选不能开始。
-    needs: [prepare, linux-tools, linux-test, macos-test, windows-native]
+    # 缺前端构建、任一Linux原生物料或任一平台测试失败，完整六平台候选不能开始。
+    needs: [prepare, frontend-build, linux-tools, linux-test, macos-test, windows-native]
     runs-on: macos-26
     env:
       BUILD_VERSION: ${{ needs.prepare.outputs.version }}
@@ -555,6 +685,18 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
           cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: ci-input/frontend
+      - name: 解压前端产物至 desktop/uiassets/dist
+        run: |
+          set -eu
+          test -f ci-input/frontend/frontend-dist.tar.gz
+          test -f ci-input/frontend/frontend-licenses.json
+          mkdir -p desktop/uiassets/dist
+          tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
+          test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: linux-tools-*
@@ -580,7 +722,7 @@ jobs:
           retention-days: 30
 
   desktop-windows:
-    needs: [prepare, core]
+    needs: [prepare, frontend-build, core]
     runs-on: macos-26
     strategy:
       fail-fast: false
@@ -602,6 +744,18 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
           cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: ci-input/frontend
+      - name: 解压前端产物至 desktop/uiassets/dist
+        run: |
+          set -eu
+          test -f ci-input/frontend/frontend-dist.tar.gz
+          test -f ci-input/frontend/frontend-licenses.json
+          mkdir -p desktop/uiassets/dist
+          tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
+          test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
       - name: 显式预取锁定桌面依赖
         run: |
           set -eu
@@ -629,7 +783,7 @@ jobs:
           retention-days: 30
 
   desktop-macos-arm64:
-    needs: [prepare, core]
+    needs: [prepare, frontend-build, core]
     runs-on: macos-26
     env:
       BUILD_RUN_ID: ci-desktop-${{ github.run_id }}-${{ github.run_attempt }}
@@ -643,6 +797,18 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
           cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: ci-input/frontend
+      - name: 解压前端产物至 desktop/uiassets/dist
+        run: |
+          set -eu
+          test -f ci-input/frontend/frontend-dist.tar.gz
+          test -f ci-input/frontend/frontend-licenses.json
+          mkdir -p desktop/uiassets/dist
+          tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
+          test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
       - name: 确认原生arm64并显式预取锁定依赖
         run: |
           set -eu

@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Primary squircle background: precision dark slate hardware console -->
+    <linearGradient id="bgGrad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#242C3D"/>
+      <stop offset="48%" stop-color="#141923"/>
+      <stop offset="100%" stop-color="#0B0E15"/>
+    </linearGradient>
+
+    <!-- Subtle top-edge specular rim -->
+    <linearGradient id="rimGrad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="35%" stop-color="#94A3B8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.45"/>
+    </linearGradient>
+
+    <!-- Ambient console glow -->
+    <radialGradient id="ambientGlow" cx="54%" cy="48%" r="44%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#2563EB" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0B0E15" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Secondary (rear) monitor frame -->
+    <linearGradient id="rearFrame" x1="200" y1="220" x2="610" y2="535" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+
+    <!-- Secondary monitor glass -->
+    <linearGradient id="rearScreen" x1="220" y1="240" x2="590" y2="515" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+
+    <!-- Primary (front) monitor frame: anodized silver-white -->
+    <linearGradient id="frontFrame" x1="350" y1="350" x2="790" y2="725" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="55%" stop-color="#E2E8F0"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+
+    <!-- Primary monitor glass -->
+    <linearGradient id="frontScreen" x1="370" y1="375" x2="770" y2="685" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#17253D"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#090E1A"/>
+    </linearGradient>
+
+    <!-- Primary KVM switch arrow: vibrant sky-blue accent -->
+    <linearGradient id="arrowBlue" x1="435" y1="450" x2="705" y2="495" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+
+    <!-- Secondary KVM switch arrow: crisp emerald-mint accent -->
+    <linearGradient id="arrowEmerald" x1="435" y1="560" x2="705" y2="605" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+
+    <!-- Subtle drop shadow for front display -->
+    <filter id="frontShadow" x="-12%" y="-12%" width="128%" height="132%">
+      <feDropShadow dx="-10" dy="18" stdDeviation="20" flood-color="#020617" flood-opacity="0.65"/>
+    </filter>
+
+    <!-- Subtle outer squircle shadow -->
+    <filter id="cardShadow" x="-8%" y="-8%" width="116%" height="120%">
+      <feDropShadow dx="0" dy="16" stdDeviation="22" flood-color="#000000" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+
+  <!-- Main rounded-square icon body (Apple HIG balanced grid) -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bgGrad)" filter="url(#cardShadow)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ambientGlow)"/>
+  <rect x="108" y="108" width="808" height="808" rx="177" fill="none" stroke="url(#rimGrad)" stroke-width="10"/>
+
+  <!-- Centered dual-display + KVM switch lockup -->
+  <g transform="translate(-8, -4)">
+    <!-- Rear / Secondary Display -->
+    <g opacity="0.92">
+      <rect x="206" y="232" width="440" height="316" rx="44" fill="url(#rearScreen)" stroke="url(#rearFrame)" stroke-width="24"/>
+      <circle cx="272" cy="296" r="14" fill="#64748B"/>
+      <rect x="304" y="286" width="84" height="20" rx="10" fill="#475569"/>
+    </g>
+
+    <!-- Front / Active Primary Display -->
+    <g filter="url(#frontShadow)">
+      <rect x="358" y="362" width="460" height="334" rx="46" fill="url(#frontScreen)" stroke="url(#frontFrame)" stroke-width="26"/>
+
+      <!-- Minimalist precision stand neck & base -->
+      <rect x="546" y="704" width="84" height="44" rx="10" fill="#94A3B8"/>
+      <rect x="466" y="742" width="244" height="28" rx="14" fill="url(#frontFrame)"/>
+
+      <!-- Bidirectional KVM Switch Arrows with generous vertical breathing room -->
+      <!-- Upper arrow (pointing right) -->
+      <path d="M454 474 H684 M640 432 L690 474 L640 516"
+            fill="none" stroke="url(#arrowBlue)" stroke-width="32" stroke-linecap="round" stroke-linejoin="round"/>
+      <!-- Lower arrow (pointing left) -->
+      <path d="M722 584 H492 M536 542 L486 584 L536 626"
+            fill="none" stroke="url(#arrowEmerald)" stroke-width="32" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+</svg>

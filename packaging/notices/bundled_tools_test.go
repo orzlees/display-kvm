@@ -314,3 +314,44 @@ func TestBundledToolsRejectUserDataAndUnknownExecutables(t *testing.T) {
 		})
 	}
 }
+
+func TestBundledToolsAllowsAppIconAndRejectsUnexpectedResources(t *testing.T) {
+	t.Run("allow-app-icon-regular-file", func(t *testing.T) {
+		app, _ := bundledToolsFixture(t)
+		iconPath := filepath.Join(app, "Contents", "Resources", "AppIcon.icns")
+		if err := os.WriteFile(iconPath, []byte("icns-fixture"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bundledTools(app); err != nil {
+			t.Fatalf("白名单内的 Contents/Resources/AppIcon.icns 被拒绝：%v", err)
+		}
+	})
+
+	t.Run("reject-app-icon-symlink", func(t *testing.T) {
+		app, _ := bundledToolsFixture(t)
+		target := filepath.Join(noticeTempDir(t), "outside.icns")
+		if err := os.WriteFile(target, []byte("icns-fixture"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		iconPath := filepath.Join(app, "Contents", "Resources", "AppIcon.icns")
+		if err := os.Symlink(target, iconPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bundledTools(app); err == nil {
+			t.Fatal("符号链接形式的 AppIcon.icns 被接受")
+		}
+	})
+
+	t.Run("reject-unexpected-icns", func(t *testing.T) {
+		app, _ := bundledToolsFixture(t)
+		if err := os.WriteFile(filepath.Join(app, "Contents", "Resources", "AppIcon.icns"), []byte("icns-fixture"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(app, "Contents", "Resources", "OtherIcon.icns"), []byte("unexpected"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bundledTools(app); err == nil {
+			t.Fatal("白名单外的 Contents/Resources/OtherIcon.icns 被接受")
+		}
+	})
+}

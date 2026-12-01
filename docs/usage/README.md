@@ -1,124 +1,176 @@
 # 使用说明
-新增[输入源五秒测试](input-preview.md)：保存目标后从本机画面发起后台五秒往返。必须同时使用新版后台与新版桌面，界面不会自动替换后台。候选与验证见[本轮记录](../verification/2026-11-07-input-preview/summary.md)。
 
+本指南说明新版 DisplayKVM 桌面控制台、本机后台（`displaykvmd`）与命令行客户端（`displaykvm` / 桌面候选包内为 `displaykvm-cli`）的日常配置与操作方式。五秒输入预览的安全边界见 [输入源五秒测试](input-preview.md)；更新时必须同时使用新版后台与新版桌面，界面不会自动替换旧后台。
 
-## 设置
+## 桌面控制台与托盘
 
-在桌面菜单中打开“设置”。配置文件保存设备、分组、规则、定时任务、语言及必要运行设置。可新建、加载或另存完整配置文件；不再支持旧多文件导入。
+桌面端已重构为基于 **React 19 + Tailwind CSS v4 + Wails v3.1.0** 的“原生极简硬件控制台”单页应用（SPA），提供固定侧边栏导航、守护进程状态胶囊、原生融合窗口与深浅主题持久化：
 
-点击“保存”会提交整个设置页：先确认配置文件写入，再保存文件选择，分别处理“开机启动服务”和“开机启动桌面客户端”。语言可选“跟随系统”“中文”“English”，默认跟随系统；保存成功后当前界面、托盘和应用提供的对话框文案同步更新。系统文件面板中由操作系统提供的侧栏等文案仍由系统控制。
+1. **工作台**：按屏组与单屏展示一键切屏大卡片、逐屏状态证据与「我已看到画面」内联确认；对支持通用 VCP 的显示器提供防抖亮度、对比度、音量滑块与静音开关（不支持的设备自动隐藏）；后台离线时展示一键重连、平台启动命令与自启引导。
+2. **显示器与校准**：扫描枚举与稳定身份绑定，提供常用输入口预设（DP / HDMI / USB-C / Thunderbolt）与自定义标准 VCP / LG 协议码校准、5 秒分步试切与一键停止，以及两阶段提交确认弹窗。
+3. **屏组与目标主机**：无刷新配置屏组成员多选与目标主机×显示器输入映射矩阵，支持已保存目标 5 秒安全预览（带倒计时与恢复状态反馈）与未保存草稿浮动保存条。
+4. **自动化中心**：四标签统一管理：
+   - **事件规则**：可视化条件构造器，支持瞬时事件（USB 插拔 / 唤醒 / 登录 / 自定义）与 `usb_present` / `usb_absent` 持续状态规则（结构化输入 VID / PID / Serial / Path，无需手写 JSON）。
+   - **定时任务**：原生风格时间选择、IANA 时区搜索与本机时区快捷选择，支持**直连切屏目标**（`action` 字段）及高级“仅发射 timer 事件”模式，并显示后台计算的下次触发时间。
+   - **执行记录**：时间线展示 `rule_records` 裁决结果与触发来源。
+   - **事件模拟器**：可视化表单构造模拟事件，只读预览匹配结果。
+5. **全局快捷键**：基于 Wails v3.1.0 原生 `GlobalShortcut` 能力提供聚焦按键录制（进入录制自动暂挂已注册热键防误触，退出自动恢复）、绑定目标与范围，并实时展示每条热键的系统注册状态（`active` 生效 / `conflict` 冲突 / `unsupported` 平台受限 / `disabled` 已停用）。
+6. **诊断中心**：顶部汇总后台健康状态与平台能力栈（macOS `m1ddc`/IOKit、Windows DXVA2+ADL/NVAPI、Linux `ddcutil`+i2c+udev+logind），支持触发后台全局与逐屏诊断、折叠查看结构化原始字段，以及一键导出脱敏 JSON 诊断报告。
+7. **设置**：外观主题（跟随系统 / 浅色 / 深色，持久写入 `desktop.theme` 并同步原生窗口底色）、中英界面语言热切换、跨平台原生文件对话框管理完整配置文件、后台与桌面独立开机自启开关，以及默认折叠的「高级：运行时工具路径」（`tool_path` / `busctl_path` / `udevadm_path`）。
 
-保存不会立即启动、停止或重启当前服务。加载另一文件也不会切换已连接后台正在编辑的业务数据。语言可以立即更新，这不代表当前后台已经换用另一配置。
+系统托盘使用分层分组菜单（状态头、常用快速切屏目标、「屏组」子菜单、「显示器」子菜单、刷新/重连、打开主窗口、设置与退出）及平台原生适配图标（macOS 自适应深浅菜单栏的 Template 图标、Windows 浅/深双版 ICO、Linux 高对比 PNG）。
 
-macOS arm64客户端随包提供固定版本m1ddc，并按应用实际位置自动定位，无需另行下载或填写路径。高级CLI仍可显式覆盖工具路径；解析后的安装绝对路径不会自动写回文档。
+## 设置与完整配置文件
 
-高级命令示例：
+在侧边栏或托盘中打开「设置」（后台离线时同样可用）。单份完整设置文档统一保存 `configuration`（版本 3）、`rules`、`schedules`、`runtime` 与 `desktop`（含 `language` 以及向后兼容的可选 `theme` 与 `hotkeys`）；不再支持旧多文件导入。通过跨平台原生文件对话框（已覆盖 macOS、Windows 与 Linux）可新建、打开、另存或重载完整配置文件，覆盖已有有效文档时会弹出确认并核验版本。
+
+设置页中主题与语言会即时同步界面（语言同步更新托盘与应用自有对话框文案；操作系统文件面板侧栏文案仍由系统控制）。保存配置文件或文件选择**不会**立即启动、停止或重启当前后台，也不会自动切换已连接后台正在加载的业务数据。
+
+macOS arm64 客户端随包提供固定版本 `m1ddc v1.3.1`，按应用包位置自动定位，普通用户无需填写路径。如在源码开发或高级场景下需覆盖外部工具路径，可展开设置页中的「高级：运行时工具路径」，或使用 CLI：
 
 ```sh
 displaykvm config new --file /absolute/settings.json
-```
-
-```sh
 displaykvm config check --file /absolute/settings.json
-```
-
-```sh
-displaykvm startup configure --config /absolute/settings.json
-```
-
-```sh
-displaykvmd -settings /absolute/settings.json
-```
-
-```sh
 displaykvm config set-tool --file /absolute/settings.json --tool /absolute/control-program
+displaykvm config set-tool --file /absolute/settings.json --busctl /usr/bin/busctl --udevadm /usr/bin/udevadm
 ```
 
-配置被服务持有时，离线整体写入会报占用；可以另存到不同文件。覆盖已有有效完整文档仍需明确确认和版本核验。config set-tool只供高级覆盖，不是普通用户初始化步骤。
+`config set-tool` 仅修改显式传入的参数，未传入项保持不变，显式传入空字符串（例如 `--tool ""`）恢复默认解析。配置被后台持有时，离线整体写入会报占用，可另存到新文件。
 
-`displaykvmd -settings` 是显式手动启动服务的命令，不是配置操作的自动副作用。macOS应用包中的命令行程序名为 `displaykvm-cli`，后台程序名为 `displaykvmd`，均位于应用的 `Contents/MacOS`。
+`displaykvmd -settings` 是显式手动启动后台的命令，不是配置操作的自动副作用。macOS 应用包内的 CLI 为 `DisplayKvm.app/Contents/MacOS/displaykvm-cli`，后台为 `DisplayKvm.app/Contents/MacOS/displaykvmd`。macOS 写者会在配置同目录创建私有隐藏目录 `.displaykvm-settings-locks`，无需手工管理。
 
-macOS写者会在配置旁创建私有隐藏目录 `.displaykvm-settings-locks`，无需在界面中管理。只读加载不会创建它。锁协调使用同一布局的产品写者，不承诺阻止外部编辑器在最后检查后替换文件。
+源码命令在项目根目录执行；Windows 便携程序命令在解压目录执行。文档中大写路径和标识符均为占位值，请替换为本机实际确认的数据，并先阅读 [兼容说明](../compatibility.md)。
 
-源码命令在项目根目录执行；Windows便携程序命令在所选程序目录执行。大写路径和标识符是占位值；请替换成已确认的本地数据。先阅读[兼容表](../compatibility.md)，不要把输入代码或设备枚举结果当作通用兼容保证。
+### 最小配置结构
 
-## 准备配置
-
-完整配置文件中的 `configuration` 部分版本为3，最小结构如下。以下片段不能单独作为完整配置文件加载；完整文件应由“设置”或 `config new` 创建。空配置可用于格式检查，但没有可切换的显示器或目标。
+完整设置文档中的 `configuration` 部分版本为 3，最小片段如下（该片段不能单独加载，请通过设置页或 `config new` 生成完整文档）：
 
 ```json
 {"version":3,"displays":[],"input_schemes":[],"targets":[],"groups":[]}
 ```
 
-显示器、输入方案、目标和分组应依据实际设备填写，可通过桌面管理页维护。输入值需来自设备能力与校准确认，不能直接套用其他型号的值。当前字段定义以[配置实现](../../internal/config/config.go)为准。
-
-规则和日程分别保存在完整文档的 `rules` 和 `schedules` 列表中，可在相应页面维护，不再单独准备文件或传入路径。
-
-保留文件备份。使用 `config check --file /absolute/settings.json` 检查完整文件，不将内部片段作为用户配置文件传入。
+显示器、输入方案、目标和分组应依据实际设备与校准确认填写，当前字段定义以 [配置实现](../../internal/config/config.go) 与 [完整文档实现](../../internal/settings/document.go) 为准。修改前请保留配置备份，并随时可用 `config check --file /absolute/settings.json` 只读校验。
 
 ## 启动后台和连接
 
-macOS arm64客户端自动使用随包m1ddc，不搜索PATH。源码启动如需工具覆盖，使用上文的高级 `config set-tool` 命令。rc12 已生成 Linux amd64/arm64 的 ddcutil、busctl、udevadm 随包载荷，并通过构建、依赖闭包、来源和许可发布门禁。生成基线为 Debian 12 / glibc 2.36；发布包尚未实机运行，不代表所有发行版或显示器兼容。宿主仍需 I2C 设备权限及 D-Bus/logind/udev 环境，工具不会自动安装服务或修改权限。见[兼容表](../compatibility.md)。
+**macOS：**Apple Silicon 应用包自动使用随包 `m1ddc v1.3.1`（不搜索 `PATH`），本机构建的 `displaykvmd` 启用 CGO 以保留 IOKit USB/唤醒事件能力。源码开发裸跑时若未置于 `.app` 内且未设置 `tool_path`，会提示缺少依赖：
 
 ```sh
 go run ./cmd/displaykvm config check --file /absolute/settings.json
 go run ./cmd/displaykvmd -settings /absolute/settings.json
 ```
 
-Windows已加入原生实现，可读取显示器当前输入并按配置指定值切换，无需另装显示控制工具；显示器须开启DDC/CI，链路与驱动须允许访问。原生后端、工具就绪解析器、IPC及设置写锁已完成独立静态审查，无待处理关键问题；主机七包回归、六份Windows双架构专测编译、三入口双架构共六个程序构建及带许可候选ZIP核验通过，exe均未运行。最终ZIP及完整哈希见[本轮摘要](../verification/2026-11-07-windows-display/summary.md)，手动使用见[候选说明](windows-candidate.md)，设计边界见[本轮设计](../superpowers/specs/2026-11-07-windows-display-design.md)与[实施计划](../superpowers/plans/2026-11-07-windows-display.md)。这些结果不代表Windows真实运行通过，候选程序集不是完整安装包。
-
-本次接入的整体候选最低正式基线为Windows 10 1803（OS build 17134）及以后；本地文件系统必须支持目录大小写规则查询及端点扩展替换，仅本地磁盘不保证支持，能力不足时拒绝，不静默降级。Windows各版本、驱动及真实系统行为仍未实机验证。
-
-Windows桌面当前不会自动启动相邻后台或CLI。先在PowerShell中手动启动后台，将参数替换为已创建的完整配置文件绝对路径：
+**Windows：**标准 VCP 输入切换与通用 VCP 读写直接调用系统原生 DXVA2，无需另装控制工具；显示器须开启 DDC/CI 且驱动与链路允许访问。AMD/LG 与实验性 NVIDIA LG 特殊路径仅限 amd64，完整 EDID 校验上限已放宽至 `4096B`（支持 4K/HDR/DisplayID 多扩展块 LG 显示器），无可靠读回且不提供五秒输入测试。候选最低正式基线为 Windows 10 1803（build 17134）；在 PowerShell 中先启动后台，再于另一窗口打开桌面：
 
 ```powershell
 .\displaykvmd.exe -settings 'C:\Users\USERNAME\Documents\DisplayKvm\settings.json'
-```
-
-保持后台运行，再从另一个PowerShell窗口启动桌面：
-
-```powershell
 .\DisplayKvm.exe
 ```
 
-桌面通过系统用户配置目录（`os.UserConfigDir`）发现后台的本机连接端点，双方须使用同一用户及配置环境；程序无需放在同一目录。Windows文件名大小写不敏感，桌面与CLI不能仅靠大小写区分后放在同一目录，推荐布局见[便携包装](../../packaging/README.md)。
+桌面通过 `os.UserConfigDir` 发现本机连接端点，双方须在同一用户与配置环境中运行。Windows 布局与前置条件见 [Windows 候选说明](windows-candidate.md) 与 [包装说明](../../packaging/README.md)。**注：Windows 原生运行、WebView2、原生文件对话框、全局热键、登录启动与真实硬件切换目前仅完成代码、单测与交叉编译验证，尚未在真实 Windows 硬件上完成实机验收。**
 
-Windows启动会核验设置写锁、用户私有运行目录和单实例锁；已有权限过宽、所有者不匹配、重解析路径或无法核验的路径会被拒绝，不自动修改用户已有权限。Windows 已实现当前用户登录后启动，后台与桌面登录项须分别配置；它不是登录前系统服务，桌面也不会自动启动后台。发布包的实际登录、系统和硬件行为仍待实机验证。手动启动后台和桌面.exe不等于完整安装包，WebView2及Windows桌面真实运行尚未验证。
+**Linux：**运行时后端兼容语义化主版本 `ddcutil >= 2`（`drm_connector_id` 可选，支持通用 VCP 读写），事件源兼容 `systemd >= 252`（`busctl`/`udevadm`）；rc12 随包载荷基线为 Debian 12 / glibc 2.36（`ddcutil 3.0.2` 与 `systemd 258`）。宿主仍需 I2C 设备权限、驱动及 D-Bus/logind/udev 环境，工具不会自动安装服务或修改权限。**注：Linux 随包运行、XDG 自启、全局热键及真实显示器与发行版兼容性目前仅完成代码实现与无头单测验证，尚未在目标 Linux 硬件上完成实机验收。**
 
-规则和日程从同一完整配置文件加载，不使用时保留空列表。后台不自动安装为系统服务，也不自动启动桌面程序。桌面和 CLI 应使用同一用户连接后台。
+**本机连接安全：**后台只监听 `127.0.0.1` 随机端口，并将带随机令牌的端点写入用户私有运行目录（macOS/Linux 要求目录权限 `0700`、私有文件权限 `0600`），请勿分享端点或令牌。CLI 全局 `--config-dir DIR` 用于指定客户端连接端点目录，不是后台 `-settings` 完整配置文件路径。内部参数 `-startup-profile PATH` 由登录启动项调用，与 `-settings` 互斥，无需手工编辑。
 
-macOS还可在“设置”中保存服务使用的完整配置文件位置。内部入口 `-startup-profile PATH` 读取已保存的完整文件选择，与 `-settings` 互斥；无需手工编辑内部启动档案。
+## 通用 DDC/CI VCP 控制
 
-后台只监听本机回环地址的随机端口，并将带随机令牌的端点写入用户私有运行目录。macOS/Linux 要求该目录归当前用户所有，目录权限0700、私有文件权限0600。不要分享端点或令牌。CLI 的全局 `--config-dir DIR` 用于客户端连接配置目录，不是后台 `-settings` 完整配置文件路径。
+后台通过统一串行队列提供通用 DDC/CI VCP 读写能力：
 
-## CLI 操作
+- **常用预设特性**：亮度（`brightness` / `luminance` → `0x10`）、对比度（`contrast` → `0x12`）、音量（`volume` → `0x62`）、静音（`mute` → `0x8D`），同时支持十进制或 `0x` 十六进制特性码（`1..255` / `0x01..0xFF`）。
+- **0 值与防重发**：写入显式允许 `--value 0`（范围 `0..65535`，支持十进制或 `0x` 十六进制），单次提交不自动重试。
+- **跨平台实现**：macOS 经 `m1ddc` 支持的属性白名单调用（未知码明确返回 `unsupported_operation`）；Linux 经 `ddcutil >= 2` 同时解析连续特性（`C`）与非连续特性（`SNC`）；Windows 经原生 DXVA2 读写并保留最大值。
 
-```sh
-go run ./cmd/displaykvm list
-go run ./cmd/displaykvm --json status
-go run ./cmd/displaykvm diagnose --display DISPLAY_ID
-go run ./cmd/displaykvm switch --target TARGET_ID --display DISPLAY_ID --dry-run
-```
+桌面端「工作台」会为支持的显示器渲染实时滑块与静音开关；CLI 用法见下方 `vcp get` / `vcp set`。
 
-`switch` 支持重复的 `--display`，或使用 `--group GROUP_ID`；`--timeout-ms N` 设置请求等待时间。确认计划和目标后，才按需要移除 `--dry-run` 发起真实切换。请求已发送后取消等待不会撤回物理动作。结果不明时先查询状态和排查，不盲目重复切换。
+## CLI 完整命令参考
 
-`status` 中的输入观测可能为 `unknown`。命令发送回执、输入值读回和主机实际显示画面是不同证据，不能相互替代。
+全局参数 `--json` 与 `--config-dir DIR` 可放在子命令前或后（`startup` 不接受非空 `--config-dir`）。源码开发时将 `displaykvm` 替换为 `go run ./cmd/displaykvm`，桌面候选包内使用 `displaykvm-cli`（Windows 为 `displaykvm-cli.exe`）。
 
-## 桌面管理与校准
-
-按[项目入口](../../README.md)构建并启动桌面应用。概览和业务管理功能需要连接后台；“设置”在后台离线时也可打开。概览用于查看状态和手动切换；设备、输入方案、目标、规则及定时页面用于相应配置维护。
-
-校准应明确选择设备和输入方案，先查看能力，再按校准流程确认候选值。CLI 提供 `calibrate begin/prepare/apply/query` 和 `calibrate trial begin/step/stop`。试切换会操作真实设备，操作前应确认可通过显示器物理菜单恢复输入。
-
-提交结果未知时按原提交 ID 查询，不重新应用：
+### 设备枚举、状态与诊断
 
 ```sh
-go run ./cmd/displaykvm calibrate query --commit COMMIT_ID
+displaykvm list
+displaykvm status
+displaykvm --json status --probe
+displaykvm diagnose --display DISPLAY_ID
+displaykvm diagnose --display DISPLAY_ID --scheme SCHEME_ID
 ```
 
-## macOS登录启动与桌面驻留
+- `status` 兼容既有基础字段并按需返回 `generation`、`timer` 与最近自动化记录 `last_record`；加上 `--probe` 会对已配置显示器触发后台诊断探测并返回 `observations`（对接旧版后台时平滑降级）。`current_input` 仍可能为 `unknown`，读回一致不等于确认主机画面出现。
 
-服务和桌面是两个独立的当前用户 LaunchAgent（登录任务），首次均关闭，只在该用户登录后运行。它们不提供未登录时的系统服务。Windows 已实现当前用户登录后启动，后台与桌面登录项须分别配置；它不是登录前系统服务。各平台的前置条件与验证边界见[兼容性说明](../compatibility.md)。
+### 切屏与五秒输入预览
+
+```sh
+displaykvm switch --target TARGET_ID --display DISPLAY_ID --dry-run
+displaykvm switch --target TARGET_ID --group GROUP_ID --timeout-ms 5000
+displaykvm preview start --target TARGET_ID --group GROUP_ID
+displaykvm preview status [--generation GEN_ID] [--session SESSION_ID]
+```
+
+- `switch` 支持重复 `--display` 或互斥的 `--group`。确认干跑计划后再移除 `--dry-run` 发起真实切换。当写调用已获有效回执，且显示器不支持读回或切走后 DDC 通道失联时，结果记为 `sent`（退出码 `0`）；写失败或读回值不匹配仍报错返回非零退出码。取消等待不会撤回已发送动作，失败不会自动重发。
+- `preview start` 由后台接管 5 秒保持与自动恢复，断开客户端不会取消；失联后请用 `preview status` 查询原会话，不要重复发起。
+
+### 通用 VCP 读写
+
+```sh
+displaykvm vcp get --display DISPLAY_ID --code brightness
+displaykvm vcp set --display DISPLAY_ID --code brightness --value 70
+displaykvm vcp set --display DISPLAY_ID --code 0x62 --value 0
+```
+
+支持 `--code` 传 `brightness`、`luminance`、`contrast`、`volume`、`mute` 或 `1..255` / `0x01..0xFF`，可选 `--generation GEN_ID`。
+
+### 规则与定时日程管理
+
+```sh
+# 规则查询、记录与只读模拟
+displaykvm rules list
+displaykvm rules records --limit 20
+displaykvm rules preview --kind usb_added --usb-vid 0x046d --usb-pid 0xc52b
+displaykvm rules preview --event-file /absolute/event.json
+
+# 规则两阶段提交与结果核查
+displaykvm rules prepare --file /absolute/rules.json
+displaykvm rules apply --generation GEN_ID --commit COMMIT_ID --confirm
+displaykvm rules query --commit COMMIT_ID
+
+# 定时日程查询与两阶段提交
+displaykvm schedules list
+displaykvm schedules prepare --file /absolute/schedules.json
+displaykvm schedules apply --generation GEN_ID --commit COMMIT_ID --confirm
+displaykvm schedules query --commit COMMIT_ID
+
+# 发送自定义事件
+displaykvm event emit --name EVENT_NAME --attribute KEY=VALUE
+```
+
+- `rules preview` 支持 `--event-file PATH` 或行内参数（`--kind` 配合 `--source`、`--name`、`--attribute KEY=VALUE`、`--usb-vid`、`--usb-pid`、`--usb-serial`、`--usb-path`），为只读模拟，不会切屏或改动引擎状态。
+- `rules prepare` / `schedules prepare` 接收各自的版本 1 文档，配合 `apply --confirm` 与 `query` 保持防重放与落盘/生效分离核验。
+
+### 校准与试切换
+
+```sh
+displaykvm calibrate begin --display DISPLAY_ID --target TARGET_ID --port-name DP-1 \
+  --scheme SCHEME_ID --protocol vcp --value 15 --vcp-code 96
+displaykvm calibrate prepare --generation GEN_ID --session SESSION_ID --confirm
+displaykvm calibrate apply --generation GEN_ID --commit COMMIT_ID --confirm
+displaykvm calibrate query --commit COMMIT_ID
+
+displaykvm calibrate trial begin --target TARGET_A --target TARGET_B --display DISPLAY_ID
+displaykvm calibrate trial step --generation GEN_ID --session SESSION_ID --confirm
+displaykvm calibrate trial stop --generation GEN_ID --session SESSION_ID
+```
+
+试切换会操作真实显示器，请确保可通过显示器物理 OSD 恢复输入；提交结果未知时只按原 `--commit` 执行 `query`，不要重复提交。
+
+## 三端登录启动与桌面驻留
+
+后台服务和桌面客户端是两个独立的**当前用户登录后**启动项，默认均关闭，不提供未登录时的系统服务：
+
+- **macOS**：当前用户 LaunchAgent；登记前请先将 `DisplayKvm.app` 放入 `/Applications/DisplayKvm.app` 或 `~/Applications/DisplayKvm.app`（工作区构建目录与 AppTranslocation 路径会被拒绝）。应用包 `Contents/MacOS` 须完整包含 `displaykvm`、`displaykvmd`、`displaykvm-cli` 与 `m1ddc`。
+- **Windows**：当前用户登录启动项，后台与桌面分别管理。
+- **Linux**：遵循 XDG Autostart 规范，在 `$XDG_CONFIG_HOME/autostart/`（未设置时回退 `~/.config/autostart/`）写入带归属标记的 `.desktop` 条目，并将启动配置选择保存在 `$XDG_CONFIG_HOME/DisplayKVM/startup.json`。
 
 | 开机启动服务 | 开机启动桌面客户端 | 下次登录的安排 |
 | --- | --- | --- |
@@ -127,48 +179,31 @@ go run ./cmd/displaykvm calibrate query --commit COMMIT_ID
 | 关闭 | 开启 | 仅桌面静默驻留，后台需要另行启动 |
 | 开启 | 开启 | 系统分别启动后台和静默桌面 |
 
-从主窗口或托盘进入“设置”，选择完整配置文件，设置“开机启动服务”和“开机启动桌面客户端”，再点击“保存”。启用服务时会验证完整配置和随包工具是否就绪，普通页面无需填写工具或独立规则、日程路径。读取失败会显示错误，保存失败保留草稿；配置写入、文件选择和两个登录任务的结果分别反馈，结果未知时先重新读取。
-
-登记登录任务前，请自行将新候选包的 `DisplayKvm.app` 放到 `/Applications/DisplayKvm.app` 或 `~/Applications/DisplayKvm.app`。应用不会自动安装自身，工作区构建目录和 AppTranslocation（系统临时转移应用的位置）不能登记为持久登录项。macOS arm64应用包在 `Contents/MacOS` 下需要桌面 `displaykvm`、后台 `displaykvmd`、核心 CLI `displaykvm-cli` 及随包控制工具 `m1ddc`；旧的单程序应用不能代替它们。
-
-CLI与页面共用核心登录启动能力，以下是各操作的独立示例，不表示当前后台运行状态：
+CLI 与桌面「设置」页共用同一登录启动管理器，以下命令可在后台离线时独立执行（示例以 macOS 应用路径为例，Linux/Windows 请替换为本机绝对路径）：
 
 ```sh
-cli=/Applications/DisplayKvm.app/Contents/MacOS/displaykvm-cli
-"$cli" startup status
-"$cli" startup configure --config /absolute/settings.json
-"$cli" startup enable service --app /Applications/DisplayKvm.app
-"$cli" startup enable desktop --app /Applications/DisplayKvm.app
-"$cli" startup disable service
-"$cli" startup disable desktop
+displaykvm startup status
+displaykvm startup configure --config /absolute/settings.json
+displaykvm startup enable service --app /Applications/DisplayKvm.app
+displaykvm startup enable desktop --app /Applications/DisplayKvm.app
+displaykvm startup disable service
+displaykvm startup disable desktop
 ```
 
-`configure` 只接收完整配置文件位置。`--app` 也可使用展开后的用户应用目录绝对路径。全局 `--json` 放在 `startup` 前，例如 `"$cli" --json startup status`；`startup` 不接受非空的全局 `--config-dir`，因为它不使用后台连接目录。`configure` 将完整文件选择保存到当前用户配置目录中的 `DisplayKVM/startup.json`；无需手工复制或编辑这个私有参数文件。服务登录任务引用包内后台和该文件，桌面登录任务引用包内桌面及 `--login-start`。
+`startup` 相关操作只更新下一次登录安排，不修改业务配置，也不启停当前进程。手动打开桌面会显示主窗口；登录自启时以 `--login-start` 静默驻留托盘（macOS 使用 Accessory 模式不抢前台）。关闭主窗口仅隐藏至托盘，从托盘显式退出只结束桌面而不停止后台。实际注销、重启与权限拦截行为仍需在目标系统上人工实测验收。
 
-页面“保存”会写入完整配置文件；页面保存及CLI的 `configure`、`enable`、`disable` 都不启动、停止或重启当前进程，登录安排在下次登录生效。上述CLI登录安排操作不修改业务文档内容。关闭一项不移除另一项的任务或业务文件；已运行的后台不会因关闭开机启动服务而停止。查看当前后台运行情况仍使用普通 `status`。
+## 事件规则与定时日程
 
-手动打开应用时显示正常窗口和 Dock 图标；登录自动打开时使用隐藏窗口及 Accessory（不显示 Dock 图标）模式，不抢前台。关闭主窗口会隐藏并驻留，通过托盘恢复入口或在 Finder 再次打开应用可恢复窗口。显式退出只结束桌面，不停止后台，也不改变已保存的开机启动安排。托盘对象成功创建不能替代实际菜单栏可见性检查。
+完整文档的 `rules` 定义见 [规则实现](../../internal/automation/rules.go)，可用事件取决于后台实际报告的平台能力。桌面「自动化中心」同时开放瞬时事件与 `usb_present` / `usb_absent` 持续状态规则的可视化编辑（要求后台同时支持 USB 插入与拔出事件且匹配字段位于可用过滤字段交集内）。
 
-实际注销、重启、登录后的恢复和系统权限拦截仍需人工验收；这些使用约定不表示已取得真实登录、权限或硬件证据。
+定时日程保存在完整文档的 `schedules` 列表中，包含 `id`、`enabled`、`time`（24 小时制 `HH:MM`）、显式 IANA 时区或 `UTC`，以及可选的直连动作字段 `action`：
 
-## 事件与规则
+- **直连切屏模式（设置 `action`）**：直接绑定目标主机与范围（屏组或显示器列表），后台在内存中合成隐式规则并复用统一串行队列、防抖、冷却、冲突裁决、执行记录与规则预览，无需额外手写一条匹配 `timer` 的规则，也不会污染持久化 `rules` 列表。
+- **Timer 事件模式（省略 `action`）**：保持与既有日程 100% 兼容，到期后发射 `timer` 事件交由显式配置的规则匹配。
 
-完整文档中 `rules` 部分的类型见[规则实现](../../internal/automation/rules.go)。可用事件取决于后台实际报告的平台能力；未提供的电源、会话或设备事件不能视为已支持。
+错过策略固定为 `skip`（不补跑）；恢复事件来源不可用时，界面会提示跳过保证的限制。保存结果需分别核对“已保存”与“已生效”，结果未知时只查询原提交，不重复提交。
 
-```sh
-go run ./cmd/displaykvm event emit --name EVENT_NAME --attribute KEY=VALUE
-```
+## 构建提示、停止与恢复
 
-请使用规则中约定的事件名与属性。`accepted` 只表示事件接收，不保证规则命中或显示器已切换。
-
-## 定时日程
-
-后台从完整配置文件的 `schedules` 部分加载日程，可在定时页面创建、编辑或启停。填写唯一标识、目标、每日 `HH:MM` 时间和明确的 IANA 时区或 `UTC`；保存前处理页面给出的校验错误。取消草稿不会提交；启停同样需要由后台合并并持久化完整文档，保留其它部分。
-
-下次触发时间来自后台真实状态，草稿不代表已生效日程。错过策略固定为 `skip`，不补跑错过任务；恢复事件来源不可用时，页面会说明跳过保证的限制。
-
-完整配置文件不可写或连接到不支持编辑的后台时，页面不能保存。查看保存结果时区分“已落盘”和“已生效”；结果未知时只查询原提交，不重复提交。新建首个日程、空列表和全部停用状态仍可编辑。
-
-## 停止与恢复
-
-先停止后台，再备份或调整配置。完整配置可用 `config check --file /absolute/settings.json` 只读检查；修复完整配置文件中无效的规则/日程后重新启动。文件恢复失败时后台会停止相关运行能力，不应把旧状态当作成功恢复。详见[故障排查](../troubleshooting.md)。
+- **源码构建桌面端提醒**：执行 `-tags production` 桌面构建（如 `desktop/build-macos.sh` 或 `build/build-windows.sh`）前，须先运行 `sh desktop/build-frontend.sh` 生成 `desktop/uiassets/dist/`；完整工具链要求（Go `>= 1.26.10` / `DISPLAYKVM_GO_VERSION`）见 [构建说明](../../build/README.md)。
+- **停止与恢复**：调整或备份配置前请先停止后台，修改后用 `config check --file /absolute/settings.json` 只读检查再重启。文件恢复失败时后台会停止对应运行能力，切勿将旧状态当作恢复成功。更多排查步骤见 [故障排查](../troubleshooting.md)。

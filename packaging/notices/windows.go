@@ -28,8 +28,9 @@ func buildSource(repo string) (string, bool, string, error) {
 		return "", false, "", err
 	}
 	// 仅比较提交和dirty布尔值无法区分同提交的两份不同工作树。
-	// 将产品源码、桌面内嵌资源及模块锁定文件一起哈希，包含未提交的新源码；
-	// 排除可再生缓存和成品，避免先构建核心这一动作本身改变桌面的来源标记。
+	// 将产品源码、前端源码、桌面资源及模块锁定文件一起哈希，包含未提交的新源码；
+	// 排除可再生缓存、依赖目录（node_modules）与构建成品（bin、desktop/uiassets/dist、desktop/frontend/dist），
+	// 避免核心与 Windows GUI 在不同构建阶段（前端产物或 node_modules 是否存在）产生 SourceContentSHA256 漂移。
 	source := sha256.New()
 	for _, name := range []string{"go.mod", "go.sum", "cmd", "internal", "desktop"} {
 		path := filepath.Join(repo, name)
@@ -43,7 +44,13 @@ func buildSource(repo string) (string, bool, string, error) {
 				return walkErr
 			}
 			if entry.IsDir() {
-				if entry.Name() == ".cache" || entry.Name() == "bin" || entry.Name() == "node_modules" || entry.Name() == ".git" {
+				rel, err := filepath.Rel(repo, path)
+				if err != nil {
+					return err
+				}
+				relSlash := filepath.ToSlash(rel)
+				if entry.Name() == ".cache" || entry.Name() == "bin" || entry.Name() == "node_modules" || entry.Name() == ".git" ||
+					relSlash == "desktop/uiassets/dist" || relSlash == "desktop/frontend/dist" {
 					return filepath.SkipDir
 				}
 				return nil

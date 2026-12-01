@@ -60,6 +60,13 @@ done
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS= GOEXPERIMENT=
 export CGO_ENABLED=0 GOAMD64=v1 GOARM64=v8.0
 check_go_version
+# 严格离线打包：本脚本不调用 npm；生产构建（-tags production）要求前端产物已提前生成至 desktop/uiassets/dist。
+frontend_dist_index="$root/desktop/uiassets/dist/index.html"
+[ ! -L "$root/desktop" ] && [ ! -L "$root/desktop/uiassets" ] && [ ! -L "$root/desktop/uiassets/dist" ] || die '前端产物路径不得为符号链接'
+if [ ! -e "$frontend_dist_index" ]; then
+    die '缺少前端构建产物 desktop/uiassets/dist/index.html；请先运行 desktop/build-frontend.sh 构建前端。'
+fi
+[ ! -L "$frontend_dist_index" ] && [ -f "$frontend_dist_index" ] && [ -s "$frontend_dist_index" ] || die '前端构建产物 desktop/uiassets/dist/index.html 无效或为空；请重新运行 desktop/build-frontend.sh。'
 [ ! -L "$root/build" ] && [ ! -L "$root/build/out" ] || die '构建输出不得为符号链接'
 if [ ! -e "$root/build/out" ]; then mkdir "$root/build/out"; fi
 run=$root/build/out/$run_id
@@ -71,8 +78,8 @@ host_os=$(go env GOHOSTOS)
 host_arch=$(go env GOHOSTARCH)
 cd "$root"
 GOOS=$host_os GOARCH=$host_arch go build -mod=readonly -trimpath -buildvcs=false -o "$run/tools/notices" ./packaging/notices
-# 当前项目没有额外版本ldflags；静态前端已embed。保留调试/构建信息供许可及入口核查，
-# 只加Windows GUI子系统标记，不运行Wails模板的tidy、图标生成或安装器任务。
+# 当前项目没有额外版本ldflags；预构建前端产物通过 -tags production 离线内嵌。保留调试/构建信息供许可及入口核查，
+# 只加Windows GUI子系统标记，不运行Wails模板的tidy、图标生成、npm或安装器任务。
 GOMODCACHE="$root/desktop/.cache/gomod" GOOS=windows GOARCH=${target#windows-} \
     go -C "$root/desktop" build -mod=readonly -tags production -trimpath -buildvcs=false \
     -ldflags='-H=windowsgui' -o "$run/displaykvm.exe" .

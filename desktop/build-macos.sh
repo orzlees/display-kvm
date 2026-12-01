@@ -147,6 +147,25 @@ m1ddc_source_sha=148224cba5b8e6b573db67d62570b24763fc78580a76152413e53d140a75040
 m1ddc_license_sha=b01d3d1de4baa142bb3746588e70814d04eae071d104f8aff580f88e30bb4547
 pin_file "$m1ddc_root/SOURCE.json" "$m1ddc_source_sha"
 
+# 严格离线打包：本脚本不调用 npm；生产构建（-tags production）要求前端产物已提前生成至 desktop/uiassets/dist。
+frontend_dist_index="$desktop_root/uiassets/dist/index.html"
+no_links "$desktop_root/uiassets"
+[ ! -L "$desktop_root/uiassets/dist" ] || die "路径包含符号链接：$desktop_root/uiassets/dist"
+if [ ! -e "$frontend_dist_index" ]; then
+  die "缺少前端构建产物 desktop/uiassets/dist/index.html；请先运行 desktop/build-frontend.sh 构建前端。"
+fi
+no_links "$frontend_dist_index"
+[ -f "$frontend_dist_index" ] && [ -s "$frontend_dist_index" ] || die "前端构建产物 desktop/uiassets/dist/index.html 无效或为空；请重新运行 desktop/build-frontend.sh。"
+
+# 应用图标须在临时签名前复制到 Contents/Resources，纳入 .app 资源封印。
+app_icon="$desktop_root/build/darwin/AppIcon.icns"
+no_links "$desktop_root/build/darwin"
+if [ ! -e "$app_icon" ]; then
+  die "缺少 macOS 应用图标：$app_icon"
+fi
+no_links "$app_icon"
+[ -f "$app_icon" ] && [ -s "$app_icon" ] || die "macOS 应用图标无效或为空：$app_icon"
+
 for cache_dir in "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"; do
   no_links "$cache_dir"
 done
@@ -165,6 +184,7 @@ mkdir "$app_bundle" || die '应用目标已存在，拒绝覆盖'
 trap 'build_status=$?; if [ "$build_status" -ne 0 ]; then printf "构建失败，保留现场：%s\n" "$app_bundle" >&2; fi; exit "$build_status"' 0
 mkdir "$app_bundle/Contents" "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 cp "$desktop_root/build/darwin/Info.plist" "$app_bundle/Contents/Info.plist"
+cp "$app_icon" "$app_bundle/Contents/Resources/AppIcon.icns"
 # 登录项登记据此区分具备新启动行为的应用包与旧单GUI包；字符串版本需与核心校验一致。
 # 只标记本次生成的副本，且在签名前写入；该能力版本不代表正式签名或分发认证。
 /usr/libexec/PlistBuddy -c 'Add :DisplayKVMStartupVersion string 1' "$app_bundle/Contents/Info.plist"
@@ -235,7 +255,7 @@ printf '%s\n' "{
   }]
 }" > "$app_bundle/Contents/Resources/bundled-tools.json"
 
-# 手写静态资源已由 embed 收入，不存在前端编译或绑定生成步骤。
+# 前端静态产物已由前置步骤生成于 desktop/uiassets/dist，这里通过 -tags production 离线内嵌，不调用 npm。
 # readonly 使模块声明缺失时立即失败，不能在验证阶段修补工程输入。
 go -C "$desktop_root" build -mod=readonly -tags production \
   -trimpath -buildvcs=false \

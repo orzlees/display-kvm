@@ -4,6 +4,7 @@ import (
 	"debug/pe"
 	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -120,5 +121,102 @@ func TestWindowsInputRequiresOwnedBoundedBuild(t *testing.T) {
 	}
 	if _, err := windowsInput(repo, filepath.Join(nested, "displaykvm.exe")); err == nil {
 		t.Fatal("嵌套输入被接受")
+	}
+}
+
+func runGitFixture(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v 失败：%v\n%s", args, err, out)
+	}
+}
+
+func TestBuildSourceExcludesNodeModulesAndFrontendDist(t *testing.T) {
+	repo := noticeTempDir(t)
+	runGitFixture(t, repo, "init")
+	runGitFixture(t, repo, "config", "user.name", "DisplayKVM Test")
+	runGitFixture(t, repo, "config", "user.email", "test@displaykvm.local")
+
+	files := map[string]string{
+		"go.mod":                         "module " + projectModule + "\n\ngo 1.26.10\n",
+		"cmd/displaykvm/main.go":         "package main\nfunc main() {}\n",
+		"internal/core/core.go":          "package core\n",
+		"desktop/main.go":                "package main\nfunc main() {}\n",
+		"desktop/uiassets/embed_prod.go": "package uiassets\n",
+		"desktop/frontend/src/App.tsx":   "export function App() { return null; }\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGitFixture(t, repo, "add", ".")
+	runGitFixture(t, repo, "commit", "-m", "fixture")
+
+	// 1. 模拟 core 构建阶段（尚无 desktop/frontend/node_modules 与 desktop/uiassets/dist）。
+	coreRev, coreMod, coreHash, err := buildSource(repo)
+	if err != nil {
+		t.Fatalf("core buildSource 失败：%v", err)
+	}
+	if coreRev == "" || coreMod || len(coreHash) != 64 {
+		t.Fatalf("core buildSource 结果异常：rev=%q mod=%v hash=%q", coreRev, coreMod, coreHash)
+	}
+
+	// 2. 模拟前端依赖安装与构建完成后（含 node_modules 内部符号链接与前端 dist 产物）的 Windows GUI 构建阶段。
+	generated := map[string]string{
+		"desktop/frontend/node_modules/pkg/index.js":      "module.exports = 1;\n",
+		"desktop/frontend/node_modules/pkg/bin.js":        "#!/usr/bin/env node\n",
+		"desktop/uiassets/dist/index.html":                "<!doctype html><html></html>\n",
+		"desktop/uiassets/dist/assets/index-abc123.js":    "console.log('bundle');\n",
+		"desktop/frontend/dist/index.html":                "<!doctype html><html></html>\n",
+	}
+	for rel, content := range generated {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	binDir := filepath.Join(repo, "desktop", "frontend", "node_modules", ".bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../pkg/bin.js", filepath.Join(binDir, "vite")); err != nil {
+		t.Fatal(err)
+	}
+
+	winRev, winMod, winHash, err := buildSource(repo)
+	if err != nil {
+		t.Fatalf("含 node_modules 与前端 dist 时 buildSource 失败：%v", err)
+	}
+	if winRev != coreRev || winMod != coreMod || winHash != coreHash {
+		t.Fatalf("core 与 windows 构建的 SourceContentSHA256 漂移：core=(%q,%v,%q) win=(%q,%v,%q)", coreRev, coreMod, coreHash, winRev, winMod, winHash)
+	}
+
+	// 验证 windowsCompanions 接受两阶段生成的相同来源摘要。
+	gui, core := windowsBuildFixture()
+	gui.SourceRevision, gui.SourceModified, gui.SourceContentSHA256 = winRev, winMod, winHash
+	core.SourceRevision, core.SourceModified, core.SourceContentSHA256 = coreRev, coreMod, coreHash
+	if _, err := windowsCompanions(gui, core); err != nil {
+		t.Fatalf("相同源码树下 windowsCompanions 应通过：%v", err)
+	}
+
+	// 3. 修改真实前端源码必须改变 SourceContentSHA256，防止不同源码树被误配。
+	if err := os.WriteFile(filepath.Join(repo, "desktop", "frontend", "src", "App.tsx"), []byte("export function App() { return 'v2'; }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, changedMod, changedHash, err := buildSource(repo)
+	if err != nil {
+		t.Fatalf("源码修改后 buildSource 失败：%v", err)
+	}
+	if !changedMod || changedHash == coreHash {
+		t.Fatalf("修改前端源码未触发 SourceContentSHA256 变更：mod=%v hash=%q", changedMod, changedHash)
 	}
 }

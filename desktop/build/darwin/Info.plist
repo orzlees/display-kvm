@@ -12,6 +12,8 @@
     <string>DisplayKVM</string>
     <key>CFBundleExecutable</key>
     <string>displaykvm</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.orzlee.displaykvm</string>
     <key>CFBundleVersion</key>

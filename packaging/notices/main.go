@@ -1134,11 +1134,12 @@ func bundledTools(app string) ([]nativeToolRecord, error) {
 	if _, err := buildinfo.ReadFile(binary); err == nil {
 		return nil, errors.New("随包m1ddc不能由Go程序冒充")
 	}
-	// 应用只允许已知代码、许可、来源与签名资源；不能把用户配置或任意非Go可执行文件顺带打入包。
+	// 应用只允许已知代码、图标、许可、来源与签名资源；不能把用户配置或任意非Go可执行文件顺带打入包。
 	allowedFiles := map[string]bool{
 		"Contents/Info.plist": true, "Contents/_CodeSignature/CodeResources": true,
 		"Contents/MacOS/displaykvm": true, "Contents/MacOS/displaykvmd": true,
 		"Contents/MacOS/displaykvm-cli": true, "Contents/MacOS/m1ddc": true,
+		"Contents/Resources/AppIcon.icns":               true,
 		"Contents/Resources/bundled-tools.json":         true,
 		"Contents/Resources/licenses/m1ddc/SOURCE.json": true,
 		"Contents/Resources/licenses/m1ddc/LICENSE":     true,

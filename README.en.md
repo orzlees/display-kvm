@@ -4,11 +4,11 @@
 
 **Switch monitor inputs between computers.**
 
-Manage display inputs with a desktop application, command-line client, and local background process. Each computer controls its own monitor connections; no network remote-control service is required.
+Manage display inputs and DDC/CI controls with a modern desktop console, command-line client, and local background process. Each computer controls its own monitor connections; no network remote-control service is required.
 
 [Download a candidate](#download-a-candidate) · [Quick start](#quick-start) · [Platform status](#platform-status) · [User guide](docs/usage/README.md) (Chinese) · [MIT license](LICENSE)
 
-> **Prerelease candidate** · Software builds, CI, and archive download checks passed for rc12. Build and release checks for the new candidate are still pending. Packaged applications and real hardware behavior still require testing on real systems.
+> **Prerelease candidate** · Software builds, CI, and archive download checks passed for historical rc12. Core refinements, the rebuilt desktop application, and cross-platform unit tests are now in source; full candidate release archives, signing/notarization, and real-hardware verification on Windows, Linux, and macOS are still pending.
 
 ![Connection example: computer A connects to displays 1 and 2 through DP; computer B connects to both through HDMI, making four video connections.](docs/assets/readme/connection-overview.svg)
 
@@ -16,44 +16,55 @@ Manage display inputs with a desktop application, command-line client, and local
 
 ## What you can do
 
-- **Switch a display or a group:** save target computers and input mappings, choose a scope, and inspect results for each display.
-- **Keep configuration together:** displays, input schemes, targets, groups, event rules, and schedules live in one complete settings file.
-- **Use events and schedules:** configure event rules, scheduled actions, and current-user login startup. Available events depend on capabilities reported by the background process.
-- **Use the desktop or CLI:** manage configuration, inspect status, and test saved targets in the desktop application, or use the Go command-line client with the same background process.
+- **Native minimalist hardware console desktop:** Rebuilt SPA built with **React 19 + Tailwind CSS v4 + Wails v3.1.0**, featuring a grouped system tray menu, platform-native app and tray icons, and persisted light/dark/system themes.
+- **One-click switching & generic DDC/CI control:** Switch individual displays or groups to saved target computers with per-display status evidence, and adjust brightness (`0x10`), contrast (`0x12`), volume (`0x62`), and mute (`0x8D`) via DDC/CI (macOS `m1ddc`, Linux `ddcutil >= 2`, Windows DXVA2).
+- **Visual automation & direct-action schedules:** Keep displays, input schemes, groups, targets, event rules, schedules, theme, and global hotkeys in one complete settings document. Build `usb_present` / `usb_absent` state rules visually, and bind schedules directly to switch actions (`action` field) or emit timer events.
+- **Cross-platform global hotkeys & diagnostics center:** Record shortcuts with focus-based capture and live OS registration/conflict status badges powered by Wails native shortcuts; run backend and per-display diagnostics and export sanitized JSON reports in one click.
+- **Aligned CLI sharing the single background process:** `displaykvm` exposes full management parity including `switch`, `preview`, `rules`, `schedules`, `vcp`, `status --probe`, `diagnose`, `calibrate`, `config`, and `startup`.
 
-Actual control depends on the monitor, DDC/CI, drivers, and connection path. **A submitted command or matching input readback is not visual confirmation that the picture changed.**
+### Seven Desktop Modules
+
+| Module | Capabilities |
+| --- | --- |
+| **Workbench** | One-click target switch cards grouped by display groups and individual displays with per-display evidence and inline "I see the picture" confirmation; live brightness/contrast/volume sliders and mute toggle; offline daemon reconnect and startup guide card. |
+| **Displays & Calibration** | Device discovery and stable identity binding; common input port presets plus custom standard VCP / LG code calibration; 5-second step-by-step trial with one-click stop; two-phase commit confirmation. |
+| **Targets & Groups** | Display group membership controls, target-to-display input mapping matrix, 5-second saved-target safety preview with countdown and recovery feedback, and floating unsaved-draft save bar. |
+| **Automation Center** | Four unified tabs: visual event rule builder (instant events and `usb_present` / `usb_absent` state rules), schedules (direct switch action or timer-event mode with IANA timezone picker), execution records timeline, and visual event simulator. |
+| **Global Hotkeys** | Focus-based shortcut recorder (automatically pauses registered hotkeys during capture), target and scope binding, and live OS registration status badges (`active` / `conflict` / `unsupported` / `disabled`). |
+| **Diagnostics** | Backend health and platform stack summary, backend-wide and per-display diagnostic runs, collapsible raw structured details, and one-click sanitized JSON diagnostic export. |
+| **Settings** | Persisted theme selector (system / light / dark synced with native window background), instant Chinese/English language switching, cross-platform native file dialogs for settings profiles, independent service & desktop login autostart toggles, and collapsible advanced runtime tool paths (`tool_path` / `busctl_path` / `udevadm_path`). |
+
+Actual control depends on the monitor, DDC/CI, drivers, and connection path. When a display does not support input readback or its DDC path drops after switching away, a switch with a valid send receipt is recorded as `sent` (`displaykvm switch` exits `0`), yet **a submitted command or matching input readback is not visual confirmation that the picture changed.**
 
 ## Download a candidate
 
 **[Get v0.0.1-rc.20261109.1 →](https://github.com/orzlees/display-kvm/releases/tag/v0.0.1-rc.20261109.1)**
 
-Choose an archive for your operating system, CPU architecture, and archive type, then check its matching SHA-256 file. The rc12 release contains nine archives and nine checksum files. Its [build and release workflow](https://github.com/orzlees/display-kvm/actions/runs/42381983666) passed; artifacts and check results for the new candidate are still pending.
+Choose an archive for your operating system, CPU architecture, and archive type, then check its matching SHA-256 file. The historical rc12 release contains nine archives and nine checksum files; its [build and release workflow](https://github.com/orzlees/display-kvm/actions/runs/42381983666) passed. Candidate archives containing the rebuilt desktop console and latest core capabilities are still pending generation and release checks.
 
-These are prerelease candidates, not full installers, and have no trusted distribution signature. The macOS app uses an ad-hoc signature and is not notarized. The packaged applications have not been run on real systems; monitor, USB, login, and sleep/wake behavior still require real-system testing.
+These are prerelease candidates, not full installers, and have no trusted distribution signature. The macOS app uses an ad-hoc signature and is not notarized. Packaged applications still require real-system testing for monitors, USB events, global hotkeys, login startup, and sleep/wake behavior.
 
 ## Platform status
 
-| Platform | Current candidate scope |
+| Platform | Current implementation & candidate scope |
 | --- | --- |
-| macOS Apple Silicon | arm64 app candidate with bundled `m1ddc v1.3.1`. The local desktop build targets macOS 13 or later. |
+| macOS Apple Silicon | arm64 app candidate with bundled `m1ddc v1.3.1` (input switching and supported standard VCP read/write). Local desktop builds and native `displaykvmd` CGO builds (preserving IOKit USB/wake events) target macOS 13 or later. |
 | macOS Intel | The display-control backend is unavailable. |
-| Windows amd64 / arm64 | Native standard VCP input control and cross-compiled desktop candidates. The candidate baseline is Windows 10 1803 (build 17134). |
-| Linux amd64 / arm64 | rc12 includes both architectures' tool payloads, with release gates passed. The baseline is Debian 12 / glibc 2.36; target-system operation and distribution compatibility remain unverified. |
+| Windows amd64 / arm64 | Native DXVA2 standard VCP read/write (including brightness/contrast/volume/mute), LG EDID validation expanded up to `4096B` (supporting multi-extension 4K/HDR/DisplayID LG displays), cross-platform native file dialogs, and cross-compiled desktop candidates. Candidate baseline is Windows 10 1803 (build 17134). |
+| Linux amd64 / arm64 | Runtime gates relaxed to `ddcutil >= 2` (with generic VCP read/write and optional `drm_connector_id`) and `systemd >= 252` (`busctl`/`udevadm`), plus `$XDG_CONFIG_HOME/autostart/` login startup. rc12 bundled payloads target Debian 12 / glibc 2.36 (`ddcutil 3.0.2` + `systemd 258`). |
 
-**This scope is not evidence of real-system or hardware compatibility.** DDC/CI must be enabled on the monitor, and cabling, docks, drivers, and permissions must allow access. Control while another video input is active depends on the actual connection. See [compatibility and evidence boundaries](docs/compatibility.md) (Chinese).
+**Implementation and unit-test passes are not evidence of real-system or hardware compatibility.** DDC/CI must be enabled on the monitor, and cabling, docks, drivers, and permissions must allow access. Control while another video input is active depends on the actual connection. See [compatibility and evidence boundaries](docs/compatibility.md) (Chinese).
 
 <details>
 <summary>Platform details and verification limits</summary>
 
-**macOS:** Apple Silicon uses bundled `m1ddc v1.3.1`, selecting displays by UUID and sending `input` or `input-alt` with decimal input values. Real monitors, the desktop WebView, and DDC/CI control while another input is active still require real-system testing.
+**macOS:** Apple Silicon uses bundled `m1ddc v1.3.1`, selecting displays by UUID for `input` / `input-alt` (decimal input values) and allowlisted generic VCP attributes (`luminance`, `contrast`, `volume`, `mute`, etc.). Global hotkeys register via Wails native Carbon APIs (without requiring Accessibility permission), and the menu bar uses an adaptive template icon. Real monitors, DDC/CI control while another input is active, and hardware hot-plugging still require real-system testing.
 
-**Windows:** the standard VCP path needs no separate display-control tool. The AMD/LG special-protocol path is amd64 only and uses the current user's installed AMD driver, source address `0x50`, and private command `0xF4`; standard VCP `0x60` is not a substitute. Missing drivers, ambiguous target mappings, or failed identity checks prevent submission. This path has no reliable readback and does not offer the five-second input preview. The arm64 standard path and desktop candidate do not imply support for this special path. Candidate `v0.0.1-rc.20261109.1` will include an experimental NVIDIA LG path for Windows amd64 only. It requires an installed NVIDIA driver and `nvapi64.dll` in the Windows `System32` directory, plus a unique match for the GDI name, full EDID, a single GPU, and an output target with a single set bit. It has not been tested on NVIDIA hardware.
+**Windows:** Standard VCP switching and generic VCP read/write use native DXVA2 with no separate display-control tool. The AMD/LG special-protocol path is amd64 only and uses the installed AMD driver, source address `0x50`, and private command `0xF4` (standard VCP `0x60` is not a substitute). The experimental NVIDIA LG path is also Windows amd64 only, requiring an installed NVIDIA driver, `nvapi64.dll` in `System32`, and a unique match for GDI name, full EDID, single GPU, and single-bit output target. Both LG paths now validate full EDIDs up to `4096B` (reading multi-block ADL EDIDs and verifying every 128B block checksum), have no reliable readback, and do not offer the five-second preview. Native file dialogs are now enabled on Windows alongside Mica backdrop support and light/dark tray ICO assets.
 
-Windows also depends on the required local filesystem capabilities. WebView2, installation, permissions, login startup, and monitor switching have not completed real-system validation. Focused tests and cross-compilation do not prove native Windows operation or real input switching. See the [task plan](docs/任务计划/【20261105-显示器切换工具开发】.md) (Chinese) and its verification evidence for the recorded status.
+Windows also depends on the required local filesystem capabilities. WebView2, installation, permissions, native file dialogs, global hotkeys, login startup, and real monitor control **have not been verified on Windows hardware** (verified in code, unit tests, and cross-compilation only). See the [task plan](docs/任务计划/【20261105-显示器切换工具开发】.md) (Chinese) for recorded status.
 
-**Linux:** rc12 bundles `ddcutil`, `busctl`, and `udevadm` for amd64/arm64. Native payload generation and strict build, dependency-closure, source, and license release gates passed. The host still needs I2C device permissions, appropriate drivers, and a D-Bus/logind/udev environment; the tools do not install services or change permissions automatically. Packaged applications have not been run on real systems, so distribution and monitor compatibility remain unverified.
-
-Linux candidates require natively generated `ddcutil 3.0.2`, systemd 258 tools, dependency libraries, complete source, and licenses. A release missing either architecture's payload must not be presented as a complete cross-platform candidate.
+**Linux:** Runtime checks accept `ddcutil >= 2` and `systemd >= 252`. Login autostart manages marker-owned `.desktop` entries under `$XDG_CONFIG_HOME/autostart/` with preferences stored in `$XDG_CONFIG_HOME/DisplayKVM/startup.json`, and cross-OS native file dialogs plus X11/Wayland Portal global hotkeys are wired in code. rc12 includes natively built `ddcutil 3.0.2` and `systemd 258` tool payloads for amd64/arm64 with build and license gates passed. The host still needs I2C device permissions, drivers, and a D-Bus/logind/udev environment; the tools do not install services or change permissions automatically. **Real Linux hardware, desktop host execution, and distribution compatibility have not been verified on target Linux systems** (code and headless unit tests only).
 
 </details>
 
@@ -61,9 +72,9 @@ Linux candidates require natively generated `ddcutil 3.0.2`, systemd 258 tools, 
 
 ### 1. Prepare a complete settings file
 
-Settings can be opened while the background process is offline. Create a configuration, use Save as to select a file, and save the file selection. Use a complete settings file whose `configuration` section is version 3. An empty generated document has no device mappings and cannot switch a monitor. Configure real display identities, input mappings, and targets, then validate the configuration.
+Settings can be opened while the background process is offline. Use native file dialogs to create, open, or Save As a complete settings file (`configuration` version 3, backward-compatibly supporting optional `desktop.theme`, `desktop.hotkeys`, and `schedules[].action`). An empty generated document has no device mappings and cannot switch a monitor; configure real display identities, input mappings, and targets, then validate the configuration.
 
-Replace sample paths, display IDs, UUIDs, USB IDs, and input values with your own values. See the [configuration contract](docs/contracts.md) (Chinese) and the source commands under [Build and package](#build-and-package). Creating or saving a file selection does not start the background process or enable login startup.
+Replace sample paths, display IDs, UUIDs, USB IDs, and input values with your own values. See the [configuration contract](docs/contracts.md#文章参数与绑定字段示例) (Chinese) and the source commands under [Build and package](#build-and-package). Creating or saving a file selection does not start the background process or enable login startup.
 
 ### 2. Start the background process and desktop separately
 
@@ -107,22 +118,22 @@ The CLI in the desktop candidate is `displaykvm-cli.exe`. See the [Windows candi
 
 </details>
 
-### 3. Connect, inspect status, and save targets
+### 3. Connect, control, and manage daily workflows
 
-Connect the desktop application to the background process to manage devices and input mappings, save targets, and choose a single display or group. The source and core CLI is named `displaykvm`, with source entry point `cmd/displaykvm`; the CLI in desktop candidates is named `displaykvm-cli`. Archive contents differ; see the [user guide](docs/usage/README.md) and [packaging guide](packaging/README.md) (both Chinese).
+Connect the desktop application to the background process to switch inputs and adjust brightness/contrast/volume from the Workbench, and manage displays, targets, automation, global hotkeys, diagnostics, and settings across the console. The source and core CLI is named `displaykvm` (entry point `cmd/displaykvm`); the CLI in desktop candidates is named `displaykvm-cli`. See the [user guide](docs/usage/README.md) and [packaging guide](packaging/README.md) (both Chinese) for the full CLI reference and archive layouts.
 
-On macOS and Windows, login startup runs **after the current user signs in**. Configure the background process and desktop login entries separately; they are not pre-login system services. Closing the main window hides the desktop application. Explicitly quitting from the tray ends the desktop client and does not stop the background process.
+On macOS, Windows, and Linux, login startup runs **after the current user signs in** (macOS LaunchAgent, Windows login entries, Linux XDG Autostart). Configure the background process and desktop entries separately; they are not pre-login system services. Closing the main window hides the desktop application to the tray. Explicitly quitting from the tray ends the desktop client and does not stop the background process.
 
 **Update the background process and desktop together.** The interface does not replace or stop an older background process. Exit old programs using their original startup method before starting the new background process and desktop.
 
 ## Five-second input preview
 
-Save a target before testing it from a visible local screen. The background process handles displays one at a time: it reads the actual current input, submits the target switch, then attempts to restore the original input after the five-second hold. **Timing starts when the switch call returns; target verification readback counts toward those five seconds. The period is per display, not for the entire group.**
+Save a target before testing it from a visible local screen via **Targets & Groups** or `displaykvm preview start`. The background process handles displays one at a time: it reads the actual current input, submits the target switch, then attempts to restore the original input after the five-second hold. **Timing starts when the switch call returns; target verification readback counts toward those five seconds. The period is per display, not for the entire group.**
 
 - If the original input cannot be read reliably or reading is unavailable, that display is not switched. A display already using the target input is skipped.
 - If restoration first reads the original input, no additional write is needed. A third input value, different from both the original and target, is treated as a conflict and left unchanged.
 - A failed, unknown, or conflicting restoration stops previews for subsequent displays. Restoration succeeds only after the original input is read back again.
-- Timing and restoration belong to the background process; closing or reloading the page does not cancel them. A finished countdown, request timeout, or disconnected interface does not prove restoration. After disconnection, query the original test session instead of starting another preview.
+- Timing and restoration belong to the background process; closing or reloading the page does not cancel them. A finished countdown, request timeout, or disconnected interface does not prove restoration. After disconnection, query the original test session (or run `displaykvm preview status`) instead of starting another preview.
 
 A disconnected DDC/CI control path, a killed background process, or a power failure can prevent restoration. Be ready to select the local input through the monitor's OSD (on-screen menu). The Windows AMD/LG path and experimental NVIDIA LG path have no reliable readback and do not offer this preview. Neither path automatically falls back to standard VCP on failure. Read the [preview behavior and limits](docs/usage/input-preview.md) (Chinese) before using it.
 
@@ -131,7 +142,7 @@ A disconnected DDC/CI control path, a killed background process, or a power fail
 <details>
 <summary>Source development, builds, and packaging</summary>
 
-The source requires Go 1.26.10 or later; the rc12 candidate was built with Go 1.27.3. The desktop is a separate Go module. macOS desktop builds also need Xcode/Clang and CGO; the macOS script uses the local toolchain (`GOTOOLCHAIN=local`).
+Source and build entry points require **Go `>= 1.26.10`** (an exact toolchain can optionally be enforced via `DISPLAYKVM_GO_VERSION`; historical rc12 used Go 1.27.3). The desktop is a separate Go module. Production desktop builds (`-tags production`) require building the static frontend assets into `desktop/uiassets/dist/` first via `desktop/build-frontend.sh` (Node.js / npm); non-production `go -C desktop test ./...` uses embedded dev stubs and needs no Node.js. macOS desktop builds also need Xcode/Clang and CGO; the macOS script uses the local toolchain (`GOTOOLCHAIN=local`).
 
 These `go run` examples are for source development. On macOS, bare `go run` does not bundle `m1ddc`; running outside the app bundle without an advanced tool-path override reports a missing dependency. For everyday macOS use, prefer the complete `.app` and its bundled background process. Advanced source overrides are described in the [user guide](docs/usage/README.md) (Chinese).
 
@@ -152,13 +163,16 @@ Keep it running, then use the CLI in a second terminal:
 
 ```sh
 go run ./cmd/displaykvm list
-go run ./cmd/displaykvm status
-go run ./cmd/displaykvm --json status
+go run ./cmd/displaykvm status --probe
+go run ./cmd/displaykvm vcp get --display DISPLAY_ID --code brightness
+go run ./cmd/displaykvm rules list
+go run ./cmd/displaykvm schedules list
 ```
 
-For a macOS Apple Silicon source build, build the app and start its bundled background process:
+For a macOS Apple Silicon source build, build the frontend assets, build the app, and start its bundled background process:
 
 ```sh
+sh desktop/build-frontend.sh
 sh desktop/build-macos.sh
 desktop/bin/DisplayKvm.app/Contents/MacOS/displaykvmd -settings '/absolute/settings.json'
 ```
@@ -169,21 +183,22 @@ Then open the desktop application in another terminal:
 desktop/bin/DisplayKvm.app/Contents/MacOS/displaykvm
 ```
 
-Build and package a core candidate:
+Build and package a core candidate (pass `--linux-tools-run-id` when building Linux targets; omit for non-Linux targets):
 
 ```sh
-sh build/build-core.sh --target all --version 0.0.1-dev --run-id local-core
+sh build/build-core.sh --target darwin-arm64 --version 0.0.1-dev --run-id local-core
 sh packaging/package.sh core --run-id local-core
 ```
 
 Build and package a macOS desktop candidate:
 
 ```sh
+sh desktop/build-frontend.sh
 sh desktop/build-macos.sh
 sh packaging/package.sh desktop --app desktop/bin/DisplayKvm.app --run-id local-desktop
 ```
 
-Linux builds require matching, verified Linux tool payloads; these commands do not generate those payloads on macOS or Windows. Build output, caches, raw validation records, and local configuration are not included in Git. A successful build or cross-compilation does not establish target-system or hardware operation. Follow the [build guide](build/README.md) and [packaging guide](packaging/README.md) (both Chinese) for prerequisites, outputs, and arguments.
+Linux builds require matching, verified Linux tool payloads; these commands do not generate those payloads on macOS or Windows. Build output, caches, raw validation records, and local configuration are not included in Git. A successful build, unit test run, or cross-compilation does not establish target-system or hardware operation. Follow the [build guide](build/README.md) and [packaging guide](packaging/README.md) (both Chinese) for prerequisites, outputs, and arguments.
 
 </details>
 
@@ -193,8 +208,9 @@ Linux builds require matching, verified Linux tool payloads; these commands do n
 - [User guide](docs/usage/README.md) (Chinese)
 - [Five-second input preview](docs/usage/input-preview.md) (Chinese)
 - [Compatibility](docs/compatibility.md) (Chinese)
+- [Build guide](build/README.md) (Chinese)
 - [Packaging](packaging/README.md) (Chinese)
 - [Contributing](CONTRIBUTING.md) (Chinese)
 - [Project license](LICENSE)
 
-Project code uses the [MIT License](LICENSE). Go, Wails, m1ddc, and other third-party components retain their own licenses. Keep the third-party notices, licenses, source materials, manifests, and checksums that accompany a distribution. Bundled materials are under `packaging/` and `third_party/`; macOS tool source and licensing materials are under `third_party/m1ddc/`.
+Project code uses the [MIT License](LICENSE). Go, Wails, React, m1ddc, and other third-party components retain their own licenses. Keep the third-party notices, licenses, source materials, manifests, and checksums that accompany a distribution. Bundled materials are under `packaging/` and `third_party/`; macOS tool source and licensing materials are under `third_party/m1ddc/`.
