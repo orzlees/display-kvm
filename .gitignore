@@ -1,6 +1,9 @@
 # 构建缓存、候选程序集和本地验证记录
 /desktop/.cache/
 /desktop/bin/
+/desktop/frontend/node_modules/
+/desktop/frontend/dist/
+/desktop/uiassets/dist/
 /build/out/
 /docs/verification/
 /.cache/

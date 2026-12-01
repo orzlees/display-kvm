@@ -1,0 +1,196 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from './App';
+import { api, ApiError, setToken, TOKEN_HEADER } from './lib/api';
+import type { BootstrapResponse } from './types/api';
+
+function makeBootstrap(overrides?: Partial<BootstrapResponse>): BootstrapResponse {
+  return {
+    token: 'test-session-token-123',
+    platform: 'darwin',
+    theme: 'light',
+    language: {
+      preference: 'zh-CN',
+      locale: 'zh-CN',
+      revision: 1,
+      supported: ['system', 'zh-CN', 'en'],
+    },
+    i18n: {
+      preference: 'zh-CN',
+      locale: 'zh-CN',
+      revision: 1,
+      messages: {
+        'nav.workbench': '工作台',
+        'nav.displays': '显示器',
+        'nav.targets': '屏组与目标',
+        'nav.automation': '自动化',
+        'nav.hotkeys': '快捷键',
+        'nav.diagnostics': '诊断中心',
+        'nav.settings': '设置',
+        'nav.daemon_connected': '后台在线',
+        'theme.label': '外观主题',
+        'theme.system': '跟随系统',
+        'theme.light': '浅色',
+        'theme.dark': '深色',
+        'workbench.title': '工作台',
+        'displays.title': '显示器与校准',
+        'settings.ui.title': '设置',
+      },
+    },
+    daemon: {
+      connected: true,
+      connecting: false,
+      busy: false,
+      message: '已连接后台',
+    },
+    workbench: {
+      view: {
+        generation: 1,
+        revision: 1,
+        connected: true,
+        connecting: false,
+        busy: false,
+        connectionMessage: '已连接后台',
+        message: '',
+        selection: { kind: 'display', displayID: '', groupID: '', targetID: '', generation: 1 },
+        canSwitch: false,
+        blockedReason: '',
+        displays: [],
+        groups: [],
+        targets: [],
+        results: [],
+        requestID: '',
+        attemptTarget: '',
+        summary: '',
+        appearance: 'light',
+        trayMessage: '',
+        unconfiguredCount: 0,
+      },
+      groups: [],
+      displays: [],
+      unconfigured_count: 0,
+      start_commands: [],
+    },
+    hotkeys: [],
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('AppShell, navigation, theme, i18n, and API client', () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    setToken('');
+    window.localStorage.clear();
+    window.history.replaceState({}, '', '/');
+    document.documentElement.dataset.theme = 'light';
+  });
+
+  afterEach(() => {
+    cleanup();
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it('renders i18n navigation items, switches pages, and persists theme toggle with token header', async () => {
+    const boot = makeBootstrap();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        return jsonResponse(boot);
+      }
+      if (url === '/api/v1/settings' && init?.method === 'PUT') {
+        const headers = new Headers(init.headers);
+        expect(headers.get(TOKEN_HEADER)).toBe('test-session-token-123');
+        expect(headers.get('Content-Type')).toBe('application/json');
+        return jsonResponse({ revision: 2, theme: 'dark', language: 'zh-CN' });
+      }
+      return jsonResponse({});
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    render(<App />);
+
+    // 验证 i18n 词典从 bootstrap 渲染全部 7 个侧边栏导航项
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '工作台' })).toBeTruthy();
+    });
+    expect(screen.getByRole('button', { name: '显示器' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '屏组与目标' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '自动化' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '快捷键' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '诊断中心' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '设置' })).toBeTruthy();
+    expect(screen.getByText('后台在线')).toBeTruthy();
+
+    // 切换导航至显示器与设置页
+    fireEvent.click(screen.getByRole('button', { name: '显示器' }));
+    expect(screen.getByRole('heading', { level: 1, name: '显示器与校准' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '设置' }));
+    expect(screen.getByRole('heading', { level: 1, name: '设置' })).toBeTruthy();
+
+    // 切换外观主题至深色并验证 data-theme 同步与 PUT /api/v1/settings 调用
+    fireEvent.click(screen.getByRole('radio', { name: '深色' }));
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe('dark');
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/settings',
+      expect.objectContaining({ method: 'PUT' }),
+    );
+
+    // 验证 desktop:language 实时事件切换 i18n 文案
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('desktop:language', {
+          detail: {
+            preference: 'en',
+            locale: 'en',
+            revision: 2,
+            messages: {
+              ...boot.i18n.messages,
+              'nav.workbench': 'Workbench',
+              'settings.ui.title': 'Settings',
+            },
+          },
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1, name: 'Settings' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Workbench' })).toBeTruthy();
+    });
+  });
+
+  it('parses unified Go API error envelopes into typed ApiError', async () => {
+    setToken('tok-err');
+    globalThis.fetch = vi.fn(async () =>
+      jsonResponse(
+        {
+          error: '输入值超出范围',
+          code: 'invalid_request',
+          field: 'value',
+          retryable: false,
+        },
+        400,
+      ),
+    ) as typeof fetch;
+
+    await expect(api.setDisplayVCP('disp-1', { code: 0x10, value: 999 })).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ApiError &&
+        err.status === 400 &&
+        err.code === 'invalid_request' &&
+        err.field === 'value' &&
+        err.message === '输入值超出范围',
+    );
+  });
+});
