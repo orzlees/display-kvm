@@ -1,12 +1,21 @@
 # 便携包装
 
-先按[构建说明](../build/README.md)生成二进制，再包装同一运行编号的核心产物；macOS桌面包装读取已经生成的.app，Windows桌面候选合并同版本、架构和源码构建的桌面与核心产物。脚本只管理build目录内自己创建的工件，不安装系统服务、不修改用户配置。
+先按[构建说明](../build/README.md)生成二进制，再包装同一运行编号的核心产物；macOS 桌面包装读取已经生成的 `.app`，Windows 桌面候选合并同版本、架构和源码构建的桌面与核心产物，Linux 桌面包装读取对应原生 Debian 12 架构暂存目录中的 GTK3 桌面二进制及启动器/图标资源。脚本只管理 `build` 目录内自己创建的工件，不安装系统服务、不修改用户配置。
 
 ```sh
 sh packaging/package.sh core --run-id local-core
 sh packaging/package.sh desktop --app desktop/bin/DisplayKvm.app --run-id local-desktop
+sh packaging/package.sh windows --run-id local-win-pkg --app build/out/local-win-gui/displaykvm.exe --core-run-id local-core
+sh packaging/package.sh linux-desktop --run-id local-linux-pkg --app build/out/local-linux-gui/stage/displaykvm
 ```
-Unix核心便携包采用tar.gz，Windows核心包采用zip；macOS桌面包保留完整.app。Windows桌面候选包名为 `displaykvm-desktop-<version>-windows-<arch>.zip`。每份包须包含项目[MIT许可](../LICENSE)、实际Go与模块许可文本、实际工件清单及SHA-256侧文件。
+
+完整发布共包含 **11 份归档**（6 份核心包 + 1 份 macOS `arm64` 桌面包 + 2 份 Windows `amd64/arm64` 桌面 ZIP + 2 份 Linux `amd64/arm64` GTK3 桌面 `tar.gz`）：
+- 核心便携包：Unix 采用 `displaykvm-<version>-<os>-<arch>.tar.gz`，Windows 采用 `displaykvm-<version>-windows-<arch>.zip`。
+- macOS 桌面包：`displaykvm-desktop-<plist-version>-darwin-arm64.tar.gz`，保留完整 `.app`（内含 `displaykvm`、`displaykvmd`、`displaykvm-cli` 与随包 `m1ddc`）。
+- Windows 桌面候选包：`displaykvm-desktop-<version>-windows-<arch>.zip`（同目录内含 `displaykvm.exe`、`displaykvmd.exe`、`displaykvm-cli.exe`）。
+- Linux 桌面候选包：`displaykvm-desktop-<version>-linux-<arch>.tar.gz`（Debian 12 / glibc 2.36 基线，内含 Wails GTK3/WebKit2GTK 4.1 桌面 `displaykvm`、freedesktop.org 启动器 `DisplayKvm.desktop` 与 512×512 图标 `displaykvm.png`，须搭配对应架构 Linux 核心包内的 `displaykvmd` 运行；可将两者置于同一用户目录以便桌面自动拉起）。
+
+每份包须包含项目[MIT许可](../LICENSE)、实际Go与模块许可文本、实际工件清单及SHA-256侧文件。
 
 许可辅助程序读取二进制构建信息，并按相同目标和参数查询实际包依赖及模块替换来源。声明模块列表不能代替实际载荷；缺少许可、来源或匹配信息时停止包装。基础[NOTICE](NOTICE)须与生成的逐工件许可目录一起保留。
 
@@ -28,8 +37,8 @@ displaykvm-cli.exe
 
 `displaykvm.exe`：桌面界面；`displaykvmd.exe`：后台；`displaykvm-cli.exe`：命令行。三者必须来自同一个版本、架构和源码构建。核心包中原有的 `displaykvm.exe` 是命令行，复制进入桌面候选时更名为 `displaykvm-cli.exe`；不要用核心包中的同名文件覆盖桌面界面。Windows文件名大小写不敏感，不能仅靠大小写区分桌面与CLI。
 
-解压到同一受支持的本地目录，保留三程序及许可证、清单和校验文件。手动验证时先启动 `displaykvmd.exe`，再打开 `displaykvm.exe`，PowerShell示例见[候选说明](../docs/usage/windows-candidate.md#手动启动)。登录启动由用户在现有启动设置中分别启用后台和桌面。该功能在当前用户登录后生效，不是登录前系统服务，也不意味着桌面程序会自动拉起后台。
+解压到同一受支持的本地目录，保留三程序及许可证、清单和校验文件。直接打开 `displaykvm.exe` 时若未检测到正在运行的后台，会自动拉起同目录随包 `displaykvmd.exe`（默认复用或初始化 `~/.config/displaykvm/settings.json`），并可通过界面侧边栏、设置页「后台服务运行状态」开关或系统托盘优雅停止与重启后台；手动指定 `-settings` 的 PowerShell 示例见[候选说明](../docs/usage/windows-candidate.md#手动启动)。登录启动由用户在现有启动设置中分别启用后台和桌面，在当前用户登录后生效，不是登录前系统服务；若仅启用桌面自启，桌面静默启动后检测到后台离线同样会尝试自动拉起同目录随包后台。
 
 登录项使用当前用户的 HKCU Run，只管理本应用值。路径或文件身份不符合安全校验时会拒绝设置；请保留原始文件布局。Windows 原生登录行为、驱动、WebView2、睡眠唤醒与真实硬件仍需实机验收；不据此推断系统已具备或会自动安装运行条件。
 
-macOS Intel后端仍不可用；既有macOS arm64 App/归档的交付记录仍有效，原硬件/系统验收仍未完成。rc12 已生成 Linux amd64/arm64 的 ddcutil、busctl、udevadm 随包载荷，并通过构建、依赖闭包、来源和许可发布门禁。生成基线为 Debian 12 / glibc 2.36；发布包尚未实机运行，不代表所有发行版或显示器兼容。宿主仍需 I2C 设备权限及 D-Bus/logind/udev 环境，工具不会自动安装服务或修改权限。实际安装、运行、签名和硬件状态以[兼容表](../docs/compatibility.md)及[发布记录](../docs/releases.md)为准。
+macOS Intel后端仍不可用；既有macOS arm64 App/归档的交付记录仍有效，原硬件/系统验收仍未完成。rc12 已生成 Linux amd64/arm64 的 ddcutil、busctl、udevadm 随包载荷，并通过构建、依赖闭包、来源和许可发布门禁；Linux amd64/arm64 GTK3 桌面包（`displaykvm-desktop-<version>-linux-<arch>.tar.gz`）同样以 Debian 12 / glibc 2.36 为基线，核心包与桌面包均尚未在真实 Linux 硬件或 CI 容器实机运行，不代表所有发行版或显示器兼容。宿主仍需 I2C 设备权限、GTK 3 / WebKit2GTK 4.1（桌面端）及 D-Bus/logind/udev 环境，工具不会自动安装服务或修改权限。实际安装、运行、签名和硬件状态以[兼容表](../docs/compatibility.md)及[发布记录](../docs/releases.md)为准。

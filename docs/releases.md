@@ -4,7 +4,7 @@
 
 截至2026-11-06，构建工具Go 1.27.3和Wails v3.1.0已按官方稳定版本核对；模块最低Go要求仍为1.26.10。间接依赖锁定值以[桌面模块清单](../desktop/go.mod)为准；构建目标以[目标清单](../build/targets.json)为准。
 
-核心候选矩阵为Windows/Linux/macOS各amd64与arm64；可构建、可安装运行与显示器实际切换分别记录。桌面候选构建入口覆盖macOS arm64及Windows amd64/arm64，原生运行与真实硬件仍待验证。Windows与macOS Intel的现有功能限制见[兼容表](compatibility.md)。
+核心候选矩阵为Windows/Linux/macOS各amd64与arm64；可构建、可安装运行与显示器实际切换分别记录。桌面候选构建入口覆盖macOS arm64、Windows amd64/arm64及Linux amd64/arm64（Debian 12 GTK3/WebKit2GTK 4.1），原生运行与真实硬件仍待验证。Windows、Linux与macOS Intel的现有功能限制见[兼容表](compatibility.md)。
 
 发布前逐项确认：
 - 用同一锁定工具链完成测试、实际目标构建与安装运行，保存命令和退出结果。
@@ -19,7 +19,12 @@
 
 ## 当前候选入口
 
-候选通过 GitHub Actions 构建。普通构建上传工件；标签触发或手动明确选择发布时，工作流才尝试创建 Release。完整发布须先通过 Linux 双架构物料和候选校验，再收集六个核心包、一个 macOS arm64 桌面包和两个 Windows 桌面 ZIP，共九份归档及校验文件。
+候选通过 GitHub Actions 构建。普通构建上传工件；标签触发或手动明确选择发布时，工作流才尝试创建 Release。完整发布须先通过 Linux 双架构物料和候选校验，再由 `build/ci-artifacts.py collect-release` 收集**十一份归档**及各自的 `.sha256` 校验文件（缺一拒绝发布）：
+
+- 六份核心包：`displaykvm-<version>-darwin-{amd64,arm64}.tar.gz`、`displaykvm-<version>-linux-{amd64,arm64}.tar.gz`、`displaykvm-<version>-windows-{amd64,arm64}.zip`
+- 一份 macOS arm64 桌面包：`displaykvm-desktop-<plist-version>-darwin-arm64.tar.gz`（沿用 app 实际 `CFBundleShortVersionString`）
+- 两份 Windows 桌面 ZIP：`displaykvm-desktop-<version>-windows-{amd64,arm64}.zip`
+- 两份 Linux GTK3 桌面包：`displaykvm-desktop-<version>-linux-{amd64,arm64}.tar.gz`
 
 [Actions](https://github.com/orzlees/display-kvm/actions) 和 [Releases](https://github.com/orzlees/display-kvm/releases) 是查询入口，不代表某个候选已经构建或发布成功。仅在实际运行成功、工件可下载且 SHA256、版本、架构、许可证核验通过后，才把对应候选记为可交付；最终验证记录应提供运行、标签及下载证据。
 
@@ -27,7 +32,7 @@ Actions、Release、源码目录和本地历史候选分开记录。没有本轮
 
 ## 登录启动功能候选
 
-新增的macOS登录启动功能使用当前用户的两个独立登录任务，分别启动服务和桌面；设置方法与生效边界见[使用说明](usage/README.md#macos登录启动与桌面驻留)。本节记录实现范围与待执行检查，最终测试、构建、包装和GUI结果应由独立验收补充，当前不标记通过。
+登录启动功能现已扩展覆盖 macOS、Windows 与 Linux 三端，使用当前用户的两个独立登录任务分别管理服务和桌面；三端设置方法与生效边界见[使用说明](usage/README.md#三端登录启动与桌面驻留)。本节保留 macOS 登录启动候选构建入口与待执行检查，最终测试、构建、包装和GUI结果应由独立验收补充，当前不标记通过。
 
 候选构建使用独占目录，不覆盖 `desktop/bin/DisplayKvm.app` 或任何旧运行目录。在项目根目录执行：
 
