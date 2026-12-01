@@ -36,7 +36,7 @@ check_go_version() {
         [ "$actual_go" = "$expected_go" ] || die "当前Go工具链（$actual_go）与DISPLAYKVM_GO_VERSION（$expected_go）不符"
     fi
 }
-[ "$#" -gt 0 ] || die '用法：package.sh core|desktop|windows --run-id 编号 [--app 路径] [--core-run-id 编号]'
+[ "$#" -gt 0 ] || die '用法：package.sh core|desktop|windows|linux-desktop --run-id 编号 [--app 路径] [--core-run-id 编号]'
 kind=$1
 shift
 run_id=
@@ -58,13 +58,14 @@ case "$run_id" in *[!A-Za-z0-9._-]*) die '运行编号格式无效' ;; esac
 case "$kind" in
     core) [ -z "$app" ] && [ -z "$core_run_id" ] || die 'core不接受--app或--core-run-id' ;;
     desktop) [ -n "$app" ] && [ -z "$core_run_id" ] || die 'desktop必须提供--app且不接受--core-run-id' ;;
+    linux-desktop) [ -n "$app" ] && [ -z "$core_run_id" ] || die 'linux-desktop必须提供--app且不接受--core-run-id' ;;
     windows)
         [ -n "$app" ] || die 'windows必须提供--app'
         case "$core_run_id" in [A-Za-z0-9]*) ;; *) die '必须提供合法核心运行编号' ;; esac
         case "$core_run_id" in *[!A-Za-z0-9._-]*) die '核心运行编号格式无效' ;; esac
         [ "${#core_run_id}" -le 64 ] || die '核心运行编号不能超过64字符'
         ;;
-    *) die '只接受core、desktop或windows' ;;
+    *) die '只接受core、desktop、windows或linux-desktop' ;;
 esac
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS= GOEXPERIMENT=
 export CGO_ENABLED=0 GOAMD64=v1 GOARM64=v8.0
@@ -73,11 +74,13 @@ check_go_version
 if [ ! -e "$root/build/out" ] && [ ! -L "$root/build/out" ]; then mkdir "$root/build/out"; fi
 [ -d "$root/build/out" ] && [ ! -L "$root/build/out" ] || die '输出根目录无效'
 run=$root/build/out/$run_id
-if [ "$kind" = desktop ] || [ "$kind" = windows ]; then
+if [ "$kind" = desktop ] || [ "$kind" = windows ] || [ "$kind" = linux-desktop ]; then
     # 桌面成品只读，包装独占新编号；不会调用原构建脚本或改变原应用签名。
     mkdir "$run" || die '运行编号已存在，请使用新编号'
     if [ "$kind" = desktop ]; then
         printf '%s\n' displaykvm-desktop-v1 > "$run/.displaykvm-run"
+    elif [ "$kind" = linux-desktop ]; then
+        printf '%s\n' displaykvm-linux-desktop-v1 > "$run/.displaykvm-run"
     else
         printf '%s\n' displaykvm-windows-v1 > "$run/.displaykvm-run"
     fi
@@ -100,6 +103,8 @@ cd "$root"
 GOOS=$host_os GOARCH=$host_arch go build -mod=readonly -trimpath -buildvcs=false -o "$run/dist/notices" ./packaging/notices
 if [ "$kind" = desktop ]; then
     "$run/dist/notices" desktop --repo "$root" --run "$run" --app "$app"
+elif [ "$kind" = linux-desktop ]; then
+    "$run/dist/notices" linux-desktop --repo "$root" --run "$run" --app "$app"
 elif [ "$kind" = windows ]; then
     "$run/dist/notices" windows --repo "$root" --run "$run" --app "$app" --core-run "$root/build/out/$core_run_id"
 else

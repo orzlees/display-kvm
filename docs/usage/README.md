@@ -69,7 +69,7 @@ go run ./cmd/displaykvmd -settings /absolute/settings.json
 
 桌面通过 `os.UserConfigDir` 发现本机连接端点，双方须在同一用户与配置环境中运行。Windows 布局与前置条件见 [Windows 候选说明](windows-candidate.md) 与 [包装说明](../../packaging/README.md)。**注：Windows 原生运行、WebView2、原生文件对话框、全局热键、登录启动与真实硬件切换目前仅完成代码、单测与交叉编译验证，尚未在真实 Windows 硬件上完成实机验收。**
 
-**Linux：**运行时后端兼容语义化主版本 `ddcutil >= 2`（`drm_connector_id` 可选，支持通用 VCP 读写），事件源兼容 `systemd >= 252`（`busctl`/`udevadm`）；rc12 随包载荷基线为 Debian 12 / glibc 2.36（`ddcutil 3.0.2` 与 `systemd 258`）。宿主仍需 I2C 设备权限、驱动及 D-Bus/logind/udev 环境，工具不会自动安装服务或修改权限。**注：Linux 随包运行、XDG 自启、全局热键及真实显示器与发行版兼容性目前仅完成代码实现与无头单测验证，尚未在目标 Linux 硬件上完成实机验收。**
+**Linux：**运行时后端兼容语义化主版本 `ddcutil >= 2`（`drm_connector_id` 可选，支持通用 VCP 读写），事件源兼容 `systemd >= 252`（`busctl`/`udevadm`）；核心包随包载荷基线为 Debian 12 / glibc 2.36（`ddcutil 3.0.2` 与 `systemd 258`）。Linux 桌面候选包（`displaykvm-desktop-<version>-linux-<arch>.tar.gz`）基于 Debian 12 与 Wails v3.1.0 GTK3/WebKit2GTK 4.1 构建，内含 `displaykvm`、freedesktop.org 启动器 `DisplayKvm.desktop` 与 512×512 图标 `displaykvm.png`；安装时可将 `displaykvm` 与对应架构 Linux 核心包的 `displaykvmd` 放入同一用户目录，并将 `DisplayKvm.desktop` 放入 `~/.local/share/applications/`（按实际路径更新 `Exec=`）、`displaykvm.png` 放入 `~/.local/share/icons/hicolor/512x512/apps/`。宿主仍需 I2C 设备权限、驱动、GTK 3 / WebKit2GTK 4.1 及 D-Bus/logind/udev 环境，工具不会自动安装服务或修改权限。**注：Linux 桌面 Debian 12 CI 构建、随包运行、XDG 自启、全局热键及真实显示器与发行版兼容性尚未在真实 Linux 硬件或 CI 容器上完成实机验收。**
 
 **本机连接安全：**后台只监听 `127.0.0.1` 随机端口，并将带随机令牌的端点写入用户私有运行目录（macOS/Linux 要求目录权限 `0700`、私有文件权限 `0600`），请勿分享端点或令牌。CLI 全局 `--config-dir DIR` 用于指定客户端连接端点目录，不是后台 `-settings` 完整配置文件路径。内部参数 `-startup-profile PATH` 由登录启动项调用，与 `-settings` 互斥，无需手工编辑。
 
@@ -205,5 +205,5 @@ displaykvm startup disable desktop
 
 ## 构建提示、停止与恢复
 
-- **源码构建桌面端提醒**：执行 `-tags production` 桌面构建（如 `desktop/build-macos.sh` 或 `build/build-windows.sh`）前，须先运行 `sh desktop/build-frontend.sh` 生成 `desktop/uiassets/dist/`；完整工具链要求（Go `>= 1.26.10` / `DISPLAYKVM_GO_VERSION`）见 [构建说明](../../build/README.md)。
+- **源码构建桌面端提醒**：执行 `-tags production` 桌面构建（`desktop/build-macos.sh`、`build/build-windows.sh` 或原生 Debian 12 的 `build/build-linux-desktop.sh`）前，须先运行 `sh desktop/build-frontend.sh` 生成 `desktop/uiassets/dist/`；完整工具链与 Linux GTK3/WebKit2GTK 4.1 依赖要求（Go `>= 1.26.10` / `DISPLAYKVM_GO_VERSION`）见 [构建说明](../../build/README.md)。
 - **停止与恢复**：调整或备份配置前请先停止后台，修改后用 `config check --file /absolute/settings.json` 只读检查再重启。文件恢复失败时后台会停止对应运行能力，切勿将旧状态当作恢复成功。更多排查步骤见 [故障排查](../troubleshooting.md)。

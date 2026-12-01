@@ -100,6 +100,7 @@ def collect_release(args):
         )
     }
     expected.update(f"displaykvm-desktop-{version}-windows-{arch}.zip" for arch in ("amd64", "arm64"))
+    expected.update(f"displaykvm-desktop-{version}-linux-{arch}.tar.gz" for arch in ("amd64", "arm64"))
     found = set()
     mac = []
     for path in sorted(artifacts.rglob("*")):
@@ -125,12 +126,13 @@ def collect_release(args):
             with source.open("rb") as src, (output / source.name).open("xb") as dest:
                 shutil.copyfileobj(src, dest)
         found.add(path.name)
-    if not expected.issubset(found) or len(mac) != 1 or len(found) != 9:
-        raise ValueError("完整发布必须包含六平台核心、macOS arm64 GUI及Windows双架构GUI；不能降级发布")
+    if not expected.issubset(found) or len(mac) != 1 or len(found) != 11:
+        raise ValueError("完整发布必须包含六平台核心、macOS arm64 GUI、Windows双架构GUI及Linux双架构GUI共十一份归档；不能降级发布")
     notes = (
         f"DisplayKVM {version} 候选版\n\n"
         "各归档内保留manifest.json、完整许可、来源材料与SHA256SUMS；归档旁附.sha256。\n"
         "Windows ZIP含同目录displaykvm.exe、displaykvmd.exe、displaykvm-cli.exe；先启动后台再打开桌面，需WebView2 Runtime。\n"
+        "Linux 桌面 tar.gz 含 displaykvm（Wails GTK3/WebKit2GTK 4.1，Debian 12 / glibc 2.36 基线）、DisplayKvm.desktop 与 displaykvm.png；须与对应架构 Linux 核心包内的 displaykvmd 搭配运行。\n"
         "macOS GUI沿用app的真实plist版本；候选包未完成开发者签名/公证。\n"
         "CI通过不替代DDC、USB、登录启动、休眠与多显示器的最终实机验收。\n"
     )

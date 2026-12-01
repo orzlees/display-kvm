@@ -40,7 +40,7 @@ Actual control depends on the monitor, DDC/CI, drivers, and connection path. Whe
 
 **[Get v0.0.1-rc.20261109.1 →](https://github.com/orzlees/display-kvm/releases/tag/v0.0.1-rc.20261109.1)**
 
-Choose an archive for your operating system, CPU architecture, and archive type, then check its matching SHA-256 file. The historical rc12 release contains nine archives and nine checksum files; its [build and release workflow](https://github.com/orzlees/display-kvm/actions/runs/42381983666) passed. Candidate archives containing the rebuilt desktop console and latest core capabilities are still pending generation and release checks.
+Choose an archive for your operating system, CPU architecture, and archive type, then check its matching SHA-256 file. The historical rc12 release contains nine archives and nine checksum files; its [build and release workflow](https://github.com/orzlees/display-kvm/actions/runs/42381983666) passed. The updated candidate release pipeline now targets **eleven archives** (6 core + macOS arm64 desktop + Windows amd64/arm64 desktop + Linux amd64/arm64 GTK3 desktop); candidate archives containing the rebuilt desktop console, Linux desktop packages, and latest core capabilities are still pending CI execution and release verification.
 
 These are prerelease candidates, not full installers, and have no trusted distribution signature. The macOS app uses an ad-hoc signature and is not notarized. Packaged applications still require real-system testing for monitors, USB events, global hotkeys, login startup, and sleep/wake behavior.
 
@@ -51,7 +51,7 @@ These are prerelease candidates, not full installers, and have no trusted distri
 | macOS Apple Silicon | arm64 app candidate with bundled `m1ddc v1.3.1` (input switching and supported standard VCP read/write). Local desktop builds and native `displaykvmd` CGO builds (preserving IOKit USB/wake events) target macOS 13 or later. |
 | macOS Intel | The display-control backend is unavailable. |
 | Windows amd64 / arm64 | Native DXVA2 standard VCP read/write (including brightness/contrast/volume/mute), LG EDID validation expanded up to `4096B` (supporting multi-extension 4K/HDR/DisplayID LG displays), cross-platform native file dialogs, and cross-compiled desktop candidates. Candidate baseline is Windows 10 1803 (build 17134). |
-| Linux amd64 / arm64 | Runtime gates relaxed to `ddcutil >= 2` (with generic VCP read/write and optional `drm_connector_id`) and `systemd >= 252` (`busctl`/`udevadm`), plus `$XDG_CONFIG_HOME/autostart/` login startup. rc12 bundled payloads target Debian 12 / glibc 2.36 (`ddcutil 3.0.2` + `systemd 258`). |
+| Linux amd64 / arm64 | Runtime gates relaxed to `ddcutil >= 2` (with generic VCP read/write and optional `drm_connector_id`) and `systemd >= 252` (`busctl`/`udevadm`), plus `$XDG_CONFIG_HOME/autostart/` login startup. Added Debian 12 / glibc 2.36 GTK3/WebKit2GTK 4.1 desktop build & packaging entries (`build/build-linux-desktop.sh`, `DisplayKvm.desktop`, `displaykvm.png`); Debian 12 CI build execution and real Linux desktop runtime verification are still pending. |
 
 **Implementation and unit-test passes are not evidence of real-system or hardware compatibility.** DDC/CI must be enabled on the monitor, and cabling, docks, drivers, and permissions must allow access. Control while another video input is active depends on the actual connection. See [compatibility and evidence boundaries](docs/compatibility.md) (Chinese).
 
@@ -198,7 +198,15 @@ sh desktop/build-macos.sh
 sh packaging/package.sh desktop --app desktop/bin/DisplayKvm.app --run-id local-desktop
 ```
 
-Linux builds require matching, verified Linux tool payloads; these commands do not generate those payloads on macOS or Windows. Build output, caches, raw validation records, and local configuration are not included in Git. A successful build, unit test run, or cross-compilation does not establish target-system or hardware operation. Follow the [build guide](build/README.md) and [packaging guide](packaging/README.md) (both Chinese) for prerequisites, outputs, and arguments.
+Build and package a Linux GTK3 desktop candidate on a native Debian 12 (`amd64` / `arm64`) host (requires `build-essential`, `pkg-config`, `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libglib2.0-dev`, `libsoup-3.0-dev`, `libx11-dev`, and prefetched desktop module cache):
+
+```sh
+sh desktop/build-frontend.sh
+sh build/build-linux-desktop.sh --target linux-amd64 --version 0.0.1-dev --run-id local-linux-gui
+sh packaging/package.sh linux-desktop --app build/out/local-linux-gui/stage/displaykvm --run-id local-linux-desktop
+```
+
+Linux tool payloads and native Linux GTK3 desktop binaries cannot be built on macOS or Windows; run them on matching native Linux hosts or the Debian 12 CI container. Build output, caches, raw validation records, and local configuration are not included in Git. A successful build, unit test run, or cross-compilation does not establish target-system, Debian 12 CI build, or hardware operation. Follow the [build guide](build/README.md) and [packaging guide](packaging/README.md) (both Chinese) for prerequisites, outputs, and arguments.
 
 </details>
 

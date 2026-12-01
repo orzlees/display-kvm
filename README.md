@@ -40,7 +40,7 @@
 
 **[获取 v0.0.1-rc.20261109.1 →](https://github.com/orzlees/display-kvm/releases/tag/v0.0.1-rc.20261109.1)**
 
-按操作系统、CPU 架构和归档类型选择文件，再核对对应的 SHA-256 校验文件。rc12 发布包含九份归档及九份对应校验文件，[该版本构建与发布流程](https://github.com/orzlees/display-kvm/actions/runs/42381983666)已通过；包含本轮桌面重构与核心新特性的新候选归档尚待生成与发布校验。
+按操作系统、CPU 架构和归档类型选择文件，再核对对应的 SHA-256 校验文件。历史 rc12 发布包含九份归档及对应校验文件，[该版本构建与发布流程](https://github.com/orzlees/display-kvm/actions/runs/42381983666)已通过；新版候选发布流水线已扩展为**十一份归档**（六份核心 + macOS arm64 桌面 + Windows amd64/arm64 桌面 + Linux amd64/arm64 GTK3 桌面），包含本轮桌面重构、Linux 桌面构建入口与核心新特性的新候选归档尚待在 CI 中生成并完成发布校验。
 
 这些是预发布候选，不是正式安装包，也未提供受信任的分发签名；macOS 使用 ad-hoc 签名且未经公证。发布包尚未完成全平台实机验证，真实显示器、USB、全局热键、登录自启与睡眠唤醒行为仍需在目标硬件上核验。
 
@@ -51,7 +51,7 @@
 | macOS Apple Silicon | arm64 桌面候选，随包使用固定版本 `m1ddc v1.3.1`（支持输入切换及受支持的标准 VCP 读写）；本地桌面构建与本机 `displaykvmd` CGO（保留 IOKit USB/唤醒事件）最低部署版本为 macOS 13。 |
 | macOS Intel | 显示器控制后端尚不可用。 |
 | Windows amd64 / arm64 | 原生 DXVA2 标准 VCP 读写（含亮度/对比度/音量/静音）、LG EDID 校验扩展至 `4096B`（支持多扩展块 4K/HDR/DisplayID LG 屏）、跨平台原生文件对话框与桌面交叉编译候选；最低候选基线为 Windows 10 1803（build 17134）。 |
-| Linux amd64 / arm64 | 运行时放宽兼容 `ddcutil >= 2`（含通用 VCP 读写，`drm_connector_id` 可选）与 `systemd >= 252`（`busctl`/`udevadm`），已实现 `$XDG_CONFIG_HOME/autostart/` 登录自启；rc12 随包载荷基线为 Debian 12 / glibc 2.36（`ddcutil 3.0.2` + `systemd 258`）。 |
+| Linux amd64 / arm64 | 运行时放宽兼容 `ddcutil >= 2`（含通用 VCP 读写，`drm_connector_id` 可选）与 `systemd >= 252`（`busctl`/`udevadm`），已实现 `$XDG_CONFIG_HOME/autostart/` 登录自启；新增 Debian 12 / glibc 2.36 基线的 GTK3/WebKit2GTK 4.1 桌面构建与打包入口（`build/build-linux-desktop.sh`，含 `DisplayKvm.desktop` 与 `displaykvm.png`），CI 构建与真实 Linux 桌面运行仍待验收。 |
 
 **以上实现与单元测试通过不代表对应系统或硬件已完成实机验收。** 显示器需开启 DDC/CI，线缆、扩展坞、驱动和权限也须允许访问；本机切到非当前输入后能否继续控制，取决于实际链路。完整边界见[兼容说明](docs/compatibility.md)。
 
@@ -200,7 +200,17 @@ sh packaging/package.sh desktop \
   --run-id local-desktop
 ```
 
-上面的命令不会在 macOS 或 Windows 上生成 Linux 随包工具载荷；Linux 构建需另行准备匹配且已验证的载荷。构建输出、缓存、原始验证记录和本地配置不纳入 Git。构建、单测或交叉编译通过仅证明软件可构建，不代表目标系统或真实硬件已运行验证。详细前置条件、输出与参数见[构建说明](build/README.md)和[包装说明](packaging/README.md)。
+在原生 Debian 12（amd64 / arm64）宿主构建并包装 Linux 桌面候选（需先安装 `build-essential`、`pkg-config`、`libgtk-3-dev`、`libwebkit2gtk-4.1-dev`、`libglib2.0-dev`、`libsoup-3.0-dev`、`libx11-dev` 并预取桌面模块缓存）：
+
+```sh
+sh desktop/build-frontend.sh
+sh build/build-linux-desktop.sh --target linux-amd64 --version 0.0.1-dev --run-id local-linux-gui
+sh packaging/package.sh linux-desktop \
+  --app build/out/local-linux-gui/stage/displaykvm \
+  --run-id local-linux-desktop
+```
+
+上面的命令不会在 macOS 或 Windows 上生成 Linux 随包工具载荷或原生 Linux GTK3 桌面二进制；Linux 构建需在对应架构的原生 Linux 宿主（或 Debian 12 CI 容器）执行。构建输出、缓存、原始验证记录和本地配置不纳入 Git。构建、单测或交叉编译通过仅证明软件可构建，不代表目标系统、CI Debian 12 构建或真实硬件已运行验证。详细前置条件、输出与参数见[构建说明](build/README.md)和[包装说明](packaging/README.md)。
 
 </details>
 

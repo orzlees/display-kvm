@@ -155,15 +155,15 @@ func main() {
 
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("缺少record-core、record-windows、core、desktop或windows模式")
+		return errors.New("缺少record-core、record-windows、record-linux-desktop、core、desktop、windows或linux-desktop模式")
 	}
 	flags := flag.NewFlagSet("notices", flag.ContinueOnError)
 	repoFlag := flags.String("repo", "", "项目根")
 	runFlag := flags.String("run", "", "本次独占目录")
 	version := flags.String("version", "", "归档标签，不注入程序版本")
-	app := flags.String("app", "", "既有macOS应用包或Windows桌面程序")
+	app := flags.String("app", "", "既有macOS应用包、Windows桌面程序或Linux桌面程序")
 	coreRun := flags.String("core-run", "", "Windows配套核心构建目录")
-	target := flags.String("target", "", "Windows桌面目标")
+	target := flags.String("target", "", "Windows或Linux桌面目标")
 	linuxRun := flags.String("linux-tools-run", "", "build/out下已完成的原生Linux工具目录")
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		return err
@@ -194,12 +194,17 @@ func run() error {
 		return err
 	}
 	expectedOwner := "displaykvm-core-v1\n"
-	if os.Args[1] == "desktop" {
+	switch os.Args[1] {
+	case "desktop":
 		expectedOwner = "displaykvm-desktop-v1\n"
-	} else if os.Args[1] == "record-windows" {
+	case "record-windows":
 		expectedOwner = "displaykvm-windows-build-v1\n"
-	} else if os.Args[1] == "windows" {
+	case "windows":
 		expectedOwner = "displaykvm-windows-v1\n"
+	case "record-linux-desktop":
+		expectedOwner = "displaykvm-linux-desktop-build-v1\n"
+	case "linux-desktop":
+		expectedOwner = "displaykvm-linux-desktop-v1\n"
 	}
 	if string(owner) != expectedOwner {
 		return errors.New("运行目录身份不匹配")
@@ -236,12 +241,16 @@ func run() error {
 		return writeJSON(filepath.Join(runDir, "build.json"), buildRecord{Schema: 1, Toolchain: toolchain, VersionLabel: *version, SourceRevision: revision, SourceModified: modified, SourceContentSHA256: sourceHash, Binaries: binaries, LinuxPayloads: linuxPayloads})
 	case "record-windows":
 		return recordWindows(repo, runDir, *version, *target)
+	case "record-linux-desktop":
+		return recordLinuxDesktop(repo, runDir, *version, *target)
 	case "core":
 		return packageCore(repo, runDir)
 	case "desktop":
 		return packageDesktop(repo, runDir, *app)
 	case "windows":
 		return packageWindows(repo, runDir, *app, *coreRun)
+	case "linux-desktop":
+		return packageLinuxDesktop(repo, runDir, *app)
 	default:
 		return errors.New("未知模式")
 	}
@@ -435,6 +444,31 @@ func allowedCoreCGO(goos, program string) []string {
 	return []string{"0"}
 }
 
+// buildTagsMatch 按集合精确比较 Go -tags 参数，允许同一标签集合顺序不同（例如 production,gtk3 与 gtk3,production），
+// 同时严格拒绝缺失、重复或额外未预期标签。
+func buildTagsMatch(actual, expected string) bool {
+	parse := func(raw string) ([]string, bool) {
+		if raw == "" {
+			return nil, true
+		}
+		parts := strings.Split(raw, ",")
+		seen := make(map[string]bool, len(parts))
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if part == "" || strings.TrimSpace(part) != part || seen[part] {
+				return nil, false
+			}
+			seen[part] = true
+			out = append(out, part)
+		}
+		sort.Strings(out)
+		return out, true
+	}
+	a, okA := parse(actual)
+	b, okB := parse(expected)
+	return okA && okB && reflect.DeepEqual(a, b)
+}
+
 func validateBinaryBuildInfo(info *debug.BuildInfo, entry, goos, goarch string, allowedCGO []string, tags string) (string, map[string]string, error) {
 	settings := make(map[string]string)
 	for _, setting := range info.Settings {
@@ -448,17 +482,19 @@ func validateBinaryBuildInfo(info *debug.BuildInfo, entry, goos, goarch string, 
 			break
 		}
 	}
-	if info.GoVersion != toolchain || info.Path != entry || settings["GOOS"] != goos || settings["GOARCH"] != goarch || !cgoAllowed || settings["-tags"] != tags || settings["-trimpath"] != "true" {
+	if info.GoVersion != toolchain || info.Path != entry || settings["GOOS"] != goos || settings["GOARCH"] != goarch || !cgoAllowed || !buildTagsMatch(settings["-tags"], tags) || settings["-trimpath"] != "true" {
 		return "", nil, errors.New("二进制工具链、入口、目标、CGO、标签或trimpath与构建契约不符")
 	}
 	if actualCGO == "1" {
-		if goos != "darwin" {
-			return "", nil, errors.New("仅darwin目标允许启用CGO")
-		}
-		for _, key := range []string{"CGO_CFLAGS", "CGO_LDFLAGS"} {
-			if value, ok := settings[key]; ok && value != "-mmacosx-version-min=13.0" {
-				return "", nil, errors.New("CGO参数与构建契约不符")
+		if goos == "darwin" {
+			for _, key := range []string{"CGO_CFLAGS", "CGO_LDFLAGS"} {
+				if value, ok := settings[key]; ok && value != "-mmacosx-version-min=13.0" {
+					return "", nil, errors.New("CGO参数与构建契约不符")
+				}
 			}
+		} else if !(goos == "linux" && entry == projectModule+"/desktop") {
+			// 仅 macOS 目标与 Linux Wails GTK3 桌面允许启用 CGO；Linux/Windows 核心程序仍严格禁用 CGO。
+			return "", nil, errors.New("仅darwin或linux桌面目标允许启用CGO")
 		}
 	}
 	if info.Main.Path != projectModule && info.Main.Path != projectModule+"/desktop" {
@@ -567,7 +603,7 @@ func linkedModules(repo, runDir string, record binaryRecord, info *debug.BuildIn
 	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
 	env := map[string]string{"GOENV": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "GOPROXY": "off", "GOSUMDB": "off", "GOFLAGS": "", "GOEXPERIMENT": "", "GOOS": record.GOOS, "GOARCH": record.GOARCH, "CGO_ENABLED": record.CGO, "GOAMD64": "v1", "GOARM64": "v8.0", "GOMODCACHE": filepath.Join(runDir, "cache", "gomod"), "GOCACHE": filepath.Join(runDir, "cache", "build"), "GOTMPDIR": filepath.Join(runDir, "cache", "tmp"), "TMPDIR": filepath.Join(runDir, "cache", "tmp")}
-	if record.CGO == "1" {
+	if record.CGO == "1" && record.GOOS == "darwin" {
 		env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
 		env["CGO_CFLAGS"], env["CGO_LDFLAGS"] = "-mmacosx-version-min=13.0", "-mmacosx-version-min=13.0"
 		for _, setting := range info.Settings {

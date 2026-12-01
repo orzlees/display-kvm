@@ -25,7 +25,7 @@ sh packaging/package.sh core --run-id local-core
 sh desktop/build-frontend.sh
 ```
 
-`desktop/build-frontend.sh` 在 `desktop/frontend/` 中执行 `npm ci` 与生产构建并输出 `desktop/uiassets/dist/index.html`；随后 macOS 与 Windows 离线桌面构建脚本会校验该产物已存在再编译。
+`desktop/build-frontend.sh` 在 `desktop/frontend/` 中执行 `npm ci` 与生产构建并输出 `desktop/uiassets/dist/index.html`；随后 macOS、Windows 与 Linux 离线桌面构建脚本会校验该产物已存在再编译。
 
 macOS Apple Silicon 本地构建与打包：
 
@@ -43,13 +43,24 @@ sh build/build-windows.sh --target windows-amd64 --version 0.0.1-dev --run-id lo
 sh packaging/package.sh windows --run-id local-win-pkg --app build/out/local-win-gui/displaykvm.exe --core-run-id <core-run-id>
 ```
 
-macOS 桌面构建需要 Xcode/Clang、CGO 与原生 `arm64` 宿主，应用最低部署声明为 macOS 13，当前签名为本地 ad-hoc 签名且未经公证。Windows 桌面构建产物未签名且需目标系统具备对应架构的 WebView2 Runtime。Linux 与 macOS Intel 桌面尚无已验证的构建与运行记录。
+Linux 双架构（`amd64` / `arm64`）原生 Debian 12 GTK3 桌面构建与打包：
+
+- **构建前置**：须在对应原生架构的 Debian 12（glibc 2.36 基线）宿主执行，先安装 `build-essential`、`pkg-config`、`libgtk-3-dev`、`libwebkit2gtk-4.1-dev`、`libglib2.0-dev`、`libsoup-3.0-dev`、`libx11-dev`（精确对应 Wails v3.1.0 `-tags production,gtk3` 的 `pkg-config` 依赖），预取 `desktop/.cache/gomod`，并先运行 `sh desktop/build-frontend.sh` 生成 `desktop/uiassets/dist/index.html`。
+- **随包资源**：脚本以 `CGO_ENABLED=1` 与 `-tags production,gtk3` 编译 `displaykvm`，连同 freedesktop.org 启动器 `desktop/build/linux/DisplayKvm.desktop` 与 512×512 图标 `desktop/build/linux/displaykvm.png` 暂存并经 `packaging/notices` 校验 ELF/glibc 基线、白名单与来源哈希；归档名为 `displaykvm-desktop-<version>-linux-<arch>.tar.gz`。
+
+```sh
+sh desktop/build-frontend.sh
+sh build/build-linux-desktop.sh --target linux-amd64 --version 0.0.1-dev --run-id local-linux-gui
+sh packaging/package.sh linux-desktop --run-id local-linux-pkg --app build/out/local-linux-gui/stage/displaykvm
+```
+
+macOS 桌面构建需要 Xcode/Clang、CGO 与原生 `arm64` 宿主，应用最低部署声明为 macOS 13，当前签名为本地 ad-hoc 签名且未经公证。Windows 桌面构建产物未签名且需目标系统具备对应架构的 WebView2 Runtime。Linux 桌面构建产物未签名，须搭配对应架构 Linux 核心包内的 `displaykvmd` 后台及系统 GTK 3 / WebKit2GTK 4.1 运行库使用；**当前从 macOS 宿主尚未在真实 Linux 硬件或 GitHub Actions Debian 12 容器中实际执行 Linux 桌面构建与运行验证**。macOS Intel 桌面尚无已验证的构建与运行记录。
 
 ## 离线纪律与 CI 工作流
 
 本地 Go 构建脚本统一使用隔离缓存、`GOENV=off`、`GOWORK=off`、`GOTOOLCHAIN=local`、`GOPROXY=off`、`GOSUMDB=off` 与 `-mod=readonly`。依赖须事先按锁定清单准备；缺少缓存或缺少前端 `dist/index.html` 时构建会直接失败，避免隐式下载或改写模块。实际工具链版本、构建目标、参数和哈希随工件记录。
 
 - [跨平台单测工作流](../.github/workflows/ci-test.yml)：在 `push`、`pull_request` 及手动触发时，于 Ubuntu、macOS 与 Windows runner 上执行 Go 核心、CLI 与桌面契约单测及 `go vet`（Go `^1.26.10`）。
-- [候选构建与发布工作流](../.github/workflows/build.yml)：在 `workflow_dispatch` 或推送 `v*` 标签时运行，先执行前端构建与测试（`frontend-build`）及跨平台测试/Linux 工具载荷门禁，再调用离线构建与打包入口生成九份候选归档。
+- [候选构建与发布工作流](../.github/workflows/build.yml)：在 `workflow_dispatch` 或推送 `v*` 标签时运行，先执行前端构建与测试（`frontend-build`）及跨平台测试/Linux 工具载荷门禁，再调用离线构建与打包入口生成**十一份候选归档**（六份核心 + macOS arm64 桌面 + Windows amd64/arm64 桌面 + Linux amd64/arm64 GTK3 桌面）。
 
 CI 交叉构建与无头单测通过不替代目标主机、桌面宿主和真实显示器的实机测试。参阅 [包装说明](../packaging/README.md) 与 [发布检查](../docs/releases.md)。

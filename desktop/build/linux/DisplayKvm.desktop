@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DisplayKVM
+GenericName=Display Input Switcher
+Comment=Switch monitor inputs and DDC/CI controls between computers
+Comment[zh_CN]=在多台电脑之间切换显示器输入源与 DDC/CI 控制
+Exec=displaykvm
+Icon=displaykvm
+Terminal=false
+Categories=Utility;Settings;System;
+StartupNotify=true
+StartupWMClass=displaykvm

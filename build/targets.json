@@ -35,18 +35,22 @@
     "targets": [
       {"id": "darwin-arm64", "goos": "darwin", "goarch": "arm64", "cgo_enabled": "1", "tags": ["production"], "entry": "sh desktop/build-macos.sh", "app": "desktop/bin/DisplayKvm.app", "status": "native-build-entry", "minimum_macos_declaration": "13.0.0", "signing": "local-ad-hoc", "limitations": "脚本与包装均校验Go>=1.26.10（支持DISPLAYKVM_GO_VERSION显式覆盖）并动态记录实际工具链版本及Info.plist；发布签名、公证与硬件未验证"},
       {"id": "windows-amd64", "goos": "windows", "goarch": "amd64", "cgo_enabled": "0", "tags": ["production"], "entry": "sh build/build-windows.sh --target windows-amd64 --version <label> --run-id <gui-id>", "app": "build/out/<gui-id>/displaykvm.exe", "package_entry": "sh packaging/package.sh windows --run-id <package-id> --app build/out/<gui-id>/displaykvm.exe --core-run-id <core-id>", "archive": "zip", "status": "candidate-build-entry", "signing": "unsigned", "limitations": "编译入口与原生无屏测试工作流已提供但未执行；Windows10/11及相应架构WebView2 Runtime为运行前提；运行、登录启动与硬件待验收"},
-      {"id": "windows-arm64", "goos": "windows", "goarch": "arm64", "cgo_enabled": "0", "tags": ["production"], "entry": "sh build/build-windows.sh --target windows-arm64 --version <label> --run-id <gui-id>", "app": "build/out/<gui-id>/displaykvm.exe", "package_entry": "sh packaging/package.sh windows --run-id <package-id> --app build/out/<gui-id>/displaykvm.exe --core-run-id <core-id>", "archive": "zip", "status": "candidate-build-entry", "signing": "unsigned", "limitations": "保留arm64 GUI构建与原生Windows测试入口；未生成或验证真实WindowsZIP，运行、登录启动与硬件待验收"}
+      {"id": "windows-arm64", "goos": "windows", "goarch": "arm64", "cgo_enabled": "0", "tags": ["production"], "entry": "sh build/build-windows.sh --target windows-arm64 --version <label> --run-id <gui-id>", "app": "build/out/<gui-id>/displaykvm.exe", "package_entry": "sh packaging/package.sh windows --run-id <package-id> --app build/out/<gui-id>/displaykvm.exe --core-run-id <core-id>", "archive": "zip", "status": "candidate-build-entry", "signing": "unsigned", "limitations": "保留arm64 GUI构建与原生Windows测试入口；未生成或验证真实WindowsZIP，运行、登录启动与硬件待验收"},
+      {"id": "linux-amd64", "goos": "linux", "goarch": "amd64", "cgo_enabled": "1", "tags": ["production", "gtk3"], "baseline": "debian-12-glibc-2.36", "entry": "sh build/build-linux-desktop.sh --target linux-amd64 --version <label> --run-id <gui-id>", "app": "build/out/<gui-id>/stage/displaykvm", "package_entry": "sh packaging/package.sh linux-desktop --run-id <package-id> --app build/out/<gui-id>/stage/displaykvm", "archive": "tar.gz", "status": "candidate-build-entry", "signing": "unsigned", "limitations": "需原生Debian12 amd64宿主与GTK3/WebKit2GTK 4.1/X11开发包构建，并先执行desktop/build-frontend.sh；配套Linux核心包的displaykvmd独立分发；真实Linux桌面运行、托盘、热键、登录启动与硬件待验收"},
+      {"id": "linux-arm64", "goos": "linux", "goarch": "arm64", "cgo_enabled": "1", "tags": ["production", "gtk3"], "baseline": "debian-12-glibc-2.36", "entry": "sh build/build-linux-desktop.sh --target linux-arm64 --version <label> --run-id <gui-id>", "app": "build/out/<gui-id>/stage/displaykvm", "package_entry": "sh packaging/package.sh linux-desktop --run-id <package-id> --app build/out/<gui-id>/stage/displaykvm", "archive": "tar.gz", "status": "candidate-build-entry", "signing": "unsigned", "limitations": "需原生Debian12 arm64宿主与GTK3/WebKit2GTK 4.1/X11开发包构建，并先执行desktop/build-frontend.sh；配套Linux核心包的displaykvmd独立分发；真实Linux桌面运行、托盘、热键、登录启动与硬件待验收"}
     ],
     "windows_programs": ["displaykvm.exe", "displaykvmd.exe", "displaykvm-cli.exe"],
     "windows_start_order": "displaykvmd.exe后台先启动，再打开displaykvm.exe；登录项分别管理",
-    "other_targets": "Linux及macOS Intel桌面无已验证构建运行记录；Windows双架构入口已提供但尚无真实构建运行记录"
+    "linux_desktop_assets": ["displaykvm", "DisplayKvm.desktop", "displaykvm.png"],
+    "linux_desktop_pkg_config": ["gtk+-3.0", "gdk-3.0", "webkit2gtk-4.1", "glib-2.0", "gobject-2.0", "gio-unix-2.0", "libsoup-3.0", "x11"],
+    "other_targets": "macOS Intel桌面无已验证构建运行记录；Linux双架构与Windows双架构桌面构建入口已提供，但尚无真实桌面运行记录"
   },
   "ci": {
     "entry": ".github/workflows/build.yml",
     "test_workflow": ".github/workflows/ci-test.yml",
-    "full_candidate_gate": "原生Debian12双架构真实Linux载荷与来源许可通过，且Linux、macOS与双架构Windows原生无屏测试通过，再放行六核心与GUI候选",
+    "full_candidate_gate": "原生Debian12双架构真实Linux载荷与来源许可通过，且Linux、macOS与双架构Windows原生无屏测试通过，再放行六核心与五份桌面GUI候选",
     "publish": "push v*标签，或workflow_dispatch显式publish=true并指定与当前提交匹配的已存在release_tag；普通手动构建只上传artifact",
-    "release_materials": "六核心+macOS arm64 GUI+Windows双架构GUI共九份归档及SHA256；许可与source随包保留，缺失即阻止发布",
+    "release_materials": "六核心+macOS arm64 GUI+Windows双架构GUI+Linux双架构GUI共十一份归档及SHA256；许可与source随包保留，缺失即阻止发布",
     "execution_status": "仅实现入口，未执行Actions、下载验证或Release发布；runner及GITHUB_TOKEN实际权限待验收"
   },
   "output_root": "build/out/<run-id>",

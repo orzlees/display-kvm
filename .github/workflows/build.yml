@@ -835,8 +835,152 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  desktop-linux-amd64:
+    needs: [prepare, frontend-build, core]
+    runs-on: ubuntu-24.04
+    # 固定官方 Debian 12 多架构 index（与 linux-tools 同一 glibc 2.36 基线），原生运行 amd64 镜像。
+    container:
+      image: debian:12-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+    env:
+      BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+      BUILD_ARCH: amd64
+      GUI_RUN_ID: ci-linuxgui-amd64-${{ github.run_id }}-${{ github.run_attempt }}
+      PACKAGE_RUN_ID: ci-linuxpkg-amd64-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: 安装 Debian 12 构建工具与 Wails v3.1.0 GTK3/WebKit2GTK/X11 开发包
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(dpkg --print-architecture)" = "$BUILD_ARCH"
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          # 精确对应 Wails v3.1.0 (-tags production,gtk3) 的 cgo pkg-config 依赖：
+          # gtk+-3.0, gdk-3.0, webkit2gtk-4.1, glib-2.0, gobject-2.0, gio-unix-2.0, libsoup-3.0, x11。
+          apt-get install -y --no-install-recommends \
+            ca-certificates git tar gzip xz-utils build-essential pkg-config \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libglib2.0-dev libsoup-3.0-dev libx11-dev
+          pkg-config --exists gtk+-3.0 gdk-3.0 webkit2gtk-4.1 glib-2.0 gobject-2.0 gio-unix-2.0 libsoup-3.0 x11
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          architecture: amd64
+          check-latest: false
+          cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: ci-input/frontend
+      - name: 解压前端产物至 desktop/uiassets/dist
+        run: |
+          set -eu
+          test -f ci-input/frontend/frontend-dist.tar.gz
+          test -f ci-input/frontend/frontend-licenses.json
+          mkdir -p desktop/uiassets/dist
+          tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
+          test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
+      - name: 显式预取锁定桌面依赖
+        run: |
+          set -eu
+          export GOMODCACHE="$PWD/desktop/.cache/gomod" GOCACHE="$PWD/desktop/.cache/build"
+          export GOTMPDIR="$PWD/desktop/.cache/tmp" TMPDIR="$PWD/desktop/.cache/tmp"
+          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+          mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
+          go -C desktop mod download $DESKTOP_MODULES
+      - name: 原生 Linux amd64 GTK3 桌面构建与离线许可包装
+        run: |
+          set -eu
+          sh build/build-linux-desktop.sh --target "linux-$BUILD_ARCH" --version "$BUILD_VERSION" --run-id "$GUI_RUN_ID"
+          sh packaging/package.sh linux-desktop --run-id "$PACKAGE_RUN_ID" --app "build/out/$GUI_RUN_ID/stage/displaykvm"
+      - name: 保留 Linux amd64 GUI 候选
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: candidate-linux-desktop-amd64
+          path: |
+            build/out/${{ env.PACKAGE_RUN_ID }}/dist/*.tar.gz
+            build/out/${{ env.PACKAGE_RUN_ID }}/dist/*.sha256
+            build/out/${{ env.PACKAGE_RUN_ID }}/dist/archives.json
+          if-no-files-found: error
+          retention-days: 30
+
+  desktop-linux-arm64:
+    needs: [prepare, frontend-build, core]
+    runs-on: ubuntu-24.04-arm
+    # 固定官方 Debian 12 多架构 index（与 linux-tools 同一 glibc 2.36 基线），原生运行 arm64 镜像。
+    container:
+      image: debian:12-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+    env:
+      BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+      BUILD_ARCH: arm64
+      GUI_RUN_ID: ci-linuxgui-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+      PACKAGE_RUN_ID: ci-linuxpkg-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: 安装 Debian 12 构建工具与 Wails v3.1.0 GTK3/WebKit2GTK/X11 开发包
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(dpkg --print-architecture)" = "$BUILD_ARCH"
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          # 精确对应 Wails v3.1.0 (-tags production,gtk3) 的 cgo pkg-config 依赖：
+          # gtk+-3.0, gdk-3.0, webkit2gtk-4.1, glib-2.0, gobject-2.0, gio-unix-2.0, libsoup-3.0, x11。
+          apt-get install -y --no-install-recommends \
+            ca-certificates git tar gzip xz-utils build-essential pkg-config \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libglib2.0-dev libsoup-3.0-dev libx11-dev
+          pkg-config --exists gtk+-3.0 gdk-3.0 webkit2gtk-4.1 glib-2.0 gobject-2.0 gio-unix-2.0 libsoup-3.0 x11
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          architecture: arm64
+          check-latest: false
+          cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: ci-input/frontend
+      - name: 解压前端产物至 desktop/uiassets/dist
+        run: |
+          set -eu
+          test -f ci-input/frontend/frontend-dist.tar.gz
+          test -f ci-input/frontend/frontend-licenses.json
+          mkdir -p desktop/uiassets/dist
+          tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
+          test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
+      - name: 显式预取锁定桌面依赖
+        run: |
+          set -eu
+          export GOMODCACHE="$PWD/desktop/.cache/gomod" GOCACHE="$PWD/desktop/.cache/build"
+          export GOTMPDIR="$PWD/desktop/.cache/tmp" TMPDIR="$PWD/desktop/.cache/tmp"
+          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+          mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
+          go -C desktop mod download $DESKTOP_MODULES
+      - name: 原生 Linux arm64 GTK3 桌面构建与离线许可包装
+        run: |
+          set -eu
+          sh build/build-linux-desktop.sh --target "linux-$BUILD_ARCH" --version "$BUILD_VERSION" --run-id "$GUI_RUN_ID"
+          sh packaging/package.sh linux-desktop --run-id "$PACKAGE_RUN_ID" --app "build/out/$GUI_RUN_ID/stage/displaykvm"
+      - name: 保留 Linux arm64 GUI 候选
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: candidate-linux-desktop-arm64
+          path: |
+            build/out/${{ env.PACKAGE_RUN_ID }}/dist/*.tar.gz
+            build/out/${{ env.PACKAGE_RUN_ID }}/dist/*.sha256
+            build/out/${{ env.PACKAGE_RUN_ID }}/dist/archives.json
+          if-no-files-found: error
+          retention-days: 30
+
   release:
-    needs: [prepare, core, desktop-windows, desktop-macos-arm64]
+    needs: [prepare, core, desktop-windows, desktop-macos-arm64, desktop-linux-amd64, desktop-linux-arm64]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     # 写权限只给予全部门控通过后的发布job；构建和测试仅可读仓库。
@@ -856,7 +1000,7 @@ jobs:
         with:
           pattern: candidate-*
           path: ci-candidates
-      - name: 要求全部九份候选并复核归档摘要
+      - name: 要求全部十一份候选并复核归档摘要
         run: python3 build/ci-artifacts.py collect-release --version "$BUILD_VERSION" --artifacts ci-candidates --output ci-release
       - name: 保存通过发布前校验的下载材料
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
