@@ -73,7 +73,7 @@ func TestLaunchOptionsPlatformWindowDefaults(t *testing.T) {
 	if macWin.Width != 1080 || macWin.Height != 720 || macWin.MinWidth != 860 || macWin.MinHeight != 580 {
 		t.Fatalf("窗口默认与最小尺寸不符合计划：%+v", macWin)
 	}
-	if macWin.Mac.TitleBar != application.MacTitleBarHiddenInset || macWin.Mac.InvisibleTitleBarHeight != 38 {
+	if macWin.Mac.TitleBar != application.MacTitleBarHiddenInset || macWin.Mac.InvisibleTitleBarHeight != 52 {
 		t.Fatalf("macOS 必须启用公开 API MacTitleBarHiddenInset：%+v", macWin.Mac)
 	}
 	if macWin.BackgroundType != application.BackgroundTypeSolid || macWin.BackgroundColour != LightSurfaceColour {

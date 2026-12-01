@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
@@ -27,6 +27,7 @@ import {
 import type { BadgeTone, SelectOption } from '../../components/ui';
 import { useApp } from '../../context/AppContext';
 import { api, ApiError } from '../../lib/api';
+import { reconcileAfterCommitApply } from '../../lib/commitSync';
 import type {
   CommitStatus,
   ScheduleItem,
@@ -114,7 +115,7 @@ export interface SchedulesTabProps {
 }
 
 export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
-  const { t, locale, toast } = useApp();
+  const { daemon, t, locale, toast, reconnect } = useApp();
 
   const [form, setForm] = useState<ScheduleFormState | null>(null);
   const [formError, setFormError] = useState('');
@@ -128,6 +129,12 @@ export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
     summary: string;
   } | null>(null);
   const [commitBusy, setCommitBusy] = useState(false);
+  const unmountAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    unmountAbortRef.current = controller;
+    return () => controller.abort();
+  }, []);
 
   const statusById = useMemo(() => {
     const map = new Map<string, (typeof state.statuses)[number]>();
@@ -356,12 +363,41 @@ export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
       });
       if (resp.commit) {
         setPendingCommit((prev) => (prev ? { ...prev, commit: resp.commit! } : null));
-        if (resp.commit.phase === 'applied') {
-          toast({ title: t('schedules.notice.sent', 'Schedule changes applied.'), tone: 'success' });
-          setForm(null);
-          setPendingCommit(null);
-          await onRefresh();
-        }
+      }
+      // 常驻热重载模式下 Apply 即返回 applied 且连接保持在线（0 次重连瞬时完成）；
+      // 仅当旧版后台或真实断连时才走有界只读重连与状态查询兜底（绝不重放 Apply）。
+      const signal = unmountAbortRef.current?.signal;
+      const synced = await reconcileAfterCommitApply({
+        commit: resp.commit ?? pendingCommit.commit,
+        alreadyConnected:
+          daemon.connected &&
+          (resp.commit?.phase === 'applied' || resp.commit?.phase === 'failed'),
+        reconnect: () => reconnect({ silent: true }),
+        queryCommit: (commitId) => api.querySchedulesCommit(commitId),
+        signal,
+      });
+      if (signal?.aborted) return;
+      if (synced.latestCommit) {
+        setPendingCommit((prev) => (prev ? { ...prev, commit: synced.latestCommit! } : null));
+      }
+      if (synced.reconnected && synced.commitPhase === 'applied') {
+        toast({ title: t('schedules.notice.sent', 'Schedule changes applied.'), tone: 'success' });
+        setForm(null);
+        setPendingCommit(null);
+        await onRefresh();
+      } else if (synced.reconnected && synced.commitPhase === 'failed') {
+        toast({
+          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
+          tone: 'danger',
+        });
+      } else if (!synced.reconnected) {
+        toast({
+          title: t(
+            'devices.notice.reconnecting_pending',
+            'Commit submitted; daemon is still restarting. Query status or reconnect shortly.',
+          ),
+          tone: 'warning',
+        });
       }
     } catch (err) {
       toast({ title: err instanceof ApiError ? err.message : String(err), tone: 'danger' });
@@ -374,15 +410,36 @@ export function SchedulesTab({ state, onRefresh }: SchedulesTabProps) {
     if (!pendingCommit) return;
     setCommitBusy(true);
     try {
-      const resp = await api.querySchedulesCommit(pendingCommit.commit.id);
-      if (resp.commit) {
-        setPendingCommit((prev) => (prev ? { ...prev, commit: resp.commit! } : null));
-        if (resp.commit.phase === 'applied') {
-          toast({ title: t('schedules.notice.queried', 'Schedule commit applied.'), tone: 'success' });
-          setForm(null);
-          setPendingCommit(null);
-          await onRefresh();
-        }
+      const signal = unmountAbortRef.current?.signal;
+      const synced = await reconcileAfterCommitApply({
+        commit: pendingCommit.commit,
+        alreadyConnected: daemon.connected,
+        forceQuery: true,
+        reconnect: () => reconnect({ silent: true }),
+        queryCommit: (commitId) => api.querySchedulesCommit(commitId),
+        signal,
+      });
+      if (signal?.aborted) return;
+      if (synced.latestCommit) {
+        setPendingCommit((prev) => (prev ? { ...prev, commit: synced.latestCommit! } : null));
+      }
+      if (synced.reconnected && synced.commitPhase === 'applied') {
+        toast({ title: t('schedules.notice.queried', 'Schedule commit applied.'), tone: 'success' });
+        setForm(null);
+        setPendingCommit(null);
+        await onRefresh();
+      } else if (synced.reconnected && synced.commitPhase === 'failed') {
+        toast({
+          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
+          tone: 'danger',
+        });
+      } else if (synced.latestState) {
+        toast({ title: t('devices.notice.queried', 'Commit status refreshed.'), tone: 'info' });
+      } else if (synced.error) {
+        toast({
+          title: synced.error instanceof ApiError ? synced.error.message : String(synced.error),
+          tone: 'danger',
+        });
       }
     } catch (err) {
       toast({ title: err instanceof ApiError ? err.message : String(err), tone: 'danger' });

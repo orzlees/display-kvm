@@ -47,9 +47,12 @@ type fakeClient struct {
 	previewState model.InputPreviewStatus
 	requests     []model.ManagementRequest
 	switchReqs   []model.SwitchRequest
-	applyCount   int
-	prepareCount int
-	previewCount int
+	applyCount       int
+	prepareCount     int
+	previewCount     int
+	hotReloadOnApply bool
+	hotReloadSeq     int
+	preparedData     map[model.RequestID]json.RawMessage
 }
 
 func newFakeClient(t *testing.T) *fakeClient {
@@ -283,6 +286,12 @@ func (f *fakeClient) Management(ctx context.Context, req model.ManagementRequest
 	case model.ManagementPrepareConfig, model.ManagementPrepareCalibration, model.ManagementPrepareRules, model.ManagementPrepareSchedules:
 		f.mu.Lock()
 		f.prepareCount++
+		if f.preparedData == nil {
+			f.preparedData = make(map[model.RequestID]json.RawMessage)
+		}
+		if len(req.Data) > 0 {
+			f.preparedData[req.CommitID] = append(json.RawMessage(nil), req.Data...)
+		}
 		status := model.CommitStatus{
 			ID:                 req.CommitID,
 			Kind:               req.Action,
@@ -298,6 +307,39 @@ func (f *fakeClient) Management(ctx context.Context, req model.ManagementRequest
 		f.applyCount++
 		st := f.commits[req.CommitID]
 		yes := true
+		if f.hotReloadOnApply {
+			// 模拟真实常驻 displaykvmd：Apply 首次回执 returning CommitApplying，后台在同连接下切换至新代际，
+			// 随后的 CommitStatus 经 reloadDone 屏障直接返回 CommitApplied + 新 EffectiveGeneration。
+			applying := st
+			applying.Phase = model.CommitApplying
+			f.hotReloadSeq++
+			nextGen := model.RuntimeGeneration("gen-hot-" + string(rune('0'+f.hotReloadSeq)))
+			if raw := f.preparedData[req.CommitID]; len(raw) > 0 {
+				switch st.Kind {
+				case model.ManagementPrepareConfig:
+					if loaded, err := config.Load(bytes.NewReader(raw)); err == nil {
+						f.cfg = loaded
+					}
+				case model.ManagementPrepareRules:
+					if loaded, err := automation.LoadRules(bytes.NewReader(raw)); err == nil {
+						f.rules = loaded
+					}
+				case model.ManagementPrepareSchedules:
+					if loaded, err := scheduler.LoadSchedules(bytes.NewReader(raw)); err == nil {
+						f.schedules = loaded
+					}
+				}
+			}
+			f.generation = nextGen
+			st.Phase = model.CommitApplied
+			st.EffectiveGeneration = nextGen
+			st.Saved = &yes
+			st.Effective = &yes
+			f.commits[req.CommitID] = st
+			f.mu.Unlock()
+			resp.Commit = &applying
+			break
+		}
 		st.Phase = model.CommitApplied
 		st.EffectiveGeneration = gen
 		st.Saved = &yes

@@ -18,6 +18,7 @@ type Instance struct {
 	mu             sync.Mutex
 	directory      string
 	lock           *os.File
+	address        string
 	token          string
 	started        time.Time
 	published      os.FileInfo
@@ -74,6 +75,7 @@ func (i *Instance) Publish(endpoint model.Endpoint) error {
 	if err != nil {
 		return err
 	}
+	i.address = endpoint.Address
 	i.published = info
 	return nil
 }

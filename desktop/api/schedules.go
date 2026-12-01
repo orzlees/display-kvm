@@ -128,6 +128,12 @@ func (m *schedulesModule) loadState(ctx context.Context) (model.ManagementSnapsh
 	if m.generation != snapshot.Generation {
 		m.generation = snapshot.Generation
 	}
+	if m.commit != nil && m.commit.Phase == model.CommitApplied &&
+		m.commit.PreparedGeneration != "" && m.commit.PreparedGeneration != snapshot.Generation {
+		// 原日程提交已在新运行代确认生效，清空旧代际提交缓存。
+		m.commit = nil
+		m.applySent = false
+	}
 	m.mu.Unlock()
 	return snapshot, cfg, items, statusDoc.Items, data.Timer, data.Writable, nil
 }
@@ -390,9 +396,21 @@ func (s *Server) handleSchedulesApply(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadGateway, err)
 		return
 	}
+	settled, synced := settleHotReloadCommit(r.Context(), m.service, req.CommitID, response)
+	if err := verifyScheduleCommit(settled, req.CommitID, req.Generation); err == nil {
+		response = settled
+	}
+	if synced {
+		if gen := m.service.ManagementGeneration(); gen != "" {
+			response.Generation = gen
+		}
+	}
 	m.mu.Lock()
 	copyCommit := *response.Commit
 	m.commit = &copyCommit
+	if response.Generation != "" {
+		m.generation = response.Generation
+	}
 	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, response)
 }

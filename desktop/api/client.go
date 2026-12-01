@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"runtime"
+	"time"
 
 	"github.com/orzlee/displayKvm/desktop/app"
 	"github.com/orzlee/displayKvm/desktop/app/presentation"
@@ -304,4 +306,59 @@ func (s *Server) handleWorkbenchRefresh(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.writeJSON(w, http.StatusOK, s.workbenchSnapshot())
+}
+
+// settleHotReloadCommit 在常驻后台模式下于 ApplyCommit 成功受理后，沿用同一活连接
+// 有界只读轮询 ManagementCommitStatus（常驻后台的 reloadDone 屏障通常使首次查询即返回终态），
+// 并在确认 CommitApplied 后执行只读 HotReloadSync，确保 HTTP Apply 响应即刻返回 applied 与新运行代，
+// 且全程不闪烁断连、绝不重放任何写提交。若查询遇错或超时则安全保留当前已知回执，交由前端有界兜底。
+func settleHotReloadCommit(
+	ctx context.Context,
+	service *app.Service,
+	commitID model.RequestID,
+	initial model.ManagementResponse,
+) (model.ManagementResponse, bool) {
+	current := initial
+	if service == nil || !service.Snapshot().Connected {
+		return current, false
+	}
+	pollDelays := [...]time.Duration{
+		0,
+		20 * time.Millisecond,
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		150 * time.Millisecond,
+		250 * time.Millisecond,
+	}
+	for _, delay := range pollDelays {
+		if current.Commit != nil && (current.Commit.Phase == model.CommitApplied || current.Commit.Phase == model.CommitFailed) {
+			break
+		}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return current, false
+			case <-timer.C:
+			}
+		}
+		resp, err := service.Management(ctx, model.ManagementRequest{
+			Action:   model.ManagementCommitStatus,
+			CommitID: commitID,
+		})
+		if err != nil {
+			return current, false
+		}
+		if resp.Commit != nil && resp.Commit.ID == commitID {
+			current = resp
+		}
+	}
+	synced := false
+	if current.Commit != nil && current.Commit.Phase == model.CommitApplied {
+		if err := service.HotReloadSync(ctx); err == nil {
+			synced = true
+		}
+	}
+	return current, synced
 }

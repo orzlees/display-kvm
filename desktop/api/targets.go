@@ -255,8 +255,17 @@ func (s *Server) handleTargetsGet(w http.ResponseWriter, r *http.Request) {
 	m := s.targets
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.draft == nil && s.service != nil && s.service.Snapshot().Connected {
-		_ = m.loadLocked(r.Context(), false)
+	if s.service != nil && s.service.Snapshot().Connected {
+		// 首次读取、已确认生效的提交落盘后，或干净草稿已落后于新运行代时自动同步后台快照，
+		// 避免重连新代际后仍停留在旧 generation、stale presence 或 lockedByCommit 状态。
+		appliedDone := m.commit != nil && m.commit.Phase == model.CommitApplied &&
+			m.commit.Saved != nil && *m.commit.Saved &&
+			m.commit.Effective != nil && *m.commit.Effective
+		staleClean := m.draft != nil && !m.dirtyLocked() && m.commit == nil &&
+			s.service.Snapshot().Generation != m.deviceGeneration
+		if m.draft == nil || appliedDone || staleClean {
+			_ = m.loadLocked(r.Context(), false)
+		}
 	}
 	s.writeJSON(w, http.StatusOK, m.viewLocked())
 }
@@ -660,8 +669,28 @@ func (s *Server) handleTargetsApply(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回匹配的提交回执"})
 		return
 	}
+	settled, synced := settleHotReloadCommit(r.Context(), m.service, commitID, response)
+	if settled.Commit != nil && settled.Commit.ID == commitID && settled.Commit.Kind == model.ManagementPrepareConfig {
+		response = settled
+	}
 	commitCopy := *response.Commit
 	m.commit = &commitCopy
+	if synced {
+		if newCfg, devGen, ok := m.service.ConfigSnapshot(); ok {
+			if clonedDraft, err := cloneFullConfig(newCfg); err == nil {
+				if clonedBase, err := cloneFullConfig(newCfg); err == nil {
+					m.draft = &clonedDraft
+					m.base = clonedBase
+				}
+			}
+			if newGen := m.service.ManagementGeneration(); newGen != "" {
+				m.generation = newGen
+			} else if commitCopy.EffectiveGeneration != "" {
+				m.generation = commitCopy.EffectiveGeneration
+			}
+			m.deviceGeneration = devGen
+		}
+	}
 	m.revision++
 	s.writeJSON(w, http.StatusOK, m.viewLocked())
 }

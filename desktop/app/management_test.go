@@ -25,7 +25,9 @@ type managementServer struct {
 	instance    *ipc.Instance
 	cfg         config.Config
 	mu          sync.Mutex
+	address     string
 	generation  model.RuntimeGeneration
+	failApply   bool
 	requests    []model.ManagementRequest
 	stepEntered chan struct{}
 	stepRelease chan struct{}
@@ -70,21 +72,41 @@ func (s *managementServer) stop() {
 	}
 }
 func (s *managementServer) start(generation model.RuntimeGeneration) {
+	s.mu.Lock()
 	s.generation = generation
+	cfg := s.cfg
+	s.mu.Unlock()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	endpoint, err := s.instance.PublishRuntime(listener.Addr().String(), s.cfg)
+	endpoint, err := s.instance.PublishRuntime(listener.Addr().String(), cfg)
 	if err != nil {
 		listener.Close()
 		s.t.Fatal(err)
 	}
+	s.mu.Lock()
+	s.address = listener.Addr().String()
+	s.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.done = make(chan error, 1)
 	go func() { s.done <- ipc.Serve(ctx, listener, endpoint.Token, s.handle) }()
 }
+
+func (s *managementServer) hotReload(generation model.RuntimeGeneration, nextCfg config.Config) {
+	s.mu.Lock()
+	addr := s.address
+	s.mu.Unlock()
+	if _, err := s.instance.PublishRuntime(addr, nextCfg); err != nil {
+		s.t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.generation = generation
+	s.cfg = nextCfg
+	s.mu.Unlock()
+}
+
 func (s *managementServer) handle(ctx context.Context, request model.Request) model.Response {
 	response := model.Response{Version: model.ProtocolVersion, ID: request.ID, Operation: request.Operation}
 	switch request.Operation {
@@ -96,18 +118,24 @@ func (s *managementServer) handle(ctx context.Context, request model.Request) mo
 		s.mu.Lock()
 		s.requests = append(s.requests, *request.Management)
 		generation := s.generation
+		cfg := s.cfg
+		failApply := s.failApply
 		entered, release := s.stepEntered, s.stepRelease
 		s.mu.Unlock()
 		management := model.ManagementResponse{Generation: generation}
 		switch request.Management.Action {
 		case model.ManagementSnapshotAction:
-			var cfg bytes.Buffer
-			if err := config.Encode(&cfg, s.cfg); err != nil {
+			var encoded bytes.Buffer
+			if err := config.Encode(&encoded, cfg); err != nil {
 				response.Error = ipc.PublicError(err)
 				return response
 			}
-			management.Snapshot = &model.ManagementSnapshot{Generation: generation, Configuration: cfg.Bytes(), Rules: json.RawMessage(`{"version":1,"rules":[]}`)}
+			management.Snapshot = &model.ManagementSnapshot{Generation: generation, Configuration: encoded.Bytes(), Rules: json.RawMessage(`{"version":1,"rules":[]}`)}
 		case model.ManagementApplyCommit:
+			if failApply {
+				response.Error = model.NewError(model.CodeTransport, "模拟Apply阶段传输断开", nil)
+				return response
+			}
 			management.Commit = &model.CommitStatus{ID: request.Management.CommitID, Kind: model.ManagementPrepareConfig, Phase: model.CommitApplying, PreparedGeneration: "run-one"}
 		case model.ManagementCommitStatus:
 			value := true
@@ -130,6 +158,94 @@ func (s *managementServer) handle(ctx context.Context, request model.Request) mo
 	return response
 }
 
+func TestManagementServiceResidentHotReloadZeroDisconnect(t *testing.T) {
+	server := newManagementServer(t)
+	connects := 0
+	service := New(func() (Client, error) { connects++; return coreclient.Connect(server.root) })
+	defer service.Close()
+	if err := service.Reconnect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := service.ManagementSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.mu.Lock()
+	before := service.generation
+	service.mu.Unlock()
+
+	// 监控整个热重载过程，确保 s.connected 从未闪烁为 false。
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	var sawDisconnect bool
+	go func() {
+		defer close(watchDone)
+		for {
+			select {
+			case <-service.Changes():
+				if !service.Snapshot().Connected {
+					sawDisconnect = true
+				}
+			case <-stopWatch:
+				return
+			}
+		}
+	}()
+
+	id, err := coreclient.NewCommitID(snapshot.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Management(context.Background(), model.ManagementRequest{Action: model.ManagementApplyCommit, ExpectedGeneration: snapshot.Generation, CommitID: id}); err != nil {
+		t.Fatal(err)
+	}
+	if !service.Snapshot().Connected {
+		t.Fatal("常驻热重载 Apply 成功后不得置断连接")
+	}
+
+	// 同地址、同令牌热重载到 run-two 并更新配置。
+	nextCfg := server.cfg
+	nextCfg.Targets = append([]model.Target(nil), server.cfg.Targets...)
+	nextCfg.Targets[0].Name = "热重载工作机"
+	server.hotReload("run-two", nextCfg)
+
+	// 直接使用现有活连接查询原 CommitID 并 HotReloadSync，零重连、零重放。
+	result, err := service.Management(context.Background(), model.ManagementRequest{Action: model.ManagementCommitStatus, ExpectedGeneration: snapshot.Generation, CommitID: id})
+	if err != nil || result.Commit == nil || result.Commit.ID != id || result.Generation != "run-two" || result.Commit.Phase != model.CommitApplied {
+		t.Fatalf("热重载后应无需重连直接查询原ID: %+v %v", result, err)
+	}
+	if err := service.HotReloadSync(context.Background()); err != nil {
+		t.Fatalf("HotReloadSync失败: %v", err)
+	}
+	close(stopWatch)
+	<-watchDone
+
+	if sawDisconnect {
+		t.Fatal("常驻热重载过程中出现 Connected=false 闪烁")
+	}
+	cfgSnapshot, genAfter, ok := service.ConfigSnapshot()
+	if !ok || genAfter <= before || len(cfgSnapshot.Targets) != 1 || cfgSnapshot.Targets[0].Name != "热重载工作机" {
+		t.Fatalf("HotReloadSync未同步最新配置与代际: ok=%v before=%d after=%d cfg=%+v", ok, before, genAfter, cfgSnapshot)
+	}
+	if service.ManagementGeneration() != "run-two" || connects != 1 {
+		t.Fatalf("常驻热重载应保持单次连接并更新管理代: gen=%s connects=%d", service.ManagementGeneration(), connects)
+	}
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	applies, prepares := 0, 0
+	for _, request := range server.requests {
+		if request.Action == model.ManagementApplyCommit {
+			applies++
+		}
+		if request.Action == model.ManagementPrepareConfig {
+			prepares++
+		}
+	}
+	if applies != 1 || prepares != 0 {
+		t.Fatalf("热重载同步不能重放 Prepare/Apply: %d/%d", prepares, applies)
+	}
+}
+
 func TestManagementServiceReconnectAndQueryOriginalCommitAcrossGeneration(t *testing.T) {
 	server := newManagementServer(t)
 	connects := 0
@@ -149,21 +265,32 @@ func TestManagementServiceReconnectAndQueryOriginalCommitAcrossGeneration(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Management(context.Background(), model.ManagementRequest{Action: model.ManagementApplyCommit, ExpectedGeneration: snapshot.Generation, CommitID: id}); err != nil {
-		t.Fatal(err)
+	// 模拟真实传输失败/后台崩溃：必须置断连接、记录 CommitUnknown、禁止隐式新建连接并要求显式重连查询。
+	server.mu.Lock()
+	server.failApply = true
+	server.mu.Unlock()
+	if _, err := service.Management(context.Background(), model.ManagementRequest{Action: model.ManagementApplyCommit, ExpectedGeneration: snapshot.Generation, CommitID: id}); err == nil {
+		t.Fatal("模拟传输错误时 Apply 应返回错误")
 	}
 	service.mu.Lock()
 	connected := service.connected
+	commit := service.managementCommit
 	service.mu.Unlock()
 	if connected {
-		t.Fatal("Apply后应要求只读重连")
+		t.Fatal("Apply 遇到真实传输失败后必须置断连接并要求显式只读重连")
+	}
+	if commit == nil || commit.ID != id || commit.Phase != model.CommitUnknown {
+		t.Fatalf("Apply 传输失败后必须保留原 CommitID 的 CommitUnknown 状态: %+v", commit)
 	}
 	if _, err := service.Management(context.Background(), model.ManagementRequest{Action: model.ManagementCommitStatus, CommitID: id}); err == nil {
 		t.Fatal("断开状态不应暗中新建客户端")
 	}
 	if connects != 1 {
-		t.Fatal("Apply不能自动重连或重发")
+		t.Fatal("Apply失败不能自动重连或重发")
 	}
+	server.mu.Lock()
+	server.failApply = false
+	server.mu.Unlock()
 	server.stop()
 	server.start("run-two")
 	if err := service.Reconnect(context.Background()); err != nil {

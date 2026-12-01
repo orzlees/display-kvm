@@ -27,6 +27,7 @@ import {
 import type { SelectOption } from '../components/ui';
 import { useApp } from '../context/AppContext';
 import { api } from '../lib/api';
+import { reconcileAfterCommitApply } from '../lib/commitSync';
 import type {
   DisplayID,
   Group,
@@ -50,7 +51,7 @@ type PendingConfirmAction =
 const PREVIEW_POLL_MS = 500;
 
 export function TargetsPage() {
-  const { daemon, navigate, t, toast, refresh, reconnect } = useApp();
+  const { daemon, navigate, t, toast, reconnect } = useApp();
 
   const [state, setState] = useState<TargetsStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -72,10 +73,14 @@ export function TargetsPage() {
   const [targetNameDrafts, setTargetNameDrafts] = useState<Record<TargetID, string>>({});
 
   const mountedRef = useRef(true);
+  const unmountAbortRef = useRef<AbortController | null>(null);
   useEffect(() => {
     mountedRef.current = true;
+    const controller = new AbortController();
+    unmountAbortRef.current = controller;
     return () => {
       mountedRef.current = false;
+      controller.abort();
     };
   }, []);
 
@@ -398,20 +403,49 @@ export function TargetsPage() {
         confirmed: true,
       });
       applyState(next);
-      if (next.commit?.phase === 'applied') {
+      // 常驻热重载模式下 Apply 即返回 applied 且连接保持在线（0 次重连瞬时完成）；
+      // 仅当旧版后台或真实断连时才走有界只读重连与状态查询兜底（绝不重放 Apply）。
+      const signal = unmountAbortRef.current?.signal;
+      const synced = await reconcileAfterCommitApply({
+        commit: next.commit,
+        alreadyConnected:
+          next.connected &&
+          (next.commit?.phase === 'applied' || next.commit?.phase === 'failed'),
+        reconnect: () => reconnect({ silent: true }),
+        queryCommit: (commitId) => api.queryTargetsCommit(commitId),
+        signal,
+      });
+      if (signal?.aborted) return;
+      if (synced.latestState) {
+        applyState(synced.latestState);
+      }
+      if (synced.reconnected && synced.commitPhase === 'applied') {
         toast({
           title: t('targets.commit.applied', 'Configuration saved and applied.'),
           tone: 'success',
         });
         setCommitModalOpen(false);
-        await refresh().catch(() => {});
+        await loadTargets();
+      } else if (synced.reconnected && synced.commitPhase === 'failed') {
+        toast({
+          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
+          tone: 'danger',
+        });
+      } else if (!synced.reconnected) {
+        toast({
+          title: t(
+            'devices.notice.reconnecting_pending',
+            'Commit submitted; daemon is still restarting. Query status or reconnect shortly.',
+          ),
+          tone: 'warning',
+        });
       }
     } catch (err) {
       toast({ title: extractErrorMessage(err), tone: 'danger' });
     } finally {
       setApplyingCommit(false);
     }
-  }, [state, applyState, t, toast, refresh]);
+  }, [state, applyState, reconnect, loadTargets, t, toast]);
 
   const handleCancelCommit = useCallback(async () => {
     if (!state?.commit) {
@@ -444,18 +478,42 @@ export function TargetsPage() {
     if (!state?.commit) return;
     setQueryingCommit(true);
     try {
-      const next = await api.queryTargetsCommit(state.commit.id);
-      applyState(next);
-      toast({ title: t('devices.notice.queried', 'Commit status refreshed.'), tone: 'info' });
-      if (next.commit?.phase === 'applied') {
-        await refresh().catch(() => {});
+      const signal = unmountAbortRef.current?.signal;
+      const synced = await reconcileAfterCommitApply({
+        commit: state.commit,
+        alreadyConnected: daemon.connected && state.connected,
+        forceQuery: true,
+        reconnect: () => reconnect({ silent: true }),
+        queryCommit: (commitId) => api.queryTargetsCommit(commitId),
+        signal,
+      });
+      if (signal?.aborted) return;
+      if (synced.latestState) {
+        applyState(synced.latestState);
+      }
+      if (synced.reconnected && synced.commitPhase === 'applied') {
+        toast({
+          title: t('targets.commit.applied', 'Configuration saved and applied.'),
+          tone: 'success',
+        });
+        setCommitModalOpen(false);
+        await loadTargets();
+      } else if (synced.reconnected && synced.commitPhase === 'failed') {
+        toast({
+          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
+          tone: 'danger',
+        });
+      } else if (synced.latestState) {
+        toast({ title: t('devices.notice.queried', 'Commit status refreshed.'), tone: 'info' });
+      } else if (synced.error) {
+        toast({ title: extractErrorMessage(synced.error), tone: 'danger' });
       }
     } catch (err) {
       toast({ title: extractErrorMessage(err), tone: 'danger' });
     } finally {
       setQueryingCommit(false);
     }
-  }, [state?.commit, applyState, t, toast, refresh]);
+  }, [state?.commit, state?.connected, daemon.connected, applyState, reconnect, loadTargets, t, toast]);
 
   const handleStartPreview = useCallback(
     async (targetId: TargetID) => {
@@ -513,7 +571,7 @@ export function TargetsPage() {
     }
   }, [confirmAction, state, applyState, handleReload, t, toast]);
 
-  const connected = daemon.connected && (state ? state.connected : true);
+  const connected = (daemon.connected && (state ? state.connected : true)) || applyingCommit;
   const showDraftBar = Boolean(state && (state.dirty || state.commit));
 
   const confirmModalCopy = useMemo(() => {
@@ -1024,22 +1082,22 @@ export function TargetsPage() {
             danger={confirmModalCopy?.danger}
             loading={confirmBusy}
           />
-
-          {/* 两阶段提交确认弹窗（取消时 100% 保留未保存草稿） */}
-          <TargetsCommitModal
-            open={commitModalOpen}
-            commit={state.commit}
-            groupCount={state.groups.length}
-            targetCount={state.targets.length}
-            applying={applyingCommit}
-            cancelling={cancellingCommit}
-            querying={queryingCommit}
-            onCancel={() => void handleCancelCommit()}
-            onApply={() => void handleApplyCommit()}
-            onQuery={() => void handleQueryCommit()}
-          />
         </>
       )}
+
+      {/* 两阶段提交确认弹窗（保持挂载于离线分支外，取消时 100% 保留未保存草稿） */}
+      <TargetsCommitModal
+        open={commitModalOpen}
+        commit={state?.commit}
+        groupCount={state?.groups.length ?? 0}
+        targetCount={state?.targets.length ?? 0}
+        applying={applyingCommit}
+        cancelling={cancellingCommit}
+        querying={queryingCommit}
+        onCancel={() => void handleCancelCommit()}
+        onApply={() => void handleApplyCommit()}
+        onQuery={() => void handleQueryCommit()}
+      />
     </section>
   );
 }

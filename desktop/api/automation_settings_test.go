@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -367,5 +368,93 @@ func TestHotkeysAndSettingsRuntimeIsolationAndOverwriteConfirmation(t *testing.T
 	relRec := doJSON(t, srv, http.MethodPost, "/api/v1/settings/profile/reload", srv.Token(), nil)
 	if relRec.Code != http.StatusOK {
 		t.Fatalf("profile reload=%d %s", relRec.Code, relRec.Body.String())
+	}
+}
+
+type stubDialogBridge struct {
+	onSave func(ctx context.Context, suggested string) (string, bool, error)
+	onPick func(ctx context.Context, kind string) (string, bool, error)
+}
+
+func (d *stubDialogBridge) PickFile(ctx context.Context, kind string) (string, bool, error) {
+	if d.onPick != nil {
+		return d.onPick(ctx, kind)
+	}
+	return "", true, nil
+}
+
+func (d *stubDialogBridge) SaveFile(ctx context.Context, suggested string) (string, bool, error) {
+	if d.onSave != nil {
+		return d.onSave(ctx, suggested)
+	}
+	return "", true, nil
+}
+
+func TestSuggestedSettingsPathUnifiedAndPreCreatesDefaultDirOnly(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	expectedDir := filepath.Join(home, ".config", "displaykvm")
+	expectedPath := filepath.Join(expectedDir, "settings.json")
+
+	fc := newFakeClient(t)
+	svc := app.New(func() (app.Client, error) { return fc, nil })
+	t.Cleanup(svc.Close)
+	sb := newFakeSettingsBackend()
+
+	var capturedSuggestions []string
+	var dirExistedBeforeSave []bool
+	dialogs := &stubDialogBridge{
+		onSave: func(_ context.Context, suggested string) (string, bool, error) {
+			capturedSuggestions = append(capturedSuggestions, suggested)
+			info, err := os.Stat(filepath.Dir(suggested))
+			dirExistedBeforeSave = append(dirExistedBeforeSave, err == nil && info.IsDir())
+			// 用户取消对话框以仅验证建议路径与预创建目录逻辑
+			return "", true, nil
+		},
+	}
+	srv, err := api.NewServer(api.Options{
+		Service:  svc,
+		Settings: sb,
+		Dialogs:  dialogs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+
+	// 1. 首次新建配置：建议路径为 ~/.config/displaykvm/settings.json，且调用 SaveFile 前目录已存在
+	recNew := doJSON(t, srv, http.MethodPost, "/api/v1/settings/profile/new", srv.Token(), nil)
+	if recNew.Code != http.StatusOK {
+		t.Fatalf("profile new=%d %s", recNew.Code, recNew.Body.String())
+	}
+	if len(capturedSuggestions) != 1 || capturedSuggestions[0] != expectedPath {
+		t.Fatalf("expected unified suggestion %q, got %v", expectedPath, capturedSuggestions)
+	}
+	if !dirExistedBeforeSave[0] {
+		t.Fatalf("expected %q to be pre-created before SaveFile dialog opens", expectedDir)
+	}
+
+	// 2. 加载一个自定义非默认路径（其父目录不存在）后点击 Save As：不应为自定义路径预建目录
+	customMissingDir := filepath.Join(t.TempDir(), "custom-nonexistent")
+	customPath := filepath.Join(customMissingDir, "work.json")
+	sb.documents[customPath] = settings.Snapshot{Path: customPath, Revision: "r-custom", Document: settings.NewDocument()}
+	openRec := doJSON(t, srv, http.MethodPost, "/api/v1/settings/profile/open", srv.Token(), map[string]any{"path": customPath})
+	if openRec.Code != http.StatusOK {
+		t.Fatalf("profile open=%d %s", openRec.Code, openRec.Body.String())
+	}
+	saveAsRec := doJSON(t, srv, http.MethodPost, "/api/v1/settings/profile/save-as", srv.Token(), nil)
+	if saveAsRec.Code != http.StatusOK {
+		t.Fatalf("profile save-as=%d %s", saveAsRec.Code, saveAsRec.Body.String())
+	}
+	if len(capturedSuggestions) != 2 || capturedSuggestions[1] != customPath {
+		t.Fatalf("expected custom suggestion %q, got %v", customPath, capturedSuggestions)
+	}
+	if dirExistedBeforeSave[1] {
+		t.Fatalf("must NOT pre-create non-default custom directory %q", customMissingDir)
+	}
+	if _, err := os.Stat(customMissingDir); !os.IsNotExist(err) {
+		t.Fatalf("custom directory %q should remain absent, stat err=%v", customMissingDir, err)
 	}
 }

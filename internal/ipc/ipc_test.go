@@ -73,6 +73,59 @@ func TestManagementRuntimePublicationKeepsLockAndRejectsOldSnapshot(t *testing.T
 	}
 }
 
+func TestResidentRuntimePublicationKeepsAddressAndTokenAndUpdatesConfigAtomically(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg1, err := config.Load(strings.NewReader(`{"version":2,"displays":[{"id":"left","name":"旧左屏","identity":{"manufacturer":"ABC","serial":"same"}}],"input_schemes":[{"id":"hdmi","protocol":"vcp","vcp_code":96,"value":17}],"targets":[{"id":"work","name":"旧工作机","inputs":[{"display_id":"left","scheme_id":"hdmi"}]}],"groups":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := config.Load(strings.NewReader(`{"version":2,"displays":[{"id":"left","name":"新左屏","identity":{"manufacturer":"ABC","serial":"same"}}],"input_schemes":[{"id":"hdmi","protocol":"vcp","vcp_code":96,"value":17}],"targets":[{"id":"work","name":"热重载后的工作机","inputs":[{"display_id":"left","scheme_id":"hdmi"}]}],"groups":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := Acquire(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	first, err := instance.PublishRuntime("127.0.0.1:23456", cfg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := instance.PublishRuntime("127.0.0.1:23456", cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Address != second.Address || first.Token != second.Token || first.PID != second.PID || !first.StartedAt.Equal(second.StartedAt) {
+		t.Fatalf("同地址常驻热重载必须保持完全一致的地址和令牌: %+v vs %+v", first, second)
+	}
+	loaded, err := LoadConfiguration(root, first)
+	if err != nil {
+		t.Fatalf("已有客户端应可直接读取热重载后的配置: %v", err)
+	}
+	if len(loaded.Targets) != 1 || loaded.Targets[0].Name != "热重载后的工作机" {
+		t.Fatalf("热重载配置未原子替换: %+v", loaded)
+	}
+	bad := cfg2
+	bad.Version = 999
+	if _, err := instance.PublishRuntime("127.0.0.1:23456", bad); err == nil {
+		t.Fatal("非法配置不得替换常驻快照")
+	}
+	afterBad, err := LoadConfiguration(root, first)
+	if err != nil || afterBad.Targets[0].Name != "热重载后的工作机" {
+		t.Fatalf("非法发布破坏了常驻配置: %+v %v", afterBad, err)
+	}
+	if err := instance.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfiguration(root, first); err == nil {
+		t.Fatal("关闭必须回收热重载后的配置文件")
+	}
+}
+
 const testToken = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 // net.Pipe没有内核发送缓冲；第一次Write开始后，在peer读取前必然仍未完成帧。

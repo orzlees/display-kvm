@@ -78,6 +78,9 @@ export function AppShell({ children }: AppShellProps) {
   } = useApp();
 
   const isMac = platform === 'darwin';
+  const titlebarHeightClass = isMac
+    ? 'h-[var(--titlebar-height-mac)]'
+    : 'h-[var(--titlebar-height)]';
   const conflictCount = hotkeys.filter((h) => h.state === 'conflict').length;
   const unconfiguredCount = workbench?.unconfigured_count ?? 0;
 
@@ -123,23 +126,46 @@ export function AppShell({ children }: AppShellProps) {
         className="flex flex-col shrink-0 w-[var(--sidebar-width)] bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] select-none"
         aria-label={t('nav.label', 'Navigation')}
       >
-        {/* 38px 标题栏拖拽区域 */}
-        <div
-          className={[
-            'wails-drag h-[var(--titlebar-height)] shrink-0 flex items-center gap-2 pr-3',
-            isMac ? 'pl-[78px]' : 'pl-4',
-          ].join(' ')}
-        >
-          <span
-            aria-hidden="true"
-            className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--accent)] text-[var(--text-inverse)] shadow-[var(--shadow-xs)] shrink-0"
+        {isMac ? (
+          <>
+            {/* macOS MacTitleBarHiddenInset 红绿灯独占 52px 顶部拖拽安全区，避免跨版本与品牌图标重叠 */}
+            <div
+              data-testid="mac-titlebar-safe-zone"
+              aria-hidden="true"
+              className="wails-drag h-[var(--titlebar-height-mac)] shrink-0"
+            />
+            <div
+              data-testid="sidebar-brand"
+              className="px-3.5 pt-0.5 pb-2.5 shrink-0 flex items-center gap-2.5"
+            >
+              <span
+                aria-hidden="true"
+                className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--accent)] text-[var(--text-inverse)] shadow-[var(--shadow-xs)] shrink-0"
+              >
+                <Monitor className="h-3 w-3" />
+              </span>
+              <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] truncate">
+                DisplayKVM
+              </span>
+            </div>
+          </>
+        ) : (
+          /* Windows / Linux 紧凑 38px 标题栏拖拽区域 */
+          <div
+            data-testid="sidebar-brand"
+            className="wails-drag h-[var(--titlebar-height)] shrink-0 flex items-center gap-2 pl-4 pr-3"
           >
-            <Monitor className="h-3 w-3" />
-          </span>
-          <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] truncate">
-            DisplayKVM
-          </span>
-        </div>
+            <span
+              aria-hidden="true"
+              className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--accent)] text-[var(--text-inverse)] shadow-[var(--shadow-xs)] shrink-0"
+            >
+              <Monitor className="h-3 w-3" />
+            </span>
+            <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] truncate">
+              DisplayKVM
+            </span>
+          </div>
+        )}
 
         {/* 7 大核心功能模块导航 */}
         <nav className="flex-1 overflow-y-auto px-2.5 py-2 space-y-0.5">
@@ -238,8 +264,13 @@ export function AppShell({ children }: AppShellProps) {
 
       {/* 右侧主内容区域 */}
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-        {/* 顶部 38px 融合标题栏拖拽条 */}
-        <header className="wails-drag h-[var(--titlebar-height)] shrink-0 flex items-center justify-between px-6 border-b border-[var(--border-subtle)] bg-[var(--bg-app)]">
+        {/* 顶部融合标题栏拖拽条（macOS 52px 与红绿灯垂直居中对齐，Windows/Linux 38px） */}
+        <header
+          className={[
+            'wails-drag shrink-0 flex items-center justify-between px-6 border-b border-[var(--border-subtle)] bg-[var(--bg-app)]',
+            titlebarHeightClass,
+          ].join(' ')}
+        >
           <div className="text-[12.5px] font-medium text-[var(--text-secondary)] truncate">
             {activeNav ? t(activeNav.labelKey, activeNav.fallback) : 'DisplayKVM'}
           </div>

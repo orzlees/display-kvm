@@ -233,3 +233,59 @@ func TestManagementDaemonDispatchAndCapabilityProjection(t *testing.T) {
 		t.Fatal("运行中不得改管理入口")
 	}
 }
+
+func TestRunEmbeddedLifecycleHandleDrainAndQueueClose(t *testing.T) {
+	queue := &fakeQueue{}
+	service, err := New(queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	if err := service.RegisterManagement(func(_ context.Context, request model.ManagementRequest) (model.ManagementResponse, error) {
+		calls.Add(1)
+		return model.ManagementResponse{Generation: "run-embedded", Data: []byte(`{"action":"` + string(request.Action) + `"}`)}, nil
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- service.RunEmbedded(ctx) }()
+	select {
+	case <-service.Ready():
+	case err := <-done:
+		t.Fatalf("RunEmbedded提前退出: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunEmbedded未就绪")
+	}
+	resp := service.Handle(context.Background(), model.Request{
+		Version:    model.ProtocolVersion,
+		ID:         "embedded-1",
+		Operation:  model.OperationManagement,
+		Management: &model.ManagementRequest{Action: model.ManagementSnapshotAction},
+	})
+	if resp.Error != nil || resp.Management == nil || resp.Management.Generation != "run-embedded" || calls.Load() != 1 {
+		t.Fatalf("RunEmbedded Handle分发异常: %+v calls=%d", resp, calls.Load())
+	}
+	if err := service.Drain(context.Background()); err != nil {
+		t.Fatalf("RunEmbedded Drain失败: %v", err)
+	}
+	if rejected := service.Handle(context.Background(), model.Request{
+		Version:   model.ProtocolVersion,
+		ID:        "embedded-2",
+		Operation: model.OperationEnumerate,
+	}); rejected.Error == nil || rejected.Error.Code != model.CodeBackendUnavailable {
+		t.Fatalf("Drain后应拒绝新枚举请求: %+v", rejected)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunEmbedded退出结果=%v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunEmbedded未退出")
+	}
+	if !queue.closed.Load() {
+		t.Fatal("RunEmbedded退出后必须关闭唯一Queue")
+	}
+}

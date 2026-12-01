@@ -72,6 +72,7 @@ type runtimeManager struct {
 	selected         backend.Backend
 	schedules        []scheduler.Schedule
 	current          *runtimeRound
+	reloadDone       chan struct{}
 	sessions         map[string]*managedSession
 	commits          map[model.RequestID]*managedCommit
 	applying         bool
@@ -116,7 +117,41 @@ func runtimeID(prefix string) (string, error) {
 	return prefix + hex.EncodeToString(random[:]), nil
 }
 
-func (m *runtimeManager) start(ctx context.Context, cfg config.Config, rules []automation.Rule, schedules []scheduler.Schedule) (_ *runtimeRound, result error) {
+// dispatch为常驻IPC监听器提供跨运行代热重载分发屏障：
+// 常态下直接路由到当前运行代的Daemon.Handle；换代期间（closeRound至新轮次与配置发布就绪）
+// 挂起新请求等待reloadDone（受ctx.Done约束），随后无缝转发至新运行代，杜绝connection refused与端口抖动。
+func (m *runtimeManager) dispatch(ctx context.Context, req model.Request) model.Response {
+	for {
+		m.mu.Lock()
+		wait := m.reloadDone
+		round := m.current
+		m.mu.Unlock()
+		if wait != nil {
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return model.Response{
+					Version:   model.ProtocolVersion,
+					ID:        req.ID,
+					Operation: req.Operation,
+					Error:     ipc.PublicError(ctx.Err()),
+				}
+			}
+		}
+		if round == nil {
+			return model.Response{
+				Version:   model.ProtocolVersion,
+				ID:        req.ID,
+				Operation: req.Operation,
+				Error:     model.NewError(model.CodeBackendUnavailable, "后台运行代不可用", nil),
+			}
+		}
+		return round.service.Handle(ctx, req)
+	}
+}
+
+func (m *runtimeManager) startRound(ctx context.Context, cfg config.Config, rules []automation.Rule, schedules []scheduler.Schedule) (_ *runtimeRound, result error) {
 	if err := scheduler.ValidateSchedulesWithConfig(cfg, schedules); err != nil {
 		return nil, err
 	}
@@ -128,8 +163,9 @@ func (m *runtimeManager) start(ctx context.Context, cfg config.Config, rules []a
 	if err != nil {
 		return nil, err
 	}
+	embeddedStarted := false
 	defer func() {
-		if result != nil {
+		if result != nil && !embeddedStarted {
 			result = errors.Join(result, queue.Close())
 		}
 	}()
@@ -171,50 +207,94 @@ func (m *runtimeManager) start(ctx context.Context, cfg config.Config, rules []a
 	}, func(caps []model.EventCapability) []model.EventCapability { return m.capabilities(round, caps) }); err != nil {
 		return nil, err
 	}
+	embeddedStarted = true
+	go func() {
+		err := service.RunEmbedded(life)
+		m.closeRound(round)
+		round.done <- err
+	}()
+	select {
+	case <-service.Ready():
+		return round, nil
+	case err := <-round.done:
+		if err == nil {
+			err = model.NewError(model.CodeBackendUnavailable, "新运行代启动前提前退出", nil)
+		}
+		return nil, err
+	}
+}
+
+func (m *runtimeManager) run(ctx context.Context, cfg config.Config, rules []automation.Rule) error {
+	round, err := m.startRound(ctx, cfg, rules, m.schedules)
+	if err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		return nil, model.NewError(model.CodeTransport, "创建后台回环监听失败", err)
+		m.closeRound(round)
+		<-round.done
+		round.previewWG.Wait()
+		return model.NewError(model.CodeTransport, "创建后台回环监听失败", err)
 	}
-	defer func() {
-		if result != nil {
-			listener.Close()
-		}
-	}()
-	endpoint, err := m.instance.PublishRuntime(listener.Addr().String(), cfg)
+	residentAddr := listener.Addr().String()
+	endpoint, err := m.instance.PublishRuntime(residentAddr, cfg)
 	if err != nil {
-		return nil, err
+		_ = listener.Close()
+		m.closeRound(round)
+		<-round.done
+		round.previewWG.Wait()
+		return err
 	}
 	m.mu.Lock()
 	m.current = round
 	m.mu.Unlock()
-	go func() {
-		err := service.Run(life, listener, endpoint.Token)
-		m.closeRound(round)
-		round.done <- err
-	}()
-	return round, nil
-}
 
-func (m *runtimeManager) run(ctx context.Context, cfg config.Config, rules []automation.Rule) error {
-	round, err := m.start(ctx, cfg, rules, m.schedules)
-	if err != nil {
-		return err
-	}
+	serverCtx, cancelServer := context.WithCancel(ctx)
+	serverExited := make(chan struct{})
+	var serverErr error
+	go func() {
+		defer close(serverExited)
+		serverErr = ipc.Serve(serverCtx, listener, endpoint.Token, m.dispatch)
+	}()
+	defer func() {
+		cancelServer()
+		_ = listener.Close()
+		<-serverExited
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
+			cancelServer()
+			_ = listener.Close()
 			m.closeRound(round)
 			err := <-round.done
 			round.previewWG.Wait()
 			m.operations.Wait()
+			<-serverExited
 			if err == context.Canceled {
 				return nil
 			}
 			return err
+		case <-serverExited:
+			m.closeRound(round)
+			roundErr := <-round.done
+			round.previewWG.Wait()
+			m.operations.Wait()
+			if ctx.Err() != nil {
+				return nil
+			}
+			if roundErr != nil && roundErr != context.Canceled {
+				return errors.Join(serverErr, roundErr)
+			}
+			return serverErr
 		case err := <-round.done:
+			cancelServer()
+			_ = listener.Close()
 			m.closeRound(round)
 			round.previewWG.Wait()
 			m.operations.Wait()
+			<-serverExited
 			return err
 		case commit := <-m.requests:
 			// Prepare已在独立请求中应答。Apply不在处理器内等待自身的响应，而由此
@@ -232,12 +312,27 @@ func (m *runtimeManager) run(ctx context.Context, cfg config.Config, rules []aut
 				m.mu.Unlock()
 				continue
 			}
+			// Drain通过后立即建立热重载请求屏障，确保换代窗口内到达常驻监听器的请求
+			// 干净等待新轮次与新配置全部就绪后再派发，实现零断连进程内热重载。
+			reloadDone := make(chan struct{})
+			m.mu.Lock()
+			m.reloadDone = reloadDone
+			m.mu.Unlock()
+			releaseReload := func() {
+				m.mu.Lock()
+				if m.reloadDone == reloadDone {
+					m.reloadDone = nil
+					close(reloadDone)
+				}
+				m.mu.Unlock()
+			}
 			m.closeRound(round)
 			stopErr := <-round.done
 			round.previewWG.Wait()
 			m.operations.Wait()
 			if stopErr != nil && stopErr != context.Canceled {
 				m.finishCommit(commit, model.CommitFailed, known(false), known(false), "", stopErr)
+				releaseReload()
 				return stopErr
 			}
 			var nextCfg config.Config
@@ -249,19 +344,33 @@ func (m *runtimeManager) run(ctx context.Context, cfg config.Config, rules []aut
 				// 才以该内容恢复全新一轮；无法证明时停留unknown并停止后台。
 				nextCfg, nextRules, nextSchedules, err = m.reload()
 				if err != nil {
+					releaseReload()
 					return err
 				}
 			}
-			newRound, startErr := m.start(ctx, nextCfg, nextRules, nextSchedules)
+			newRound, startErr := m.startRound(ctx, nextCfg, nextRules, nextSchedules)
 			if startErr != nil {
 				m.mu.Lock()
 				saved := commit.status.Saved
 				m.mu.Unlock()
 				m.finishCommit(commit, model.CommitFailed, saved, known(false), "", startErr)
+				releaseReload()
 				return startErr
+			}
+			if _, pubErr := m.instance.PublishRuntime(residentAddr, nextCfg); pubErr != nil {
+				m.closeRound(newRound)
+				<-newRound.done
+				newRound.previewWG.Wait()
+				m.mu.Lock()
+				saved := commit.status.Saved
+				m.mu.Unlock()
+				m.finishCommit(commit, model.CommitFailed, saved, known(false), "", pubErr)
+				releaseReload()
+				return pubErr
 			}
 			round = newRound
 			m.mu.Lock()
+			m.current = round
 			matches := false
 			switch commit.status.Kind {
 			case model.ManagementPrepareRules:
@@ -287,6 +396,8 @@ func (m *runtimeManager) run(ctx context.Context, cfg config.Config, rules []aut
 				}
 				delete(m.sessions, id)
 			}
+			m.reloadDone = nil
+			close(reloadDone)
 			m.mu.Unlock()
 		}
 	}

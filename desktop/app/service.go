@@ -89,7 +89,113 @@ func (s *Service) Close() {
 }
 
 func (s *Service) Reconnect(ctx context.Context) error { return s.load(ctx, true) }
-func (s *Service) Refresh(ctx context.Context) error   { return s.load(ctx, false) }
+
+func (s *Service) Refresh(ctx context.Context) error {
+	s.mu.Lock()
+	live := s.connected && s.client != nil
+	s.mu.Unlock()
+	if live {
+		return s.HotReloadSync(ctx)
+	}
+	return s.load(ctx, false)
+}
+
+// HotReloadSync 在保持当前活连接在线（不闪烁 s.connected=false）的前提下，
+// 通过现有客户端刷新最新配置快照、设备枚举与管理运行代；仅当实际 IPC 失败时才转入断开态。
+func (s *Service) HotReloadSync(ctx context.Context) error {
+	s.mu.Lock()
+	if s.closed || s.busy || s.connecting {
+		s.mu.Unlock()
+		return s.languageError("app.wait.operation", nil)
+	}
+	if !s.connected || s.client == nil {
+		s.mu.Unlock()
+		return s.languageError("app.wait.connect", nil)
+	}
+	current := s.client
+	s.busy = true
+	s.mu.Unlock()
+
+	bounded, cancel := context.WithTimeout(ctx, model.DefaultRequestTimeout)
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer cancel()
+	defer stop()
+
+	cfg, err := current.Configuration()
+	if err == nil {
+		err = cfg.Validate()
+	}
+	var devices []model.Device
+	if err == nil {
+		devices, err = current.Enumerate(bounded)
+	}
+	if err == nil {
+		var after config.Config
+		after, err = current.Configuration()
+		if err == nil && !reflect.DeepEqual(cfg, after) {
+			err = s.languageError("app.connection.config_changed", nil)
+		}
+	}
+	var resolved []identity.Resolution
+	if err == nil {
+		resolved, err = identity.Resolve(cfg.Displays, devices)
+	}
+	var snap *model.ManagementSnapshot
+	var mgmtGen model.RuntimeGeneration
+	if err == nil {
+		if mc, ok := current.(appclient.ManagementClient); ok {
+			resp, mErr := mc.Management(bounded, model.ManagementRequest{Action: model.ManagementSnapshotAction})
+			if mErr == nil {
+				mErr = resp.Validate()
+			}
+			if mErr != nil {
+				if model.CodeOf(mErr) != model.CodeUnsupportedOperation {
+					err = mErr
+				}
+			} else {
+				mgmtGen = resp.Generation
+				if resp.Snapshot != nil {
+					copied := *resp.Snapshot
+					snap = &copied
+					if copied.Generation != "" {
+						mgmtGen = copied.Generation
+					}
+				}
+			}
+		}
+	}
+	if err == nil {
+		err = bounded.Err()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.busy = false
+	if s.closed {
+		return s.languageError("app.closed", nil)
+	}
+	if err != nil {
+		s.connected = false
+		s.connectionMessage, s.connectionError = messageForError(err), err
+		s.message, s.messageError = i18n.Message{Key: "app.load.failed"}, nil
+		s.changedLocked()
+		return err
+	}
+	s.generation++
+	s.cfg, s.devices, s.resolved = cfg, devices, resolved
+	s.selection = Selection{Kind: "display", Generation: s.generation}
+	if mgmtGen != "" {
+		s.managementGeneration = mgmtGen
+	}
+	if snap != nil {
+		s.managementSnapshot = snap
+	}
+	s.connected = true
+	s.connectionMessage, s.connectionError = i18n.Message{Key: "app.connection.connected"}, nil
+	s.message, s.messageError = i18n.Message{Key: "app.load.complete"}, nil
+	s.changedLocked()
+	return nil
+}
 
 func (s *Service) load(ctx context.Context, reconnect bool) error {
 	s.mu.Lock()

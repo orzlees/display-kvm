@@ -717,8 +717,10 @@ func TestManagementRuntimePrepareApplyGenerationAndRealEngine(t *testing.T) {
 	if status.Saved == nil || !*status.Saved || status.Effective == nil || !*status.Effective || status.EffectiveGeneration == snapshot.Generation {
 		t.Fatalf("提交证据不一致: %+v", status)
 	}
-	if _, err := connection.Management(context.Background(), model.ManagementRequest{Action: model.ManagementSnapshotAction}); err == nil {
-		t.Fatal("旧端点不得继续接收")
+	// 常驻监听模式下，旧客户端无需重新发现端点即可直接访问新运行代；但携带旧代号的写草稿仍必须被拒绝。
+	sameClientSnap, err := connection.Management(context.Background(), model.ManagementRequest{Action: model.ManagementSnapshotAction})
+	if err != nil || sameClientSnap.Generation != status.EffectiveGeneration {
+		t.Fatalf("常驻旧客户端应无缝路由到新运行代: %+v %v", sameClientSnap, err)
 	}
 	if _, err := fresh.Management(context.Background(), model.ManagementRequest{Action: model.ManagementPrepareConfig, ExpectedGeneration: snapshot.Generation, CommitID: "commit-" + model.RequestID(snapshot.Generation) + "-stale", Data: encoded}); err == nil {
 		t.Fatal("旧草稿必须拒绝")
@@ -1135,5 +1137,158 @@ func TestManagementCalibrationCommitPersistsMetadataInConfiguration(t *testing.T
 	loaded := actual.Document.Configuration
 	if len(loaded.Calibrations) != 1 || loaded.Calibrations[0].PortName != "已确认的HDMI口" || loaded.Calibrations[0].ConfirmedAt == nil || loaded.Calibrations[0].Basis != "readback" {
 		t.Fatalf("名称/依据须与配置同文件保存: %+v", loaded.Calibrations)
+	}
+}
+
+func TestResidentHotReloadKeepsEndpointAndServesExistingClientThroughBarrier(t *testing.T) {
+	m, cfg, rules, root, _ := managementFixture(t)
+	persistEntered := make(chan struct{})
+	releasePersist := make(chan struct{})
+	var persistOnce sync.Once
+	m.saveSettings = func(ctx context.Context, document settings.Document, revision settings.Revision) (settings.SaveResult, error) {
+		persistOnce.Do(func() { close(persistEntered) })
+		<-releasePersist
+		return m.settingsWriter.Save(ctx, document, revision)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-releasePersist:
+		default:
+			close(releasePersist)
+		}
+	})
+
+	existingClient, snapshot := managementStart(t, m, cfg, rules, root)
+	beforeEndpoint, err := ipc.LoadEndpoint(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nextCfg := cfg
+	nextCfg.Targets = append([]model.Target(nil), cfg.Targets...)
+	nextCfg.Targets[0].Name = "热重载常驻工作机"
+	encoded, err := encodeManagedConfig(nextCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := client.NewCommitID(snapshot.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := existingClient.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementPrepareConfig,
+		ExpectedGeneration: snapshot.Generation,
+		CommitID:           id,
+		Data:               encoded,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := existingClient.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementApplyCommit,
+		ExpectedGeneration: snapshot.Generation,
+		CommitID:           id,
+	})
+	if err != nil || applied.Commit == nil || applied.Commit.Phase != model.CommitApplying {
+		t.Fatalf("ApplyCommit异常: %+v %v", applied, err)
+	}
+
+	// 等待进入 persist（此时 Drain 已完成、reloadDone 屏障处于挂起状态）。
+	select {
+	case <-persistEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("未进入热重载持久化阶段")
+	}
+
+	// 在换代窗口内并发使用原 client.Client（不重新 Connect）发起 CommitStatus、Enumerate、ManagementSnapshot。
+	// 所有请求必须干净挂起在 reloadDone 屏障上并在换代完成后直接在新运行代执行成功，零 connection refused。
+	type statusReply struct {
+		resp model.ManagementResponse
+		err  error
+	}
+	type enumReply struct {
+		devices []model.Device
+		err     error
+	}
+	statusCh := make(chan statusReply, 1)
+	snapCh := make(chan statusReply, 1)
+	enumCh := make(chan enumReply, 1)
+	go func() {
+		resp, err := existingClient.Management(context.Background(), model.ManagementRequest{
+			Action:   model.ManagementCommitStatus,
+			CommitID: id,
+		})
+		statusCh <- statusReply{resp, err}
+	}()
+	go func() {
+		resp, err := existingClient.Management(context.Background(), model.ManagementRequest{
+			Action: model.ManagementSnapshotAction,
+		})
+		snapCh <- statusReply{resp, err}
+	}()
+	go func() {
+		devices, err := existingClient.Enumerate(context.Background())
+		enumCh <- enumReply{devices, err}
+	}()
+
+	// 短暂确认请求确实被屏障挂起而非提前失败或返回旧代。
+	select {
+	case r := <-statusCh:
+		t.Fatalf("换代未完成时 CommitStatus 不应提前返回: %+v %v", r.resp, r.err)
+	case r := <-snapCh:
+		t.Fatalf("换代未完成时 Snapshot 不应提前返回: %+v %v", r.resp, r.err)
+	case r := <-enumCh:
+		t.Fatalf("换代未完成时 Enumerate 不应提前返回: %+v %v", r.devices, r.err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// 放行持久化，完成换代并关闭 reloadDone 屏障。
+	close(releasePersist)
+
+	var statusRes, snapRes statusReply
+	var enumRes enumReply
+	select {
+	case statusRes = <-statusCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待屏障内 CommitStatus 超时")
+	}
+	select {
+	case snapRes = <-snapCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待屏障内 Snapshot 超时")
+	}
+	select {
+	case enumRes = <-enumCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待屏障内 Enumerate 超时")
+	}
+
+	if statusRes.err != nil || statusRes.resp.Commit == nil || statusRes.resp.Commit.Phase != model.CommitApplied ||
+		statusRes.resp.Commit.Saved == nil || !*statusRes.resp.Commit.Saved ||
+		statusRes.resp.Commit.Effective == nil || !*statusRes.resp.Commit.Effective ||
+		statusRes.resp.Commit.EffectiveGeneration == snapshot.Generation {
+		t.Fatalf("原客户端 CommitStatus 应直接返回新代 applied: %+v %v", statusRes.resp, statusRes.err)
+	}
+	newGen := statusRes.resp.Commit.EffectiveGeneration
+	if snapRes.err != nil || snapRes.resp.Snapshot == nil || snapRes.resp.Generation != newGen {
+		t.Fatalf("原客户端 Snapshot 应直接返回新代 %s: %+v %v", newGen, snapRes.resp, snapRes.err)
+	}
+	if enumRes.err != nil || len(enumRes.devices) != 1 {
+		t.Fatalf("原客户端 Enumerate 应在新代成功返回: %+v %v", enumRes.devices, enumRes.err)
+	}
+
+	// 原客户端直接读取 Configuration() 无需重新 Connect，即可观测新配置。
+	loadedCfg, err := existingClient.Configuration()
+	if err != nil || len(loadedCfg.Targets) != 1 || loadedCfg.Targets[0].Name != "热重载常驻工作机" {
+		t.Fatalf("原客户端 Configuration() 未观测到新配置: %+v %v", loadedCfg, err)
+	}
+
+	// 端点地址与 43B 令牌全程零变化。
+	afterEndpoint, err := ipc.LoadEndpoint(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeEndpoint.Address != afterEndpoint.Address || beforeEndpoint.Token != afterEndpoint.Token ||
+		beforeEndpoint.PID != afterEndpoint.PID || !beforeEndpoint.StartedAt.Equal(afterEndpoint.StartedAt) {
+		t.Fatalf("常驻热重载前后端点发生变化: before=%+v after=%+v", beforeEndpoint, afterEndpoint)
 	}
 }

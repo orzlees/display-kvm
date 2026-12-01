@@ -97,13 +97,29 @@ func (s *Service) Management(ctx context.Context, request model.ManagementReques
 			value := *response.Commit
 			s.managementCommit = &value
 		}
+		// 常驻后台热重载下 Apply 成功受理不主动置断连接，保持 s.connected=true 与活客户端，
+		// 供调用方立即通过同一连接查询 CommitStatus 并执行 HotReloadSync，杜绝断连闪烁。
 		if request.Action == model.ManagementApplyCommit {
-			s.connected = false
-			s.connectionMessage, s.connectionError = i18n.Message{Key: "app.management.applying"}, nil
+			s.connectionError = nil
+			if response.Commit != nil && response.Commit.Phase == model.CommitApplied {
+				s.message, s.messageError = i18n.Message{Key: "app.load.complete"}, nil
+			} else {
+				s.message, s.messageError = i18n.Message{Key: "app.management.applying"}, nil
+			}
 		}
 	}
 	s.changedLocked()
 	return response, err
+}
+
+// DevicesSnapshot 返回当前已连接设备枚举快照的浅拷贝副本，供显示器页在热重载同步后刷新匹配状态。
+func (s *Service) DevicesSnapshot() []model.Device {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.connected {
+		return nil
+	}
+	return append([]model.Device(nil), s.devices...)
 }
 
 // ConfigSnapshot 返回当前已连接配置快照的深拷贝及本地代际，供工作台投影屏组成员与目标映射，

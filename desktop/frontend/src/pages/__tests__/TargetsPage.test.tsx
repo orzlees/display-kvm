@@ -348,4 +348,114 @@ describe('TargetsPage', () => {
       expect(screen.getByText(/Observed: 0/)).toBeTruthy();
     });
   });
+
+  it('auto-reconnects and queries targets commit after phase=applying without replaying apply', async () => {
+    let applyCalls = 0;
+    let reconnectCalls = 0;
+    let queryCalls = 0;
+    let reloaded = false;
+
+    const preparedState = makeTargetsState({
+      dirty: true,
+      commit: {
+        id: 'commit-tgt-rot',
+        kind: 'prepare_config',
+        phase: 'accepted',
+        prepared_generation: 'gen-20',
+        saved: null,
+        effective: null,
+        can_apply: true,
+        can_cancel: true,
+        can_query: true,
+      },
+    });
+    const applyingState = makeTargetsState({
+      connected: false,
+      dirty: true,
+      commit: {
+        id: 'commit-tgt-rot',
+        kind: 'prepare_config',
+        phase: 'applying',
+        prepared_generation: 'gen-20',
+        saved: true,
+        effective: null,
+        can_apply: false,
+        can_cancel: false,
+        can_query: true,
+      },
+    });
+    const appliedState = makeTargetsState({
+      connected: true,
+      generation: 'gen-21',
+      dirty: false,
+      commit: {
+        id: 'commit-tgt-rot',
+        kind: 'prepare_config',
+        phase: 'applied',
+        prepared_generation: 'gen-20',
+        effective_generation: 'gen-21',
+        saved: true,
+        effective: true,
+        can_apply: false,
+        can_cancel: false,
+        can_query: true,
+      },
+    });
+    const cleanNewGenState = makeTargetsState({
+      connected: true,
+      generation: 'gen-21',
+      dirty: false,
+      commit: undefined,
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/targets' && method === 'GET') {
+        return jsonResponse(reloaded ? cleanNewGenState : preparedState);
+      }
+      if (url === '/api/v1/targets/apply' && method === 'POST') {
+        applyCalls++;
+        return jsonResponse(applyingState);
+      }
+      if (url === '/api/v1/reconnect' && method === 'POST') {
+        reconnectCalls++;
+        return jsonResponse(makeBootstrap().workbench);
+      }
+      if (url === '/api/v1/targets/commit/query' && method === 'POST') {
+        queryCalls++;
+        reloaded = true;
+        return jsonResponse(appliedState);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="targets">
+        <TargetsPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Review Commit' })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Review Commit' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm Save & Apply' }));
+
+    await waitFor(
+      () => {
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(screen.queryByTestId('draft-save-bar')).toBeNull();
+      },
+      { timeout: 4000 },
+    );
+
+    expect(applyCalls).toBe(1);
+    expect(reconnectCalls).toBe(1);
+    expect(queryCalls).toBe(1);
+    expect(screen.queryByText('Waiting for Daemon Connection')).toBeNull();
+  });
 });

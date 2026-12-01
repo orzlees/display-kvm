@@ -62,6 +62,7 @@
 
   /* Layout Dimensions */
   --titlebar-height: 38px;
+  --titlebar-height-mac: 52px;
   --sidebar-width: 220px;
   --workspace-max-width: 960px;
 

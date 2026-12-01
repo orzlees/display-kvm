@@ -68,6 +68,7 @@ type Daemon struct {
 	caps              [][]model.EventCapability
 	sourceErrs        []error
 	life              context.Context
+	ready             chan struct{}
 	input             chan model.Event
 	consumers         int
 	scanGate          chan struct{}
@@ -83,7 +84,18 @@ func New(queue Queue) (*Daemon, error) {
 	if queue == nil {
 		return nil, model.NewError(model.CodeBackendUnavailable, "后台必须拥有唯一切换队列", nil)
 	}
-	return &Daemon{queue: queue, scanGate: make(chan struct{}, 1)}, nil
+	return &Daemon{queue: queue, ready: make(chan struct{}), scanGate: make(chan struct{}, 1)}, nil
+}
+
+// Ready在后台完成自动化构造、事件转发协程与事件来源能力探测后关闭，
+// 供嵌入式运行管理器确认新运行代已可对外提供服务再开放请求屏障。
+func (d *Daemon) Ready() <-chan struct{} {
+	return d.ready
+}
+
+// Handle暴露请求处理入口，供常驻IPC监听器跨运行代直接分发，与Run内部处理完全一致。
+func (d *Daemon) Handle(ctx context.Context, request model.Request) model.Response {
+	return d.handle(ctx, request)
 }
 
 func (d *Daemon) RegisterEventSource(factory SourceFactory) error {
@@ -108,7 +120,17 @@ func (d *Daemon) RegisterAutomation(factory AutomationFactory) error {
 
 // Run接管监听器与队列，阻塞到取消或失败。调用者须先通过ipc.Acquire持有系统锁，
 // 监听127.0.0.1:0并发布私有端点，系统锁只能在Run返回以后释放。
-func (d *Daemon) Run(ctx context.Context, listener net.Listener, token string) (result error) {
+func (d *Daemon) Run(ctx context.Context, listener net.Listener, token string) error {
+	return d.runLifecycle(ctx, listener, token, true)
+}
+
+// RunEmbedded仅运行自动化、事件来源、转发与队列回收生命周期，不接管或关闭任何IPC监听器；
+// 供常驻IPC进程在同一回环端口与认证令牌下无缝热重载运行代，并严格维持唯一队列与Drain屏障。
+func (d *Daemon) RunEmbedded(ctx context.Context) error {
+	return d.runLifecycle(ctx, nil, "", false)
+}
+
+func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token string, serveIPC bool) (result error) {
 	d.mu.Lock()
 	if d.started {
 		d.mu.Unlock()
@@ -128,12 +150,14 @@ func (d *Daemon) Run(ctx context.Context, listener net.Listener, token string) (
 		}
 	}()
 	defer d.stopRuntime(cancel)
-	if listener == nil {
-		return model.NewError(model.CodeInvalidRequest, "后台监听器不能为空", nil)
-	}
-	defer listener.Close()
-	if err := ipc.ValidateListener(listener, token); err != nil {
-		return err
+	if serveIPC {
+		if listener == nil {
+			return model.NewError(model.CodeInvalidRequest, "后台监听器不能为空", nil)
+		}
+		defer listener.Close()
+		if err := ipc.ValidateListener(listener, token); err != nil {
+			return err
+		}
 	}
 
 	outputs := make([]chan model.Event, len(automationFactories))
@@ -233,16 +257,25 @@ func (d *Daemon) Run(ctx context.Context, listener net.Listener, token string) (
 			}
 		}()
 	}
-	serverDone := make(chan error, 1)
-	go func() { serverDone <- ipc.Serve(life, listener, token, d.handle) }()
-	select {
-	case result = <-serverDone:
-		cancel()
-	case <-life.Done():
-		cancel()
-		result = <-serverDone
+	if d.ready != nil {
+		close(d.ready)
 	}
-	// Serve已经关闭并等待全部连接处理器；来源及自动化都响应同一个取消context。
+	if serveIPC {
+		serverDone := make(chan error, 1)
+		go func() { serverDone <- ipc.Serve(life, listener, token, d.handle) }()
+		select {
+		case result = <-serverDone:
+			cancel()
+		case <-life.Done():
+			cancel()
+			result = <-serverDone
+		}
+	} else {
+		<-life.Done()
+		cancel()
+		result = life.Err()
+	}
+	// Serve（若启用）已经关闭并等待全部连接处理器；来源及自动化都响应同一个取消context。
 	// rescan自身等待临时来源回收，08.Close最后等待所有后端工作，不遗留第二写入者。
 	workers.Wait()
 	d.stopRuntime(cancel)

@@ -79,6 +79,18 @@ func openDialogOptions(catalog i18n.Catalog, kind string) application.OpenFileDi
 	return openDialogOptionsForOS(catalog, kind, runtime.GOOS)
 }
 
+func defaultConfigDialogDir() string {
+	homeDir, err := os.UserHomeDir()
+	if err != nil || homeDir == "" {
+		return ""
+	}
+	dir := filepath.Join(homeDir, ".config", "displaykvm")
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		return dir
+	}
+	return ""
+}
+
 func openDialogOptionsForOS(catalog i18n.Catalog, kind, goos string) application.OpenFileDialogOptions {
 	options := application.OpenFileDialogOptions{
 		Title:          catalog.Text("host.dialog.open."+kind+".title", nil),
@@ -88,6 +100,9 @@ func openDialogOptionsForOS(catalog i18n.Catalog, kind, goos string) application
 	}
 	if kind == "config" {
 		options.Filters = jsonDialogFilters(goos)
+		if dir := defaultConfigDialogDir(); dir != "" {
+			options.Directory = dir
+		}
 	}
 	return options
 }

@@ -177,6 +177,13 @@ func (m *displaysModule) loadSnapshot(ctx context.Context) error {
 			m.trialUncertain = true
 		}
 	}
+	if m.commit != nil && m.commit.Phase == model.CommitApplied &&
+		m.commit.PreparedGeneration != "" && m.commit.PreparedGeneration != snapshot.Generation {
+		// 原提交已确认在新运行代生效，清空旧代际提交记录以便后续编辑/绑定。
+		m.commit = nil
+		m.commitKnown = false
+		m.applyAttempted = false
+	}
 	m.generation, m.cfg = snapshot.Generation, cfg
 	return nil
 }
@@ -690,9 +697,34 @@ func (s *Server) handleDisplaysCommitApply(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回匹配的提交回执"})
 		return
 	}
+	settled, synced := settleHotReloadCommit(r.Context(), m.service, commit.ID, response)
+	if settled.Commit != nil && settled.Commit.ID == commit.ID {
+		response = settled
+	}
 	m.mu.Lock()
 	copyCommit := *response.Commit
 	m.commit = &copyCommit
+	if synced {
+		if newCfg, _, ok := m.service.ConfigSnapshot(); ok {
+			newGen := m.service.ManagementGeneration()
+			if newGen == "" && copyCommit.EffectiveGeneration != "" {
+				newGen = copyCommit.EffectiveGeneration
+			}
+			if newGen != "" && m.generation != newGen {
+				m.diagnostic = nil
+				m.calibration = nil
+				m.calibrationEv = nil
+				if m.trial != nil {
+					m.trialUncertain = true
+				}
+				m.generation = newGen
+			}
+			m.cfg = newCfg
+			if devs := m.service.DevicesSnapshot(); len(devs) > 0 {
+				m.devices = devs
+			}
+		}
+	}
 	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, m.view())
 }

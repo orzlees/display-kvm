@@ -483,4 +483,110 @@ describe('DisplaysPage', () => {
       expect(screen.getByText('Picture Confirmed')).toBeTruthy();
     });
   });
+
+  it('automatically reconnects and queries commit after apply returns phase=applying without replaying apply', async () => {
+    const preparedState = makeDisplaysState({
+      commit: {
+        id: 'commit-rot-1',
+        kind: 'prepare_config',
+        phase: 'accepted',
+        prepared_generation: 'gen-10',
+        saved: null,
+        effective: null,
+        can_apply: true,
+        can_query: true,
+      },
+    });
+    const applyingDisconnectedState = makeDisplaysState({
+      connected: false,
+      commit: {
+        id: 'commit-rot-1',
+        kind: 'prepare_config',
+        phase: 'applying',
+        prepared_generation: 'gen-10',
+        saved: true,
+        effective: null,
+        can_apply: false,
+        can_query: true,
+      },
+    });
+    const appliedState = makeDisplaysState({
+      connected: true,
+      generation: 'gen-11',
+      commit: {
+        id: 'commit-rot-1',
+        kind: 'prepare_config',
+        phase: 'applied',
+        prepared_generation: 'gen-10',
+        effective_generation: 'gen-11',
+        saved: true,
+        effective: true,
+        can_apply: false,
+        can_query: true,
+      },
+    });
+    const reloadedState = makeDisplaysState({
+      connected: true,
+      generation: 'gen-11',
+      commit: undefined,
+    });
+
+    let applyCalls = 0;
+    let reconnectCalls = 0;
+    let queryCalls = 0;
+    let committed = false;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && (!init?.method || init.method === 'GET')) {
+        return jsonResponse(committed ? reloadedState : preparedState);
+      }
+      if (url === '/api/v1/displays/commit/apply' && init?.method === 'POST') {
+        applyCalls++;
+        return jsonResponse(applyingDisconnectedState);
+      }
+      if (url === '/api/v1/reconnect' && init?.method === 'POST') {
+        reconnectCalls++;
+        if (reconnectCalls === 1) {
+          return jsonResponse({ code: 'daemon_unavailable', error: 'restarting' }, 503);
+        }
+        return jsonResponse(makeBootstrap().workbench);
+      }
+      if (url === '/api/v1/displays/commit/query' && init?.method === 'POST') {
+        queryCalls++;
+        committed = true;
+        return jsonResponse(appliedState);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Review & Apply' })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Review & Apply' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('checkbox'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm & Apply' }));
+
+    await waitFor(
+      () => {
+        expect(screen.queryByRole('dialog')).toBeNull();
+      },
+      { timeout: 4000 },
+    );
+
+    expect(applyCalls).toBe(1);
+    expect(reconnectCalls).toBe(2);
+    expect(queryCalls).toBe(1);
+    // 重连并刷新后绝不停留在 Service Offline 页面
+    expect(screen.queryByText('Service Offline')).toBeNull();
+  });
 });

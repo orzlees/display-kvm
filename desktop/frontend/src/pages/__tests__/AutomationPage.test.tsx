@@ -502,4 +502,160 @@ describe('AutomationPage', () => {
       expect(appliedCommitId).toBe('commit-del-1');
     });
   });
+
+  it('auto-reconnects and queries rules & schedules commits after phase=applying without replaying apply', async () => {
+    let ruleApplyCalls = 0;
+    let ruleQueryCalls = 0;
+    let schedApplyCalls = 0;
+    let schedQueryCalls = 0;
+    let reconnectCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/rules' && method === 'GET') return jsonResponse(makeRulesState());
+      if (url === '/api/v1/schedules' && method === 'GET') return jsonResponse(makeSchedulesState());
+      if (url === '/api/v1/reconnect' && method === 'POST') {
+        reconnectCalls++;
+        return jsonResponse(makeBootstrap().workbench);
+      }
+      if (url === '/api/v1/rules/wake-work/toggle' && method === 'POST') {
+        return jsonResponse({
+          generation: 'gen-1',
+          commit: {
+            id: 'commit-rule-applying',
+            kind: 'prepare_rules',
+            phase: 'accepted',
+            prepared_generation: 'gen-1',
+            saved: null,
+            effective: null,
+          },
+          rules: makeRulesState().rules,
+        });
+      }
+      if (url === '/api/v1/rules/apply' && method === 'POST') {
+        ruleApplyCalls++;
+        return jsonResponse({
+          generation: 'gen-1',
+          commit: {
+            id: 'commit-rule-applying',
+            kind: 'prepare_rules',
+            phase: 'applying',
+            prepared_generation: 'gen-1',
+            saved: true,
+            effective: null,
+          },
+        });
+      }
+      if (url === '/api/v1/rules/commit/query' && method === 'POST') {
+        ruleQueryCalls++;
+        return jsonResponse({
+          generation: 'gen-2',
+          commit: {
+            id: 'commit-rule-applying',
+            kind: 'prepare_rules',
+            phase: 'applied',
+            prepared_generation: 'gen-1',
+            effective_generation: 'gen-2',
+            saved: true,
+            effective: true,
+          },
+        });
+      }
+      if (url === '/api/v1/schedules/evening-pc/toggle' && method === 'POST') {
+        return jsonResponse({
+          generation: 'gen-2',
+          commit: {
+            id: 'commit-sched-applying',
+            kind: 'prepare_schedules',
+            phase: 'accepted',
+            prepared_generation: 'gen-2',
+            saved: null,
+            effective: null,
+          },
+          schedules: makeSchedulesState().schedules,
+        });
+      }
+      if (url === '/api/v1/schedules/apply' && method === 'POST') {
+        schedApplyCalls++;
+        return jsonResponse({
+          generation: 'gen-2',
+          commit: {
+            id: 'commit-sched-applying',
+            kind: 'prepare_schedules',
+            phase: 'applying',
+            prepared_generation: 'gen-2',
+            saved: true,
+            effective: null,
+          },
+        });
+      }
+      if (url === '/api/v1/schedules/commit/query' && method === 'POST') {
+        schedQueryCalls++;
+        return jsonResponse({
+          generation: 'gen-3',
+          commit: {
+            id: 'commit-sched-applying',
+            kind: 'prepare_schedules',
+            phase: 'applied',
+            prepared_generation: 'gen-2',
+            effective_generation: 'gen-3',
+            saved: true,
+            effective: true,
+          },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="automation">
+        <AutomationPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('wake-work')).toBeTruthy();
+    });
+
+    // 1. RulesTab toggle -> apply returns applying -> auto reconnect + query -> modal closes
+    const ruleRow = document.querySelector('[data-rule-id="wake-work"]') as HTMLElement;
+    const ruleSwitch = ruleRow.querySelector('button[role="switch"]') as HTMLElement;
+    fireEvent.click(ruleSwitch);
+    await waitFor(() => {
+      expect(screen.getByText('commit-rule-applying')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm & Apply' }));
+    await waitFor(
+      () => {
+        expect(screen.queryByRole('dialog')).toBeNull();
+      },
+      { timeout: 4000 },
+    );
+    expect(ruleApplyCalls).toBe(1);
+    expect(ruleQueryCalls).toBe(1);
+
+    // 2. SchedulesTab toggle -> apply returns applying -> auto reconnect + query -> modal closes
+    fireEvent.click(screen.getByRole('radio', { name: 'Schedules' }));
+    await waitFor(() => {
+      expect(screen.getByText('evening-pc')).toBeTruthy();
+    });
+    const schedRow = document.querySelector('[data-schedule-id="evening-pc"]') as HTMLElement;
+    const schedSwitch = schedRow.querySelector('button[role="switch"]') as HTMLElement;
+    fireEvent.click(schedSwitch);
+    await waitFor(() => {
+      expect(screen.getByText('commit-sched-applying')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm & Apply' }));
+    await waitFor(
+      () => {
+        expect(screen.queryByRole('dialog')).toBeNull();
+      },
+      { timeout: 4000 },
+    );
+    expect(schedApplyCalls).toBe(1);
+    expect(schedQueryCalls).toBe(1);
+    expect(reconnectCalls).toBe(2);
+  });
 });

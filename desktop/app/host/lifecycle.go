@@ -12,7 +12,9 @@ const (
 	defaultWindowHeight = 720
 	minWindowWidth      = 860
 	minWindowHeight     = 580
-	macTitleBarHeight   = 38
+	// MacTitleBarHiddenInset 在 macOS 13–26 中将红绿灯置于 52px 融合工具栏带内，
+	// 高度与前端 macOS 顶部拖拽安全区和标题栏对齐，避免遮挡与垂直错位。
+	macTitleBarHeight = 52
 )
 
 // windowLifecycle隔离窗口事件和原生副作用。退出状态同时被窗口钩子和恢复入口读取，

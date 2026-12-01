@@ -50,7 +50,7 @@ export interface AppContextValue {
   navigate: (page: PageId) => void;
   t: (key: string, valuesOrFallback?: Record<string, string | number> | string, fallback?: string) => string;
   refresh: () => Promise<void>;
-  reconnect: () => Promise<void>;
+  reconnect: (opts?: { silent?: boolean }) => Promise<WorkbenchResponse>;
   reloadBootstrap: () => Promise<void>;
   setWorkbench: React.Dispatch<React.SetStateAction<WorkbenchResponse | null>>;
   setHotkeys: React.Dispatch<React.SetStateAction<HotkeyStatus[]>>;
@@ -355,15 +355,20 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
     }
   }, [toast]);
 
-  const reconnect = useCallback(async () => {
+  const reconnect = useCallback(async (opts?: { silent?: boolean }): Promise<WorkbenchResponse> => {
     try {
       const next = await api.reconnect();
-      setWorkbench(next);
+      if (next && typeof next === 'object' && 'view' in next && next.view) {
+        setWorkbench(next);
+      }
       setError(null);
+      return next;
     } catch (err) {
       const apiErr =
         err instanceof ApiError ? err : new ApiError(0, { code: 'transport', error: String(err) });
-      toast({ title: apiErr.message, tone: 'danger' });
+      if (!opts?.silent) {
+        toast({ title: apiErr.message, tone: 'danger' });
+      }
       throw apiErr;
     }
   }, [toast]);

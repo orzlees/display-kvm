@@ -30,6 +30,7 @@ import {
 import type { BadgeTone, StepItem } from '../components/ui';
 import { useApp } from '../context/AppContext';
 import { api } from '../lib/api';
+import { reconcileAfterCommitApply } from '../lib/commitSync';
 import type {
   DisplayCandidateView,
   DisplayID,
@@ -91,7 +92,7 @@ function matchStatusLabel(
 }
 
 export function DisplaysPage() {
-  const { daemon, t, toast, refresh, reconnect } = useApp();
+  const { daemon, t, toast, reconnect } = useApp();
 
   const [state, setState] = useState<DisplaysStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -132,6 +133,13 @@ export function DisplaysPage() {
   const [trialStepConfirmed, setTrialStepConfirmed] = useState(true);
   const [trialElapsedMs, setTrialElapsedMs] = useState(0);
   const trialTimerRef = useRef<number | null>(null);
+  const unmountAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    unmountAbortRef.current = controller;
+    return () => controller.abort();
+  }, []);
 
   const loadDisplays = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -417,14 +425,42 @@ export function DisplaysPage() {
         confirmed: true,
       });
       setState(next);
-      if (next.commit?.phase === 'applied') {
+      // 常驻热重载模式下 Apply 即返回 applied 且连接保持在线（0 次重连瞬时完成）；
+      // 仅当旧版后台或真实断连时才走有界只读重连与状态查询兜底（绝不重放 Apply）。
+      const signal = unmountAbortRef.current?.signal;
+      const synced = await reconcileAfterCommitApply({
+        commit: next.commit,
+        alreadyConnected:
+          next.connected &&
+          (next.commit?.phase === 'applied' || next.commit?.phase === 'failed'),
+        reconnect: () => reconnect({ silent: true }),
+        queryCommit: (commitId) => api.queryDisplaysCommit(commitId),
+        signal,
+      });
+      if (signal?.aborted) return;
+      if (synced.latestState) {
+        setState(synced.latestState);
+      }
+      if (synced.reconnected && synced.commitPhase === 'applied') {
         toast({
           title: t('devices.commit_applied', 'Configuration applied.'),
           tone: 'success',
         });
         setCommitModalOpen(false);
         await loadDisplays();
-        await refresh().catch(() => {});
+      } else if (synced.reconnected && synced.commitPhase === 'failed') {
+        toast({
+          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
+          tone: 'danger',
+        });
+      } else if (!synced.reconnected) {
+        toast({
+          title: t(
+            'devices.notice.reconnecting_pending',
+            'Commit submitted; daemon is still restarting. Query status or reconnect shortly.',
+          ),
+          tone: 'warning',
+        });
       }
     } catch (err) {
       toast({ title: extractErrorMessage(err), tone: 'danger' });
@@ -432,24 +468,48 @@ export function DisplaysPage() {
     } finally {
       setApplyingCommit(false);
     }
-  }, [state, t, toast, loadDisplays, refresh]);
+  }, [state, reconnect, t, toast, loadDisplays]);
 
   const handleQueryCommit = useCallback(async () => {
     if (!state?.commit) return;
     setQueryingCommit(true);
     try {
-      const next = await api.queryDisplaysCommit(state.commit.id);
-      setState(next);
-      toast({ title: t('devices.notice.queried', 'Commit status refreshed.'), tone: 'info' });
-      if (next.commit?.phase === 'applied') {
-        await refresh().catch(() => {});
+      const signal = unmountAbortRef.current?.signal;
+      const synced = await reconcileAfterCommitApply({
+        commit: state.commit,
+        alreadyConnected: daemon.connected && state.connected,
+        forceQuery: true,
+        reconnect: () => reconnect({ silent: true }),
+        queryCommit: (commitId) => api.queryDisplaysCommit(commitId),
+        signal,
+      });
+      if (signal?.aborted) return;
+      if (synced.latestState) {
+        setState(synced.latestState);
+      }
+      if (synced.reconnected && synced.commitPhase === 'applied') {
+        toast({
+          title: t('devices.commit_applied', 'Configuration applied.'),
+          tone: 'success',
+        });
+        setCommitModalOpen(false);
+        await loadDisplays();
+      } else if (synced.reconnected && synced.commitPhase === 'failed') {
+        toast({
+          title: synced.latestCommit?.error?.message || t('devices.commit_failed', 'Commit failed'),
+          tone: 'danger',
+        });
+      } else if (synced.latestState) {
+        toast({ title: t('devices.notice.queried', 'Commit status refreshed.'), tone: 'info' });
+      } else if (synced.error) {
+        toast({ title: extractErrorMessage(synced.error), tone: 'danger' });
       }
     } catch (err) {
       toast({ title: extractErrorMessage(err), tone: 'danger' });
     } finally {
       setQueryingCommit(false);
     }
-  }, [state?.commit, t, toast, refresh]);
+  }, [state?.commit, state?.connected, daemon.connected, reconnect, loadDisplays, t, toast]);
 
   const handleStartTrial = useCallback(async () => {
     if (!state || !selectedDisplay || !trialTargetId || !trialStartConfirmed) return;
@@ -643,7 +703,7 @@ export function DisplaysPage() {
     }));
   }, [state?.candidates]);
 
-  const connected = daemon.connected && (state ? state.connected : true);
+  const connected = (daemon.connected && (state ? state.connected : true)) || applyingCommit;
 
   return (
     <section data-page="displays" className="space-y-5">
@@ -1728,19 +1788,19 @@ export function DisplaysPage() {
               </label>
             </div>
           </Modal>
-
-          {/* 两阶段提交确认弹窗（Bind / Calibration 均经此确认应用） */}
-          <DisplaysCommitModal
-            open={commitModalOpen}
-            commit={state?.commit}
-            applying={applyingCommit}
-            querying={queryingCommit}
-            onClose={() => setCommitModalOpen(false)}
-            onApply={() => void handleApplyCommit()}
-            onQuery={() => void handleQueryCommit()}
-          />
         </>
       )}
+
+      {/* 两阶段提交确认弹窗（保持挂载于离线分支外，确保断连重启期间可继续查看状态与手动查询） */}
+      <DisplaysCommitModal
+        open={commitModalOpen}
+        commit={state?.commit}
+        applying={applyingCommit}
+        querying={queryingCommit}
+        onClose={() => setCommitModalOpen(false)}
+        onApply={() => void handleApplyCommit()}
+        onQuery={() => void handleQueryCommit()}
+      />
     </section>
   );
 }

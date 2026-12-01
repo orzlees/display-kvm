@@ -433,3 +433,56 @@ func TestMainDegradesGracefullyOnUnsupportedLoginStart(t *testing.T) {
 		t.Fatalf("main.go 必须检查 errors.ErrUnsupported 并在调用 Profile 前保护 manager != nil：unsupported=%v guard=%v", hasErrUnsupportedCheck, hasManagerNilGuard)
 	}
 }
+
+func TestOpenDialogOptionsUsesUnifiedConfigDirWhenPresent(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	language, err := i18n.New("en", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := language.Snapshot()
+
+	// 目录尚不存在时，openDialogOptionsForOS 不应创建目录且保持 Directory 为空。
+	expectedDir := filepath.Join(home, ".config", "displaykvm")
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		openMissing := openDialogOptionsForOS(catalog, "config", goos)
+		if openMissing.Directory != "" {
+			t.Fatalf("%s 配置目录不存在时 Directory 应为空，实际=%q", goos, openMissing.Directory)
+		}
+	}
+	if _, err := os.Stat(expectedDir); !os.IsNotExist(err) {
+		t.Fatalf("openDialogOptionsForOS 必须保持只读无副作用，不得自动创建目录：%v", err)
+	}
+
+	// 同名路径若为普通文件而非目录，同样不得作为 Directory。
+	if err := os.MkdirAll(filepath.Dir(expectedDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(expectedDir, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if opt := openDialogOptionsForOS(catalog, "config", "darwin"); opt.Directory != "" {
+		t.Fatalf("非目录路径不得设为 Directory：%q", opt.Directory)
+	}
+	if err := os.Remove(expectedDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 目录存在后，三端 kind=="config" 均指向 ~/.config/displaykvm，kind=="tool" 保持为空。
+	if err := os.MkdirAll(expectedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		openCfg := openDialogOptionsForOS(catalog, "config", goos)
+		if openCfg.Directory != expectedDir {
+			t.Fatalf("%s 打开配置面板应默认定位至 %q，实际=%q", goos, expectedDir, openCfg.Directory)
+		}
+		openTool := openDialogOptionsForOS(catalog, "tool", goos)
+		if openTool.Directory != "" {
+			t.Fatalf("%s 打开工具面板不应使用配置目录：%q", goos, openTool.Directory)
+		}
+	}
+}

@@ -170,6 +170,55 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
     });
   });
 
+  it('renders dedicated 52px macOS traffic-light safe zone separate from sidebar brand and keeps compact 38px titlebar on Windows', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        return jsonResponse(makeBootstrap({ platform: 'darwin' }));
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { container } = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('mac-titlebar-safe-zone')).toBeTruthy();
+    });
+
+    const safeZone = screen.getByTestId('mac-titlebar-safe-zone');
+    const brand = screen.getByTestId('sidebar-brand');
+    const header = container.querySelector('header');
+
+    expect(safeZone.textContent).toBe('');
+    expect(safeZone.children.length).toBe(0);
+    expect(safeZone.className).toContain('wails-drag');
+    expect(safeZone.className).toContain('h-[var(--titlebar-height-mac)]');
+    expect(safeZone.nextElementSibling).toBe(brand);
+    expect(brand.textContent).toContain('DisplayKVM');
+    expect(brand.className).not.toContain('pl-[78px]');
+    expect(header?.className).toContain('h-[var(--titlebar-height-mac)]');
+
+    cleanup();
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        return jsonResponse(makeBootstrap({ platform: 'windows' }));
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const winRender = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('sidebar-brand')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('mac-titlebar-safe-zone')).toBeNull();
+    const winBrand = screen.getByTestId('sidebar-brand');
+    const winHeader = winRender.container.querySelector('header');
+    expect(winBrand.className).toContain('h-[var(--titlebar-height)]');
+    expect(winBrand.className).toContain('pl-4');
+    expect(winHeader?.className).toContain('h-[var(--titlebar-height)]');
+  });
+
   it('parses unified Go API error envelopes into typed ApiError', async () => {
     setToken('tok-err');
     globalThis.fetch = vi.fn(async () =>

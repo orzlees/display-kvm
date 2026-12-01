@@ -488,6 +488,15 @@ func (s *Server) handleRulesApply(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 0, err)
 		return
 	}
+	settled, synced := settleHotReloadCommit(r.Context(), s.service, req.CommitID, resp)
+	if err := verifyRuleCommit(settled, req.CommitID); err == nil {
+		resp = settled
+	}
+	if synced && s.service != nil {
+		if gen := s.service.ManagementGeneration(); gen != "" {
+			resp.Generation = gen
+		}
+	}
 	s.writeJSON(w, http.StatusOK, resp)
 }
 

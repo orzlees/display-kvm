@@ -34,8 +34,10 @@ func (i *Instance) PublishConfiguration(cfg config.Config) error {
 	return nil
 }
 
-// PublishRuntime在仍持有同一个系统实例锁时发布下一轮。新配置以新随机令牌命名，
-// 端点最后替换；加载者的前后身份检查保证不会把两轮配置与认证材料拼接。
+// PublishRuntime在仍持有同一个系统实例锁时发布运行轮次：
+//   - 首次发布或监听地址变化时生成新随机令牌、写出配置快照、原子替换端点并回收旧快照；
+//   - 常驻监听热重载（已发布且 address 与当前端点地址一致）时保持同一地址与认证令牌不变，
+//     仅原子替换同令牌配置文件，避免现有客户端断连或出现端口抖动。
 // 调用方必须已等待旧Daemon及队列退出，本方法不拥有也不创建硬件队列。
 func (i *Instance) PublishRuntime(address string, cfg config.Config) (model.Endpoint, error) {
 	var encoded bytes.Buffer
@@ -46,6 +48,19 @@ func (i *Instance) PublishRuntime(address string, cfg config.Config) (model.Endp
 	defer i.mu.Unlock()
 	if i.closed {
 		return model.Endpoint{}, model.NewError(model.CodeInvalidRequest, "后台实例锁已关闭", nil)
+	}
+	if i.published != nil && i.address == address {
+		endpoint := model.Endpoint{Version: model.EndpointVersion, ProtocolVersion: model.ProtocolVersion, Network: "tcp4", Address: address, Token: i.token, PID: os.Getpid(), StartedAt: i.started}
+		if err := endpoint.Validate(); err != nil {
+			return model.Endpoint{}, err
+		}
+		name := filepath.Base(configurationPath(i.directory, i.token))
+		info, err := publishPrivate(i.directory, name, encoded.Bytes())
+		if err != nil {
+			return model.Endpoint{}, err
+		}
+		i.configuration = info
+		return endpoint, nil
 	}
 	var random [32]byte
 	if _, err := rand.Read(random[:]); err != nil {
@@ -70,7 +85,7 @@ func (i *Instance) PublishRuntime(address string, cfg config.Config) (model.Endp
 		return model.Endpoint{}, errors.Join(err, removeOwned(configurationPath(i.directory, token), info))
 	}
 	oldToken, oldInfo := i.token, i.configuration
-	i.token, i.configuration, i.published = token, info, published
+	i.address, i.token, i.configuration, i.published = address, token, info, published
 	// 发现发布已完成，旧快照回收错误不能被误报成“新轮次未发布”；保留至Close报告。
 	i.cleanupError = errors.Join(i.cleanupError, removeOwned(configurationPath(i.directory, oldToken), oldInfo))
 	return endpoint, nil

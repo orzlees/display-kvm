@@ -592,9 +592,15 @@ func (s *Server) handleSettingsProfileSave(w http.ResponseWriter, r *http.Reques
 	}
 	targetPath := req.Path
 	if m.dialogs != nil && targetPath == "" {
+		defaultSuggestion := suggestedSettingsPath()
 		suggestion := m.path
 		if suggestion == "" || m.unsavedDocument || replacingDraft {
-			suggestion = suggestedSettingsPath()
+			suggestion = defaultSuggestion
+		}
+		if suggestion != "" && suggestion == defaultSuggestion {
+			// 仅当建议路径为默认 ~/.config/displaykvm/settings.json 时预先创建目录，
+			// 避免 macOS NSSavePanel / Windows cfd 因目录不存在而忽略初始目录。
+			_ = os.MkdirAll(filepath.Dir(suggestion), 0o700)
 		}
 		chosen, canceled, err := m.dialogs.SaveFile(r.Context(), suggestion)
 		if err != nil {
@@ -796,11 +802,16 @@ func (m *settingsModule) writeDocumentLocked(ctx context.Context, path string, r
 }
 
 func suggestedSettingsPath() string {
+	// 三端（macOS / Linux / Windows）统一默认配置目录为 ~/.config/displaykvm/settings.json，
+	// 仅在无法解析用户主目录时回退到系统配置目录；内部 IPC/锁/登录自启目录仍保持 os.UserConfigDir()。
+	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		return filepath.Join(homeDir, ".config", "displaykvm", "settings.json")
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
 		return ""
 	}
-	return filepath.Join(dir, "DisplayKVM", "settings.json")
+	return filepath.Join(dir, "displaykvm", "settings.json")
 }
 
 func validateAbsoluteSettingsPath(path string) error {

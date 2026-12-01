@@ -3,10 +3,13 @@ package api_test
 import (
 	"encoding/json"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/orzlee/displayKvm/desktop/api"
+	"github.com/orzlee/displayKvm/internal/automation"
 	"github.com/orzlee/displayKvm/internal/model"
+	"github.com/orzlee/displayKvm/internal/scheduler"
 )
 
 func TestDisplaysCalibrationCustomVCPCodePresetsTrialAndGenericVCP(t *testing.T) {
@@ -248,5 +251,286 @@ func TestTargetsDraftCancelPreservesDraftAndPreviewSafety(t *testing.T) {
 	})
 	if replay.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on replay apply, got %d", replay.Code)
+	}
+}
+
+func TestPostApplyReconnectQueryAndReloadClearsOldGenerationState(t *testing.T) {
+	srv, _, fc, _, _, _ := newTestServer(t)
+
+	// 1. Targets: edit -> prepare -> apply (daemon rotates gen-1 -> gen-2) -> reconnect -> query -> GET /api/v1/targets
+	_ = doJSON(t, srv, http.MethodGet, "/api/v1/targets", "", nil)
+	if rec := doJSON(t, srv, http.MethodPost, "/api/v1/targets/groups", srv.Token(), map[string]any{
+		"name": "Dual", "display_ids": []string{"left", "right"},
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create group=%d %s", rec.Code, rec.Body.String())
+	}
+	prepRec := doJSON(t, srv, http.MethodPost, "/api/v1/targets/prepare", srv.Token(), map[string]any{"generation": "gen-1"})
+	if prepRec.Code != http.StatusOK {
+		t.Fatalf("prepare=%d %s", prepRec.Code, prepRec.Body.String())
+	}
+	var prep struct {
+		Commit struct {
+			ID model.RequestID `json:"id"`
+		} `json:"commit"`
+	}
+	_ = json.Unmarshal(prepRec.Body.Bytes(), &prep)
+
+	appRec := doJSON(t, srv, http.MethodPost, "/api/v1/targets/apply", srv.Token(), map[string]any{
+		"generation": "gen-1", "commit_id": prep.Commit.ID, "confirmed": true,
+	})
+	if appRec.Code != http.StatusOK {
+		t.Fatalf("apply=%d %s", appRec.Code, appRec.Body.String())
+	}
+	// Apply 后模拟 daemon 轮换到新运行代 gen-2，且 CommitStatus 保持为 applied（PreparedGeneration=gen-1）
+	fc.mu.Lock()
+	fc.generation = "gen-2"
+	st := fc.commits[prep.Commit.ID]
+	st.EffectiveGeneration = "gen-2"
+	fc.commits[prep.Commit.ID] = st
+	fc.mu.Unlock()
+
+	// 重连至新代际
+	reconn := doJSON(t, srv, http.MethodPost, "/api/v1/reconnect", srv.Token(), nil)
+	if reconn.Code != http.StatusOK {
+		t.Fatalf("reconnect=%d %s", reconn.Code, reconn.Body.String())
+	}
+	// 查询原提交编号在新代际下工作正常
+	qRec := doJSON(t, srv, http.MethodPost, "/api/v1/targets/commit/query", srv.Token(), map[string]any{
+		"commit_id": prep.Commit.ID,
+	})
+	if qRec.Code != http.StatusOK {
+		t.Fatalf("targets commit query=%d %s", qRec.Code, qRec.Body.String())
+	}
+	// 随后 GET /api/v1/targets 应自动加载 gen-2 并清空旧代际 commit 锁
+	getAfter := doJSON(t, srv, http.MethodGet, "/api/v1/targets", "", nil)
+	if getAfter.Code != http.StatusOK {
+		t.Fatalf("targets get after apply=%d %s", getAfter.Code, getAfter.Body.String())
+	}
+	var tgtAfter struct {
+		Connected  bool                    `json:"connected"`
+		Generation model.RuntimeGeneration `json:"generation"`
+		Dirty      bool                    `json:"dirty"`
+		Commit     any                     `json:"commit"`
+	}
+	_ = json.Unmarshal(getAfter.Body.Bytes(), &tgtAfter)
+	if !tgtAfter.Connected || tgtAfter.Generation != "gen-2" || tgtAfter.Dirty || tgtAfter.Commit != nil {
+		t.Fatalf("expected clean gen-2 targets state without stale commit lock, got %+v", tgtAfter)
+	}
+
+	// 2. Displays: bind -> apply (gen-2 -> gen-3) -> reconnect -> query -> GET /api/v1/displays clears stale commit
+	_ = doJSON(t, srv, http.MethodGet, "/api/v1/displays", "", nil)
+	if rec := doJSON(t, srv, http.MethodPost, "/api/v1/displays/scan", srv.Token(), map[string]any{"generation": "gen-2"}); rec.Code != http.StatusOK {
+		t.Fatalf("scan=%d %s", rec.Code, rec.Body.String())
+	}
+	bindRec := doJSON(t, srv, http.MethodPost, "/api/v1/displays/bind", srv.Token(), map[string]any{
+		"generation": "gen-2", "display_id": "left", "name": "Left Renamed", "backend_id": "dev-1", "confirmed": true,
+	})
+	if bindRec.Code != http.StatusOK {
+		t.Fatalf("bind=%d %s", bindRec.Code, bindRec.Body.String())
+	}
+	var bindResp struct {
+		Commit struct {
+			ID model.RequestID `json:"id"`
+		} `json:"commit"`
+	}
+	_ = json.Unmarshal(bindRec.Body.Bytes(), &bindResp)
+
+	if rec := doJSON(t, srv, http.MethodPost, "/api/v1/displays/commit/apply", srv.Token(), map[string]any{
+		"generation": "gen-2", "commit_id": bindResp.Commit.ID, "confirmed": true,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("displays apply=%d %s", rec.Code, rec.Body.String())
+	}
+	fc.mu.Lock()
+	fc.generation = "gen-3"
+	dst := fc.commits[bindResp.Commit.ID]
+	dst.EffectiveGeneration = "gen-3"
+	fc.commits[bindResp.Commit.ID] = dst
+	fc.mu.Unlock()
+
+	if rec := doJSON(t, srv, http.MethodPost, "/api/v1/reconnect", srv.Token(), nil); rec.Code != http.StatusOK {
+		t.Fatalf("displays reconnect=%d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, srv, http.MethodPost, "/api/v1/displays/commit/query", srv.Token(), map[string]any{
+		"commit_id": bindResp.Commit.ID,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("displays commit query=%d %s", rec.Code, rec.Body.String())
+	}
+	dispAfterRec := doJSON(t, srv, http.MethodGet, "/api/v1/displays", "", nil)
+	var dispAfter struct {
+		Connected  bool                    `json:"connected"`
+		Generation model.RuntimeGeneration `json:"generation"`
+		CanScan    bool                    `json:"can_scan"`
+		Commit     any                     `json:"commit"`
+	}
+	_ = json.Unmarshal(dispAfterRec.Body.Bytes(), &dispAfter)
+	if !dispAfter.Connected || dispAfter.Generation != "gen-3" || !dispAfter.CanScan || dispAfter.Commit != nil {
+		t.Fatalf("expected clean gen-3 displays state without stale commit, got %+v", dispAfter)
+	}
+}
+
+func TestResidentHotReloadZeroDisconnectAcrossAllFourModules(t *testing.T) {
+	srv, svc, fc, _, _, _ := newTestServer(t)
+	fc.mu.Lock()
+	fc.hotReloadOnApply = true
+	fc.mu.Unlock()
+
+	var sawDisconnect atomic.Bool
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		for {
+			select {
+			case <-svc.Changes():
+				if !svc.Snapshot().Connected {
+					sawDisconnect.Store(true)
+				}
+			case <-stopWatch:
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stopWatch)
+		<-watchDone
+	}()
+
+	// 1. Targets: apply returns phase=applied + new gen-hot-1 without reconnect
+	_ = doJSON(t, srv, http.MethodGet, "/api/v1/targets", "", nil)
+	if rec := doJSON(t, srv, http.MethodPost, "/api/v1/targets/groups", srv.Token(), map[string]any{
+		"name": "Resident Group", "display_ids": []string{"left", "right"},
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("targets create group=%d %s", rec.Code, rec.Body.String())
+	}
+	tPrep := doJSON(t, srv, http.MethodPost, "/api/v1/targets/prepare", srv.Token(), map[string]any{"generation": "gen-1"})
+	if tPrep.Code != http.StatusOK {
+		t.Fatalf("targets prepare=%d %s", tPrep.Code, tPrep.Body.String())
+	}
+	var tPrepResp struct {
+		Commit struct {
+			ID model.RequestID `json:"id"`
+		} `json:"commit"`
+	}
+	_ = json.Unmarshal(tPrep.Body.Bytes(), &tPrepResp)
+	tApply := doJSON(t, srv, http.MethodPost, "/api/v1/targets/apply", srv.Token(), map[string]any{
+		"generation": "gen-1", "commit_id": tPrepResp.Commit.ID, "confirmed": true,
+	})
+	if tApply.Code != http.StatusOK {
+		t.Fatalf("targets apply=%d %s", tApply.Code, tApply.Body.String())
+	}
+	var tApplyResp struct {
+		Connected  bool                    `json:"connected"`
+		Generation model.RuntimeGeneration `json:"generation"`
+		Dirty      bool                    `json:"dirty"`
+		Commit     *struct {
+			Phase    model.CommitPhase `json:"phase"`
+			CanApply bool              `json:"can_apply"`
+		} `json:"commit"`
+	}
+	_ = json.Unmarshal(tApply.Body.Bytes(), &tApplyResp)
+	if !tApplyResp.Connected || tApplyResp.Generation != "gen-hot-1" || tApplyResp.Dirty ||
+		tApplyResp.Commit == nil || tApplyResp.Commit.Phase != model.CommitApplied || tApplyResp.Commit.CanApply {
+		t.Fatalf("targets apply did not settle hot-reload in place: %+v", tApplyResp)
+	}
+	if replay := doJSON(t, srv, http.MethodPost, "/api/v1/targets/apply", srv.Token(), map[string]any{
+		"generation": "gen-1", "commit_id": tPrepResp.Commit.ID, "confirmed": true,
+	}); replay.Code != http.StatusConflict {
+		t.Fatalf("targets replay apply must return 409, got %d", replay.Code)
+	}
+
+	// 2. Displays: bind -> apply returns phase=applied + gen-hot-2 without reconnect
+	_ = doJSON(t, srv, http.MethodGet, "/api/v1/displays", "", nil)
+	if rec := doJSON(t, srv, http.MethodPost, "/api/v1/displays/scan", srv.Token(), map[string]any{"generation": "gen-hot-1"}); rec.Code != http.StatusOK {
+		t.Fatalf("displays scan=%d %s", rec.Code, rec.Body.String())
+	}
+	dBind := doJSON(t, srv, http.MethodPost, "/api/v1/displays/bind", srv.Token(), map[string]any{
+		"generation": "gen-hot-1", "display_id": "left", "name": "Left Resident", "backend_id": "dev-1", "confirmed": true,
+	})
+	if dBind.Code != http.StatusOK {
+		t.Fatalf("displays bind=%d %s", dBind.Code, dBind.Body.String())
+	}
+	var dBindResp struct {
+		Commit struct {
+			ID model.RequestID `json:"id"`
+		} `json:"commit"`
+	}
+	_ = json.Unmarshal(dBind.Body.Bytes(), &dBindResp)
+	dApply := doJSON(t, srv, http.MethodPost, "/api/v1/displays/commit/apply", srv.Token(), map[string]any{
+		"generation": "gen-hot-1", "commit_id": dBindResp.Commit.ID, "confirmed": true,
+	})
+	if dApply.Code != http.StatusOK {
+		t.Fatalf("displays apply=%d %s", dApply.Code, dApply.Body.String())
+	}
+	var dApplyResp struct {
+		Connected  bool                    `json:"connected"`
+		Generation model.RuntimeGeneration `json:"generation"`
+		Commit     *struct {
+			Phase    model.CommitPhase `json:"phase"`
+			CanApply bool              `json:"can_apply"`
+		} `json:"commit"`
+	}
+	_ = json.Unmarshal(dApply.Body.Bytes(), &dApplyResp)
+	if !dApplyResp.Connected || dApplyResp.Generation != "gen-hot-2" ||
+		dApplyResp.Commit == nil || dApplyResp.Commit.Phase != model.CommitApplied || dApplyResp.Commit.CanApply {
+		t.Fatalf("displays apply did not settle hot-reload in place: %+v", dApplyResp)
+	}
+
+	// 3. Rules: prepare -> apply returns phase=applied + gen-hot-3 without reconnect
+	rPrep := doJSON(t, srv, http.MethodPost, "/api/v1/rules/prepare", srv.Token(), map[string]any{
+		"generation": "gen-hot-2",
+		"rules": []automation.Rule{{
+			ID:      "wake-mac",
+			Enabled: true,
+			When:    automation.Condition{Kind: model.EventResume},
+			Action:  model.SwitchRequest{TargetID: "mac", GroupID: "desk"},
+		}},
+	})
+	if rPrep.Code != http.StatusOK {
+		t.Fatalf("rules prepare=%d %s", rPrep.Code, rPrep.Body.String())
+	}
+	var rPrepResp model.ManagementResponse
+	_ = json.Unmarshal(rPrep.Body.Bytes(), &rPrepResp)
+	rApply := doJSON(t, srv, http.MethodPost, "/api/v1/rules/apply", srv.Token(), map[string]any{
+		"generation": "gen-hot-2", "commit_id": rPrepResp.Commit.ID, "confirmed": true,
+	})
+	if rApply.Code != http.StatusOK {
+		t.Fatalf("rules apply=%d %s", rApply.Code, rApply.Body.String())
+	}
+	var rApplyResp model.ManagementResponse
+	_ = json.Unmarshal(rApply.Body.Bytes(), &rApplyResp)
+	if rApplyResp.Generation != "gen-hot-3" || rApplyResp.Commit == nil || rApplyResp.Commit.Phase != model.CommitApplied {
+		t.Fatalf("rules apply did not settle hot-reload in place: %+v", rApplyResp)
+	}
+
+	// 4. Schedules: prepare -> apply returns phase=applied + gen-hot-4 without reconnect
+	sPrep := doJSON(t, srv, http.MethodPost, "/api/v1/schedules/prepare", srv.Token(), map[string]any{
+		"generation": "gen-hot-3",
+		"schedules": []scheduler.Schedule{{
+			ID: "morning", Enabled: true, Time: "09:00", Timezone: "UTC",
+			Action: &model.SwitchRequest{TargetID: "mac", GroupID: "desk"},
+		}},
+	})
+	if sPrep.Code != http.StatusOK {
+		t.Fatalf("schedules prepare=%d %s", sPrep.Code, sPrep.Body.String())
+	}
+	var sPrepResp model.ManagementResponse
+	_ = json.Unmarshal(sPrep.Body.Bytes(), &sPrepResp)
+	sApply := doJSON(t, srv, http.MethodPost, "/api/v1/schedules/apply", srv.Token(), map[string]any{
+		"generation": "gen-hot-3", "commit_id": sPrepResp.Commit.ID, "confirmed": true,
+	})
+	if sApply.Code != http.StatusOK {
+		t.Fatalf("schedules apply=%d %s", sApply.Code, sApply.Body.String())
+	}
+	var sApplyResp model.ManagementResponse
+	_ = json.Unmarshal(sApply.Body.Bytes(), &sApplyResp)
+	if sApplyResp.Generation != "gen-hot-4" || sApplyResp.Commit == nil || sApplyResp.Commit.Phase != model.CommitApplied {
+		t.Fatalf("schedules apply did not settle hot-reload in place: %+v", sApplyResp)
+	}
+
+	if sawDisconnect.Load() || !svc.Snapshot().Connected {
+		t.Fatalf("expected zero disconnects across all 4 hot-reloads, sawDisconnect=%v connected=%v", sawDisconnect.Load(), svc.Snapshot().Connected)
+	}
+	if fc.applyCount != 4 {
+		t.Fatalf("expected exactly 4 apply calls (zero replays), got %d", fc.applyCount)
 	}
 }
