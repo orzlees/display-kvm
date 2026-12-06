@@ -15,6 +15,7 @@ export interface DiagnosticsStateResponse {
   backend?: BackendDiagnostic;
   per_display: Record<DisplayID, HardwareDiagnostic>;
   last_run_at?: string;
+  can_save_file?: boolean;
   error?: PresentationDiagnostic;
 }
 
@@ -36,3 +37,16 @@ export interface DiagnosticsRunDisplayResponse {
 }
 
 export type DiagnosticsRunResponse = DiagnosticsRunBackendResponse | DiagnosticsRunDisplayResponse;
+
+export interface DiagnosticsExportSavePayload {
+  path?: string;
+  filename?: string;
+}
+
+export interface DiagnosticsExportSaveResponse {
+  saved: boolean;
+  canceled: boolean;
+  path?: string;
+  bytes?: number;
+  filename?: string;
+}

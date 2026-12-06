@@ -185,3 +185,32 @@ func TestOpenDirectoryInFileManagerSurvivesCanceledContext(t *testing.T) {
 	data, readErr := os.ReadFile(markerPath)
 	t.Fatalf("取消传入 ctx 后文件管理器子进程未能完成（疑似被误杀）: data=%q err=%v", string(data), readErr)
 }
+
+func TestSaveDialogOptionsUsesDiagnosticsCopyForDiagnosticsReport(t *testing.T) {
+	zhMgr, err := i18n.New("zh-CN", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enMgr, err := i18n.New("en", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	diagPath := filepath.Join(dir, "displaykvm-diagnostics-20261206-120000.json")
+	cfgPath := filepath.Join(dir, "settings.json")
+
+	zhDiagOpts := saveDialogOptionsForOS(zhMgr.Snapshot(), diagPath, "darwin")
+	zhCfgOpts := saveDialogOptionsForOS(zhMgr.Snapshot(), cfgPath, "darwin")
+	if zhDiagOpts.Title == zhCfgOpts.Title {
+		t.Fatalf("诊断报告保存对话框应使用独立标题，实际与配置标题相同: %q", zhDiagOpts.Title)
+	}
+	if zhDiagOpts.Filename != filepath.Base(diagPath) {
+		t.Fatalf("诊断报告保存文件名不一致: got=%q", zhDiagOpts.Filename)
+	}
+
+	enDiagOpts := saveDialogOptionsForOS(enMgr.Snapshot(), diagPath, "linux")
+	enCfgOpts := saveDialogOptionsForOS(enMgr.Snapshot(), cfgPath, "linux")
+	if enDiagOpts.Title == enCfgOpts.Title || enDiagOpts.Title == "" {
+		t.Fatalf("英文诊断报告保存对话框标题异常: diag=%q cfg=%q", enDiagOpts.Title, enCfgOpts.Title)
+	}
+}

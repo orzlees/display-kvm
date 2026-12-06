@@ -1,6 +1,7 @@
 import { automationApi } from './automation';
 import { diagnosticsApi } from './diagnostics';
 import { displaysApi } from './displays';
+import { historyApi } from './history';
 import { hotkeysApi } from './hotkeys';
 import { loggingApi } from './logging';
 import { settingsApi } from './settings';
@@ -11,6 +12,7 @@ export { automationApi } from './automation';
 export { ApiError, getToken, setToken, TOKEN_HEADER } from './client';
 export { diagnosticsApi } from './diagnostics';
 export { displaysApi } from './displays';
+export { historyApi } from './history';
 export { hotkeysApi } from './hotkeys';
 export { loggingApi } from './logging';
 export { settingsApi } from './settings';
@@ -26,4 +28,5 @@ export const api = {
   ...diagnosticsApi,
   ...settingsApi,
   ...loggingApi,
+  ...historyApi,
 };

@@ -264,7 +264,7 @@ export function useHotkeysState() {
     [updateBinding],
   );
 
-  const handleSave = useCallback(async () => {
+  const handleSave = useCallback(async (): Promise<boolean> => {
     if (recordingId) {
       exitRecording();
     }
@@ -279,11 +279,13 @@ export function useHotkeysState() {
         title: t('hotkeys.saved', 'Global hotkeys saved and synced.'),
         tone: 'success',
       });
+      return true;
     } catch (err) {
       toast({
         title: err instanceof ApiError ? err.message : String(err),
         tone: 'danger',
       });
+      return false;
     } finally {
       setSaving(false);
     }

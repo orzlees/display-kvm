@@ -325,8 +325,8 @@ export function useTargetsState() {
     setSaveError('');
   }, [state]);
 
-  const handleSaveOneClick = useCallback(async () => {
-    if (!state) return;
+  const handleSaveOneClick = useCallback(async (): Promise<boolean> => {
+    if (!state) return false;
     setSaveError('');
 
     const existingSchemeIds = new Set((state.input_schemes ?? []).map((sc) => sc.id));
@@ -369,7 +369,7 @@ export function useTargetsState() {
         groups: cleanGroups,
         auto_schemes: autoSchemes.length > 0 ? autoSchemes : undefined,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return true;
       applyServerState(next);
       toast({
         title: t('targets.notice.saved_applied', '目标主机与端口映射已保存并生效'),
@@ -383,10 +383,12 @@ export function useTargetsState() {
           if (mountedRef.current) setWorkbench(wb);
         })
         .catch(() => {});
+      return true;
     } catch (err) {
       const msg = extractErrorMessage(err);
       setSaveError(msg);
       toast({ title: msg, tone: 'danger' });
+      return false;
     } finally {
       if (mountedRef.current) setSaving(false);
     }

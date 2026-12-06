@@ -1,38 +1,85 @@
-import { ChevronDown, ChevronRight, Save, Wrench } from 'lucide-react';
-import { Button, Card, CardFooter, Skeleton } from '../../components/ui';
-import type { RuntimeSettingsResponse } from '../../types/api';
+import { ChevronDown, ChevronRight, FolderOpen, Save, Undo2, Wrench } from 'lucide-react';
+import {
+  Badge,
+  Button,
+  Card,
+  CardFooter,
+  ErrorState,
+  InfoTooltip,
+  Skeleton,
+} from '../../components/ui';
+import type { RuntimeSettingsResponse, RuntimeToolField } from '../../types/api';
+
+export interface RuntimeValidationErrors {
+  toolPath?: string;
+  busctlPath?: string;
+  udevadmPath?: string;
+}
 
 export interface RuntimePathsCardProps {
   open: boolean;
   loading: boolean;
+  error: string;
   saving: boolean;
+  pickingField: RuntimeToolField | null;
+  platform: string;
   runtimeState: RuntimeSettingsResponse | null;
   toolPath: string;
   busctlPath: string;
   udevadmPath: string;
+  validationErrors: RuntimeValidationErrors;
+  dirty: boolean;
   onToggleOpen: () => void;
+  onRetryLoad: () => void;
   onToolPathChange: (val: string) => void;
   onBusctlPathChange: (val: string) => void;
   onUdevadmPathChange: (val: string) => void;
+  onPickTool: (field: RuntimeToolField) => void;
+  onDiscard: () => void;
   onSave: () => void;
   t: (k: string, fb?: string) => string;
+}
+
+function toolPathPlaceholder(platform: string): string {
+  switch (platform) {
+    case 'linux':
+      return '/usr/bin/ddcutil';
+    case 'windows':
+      return 'C:\\Program Files\\ControlMyMonitor\\ControlMyMonitor.exe';
+    default:
+      return '/opt/homebrew/bin/m1ddc';
+  }
 }
 
 export function RuntimePathsCard({
   open,
   loading,
+  error,
   saving,
+  pickingField,
+  platform,
   runtimeState,
   toolPath,
   busctlPath,
   udevadmPath,
+  validationErrors,
+  dirty,
   onToggleOpen,
+  onRetryLoad,
   onToolPathChange,
   onBusctlPathChange,
   onUdevadmPathChange,
+  onPickTool,
+  onDiscard,
   onSave,
   t,
 }: RuntimePathsCardProps) {
+  const effectivePlatform = runtimeState?.platform || platform;
+  const isLinux = effectivePlatform === 'linux';
+  const hasValidationErrors = Object.values(validationErrors).some(Boolean);
+  const canPick = runtimeState?.can_pick !== false;
+  const anyBusy = saving || pickingField !== null;
+
   return (
     <Card>
       <button
@@ -44,9 +91,16 @@ export function RuntimePathsCard({
         <div className="flex items-center gap-2.5 min-w-0">
           <Wrench className="h-4 w-4 text-[var(--text-tertiary)] shrink-0" />
           <div className="min-w-0">
-            <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
-              {t('settings.ui.runtime_title', 'Advanced: Runtime Tool Paths')}
-            </h3>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                {t('settings.ui.runtime_title', 'Advanced: Runtime Tool Paths')}
+              </h3>
+              {dirty && (
+                <Badge tone="warning" size="sm">
+                  {t('common.unsaved', 'Unsaved')}
+                </Badge>
+              )}
+            </div>
             <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
               {t(
                 'settings.ui.runtime_hint',
@@ -73,76 +127,201 @@ export function RuntimePathsCard({
             >
               <Skeleton width="45%" height={14} />
               <Skeleton width="100%" height={34} />
-              <Skeleton width="40%" height={14} />
-              <Skeleton width="100%" height={34} />
+              {isLinux && (
+                <>
+                  <Skeleton width="40%" height={14} />
+                  <Skeleton width="100%" height={34} />
+                </>
+              )}
             </div>
+          ) : error && !runtimeState ? (
+            <ErrorState
+              compact
+              title={t('common.error_load_failed', 'Failed to load data')}
+              description={error}
+              retryLabel={t('common.retry', 'Retry')}
+              onRetry={onRetryLoad}
+            />
           ) : (
             <>
-              <div>
-                <label
-                  htmlFor="runtime-tool-path"
-                  className="block mb-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]"
-                >
-                  {t('settings.ui.tool_path', 'Display Control Tool Path')}
-                </label>
-                <input
-                  id="runtime-tool-path"
-                  type="text"
-                  className="dk-input font-mono text-[12px]"
-                  placeholder="/opt/homebrew/bin/m1ddc"
-                  value={toolPath}
-                  onChange={(ev) => onToolPathChange(ev.target.value)}
+              {error && (
+                <ErrorState
+                  compact
+                  title={t('common.error_load_failed', 'Failed to load data')}
+                  description={error}
+                  retryLabel={t('common.retry', 'Retry')}
+                  onRetry={onRetryLoad}
                 />
-              </div>
+              )}
 
               <div>
-                <label
-                  htmlFor="runtime-busctl-path"
-                  className="block mb-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]"
-                >
-                  {t('settings.ui.busctl_path', 'busctl Path (Linux)')}
-                </label>
-                <input
-                  id="runtime-busctl-path"
-                  type="text"
-                  className="dk-input font-mono text-[12px]"
-                  placeholder="/usr/bin/busctl"
-                  value={busctlPath}
-                  onChange={(ev) => onBusctlPathChange(ev.target.value)}
-                />
+                <div className="flex items-center gap-1.5 mb-1.5">
+                  <label
+                    htmlFor="runtime-tool-path"
+                    className="text-[12.5px] font-medium text-[var(--text-secondary)]"
+                  >
+                    {t('settings.ui.tool_path', 'Display Control Tool Path')}
+                  </label>
+                  <InfoTooltip
+                    content={t(
+                      'settings.ui.tool_path_tooltip',
+                      'Leave empty for automatic detection, or select an absolute executable path.',
+                    )}
+                    label={t('common.more_info', 'More information')}
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="runtime-tool-path"
+                    type="text"
+                    className="dk-input font-mono text-[12px] flex-1 min-w-0"
+                    placeholder={toolPathPlaceholder(effectivePlatform)}
+                    value={toolPath}
+                    disabled={anyBusy}
+                    onChange={(ev) => onToolPathChange(ev.target.value)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="pick-runtime-tool_path"
+                    loading={pickingField === 'tool_path'}
+                    disabled={anyBusy || !canPick}
+                    icon={<FolderOpen className="h-3.5 w-3.5" />}
+                    onClick={() => onPickTool('tool_path')}
+                  >
+                    {t('settings.ui.browse_tool', 'Browse…')}
+                  </Button>
+                </div>
+                {validationErrors.toolPath && (
+                  <p role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">
+                    {validationErrors.toolPath}
+                  </p>
+                )}
               </div>
 
-              <div>
-                <label
-                  htmlFor="runtime-udevadm-path"
-                  className="block mb-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]"
-                >
-                  {t('settings.ui.udevadm_path', 'udevadm Path (Linux)')}
-                </label>
-                <input
-                  id="runtime-udevadm-path"
-                  type="text"
-                  className="dk-input font-mono text-[12px]"
-                  placeholder="/usr/bin/udevadm"
-                  value={udevadmPath}
-                  onChange={(ev) => onUdevadmPathChange(ev.target.value)}
-                />
-              </div>
+              {isLinux && (
+                <>
+                  <div>
+                    <div className="flex items-center gap-1.5 mb-1.5">
+                      <label
+                        htmlFor="runtime-busctl-path"
+                        className="text-[12.5px] font-medium text-[var(--text-secondary)]"
+                      >
+                        {t('settings.ui.busctl_path', 'busctl Path (Linux)')}
+                      </label>
+                      <InfoTooltip
+                        content={t(
+                          'settings.ui.busctl_path_tooltip',
+                          'Linux systemd-logind D-Bus helper used to monitor resume and session events.',
+                        )}
+                        label={t('common.more_info', 'More information')}
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="runtime-busctl-path"
+                        type="text"
+                        className="dk-input font-mono text-[12px] flex-1 min-w-0"
+                        placeholder="/usr/bin/busctl"
+                        value={busctlPath}
+                        disabled={anyBusy}
+                        onChange={(ev) => onBusctlPathChange(ev.target.value)}
+                      />
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid="pick-runtime-busctl_path"
+                        loading={pickingField === 'busctl_path'}
+                        disabled={anyBusy || !canPick}
+                        icon={<FolderOpen className="h-3.5 w-3.5" />}
+                        onClick={() => onPickTool('busctl_path')}
+                      >
+                        {t('settings.ui.browse_tool', 'Browse…')}
+                      </Button>
+                    </div>
+                    {validationErrors.busctlPath && (
+                      <p role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">
+                        {validationErrors.busctlPath}
+                      </p>
+                    )}
+                  </div>
 
-              <CardFooter>
+                  <div>
+                    <div className="flex items-center gap-1.5 mb-1.5">
+                      <label
+                        htmlFor="runtime-udevadm-path"
+                        className="text-[12.5px] font-medium text-[var(--text-secondary)]"
+                      >
+                        {t('settings.ui.udevadm_path', 'udevadm Path (Linux)')}
+                      </label>
+                      <InfoTooltip
+                        content={t(
+                          'settings.ui.udevadm_path_tooltip',
+                          'Linux udev helper used to watch USB dock hotplug events.',
+                        )}
+                        label={t('common.more_info', 'More information')}
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="runtime-udevadm-path"
+                        type="text"
+                        className="dk-input font-mono text-[12px] flex-1 min-w-0"
+                        placeholder="/usr/bin/udevadm"
+                        value={udevadmPath}
+                        disabled={anyBusy}
+                        onChange={(ev) => onUdevadmPathChange(ev.target.value)}
+                      />
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid="pick-runtime-udevadm_path"
+                        loading={pickingField === 'udevadm_path'}
+                        disabled={anyBusy || !canPick}
+                        icon={<FolderOpen className="h-3.5 w-3.5" />}
+                        onClick={() => onPickTool('udevadm_path')}
+                      >
+                        {t('settings.ui.browse_tool', 'Browse…')}
+                      </Button>
+                    </div>
+                    {validationErrors.udevadmPath && (
+                      <p role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">
+                        {validationErrors.udevadmPath}
+                      </p>
+                    )}
+                  </div>
+                </>
+              )}
+
+              <CardFooter className="flex-wrap">
                 <span className="text-[11.5px] text-[var(--text-tertiary)]">
                   {runtimeState?.path ||
                     t('common.optional', 'Saved via dedicated runtime endpoint')}
                 </span>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={saving}
-                  icon={<Save className="h-3.5 w-3.5" />}
-                  onClick={onSave}
-                >
-                  {t('common.save', 'Save Runtime Paths')}
-                </Button>
+                <div className="flex items-center gap-2">
+                  {dirty && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      data-testid="runtime-discard"
+                      disabled={anyBusy}
+                      icon={<Undo2 className="h-3.5 w-3.5" />}
+                      onClick={onDiscard}
+                    >
+                      {t('common.reset', 'Reset')}
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={saving}
+                    disabled={!dirty || hasValidationErrors || anyBusy}
+                    icon={<Save className="h-3.5 w-3.5" />}
+                    onClick={onSave}
+                  >
+                    {t('common.save', 'Save Runtime Paths')}
+                  </Button>
+                </div>
               </CardFooter>
             </>
           )}

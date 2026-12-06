@@ -1,9 +1,15 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppProvider, useApp } from '../../context/AppContext';
+import { ToastViewport } from '../../components/ui';
+import { AppProvider, useApp, useToast } from '../../context/AppContext';
 import { setToken } from '../../lib/api';
 import type { BootstrapResponse, DiagnosticsStateResponse } from '../../types/api';
 import { DiagnosticsPage } from '../DiagnosticsPage';
+
+function TestToastHost() {
+  const { toasts, dismissToast } = useToast();
+  return <ToastViewport toasts={toasts} onDismiss={dismissToast} />;
+}
 
 function StopTrigger() {
   const { stopDaemon } = useApp();
@@ -105,19 +111,15 @@ describe('DiagnosticsPage', () => {
     vi.restoreAllMocks();
   });
 
-  it('runs backend and per-display diagnostics, expands raw details, and exports sanitized JSON report', async () => {
+  it('runs backend and per-display diagnostics, expands raw details, and exports sanitized report via native Save As dialog', async () => {
     const runBodies: unknown[] = [];
-    let downloadedName = '';
+    const exportBodies: Array<Record<string, unknown>> = [];
 
     const createObjectUrlSpy = vi.fn(() => 'blob:mock-diag');
     const revokeObjectUrlSpy = vi.fn();
     URL.createObjectURL = createObjectUrlSpy;
     URL.revokeObjectURL = revokeObjectUrlSpy;
-    const anchorClickSpy = vi
-      .spyOn(HTMLAnchorElement.prototype, 'click')
-      .mockImplementation(function (this: HTMLAnchorElement) {
-        downloadedName = this.download;
-      });
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click');
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -161,13 +163,15 @@ describe('DiagnosticsPage', () => {
           ran_at: '2026-12-01T11:00:05Z',
         });
       }
-      if (url === '/api/v1/diagnostics/export') {
-        return new Response(JSON.stringify({ redacted: true, platform: 'linux' }), {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Disposition': 'attachment; filename="displaykvm-diagnostics.json"',
-          },
+      if (url === '/api/v1/diagnostics/export' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
+        exportBodies.push(body);
+        return jsonResponse({
+          saved: true,
+          canceled: false,
+          path: '/Users/test/Desktop/displaykvm-diagnostics-20261206-120000.json',
+          bytes: 1024,
+          filename: 'displaykvm-diagnostics-20261206-120000.json',
         });
       }
       return jsonResponse({});
@@ -176,6 +180,7 @@ describe('DiagnosticsPage', () => {
     render(
       <AppProvider initialPage="diagnostics">
         <DiagnosticsPage />
+        <TestToastHost />
       </AppProvider>,
     );
 
@@ -199,18 +204,62 @@ describe('DiagnosticsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Raw Details' }));
     expect(screen.getByText(/"InputConfidence": "readback"/)).toBeTruthy();
 
-    // 3. 一键导出脱敏 JSON 报告（带时间戳文件名）
+    // 3. 调用原生另存为接口导出脱敏 JSON 报告，严禁走浏览器 Blob 下载
     fireEvent.click(screen.getByRole('button', { name: 'Export Sanitized Report' }));
     await waitFor(() => {
-      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+      expect(exportBodies).toHaveLength(1);
+      expect(
+        screen.getByText('/Users/test/Desktop/displaykvm-diagnostics-20261206-120000.json'),
+      ).toBeTruthy();
     });
-    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
-    expect(revokeObjectUrlSpy).toHaveBeenCalledTimes(1);
-    expect(downloadedName).toMatch(/^displaykvm-diagnostics-\d{8}-\d{6}\.json$/);
+    expect(String(exportBodies[0].filename)).toMatch(/^displaykvm-diagnostics-\d{8}-\d{6}\.json$/);
+    expect(anchorClickSpy).not.toHaveBeenCalled();
+    expect(createObjectUrlSpy).not.toHaveBeenCalled();
+    expect(revokeObjectUrlSpy).not.toHaveBeenCalled();
     expect(runBodies).toEqual([
       { generation: 'gen-diag-1' },
       { generation: 'gen-diag-1', display_id: 'disp-1' },
     ]);
+  });
+
+  it('surfaces canceled and error feedback cleanly when native diagnostics Save As cancels or fails', async () => {
+    let callNum = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/diagnostics') return jsonResponse(makeDiagnosticsState());
+      if (url === '/api/v1/diagnostics/export' && init?.method === 'POST') {
+        callNum += 1;
+        if (callNum === 1) {
+          return jsonResponse({ saved: false, canceled: true });
+        }
+        return jsonResponse({ error: 'Native save dialog unavailable', code: 'unsupported' }, 501);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="diagnostics">
+        <DiagnosticsPage />
+        <TestToastHost />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Export Sanitized Report' })).toBeTruthy();
+    });
+
+    // 用户取消另存为对话框
+    fireEvent.click(screen.getByRole('button', { name: 'Export Sanitized Report' }));
+    await waitFor(() => {
+      expect(screen.getByText('Diagnostics export canceled.')).toBeTruthy();
+    });
+
+    // 原生对话框报错时展示明确错误提示
+    fireEvent.click(screen.getByRole('button', { name: 'Export Sanitized Report' }));
+    await waitFor(() => {
+      expect(screen.getByText('Native save dialog unavailable')).toBeTruthy();
+    });
   });
 
   it('shows offline state with start daemon action when disconnected and reloads diagnostics when daemon starts', async () => {

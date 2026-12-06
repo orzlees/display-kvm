@@ -8,6 +8,7 @@ import {
   SegmentedControl,
   Switch,
 } from '../../components/ui';
+import { useUnsavedDraftGuard } from '../../context/AppContext';
 import { usePageShortcuts } from '../../hooks/useAppShortcuts';
 import type { RulesStateResponse } from '../../types/api';
 import type { RuleFormState, TriggerMode } from './rules/formModel';
@@ -27,6 +28,7 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
     t,
     form,
     setForm,
+    formDirty,
     formError,
     busy,
     deleteTarget,
@@ -41,6 +43,7 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
     toggleDisplaySelection,
     handleCreateNew,
     handleEditRule,
+    handleDiscardForm,
     handleValidate,
     handleSaveOneClick,
     handleToggleRule,
@@ -50,6 +53,15 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
   const patchForm = (patch: Partial<RuleFormState>) => {
     setForm((prev) => (prev ? { ...prev, ...patch } : prev));
   };
+
+  useUnsavedDraftGuard({
+    id: 'automation-rules-draft',
+    dirty: formDirty,
+    label: t('automation.tab.rules', 'Event Rules'),
+    canSave: state.writable && !busy,
+    onSave: handleSaveOneClick,
+    onDiscard: handleDiscardForm,
+  });
 
   usePageShortcuts({
     onSave: form && state.writable && !busy ? () => void handleSaveOneClick() : undefined,

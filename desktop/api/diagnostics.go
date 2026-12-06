@@ -3,9 +3,15 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,6 +44,7 @@ func (s *Server) registerDiagnosticRoutes() {
 	s.mux.HandleFunc("GET /api/v1/diagnostics", s.handleDiagnosticsGet)
 	s.mux.HandleFunc("POST /api/v1/diagnostics/run", s.handleDiagnosticsRun)
 	s.mux.HandleFunc("GET /api/v1/diagnostics/export", s.handleDiagnosticsExport)
+	s.mux.HandleFunc("POST /api/v1/diagnostics/export", s.handleDiagnosticsExportSave)
 }
 
 type diagnosticsStateResponse struct {
@@ -51,7 +58,16 @@ type diagnosticsStateResponse struct {
 	Backend      *diagnostics.BackendDiagnostic           `json:"backend,omitempty"`
 	PerDisplay   map[model.DisplayID]diagnostics.Diagnostic `json:"per_display"`
 	LastRunAt    *time.Time                               `json:"last_run_at,omitempty"`
+	CanSaveFile  bool                                     `json:"can_save_file"`
 	Error        *presentation.Diagnostic                 `json:"error,omitempty"`
+}
+
+type diagnosticsExportSaveResponse struct {
+	Saved    bool   `json:"saved"`
+	Canceled bool   `json:"canceled"`
+	Path     string `json:"path,omitempty"`
+	Bytes    int    `json:"bytes,omitempty"`
+	Filename string `json:"filename,omitempty"`
 }
 
 func (s *Server) handleDiagnosticsGet(w http.ResponseWriter, r *http.Request) {
@@ -62,6 +78,7 @@ func (s *Server) handleDiagnosticsGet(w http.ResponseWriter, r *http.Request) {
 		Capabilities: []model.EventCapability{},
 		Displays:     []ruleOption{},
 		PerDisplay:   make(map[model.DisplayID]diagnostics.Diagnostic),
+		CanSaveFile:  s.dialogBridge() != nil,
 	}
 	if s.service != nil {
 		shared := s.service.Snapshot()
@@ -212,7 +229,7 @@ func (s *Server) handleDiagnosticsRun(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request) {
+func (s *Server) buildSanitizedDiagnosticsBundle() ([]byte, error) {
 	m := s.diagnostics
 	connected := false
 	if s.service != nil {
@@ -242,8 +259,7 @@ func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request)
 	// 外层仅附带不含任何令牌、路径或用户数据的结构化平台与能力摘要。
 	var reportBuf bytes.Buffer
 	if err := diagnostics.EncodeReport(&reportBuf, report); err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
+		return nil, err
 	}
 
 	type sanitizedCapability struct {
@@ -289,11 +305,198 @@ func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request)
 		Report:          json.RawMessage(bytes.TrimSpace(reportBuf.Bytes())),
 	}
 
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(bundle); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func suggestedDiagnosticsExportPath(requestedFilename string) string {
+	name := strings.TrimSpace(requestedFilename)
+	if name != "" {
+		base := filepath.Base(name)
+		if base == name && !strings.ContainsAny(base, "/\\\x00\r\n") && strings.HasSuffix(strings.ToLower(base), ".json") {
+			name = base
+		} else {
+			name = ""
+		}
+	}
+	if name == "" {
+		name = fmt.Sprintf("displaykvm-diagnostics-%s.json", time.Now().Format("20060102-150405"))
+	}
+	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		desktopDir := filepath.Join(homeDir, "Desktop")
+		if info, statErr := os.Stat(desktopDir); statErr == nil && info.IsDir() {
+			return filepath.Join(desktopDir, name)
+		}
+		return filepath.Join(homeDir, name)
+	}
+	return filepath.Join(os.TempDir(), name)
+}
+
+// writeDiagnosticsFileAtomically 原子写入脱敏诊断 JSON，拒绝覆盖符号链接或目录，避免局部写入或误写敏感链接目标。
+func writeDiagnosticsFileAtomically(targetPath string, data []byte) error {
+	cleaned := filepath.Clean(targetPath)
+	if info, err := os.Lstat(cleaned); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+			return &apiError{
+				status:  http.StatusBadRequest,
+				code:    model.CodeInvalidRequest,
+				field:   "path",
+				message: "导出目标不能是目录或符号链接",
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return &apiError{
+			status:  http.StatusBadRequest,
+			code:    model.CodeIO,
+			field:   "path",
+			message: "无法访问导出目标路径",
+			cause:   err,
+		}
+	}
+	parent := filepath.Dir(cleaned)
+	parentInfo, err := os.Stat(parent)
+	if err != nil || !parentInfo.IsDir() {
+		return &apiError{
+			status:  http.StatusBadRequest,
+			code:    model.CodeInvalidRequest,
+			field:   "path",
+			message: "导出目标所在目录不存在或不可访问",
+			cause:   err,
+		}
+	}
+	tmp, err := os.CreateTemp(parent, ".displaykvm-diagnostics-*.tmp")
+	if err != nil {
+		return &apiError{
+			status:  http.StatusInternalServerError,
+			code:    model.CodeIO,
+			message: "创建诊断报告临时文件失败",
+			cause:   err,
+		}
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		slog.Debug("设置诊断报告临时文件权限失败，继续写入", "path", tmpPath, "error", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return &apiError{
+			status:  http.StatusInternalServerError,
+			code:    model.CodeIO,
+			message: "写入脱敏诊断报告失败",
+			cause:   err,
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		slog.Debug("同步诊断报告临时文件至磁盘失败", "path", tmpPath, "error", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return &apiError{
+			status:  http.StatusInternalServerError,
+			code:    model.CodeIO,
+			message: "关闭脱敏诊断报告临时文件失败",
+			cause:   err,
+		}
+	}
+	if err := os.Rename(tmpPath, cleaned); err != nil {
+		return &apiError{
+			status:  http.StatusInternalServerError,
+			code:    model.CodeIO,
+			message: "保存脱敏诊断报告至目标路径失败",
+			cause:   err,
+		}
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request) {
+	data, err := s.buildSanitizedDiagnosticsBundle()
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="displaykvm-diagnostics.json"`)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(bundle)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleDiagnosticsExportSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path     string `json:"path,omitempty"`
+		Filename string `json:"filename,omitempty"`
+	}
+	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &req) {
+		return
+	}
+
+	data, err := s.buildSanitizedDiagnosticsBundle()
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	targetPath := strings.TrimSpace(req.Path)
+	if targetPath == "" {
+		dialogs := s.dialogBridge()
+		if dialogs == nil {
+			s.writeError(w, http.StatusNotImplemented, &apiError{
+				status:  http.StatusNotImplemented,
+				code:    model.CodeUnsupportedOperation,
+				message: "当前宿主未启用原生保存文件对话框",
+			})
+			return
+		}
+		suggestion := suggestedDiagnosticsExportPath(req.Filename)
+		chosen, canceled, dlgErr := dialogs.SaveFile(r.Context(), suggestion)
+		if dlgErr != nil {
+			s.writeError(w, http.StatusServiceUnavailable, dlgErr)
+			return
+		}
+		if canceled || strings.TrimSpace(chosen) == "" {
+			s.writeJSON(w, http.StatusOK, diagnosticsExportSaveResponse{
+				Saved:    false,
+				Canceled: true,
+			})
+			return
+		}
+		targetPath = strings.TrimSpace(chosen)
+	}
+
+	if !filepath.IsAbs(targetPath) || strings.ContainsAny(targetPath, "\x00\r\n") {
+		s.writeError(w, http.StatusBadRequest, &apiError{
+			status:  http.StatusBadRequest,
+			code:    model.CodeInvalidRequest,
+			field:   "path",
+			message: "诊断报告导出路径必须是有效的绝对路径",
+		})
+		return
+	}
+	targetPath = filepath.Clean(targetPath)
+	if err := writeDiagnosticsFileAtomically(targetPath, data); err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	slog.Info("已通过原生保存导出脱敏诊断报告", "path", targetPath, "bytes", len(data))
+	s.writeJSON(w, http.StatusOK, diagnosticsExportSaveResponse{
+		Saved:    true,
+		Canceled: false,
+		Path:     targetPath,
+		Bytes:    len(data),
+		Filename: filepath.Base(targetPath),
+	})
 }

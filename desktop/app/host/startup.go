@@ -171,6 +171,7 @@ func saveDialogOptions(catalog i18n.Catalog, suggestedPath string) application.S
 
 func saveDialogOptionsForOS(catalog i18n.Catalog, suggestedPath, goos string) application.SaveFileDialogOptions {
 	directory := filepath.Dir(suggestedPath)
+	filename := filepath.Base(suggestedPath)
 	// Windows Common File Dialog (cfd) 在打开前会 os.Stat(Folder)，首次运行尚未创建
 	// 建议目录时直接报错；目录不存在或非目录时回退为空，由系统采用默认目录。
 	if goos == "windows" && directory != "" {
@@ -178,11 +179,21 @@ func saveDialogOptionsForOS(catalog i18n.Catalog, suggestedPath, goos string) ap
 			directory = ""
 		}
 	}
+	title := catalog.Text("host.dialog.save.title", nil)
+	message := catalog.Text("host.dialog.save.message", nil)
+	if strings.HasPrefix(strings.ToLower(filename), "displaykvm-diagnostics") {
+		if diagTitle := catalog.Text("host.dialog.save_diagnostics.title", nil); diagTitle != "" && diagTitle != "host.dialog.save_diagnostics.title" {
+			title = diagTitle
+		}
+		if diagMsg := catalog.Text("host.dialog.save_diagnostics.message", nil); diagMsg != "" && diagMsg != "host.dialog.save_diagnostics.message" {
+			message = diagMsg
+		}
+	}
 	return application.SaveFileDialogOptions{
-		Title:      catalog.Text("host.dialog.save.title", nil),
-		Message:    catalog.Text("host.dialog.save.message", nil),
+		Title:      title,
+		Message:    message,
 		ButtonText: catalog.Text("host.dialog.save.button", nil),
-		Directory:  directory, Filename: filepath.Base(suggestedPath),
+		Directory:  directory, Filename: filename,
 		Filters:              jsonDialogFilters(goos),
 		CanCreateDirectories: true, AllowOtherFileTypes: true,
 	}

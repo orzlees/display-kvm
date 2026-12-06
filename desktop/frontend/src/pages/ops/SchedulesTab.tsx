@@ -1,5 +1,6 @@
 import { AlertTriangle, Clock, RefreshCw } from 'lucide-react';
 import { Badge, Button, Card, ConfirmModal } from '../../components/ui';
+import { useUnsavedDraftGuard } from '../../context/AppContext';
 import { usePageShortcuts } from '../../hooks/useAppShortcuts';
 import type { SchedulesStateResponse } from '../../types/api';
 import type { ScheduleFormState } from './schedules/formModel';
@@ -19,6 +20,7 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
     locale,
     form,
     setForm,
+    formDirty,
     formError,
     previewNext,
     busy,
@@ -30,6 +32,7 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
     groupOptions,
     handleCreateNew,
     handleEditSchedule,
+    handleDiscardForm,
     handleUseLocalTimezone,
     handlePreviewNext,
     handleValidate,
@@ -43,6 +46,15 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
   const patchForm = (patch: Partial<ScheduleFormState>) => {
     setForm((prev) => (prev ? { ...prev, ...patch } : prev));
   };
+
+  useUnsavedDraftGuard({
+    id: 'automation-schedules-draft',
+    dirty: formDirty,
+    label: t('automation.tab.schedules', 'Schedules'),
+    canSave: state.writable && !busy,
+    onSave: handleSaveOneClick,
+    onDiscard: handleDiscardForm,
+  });
 
   usePageShortcuts({
     onSave: form && state.writable && !busy ? () => void handleSaveOneClick() : undefined,

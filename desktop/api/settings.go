@@ -63,6 +63,7 @@ func (s *Server) registerSettingsRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/settings", s.handleSettingsPut)
 	s.mux.HandleFunc("GET /api/v1/settings/runtime", s.handleSettingsRuntimeGet)
 	s.mux.HandleFunc("PUT /api/v1/settings/runtime", s.handleSettingsRuntimePut)
+	s.mux.HandleFunc("POST /api/v1/settings/runtime/pick-tool", s.handleSettingsRuntimePickTool)
 	s.mux.HandleFunc("POST /api/v1/settings/profile/new", s.handleSettingsProfileNew)
 	s.mux.HandleFunc("POST /api/v1/settings/profile/open", s.handleSettingsProfileOpen)
 	s.mux.HandleFunc("POST /api/v1/settings/profile/save-as", s.handleSettingsProfileSaveAs)
@@ -114,7 +115,14 @@ type runtimeSettingsResponse struct {
 	DocumentAvailable bool                     `json:"document_available"`
 	UnsavedDocument   bool                     `json:"unsaved_document"`
 	FileUnknown       bool                     `json:"file_unknown"`
+	CanPick           bool                     `json:"can_pick"`
 	Runtime           settings.RuntimeSettings `json:"runtime"`
+}
+
+type runtimePickToolResponse struct {
+	Field    string `json:"field,omitempty"`
+	Path     string `json:"path"`
+	Canceled bool   `json:"canceled"`
 }
 
 func (m *settingsModule) ensureLoaded(ctx context.Context) error {
@@ -346,6 +354,7 @@ func (m *settingsModule) runtimeViewLocked() runtimeSettingsResponse {
 		DocumentAvailable: m.documentAvailable,
 		UnsavedDocument:   m.unsavedDocument,
 		FileUnknown:       m.fileUnknown != "",
+		CanPick:           m.dialogs != nil,
 		Runtime:           m.document.Runtime,
 	}
 }
@@ -757,4 +766,44 @@ func (s *Server) handleSettingsRuntimePut(w http.ResponseWriter, r *http.Request
 	resp := m.runtimeViewLocked()
 	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSettingsRuntimePickTool(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Field string `json:"field,omitempty"`
+	}
+	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &req) {
+		return
+	}
+	field := strings.TrimSpace(req.Field)
+	switch field {
+	case "", "tool_path", "busctl_path", "udevadm_path":
+	default:
+		s.writeError(w, http.StatusBadRequest, &apiError{
+			status:  http.StatusBadRequest,
+			code:    model.CodeInvalidRequest,
+			field:   "field",
+			message: "不支持的工具路径字段，仅支持 tool_path、busctl_path 或 udevadm_path",
+		})
+		return
+	}
+	dialogs := s.dialogBridge()
+	if dialogs == nil {
+		s.writeError(w, http.StatusNotImplemented, &apiError{
+			status:  http.StatusNotImplemented,
+			code:    model.CodeUnsupportedOperation,
+			message: "当前宿主未启用原生文件选择器",
+		})
+		return
+	}
+	chosen, canceled, err := dialogs.PickFile(r.Context(), "tool")
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, runtimePickToolResponse{
+		Field:    field,
+		Path:     chosen,
+		Canceled: canceled,
+	})
 }

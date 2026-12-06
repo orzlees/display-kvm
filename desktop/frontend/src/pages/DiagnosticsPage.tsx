@@ -57,22 +57,6 @@ function platformStackLabel(platform: string, unknownLabel: string): string {
   }
 }
 
-function triggerFileDownload(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  try {
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = filename;
-    anchor.style.display = 'none';
-    document.body.appendChild(anchor);
-    anchor.click();
-    document.body.removeChild(anchor);
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
 function hasDisplayIssues(diag: HardwareDiagnostic): boolean {
   return Boolean(diag.BackendIssue || diag.IdentityIssue || diag.CapabilityIssue);
 }
@@ -203,14 +187,22 @@ export function DiagnosticsPage() {
   const handleExport = async () => {
     setExporting(true);
     try {
-      const { filename, text } = await api.exportDiagnostics();
-      const timestamped = buildTimestampedFilename(filename);
-      triggerFileDownload(timestamped, text);
-      toast({
-        title: t('diagnostics.exported', 'Sanitized diagnostics report exported.'),
-        description: timestamped,
-        tone: 'success',
-      });
+      const suggestedFilename = buildTimestampedFilename('displaykvm-diagnostics.json');
+      const result = await api.exportDiagnosticsSaveAs({ filename: suggestedFilename });
+      if (result.canceled) {
+        toast({
+          title: t('diagnostics.export_canceled', 'Diagnostics export canceled.'),
+          tone: 'info',
+        });
+        return;
+      }
+      if (result.saved) {
+        toast({
+          title: t('diagnostics.exported', 'Sanitized diagnostics report exported.'),
+          description: result.path || result.filename || suggestedFilename,
+          tone: 'success',
+        });
+      }
     } catch (err) {
       toast({ title: err instanceof ApiError ? err.message : String(err), tone: 'danger' });
     } finally {

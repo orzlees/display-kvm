@@ -1,6 +1,7 @@
 import { Layers, Play, Power, RefreshCw, Save } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
 import { Button, ConfirmModal, EmptyState, ErrorState, PageSkeleton } from '../components/ui';
+import { useUnsavedDraftGuard } from '../context/AppContext';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { TargetsPreviewCard } from './core/TargetsPreviewCard';
 import { GroupsCard } from './targets/GroupsCard';
@@ -51,6 +52,15 @@ export function TargetsPage() {
     handleQueryPreview,
     handleConfirmDelete,
   } = useTargetsState();
+
+  useUnsavedDraftGuard({
+    id: 'targets-draft',
+    dirty: connected && dirty,
+    label: t('nav.targets', 'Targets & Groups'),
+    canSave: connected && !saving,
+    onSave: handleSaveOneClick,
+    onDiscard: handleDiscardDraft,
+  });
 
   usePageShortcuts({
     onSave:

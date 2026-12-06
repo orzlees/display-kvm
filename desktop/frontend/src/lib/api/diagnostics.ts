@@ -1,5 +1,7 @@
 import type {
   ApiErrorPayload,
+  DiagnosticsExportSavePayload,
+  DiagnosticsExportSaveResponse,
   DiagnosticsRunResponse,
   DiagnosticsStateResponse,
   DisplayID,
@@ -17,6 +19,15 @@ export const diagnosticsApi = {
     payload: { generation?: RuntimeGeneration; display_id?: DisplayID; scheme_id?: SchemeID } = {},
   ): Promise<DiagnosticsRunResponse> {
     return requestJSON<DiagnosticsRunResponse>('/api/v1/diagnostics/run', {
+      method: 'POST',
+      body: payload,
+    });
+  },
+
+  exportDiagnosticsSaveAs(
+    payload: DiagnosticsExportSavePayload = {},
+  ): Promise<DiagnosticsExportSaveResponse> {
+    return requestJSON<DiagnosticsExportSaveResponse>('/api/v1/diagnostics/export', {
       method: 'POST',
       body: payload,
     });

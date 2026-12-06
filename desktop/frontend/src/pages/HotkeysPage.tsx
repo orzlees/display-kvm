@@ -1,6 +1,7 @@
 import { AlertTriangle, Keyboard, Plus, RefreshCw, Save } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
 import { Button, Card, ConfirmModal, EmptyState, ErrorState, PageSkeleton } from '../components/ui';
+import { useUnsavedDraftGuard } from '../context/AppContext';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { HotkeyBindingCard } from './hotkeys/HotkeyBindingCard';
 import { useHotkeysState } from './hotkeys/useHotkeysState';
@@ -33,6 +34,15 @@ export function HotkeysPage() {
     handleSave,
     handleDiscard,
   } = useHotkeysState();
+
+  useUnsavedDraftGuard({
+    id: 'hotkeys-draft',
+    dirty,
+    label: t('nav.hotkeys', 'Hotkeys'),
+    canSave: !saving,
+    onSave: handleSave,
+    onDiscard: handleDiscard,
+  });
 
   usePageShortcuts({
     onSave: dirty && !saving && !recordingId ? () => void handleSave() : undefined,

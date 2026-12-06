@@ -21,6 +21,7 @@ export function AutomationPage() {
     startDaemon,
     startingDaemon,
     reconnect,
+    requestGuardedAction,
     t,
     toast,
   } = useApp();
@@ -160,7 +161,10 @@ export function AutomationPage() {
         ariaLabel={t('automation.title', 'Automation Sections')}
         options={tabOptions}
         value={activeTab}
-        onChange={setActiveTab}
+        onChange={(next) => {
+          if (next === activeTab) return;
+          requestGuardedAction(() => setActiveTab(next));
+        }}
       />
 
       {appLoading || loading ? (

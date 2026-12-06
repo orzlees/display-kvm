@@ -1,6 +1,8 @@
 import type {
   LanguagePreference,
+  RuntimePickToolResponse,
   RuntimeSettingsResponse,
+  RuntimeToolField,
   SettingsResponse,
   ThemePreference,
 } from '../../types/api';
@@ -15,6 +17,7 @@ export const settingsApi = {
     revision?: number;
     language?: LanguagePreference;
     theme?: ThemePreference;
+    history_max_steps?: number;
     service_enabled?: boolean;
     desktop_enabled?: boolean;
   }): Promise<SettingsResponse> {
@@ -38,6 +41,13 @@ export const settingsApi = {
     return requestJSON<RuntimeSettingsResponse>('/api/v1/settings/runtime', {
       method: 'PUT',
       body: payload,
+    });
+  },
+
+  pickRuntimeTool(field?: RuntimeToolField): Promise<RuntimePickToolResponse> {
+    return requestJSON<RuntimePickToolResponse>('/api/v1/settings/runtime/pick-tool', {
+      method: 'POST',
+      body: field ? { field } : {},
     });
   },
 

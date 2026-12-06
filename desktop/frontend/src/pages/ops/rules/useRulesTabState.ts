@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import type { SelectOption } from '../../../components/ui';
 import { useApp } from '../../../context/AppContext';
 import { ApiError, api } from '../../../lib/api';
@@ -21,9 +21,15 @@ export function useRulesTabState(
   const { t, toast } = useApp();
 
   const [form, setForm] = useState<RuleFormState | null>(null);
+  const initialFormSnapshotRef = useRef<string>('');
   const [formError, setFormError] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AutomationRule | null>(null);
+
+  const formDirty = useMemo(() => {
+    if (!form) return false;
+    return form.isNew || JSON.stringify(form) !== initialFormSnapshotRef.current;
+  }, [form]);
 
   const capabilityMap = useMemo(() => {
     const map = new Map<EventKind, (typeof state.capabilities)[number]>();
@@ -113,12 +119,22 @@ export function useRulesTabState(
 
   const handleCreateNew = useCallback(() => {
     setFormError('');
-    setForm(createEmptyRuleForm(state));
+    const nextForm = createEmptyRuleForm(state);
+    initialFormSnapshotRef.current = JSON.stringify(nextForm);
+    setForm(nextForm);
   }, [state]);
 
   const handleEditRule = useCallback((rule: AutomationRule) => {
     setFormError('');
-    setForm(ruleToForm(rule));
+    const nextForm = ruleToForm(rule);
+    initialFormSnapshotRef.current = JSON.stringify(nextForm);
+    setForm(nextForm);
+  }, []);
+
+  const handleDiscardForm = useCallback(() => {
+    setForm(null);
+    setFormError('');
+    initialFormSnapshotRef.current = '';
   }, []);
 
   const handleValidate = useCallback(async () => {
@@ -145,13 +161,13 @@ export function useRulesTabState(
     }
   }, [form, buildNextRules, state.generation, toast, t]);
 
-  const handleSaveOneClick = useCallback(async () => {
-    if (!form) return;
+  const handleSaveOneClick = useCallback(async (): Promise<boolean> => {
+    if (!form) return true;
     setFormError('');
     const next = buildNextRules(form);
     if (next.error || !next.rules || !next.rule) {
       setFormError(next.error || 'Invalid rule');
-      return;
+      return false;
     }
     setBusy(true);
     try {
@@ -161,14 +177,17 @@ export function useRulesTabState(
       });
       await applyUpdated(updated);
       setForm(null);
+      initialFormSnapshotRef.current = '';
       toast({
         title: t('rules.notice.saved_applied', '规则已保存并生效'),
         tone: 'success',
       });
+      return true;
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : String(err);
       setFormError(msg);
       toast({ title: msg, tone: 'danger' });
+      return false;
     } finally {
       setBusy(false);
     }
@@ -264,6 +283,7 @@ export function useRulesTabState(
     t,
     form,
     setForm,
+    formDirty,
     formError,
     busy,
     deleteTarget,
@@ -278,6 +298,7 @@ export function useRulesTabState(
     toggleDisplaySelection,
     handleCreateNew,
     handleEditRule,
+    handleDiscardForm,
     handleValidate,
     handleSaveOneClick,
     handleToggleRule,

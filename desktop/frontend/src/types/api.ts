@@ -6,6 +6,7 @@ export * from './api/automation';
 export * from './api/common';
 export * from './api/diagnostics';
 export * from './api/displays';
+export * from './api/history';
 export * from './api/hotkeys';
 export * from './api/logging';
 export * from './api/settings';

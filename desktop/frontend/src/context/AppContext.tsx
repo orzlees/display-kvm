@@ -10,6 +10,7 @@ import {
 } from './NavigationContext';
 import { type ThemeContextValue, ThemeProvider, useTheme } from './ThemeContext';
 import { type ToastContextValue, ToastProvider, useToast } from './ToastContext';
+import { UnsavedDraftGuardModal } from './UnsavedDraftGuardModal';
 
 export { type DaemonContextValue, DaemonProvider, useDaemon } from './DaemonContext';
 export {
@@ -19,10 +20,15 @@ export {
   useI18n,
 } from './I18nContext';
 export {
+  type DraftGuardRegistration,
   type NavigationContextValue,
+  type NavigationGuardUIContextValue,
   NavigationProvider,
+  type PendingNavigationGuard,
   resolvePageFromPath,
   useNavigation,
+  useNavigationGuardUI,
+  useUnsavedDraftGuard,
 } from './NavigationContext';
 export { type ThemeContextValue, ThemeProvider, useTheme } from './ThemeContext';
 export {
@@ -61,7 +67,10 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
       <NavigationProvider initialPage={initialPage}>
         <ThemeProvider>
           <I18nProvider>
-            <DaemonProvider>{children}</DaemonProvider>
+            <DaemonProvider>
+              {children}
+              <UnsavedDraftGuardModal />
+            </DaemonProvider>
           </I18nProvider>
         </ThemeProvider>
       </NavigationProvider>

@@ -443,6 +443,13 @@ func (s *Server) catalog() i18n.Catalog {
 	return s.language.Snapshot()
 }
 
+func (s *Server) dialogBridge() DialogBridge {
+	if s.settingsMod == nil {
+		return nil
+	}
+	return s.settingsMod.dialogs
+}
+
 func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

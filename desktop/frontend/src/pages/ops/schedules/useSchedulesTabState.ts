@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import type { SelectOption } from '../../../components/ui';
 import { useApp } from '../../../context/AppContext';
 import { ApiError, api } from '../../../lib/api';
@@ -20,10 +20,16 @@ export function useSchedulesTabState(
   const { t, locale, toast } = useApp();
 
   const [form, setForm] = useState<ScheduleFormState | null>(null);
+  const initialFormSnapshotRef = useRef<string>('');
   const [formError, setFormError] = useState('');
   const [previewNext, setPreviewNext] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ScheduleItem | null>(null);
+
+  const formDirty = useMemo(() => {
+    if (!form) return false;
+    return form.isNew || JSON.stringify(form) !== initialFormSnapshotRef.current;
+  }, [form]);
 
   const statusById = useMemo(() => {
     const map = new Map<string, (typeof state.statuses)[number]>();
@@ -87,7 +93,9 @@ export function useSchedulesTabState(
   const handleCreateNew = useCallback(() => {
     setFormError('');
     setPreviewNext('');
-    setForm(createEmptyScheduleForm(state));
+    const nextForm = createEmptyScheduleForm(state);
+    initialFormSnapshotRef.current = JSON.stringify(nextForm);
+    setForm(nextForm);
   }, [state]);
 
   const handleEditSchedule = useCallback(
@@ -95,10 +103,19 @@ export function useSchedulesTabState(
       const status = statusById.get(item.id);
       setFormError('');
       setPreviewNext(status?.next_trigger ?? '');
-      setForm(scheduleToForm(item, state));
+      const nextForm = scheduleToForm(item, state);
+      initialFormSnapshotRef.current = JSON.stringify(nextForm);
+      setForm(nextForm);
     },
     [statusById, state],
   );
+
+  const handleDiscardForm = useCallback(() => {
+    setForm(null);
+    setFormError('');
+    setPreviewNext('');
+    initialFormSnapshotRef.current = '';
+  }, []);
 
   const handleUseLocalTimezone = useCallback(() => {
     const localTz = detectLocalTimezone(state.local_timezone || 'UTC');
@@ -138,13 +155,13 @@ export function useSchedulesTabState(
     }
   }, [form, buildNextSchedules, state.generation, toast, t]);
 
-  const handleSaveOneClick = useCallback(async () => {
-    if (!form) return;
+  const handleSaveOneClick = useCallback(async (): Promise<boolean> => {
+    if (!form) return true;
     setFormError('');
     const next = buildNextSchedules(form);
     if (next.error || !next.schedules || !next.item) {
       setFormError(next.error || 'Invalid schedule');
-      return;
+      return false;
     }
     setBusy(true);
     try {
@@ -154,14 +171,17 @@ export function useSchedulesTabState(
       });
       await applyUpdated(updated);
       setForm(null);
+      initialFormSnapshotRef.current = '';
       toast({
         title: t('schedules.notice.saved_applied', '定时任务已保存并生效'),
         tone: 'success',
       });
+      return true;
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : String(err);
       setFormError(msg);
       toast({ title: msg, tone: 'danger' });
+      return false;
     } finally {
       setBusy(false);
     }
@@ -245,6 +265,7 @@ export function useSchedulesTabState(
     locale,
     form,
     setForm,
+    formDirty,
     formError,
     previewNext,
     busy,
@@ -256,6 +277,7 @@ export function useSchedulesTabState(
     groupOptions,
     handleCreateNew,
     handleEditSchedule,
+    handleDiscardForm,
     handleUseLocalTimezone,
     handlePreviewNext,
     handleValidate,
