@@ -1,0 +1,319 @@
+package logging
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestRotatingWriterSizeSplitAndIntegrity(t *testing.T) {
+	dir := t.TempDir()
+	fixedNow := time.Date(2026, 12, 6, 23, 30, 0, 123*int(time.Millisecond), time.Local)
+
+	w, err := NewRotatingWriter(dir, "displaykvmd", 120, WithWriterClock(func() time.Time { return fixedNow }))
+	if err != nil {
+		t.Fatalf("NewRotatingWriter() error: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// 写入多条记录，在同一固定时间戳下触发多次轮转，验证归档命名严格单调且绝不互相覆盖丢行。
+	var expectedLines []string
+	for i := 0; i < 25; i++ {
+		line := fmt.Sprintf("entry-%02d: payload-for-rotation-check-1234567890\n", i)
+		expectedLines = append(expectedLines, line)
+		n, err := w.Write([]byte(line))
+		if err != nil {
+			t.Fatalf("Write(%d) error: %v", i, err)
+		}
+		if n != len(line) {
+			t.Fatalf("Write(%d) n = %d, want %d", i, n, len(line))
+		}
+	}
+
+	// 单条日志大于 maxBytes 时，先轮转旧非空文件再完整写入该大日志，不得产生 0 字节空归档。
+	oversized := "oversized-" + strings.Repeat("X", 200) + "\n"
+	expectedLines = append(expectedLines, oversized)
+	if _, err := w.Write([]byte(oversized)); err != nil {
+		t.Fatalf("Write(oversized) error: %v", err)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir() error: %v", err)
+	}
+
+	archiveRe := regexp.MustCompile(`^displaykvmd-\d{8}-\d{6}\.\d{3}\.log$`)
+	archiveCount := 0
+	seenLines := make(map[string]int)
+
+	for _, entry := range entries {
+		name := entry.Name()
+		fullPath := filepath.Join(dir, name)
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s) error: %v", name, err)
+		}
+		if len(data) == 0 {
+			t.Fatalf("file %q should not be empty (0 bytes)", name)
+		}
+		if name != "displaykvmd.log" {
+			if !archiveRe.MatchString(name) {
+				t.Fatalf("unexpected archive name %q", name)
+			}
+			archiveCount++
+		}
+		for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+			seenLines[line+"\n"]++
+		}
+	}
+
+	if archiveCount < 5 {
+		t.Fatalf("archiveCount = %d, want >= 5", archiveCount)
+	}
+	for _, want := range expectedLines {
+		if seenLines[want] != 1 {
+			t.Fatalf("line %q count = %d, want 1", strings.TrimSpace(want), seenLines[want])
+		}
+	}
+	if len(seenLines) != len(expectedLines) {
+		t.Fatalf("total distinct lines = %d, want %d", len(seenLines), len(expectedLines))
+	}
+}
+
+func TestRotatingWriterPermissionsAndSymlinkSafety(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits and symlink creation require non-Windows")
+	}
+
+	base := t.TempDir()
+	logDir := filepath.Join(base, "isolated_logs")
+	w, err := NewRotatingWriter(logDir, "desktop", 1024)
+	if err != nil {
+		t.Fatalf("NewRotatingWriter() error: %v", err)
+	}
+	if _, err := w.Write([]byte("hello\n")); err != nil {
+		t.Fatalf("Write() error: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+
+	dirInfo, err := os.Lstat(logDir)
+	if err != nil {
+		t.Fatalf("Lstat(logDir) error: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm&0o077 != 0 {
+		t.Fatalf("logDir perm = %o, want no group/other bits (0700)", perm)
+	}
+
+	fileInfo, err := os.Lstat(filepath.Join(logDir, "desktop.log"))
+	if err != nil {
+		t.Fatalf("Lstat(desktop.log) error: %v", err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm&0o177 != 0 {
+		t.Fatalf("active file perm = %o, want 0600", perm)
+	}
+
+	// 符号链接日志目录必须被拒绝。
+	realTarget := filepath.Join(base, "real_target")
+	if err := os.Mkdir(realTarget, 0o700); err != nil {
+		t.Fatalf("Mkdir() error: %v", err)
+	}
+	symlinkDir := filepath.Join(base, "symlink_dir")
+	if err := os.Symlink(realTarget, symlinkDir); err != nil {
+		t.Fatalf("Symlink() error: %v", err)
+	}
+	if _, err := NewRotatingWriter(symlinkDir, "desktop", 1024); err == nil {
+		t.Fatalf("NewRotatingWriter() on symlink dir expected error, got nil")
+	}
+
+	// 符号链接活跃日志文件必须被拒绝（防止覆盖外部文件）。
+	outsideFile := filepath.Join(base, "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("precious"), 0o600); err != nil {
+		t.Fatalf("WriteFile(outside) error: %v", err)
+	}
+	symFileDir := filepath.Join(base, "symfile_dir")
+	if err := os.Mkdir(symFileDir, 0o700); err != nil {
+		t.Fatalf("Mkdir() error: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(symFileDir, "desktop.log")); err != nil {
+		t.Fatalf("Symlink(active) error: %v", err)
+	}
+	if _, err := NewRotatingWriter(symFileDir, "desktop", 1024); err == nil {
+		t.Fatalf("NewRotatingWriter() on symlink active file expected error, got nil")
+	}
+	gotOutside, err := os.ReadFile(outsideFile)
+	if err != nil || string(gotOutside) != "precious" {
+		t.Fatalf("outside file altered: content=%q err=%v", string(gotOutside), err)
+	}
+}
+
+func TestRotatingWriterConcurrentWrites(t *testing.T) {
+	dir := t.TempDir()
+	w, err := NewRotatingWriter(dir, "concurrent", 512)
+	if err != nil {
+		t.Fatalf("NewRotatingWriter() error: %v", err)
+	}
+
+	const workers = 12
+	const linesPerWorker = 40
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*linesPerWorker)
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < linesPerWorker; i++ {
+				line := fmt.Sprintf("worker=%02d seq=%03d payload=concurrent-write-check\n", id, i)
+				if _, writeErr := w.Write([]byte(line)); writeErr != nil {
+					errCh <- writeErr
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for writeErr := range errCh {
+		t.Fatalf("concurrent Write() error: %v", writeErr)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir() error: %v", err)
+	}
+	if len(entries) < 2 {
+		t.Fatalf("expected rotated archives + active file, got %d files", len(entries))
+	}
+
+	seen := make(map[string]int, workers*linesPerWorker)
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatalf("ReadFile(%s) error: %v", e.Name(), err)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if line != "" {
+				seen[line]++
+			}
+		}
+	}
+
+	wantTotal := workers * linesPerWorker
+	if len(seen) != wantTotal {
+		t.Fatalf("distinct lines = %d, want %d", len(seen), wantTotal)
+	}
+	for line, count := range seen {
+		if count != 1 {
+			t.Fatalf("line %q count = %d, want 1", line, count)
+		}
+	}
+}
+
+func TestRotatingWriterReconfigureDirAndFallback(t *testing.T) {
+	dir1 := filepath.Join(t.TempDir(), "dir1")
+	dir2 := filepath.Join(t.TempDir(), "dir2")
+
+	var fallback bytes.Buffer
+	w, err := NewRotatingWriter(dir1, "displaykvmd", 1024, WithWriterFallback(&fallback))
+	if err != nil {
+		t.Fatalf("NewRotatingWriter() error: %v", err)
+	}
+
+	if _, err := w.Write([]byte("before-switch\n")); err != nil {
+		t.Fatalf("Write(before) error: %v", err)
+	}
+
+	// 切换到非法目录（已存在的普通文件）必须失败并原子保留原句柄。
+	blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("file"), 0o600); err != nil {
+		t.Fatalf("WriteFile(blocking) error: %v", err)
+	}
+	if err := w.Reconfigure(blockingFile, "displaykvmd", 1024); err == nil {
+		t.Fatalf("Reconfigure(blockingFile) expected error, got nil")
+	}
+	if _, err := w.Write([]byte("still-in-dir1\n")); err != nil {
+		t.Fatalf("Write(after failed reconfigure) error: %v", err)
+	}
+
+	// 正常切换到 dir2：旧目录句柄应立即关闭（可安全删除旧目录），新写入落到 dir2。
+	if err := w.Reconfigure(dir2, "displaykvmd", 2048); err != nil {
+		t.Fatalf("Reconfigure(dir2) error: %v", err)
+	}
+	if got := w.ActivePath(); got != filepath.Join(dir2, "displaykvmd.log") {
+		t.Fatalf("ActivePath() = %q, want %q", got, filepath.Join(dir2, "displaykvmd.log"))
+	}
+
+	dir1Data, err := os.ReadFile(filepath.Join(dir1, "displaykvmd.log"))
+	if err != nil {
+		t.Fatalf("ReadFile(dir1) error: %v", err)
+	}
+	if !strings.Contains(string(dir1Data), "before-switch") || !strings.Contains(string(dir1Data), "still-in-dir1") {
+		t.Fatalf("dir1 content unexpected: %q", string(dir1Data))
+	}
+	if err := os.RemoveAll(dir1); err != nil {
+		t.Fatalf("RemoveAll(dir1) failed (old handle may still be open): %v", err)
+	}
+
+	if _, err := w.Write([]byte("after-switch\n")); err != nil {
+		t.Fatalf("Write(after) error: %v", err)
+	}
+	dir2Data, err := os.ReadFile(filepath.Join(dir2, "displaykvmd.log"))
+	if err != nil {
+		t.Fatalf("ReadFile(dir2) error: %v", err)
+	}
+	if !strings.Contains(string(dir2Data), "after-switch") {
+		t.Fatalf("dir2 content unexpected: %q", string(dir2Data))
+	}
+
+	// 模拟底层文件被外部意外关闭以验证写失败安全降级到 fallback。
+	w.mu.Lock()
+	_ = w.file.Close()
+	w.mu.Unlock()
+	if _, err := w.Write([]byte("degraded-payload\n")); err == nil {
+		t.Fatalf("Write() on broken fd expected error, got nil")
+	}
+	if !strings.Contains(fallback.String(), "degraded-payload") {
+		t.Fatalf("fallback buffer = %q, want degraded-payload", fallback.String())
+	}
+
+	// 故障后下次写入应自动重开活跃文件实现自愈。
+	if _, err := w.Write([]byte("recovered-payload\n")); err != nil {
+		t.Fatalf("Write(recovered) error: %v", err)
+	}
+	dir2After, err := os.ReadFile(filepath.Join(dir2, "displaykvmd.log"))
+	if err != nil {
+		t.Fatalf("ReadFile(dir2 after recovery) error: %v", err)
+	}
+	if !strings.Contains(string(dir2After), "recovered-payload") {
+		t.Fatalf("dir2 after recovery missing recovered-payload: %q", string(dir2After))
+	}
+
+	// 关闭后幂等且拒绝写入。
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("second Close() error: %v", err)
+	}
+	if _, err := w.Write([]byte("after-close\n")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Write(after close) err = %v, want ErrClosed", err)
+	}
+}
