@@ -2,16 +2,16 @@
 - 系列标识：20261206-日志重构体验与工程化升级
 - 任务编号：20261206-日志重构体验与工程化升级-11
 - 任务类型：实施任务
-- 总计划：[日志重构体验与工程化升级](../任务计划/【20261206-日志重构体验与工程化升级】.md)
+- 总计划：[日志重构体验与工程化升级](../../../任务计划/【20261206-日志重构体验与工程化升级】.md)
 - 对应需求：R11
-- 状态：未完成
-- 实际完成时间：未完成
-- 当前文件位置：docs/待办事项/待办事项-20261206-日志重构体验与工程化升级-11-GitHub-Actions流水线优化与CI门禁补齐-未完成.md
+- 状态：已完成
+- 实际完成时间：2026-12-07
+- 当前文件位置：docs/完成事项/2026-12-07/日志重构体验与工程化升级/待办事项-20261206-日志重构体验与工程化升级-11-GitHub-Actions流水线优化与CI门禁补齐-已完成.md
 - 步号：8
-- 项目归属：`/Users/orzlee/work/project/other/displayKvm`（displayKvm）；组内序号：11；创建/更新时间：2026-12-06T23:12:26+08:00 / 2026-12-06T23:12:26+08:00
-- 系列占用主会话 ID：无；文档操作执行者：串行 self（holder_type=document_executor）
-- 实施执行者/会话：未分配；独立验证者/会话：未分配
-- 选中范围与硬停止边界：未选中（当前仅落盘计划）
+- 项目归属：`/Users/orzlee/work/project/other/displayKvm`（displayKvm）；组内序号：11；创建/更新时间：2026-12-06T23:12:26+08:00 / 2026-12-07T02:27:11+08:00
+- 系列占用主会话 ID：d5630ce2-7038-4860-9c89-50eac885a8c8；文档操作执行者：direct_session（d5630ce2-7038-4860-9c89-50eac885a8c8，holder_type=direct_session）
+- 实施执行者/会话：swarm worker `ci-11`（`37aed5b2-cee5-4958-9151-ad881a6cb817`，workspace=share）；独立验证者/会话：swarm worker `verifier-11`（`51e0214e-b00e-4fb7-b983-8f29a545cb7b`，只读 workspace=inherit）
+- 选中范围与硬停止边界：已选中（本轮选中 03–14；步 8 与 12 并行实施并分别独立聚焦验证）
 
 ## 目标与必要背景
 当前 `.github/workflows/ci-test.yml` 与 `.github/workflows/build.yml` 存在多处可维护性与执行效率问题：未开启 Go/npm 缓存、手工硬编码 `DESKTOP_MODULES` 易随 `desktop/go.mod` 漂移、`desktop-linux-amd64`/`desktop-linux-arm64` 大段重复、`windows-native` 内联约 285 行 PowerShell 脚本、`ci-test.yml` 与 `build.yml` 测试逻辑与 runner 版本未统一、`core` 串行任务不必要地阻塞桌面 GUI 构建、Linux 容器每次重复安装 `apt` 依赖；同时 `ci-test.yml` 缺少前端 Biome lint / `typecheck` / `test` / `build`、Go `-race`、`golangci-lint`、Windows 完整 `go vet`（曾因 `unsafeptr` 绕过）与合理 `paths` 过滤，且 Release 未能按语义化 tag 智能区分 prerelease 与正式版。
@@ -24,7 +24,7 @@
 - 写入范围：`.github/workflows/ci-test.yml`、`.github/workflows/build.yml`、`.golangci.yml`（新建）、`build/ci/windows-native.ps1`（新建）及必要的脚本/CI 聚焦测试辅助。
 
 ## 前置依赖与开始条件
-- 前置任务：[20261206-日志重构体验与工程化升级-03](../完成事项/2026-12-07/日志重构体验与工程化升级/待办事项-20261206-日志重构体验与工程化升级-03-Windows安全底座抽取与Vet合规修复-已完成.md)、[20261206-日志重构体验与工程化升级-06](../完成事项/2026-12-07/日志重构体验与工程化升级/待办事项-20261206-日志重构体验与工程化升级-06-前端Biome工程化与死代码Context拆分-已完成.md)、[20261206-日志重构体验与工程化升级-08](../完成事项/2026-12-07/日志重构体验与工程化升级/待办事项-20261206-日志重构体验与工程化升级-08-配置改动历史持久化与原子回退能力-已完成.md)、[20261206-日志重构体验与工程化升级-10](../完成事项/2026-12-07/日志重构体验与工程化升级/待办事项-20261206-日志重构体验与工程化升级-10-设置页重构与原生对话框防误丢接入-已完成.md)
+- 前置任务：[20261206-日志重构体验与工程化升级-03](待办事项-20261206-日志重构体验与工程化升级-03-Windows安全底座抽取与Vet合规修复-已完成.md)、[20261206-日志重构体验与工程化升级-06](待办事项-20261206-日志重构体验与工程化升级-06-前端Biome工程化与死代码Context拆分-已完成.md)、[20261206-日志重构体验与工程化升级-08](待办事项-20261206-日志重构体验与工程化升级-08-配置改动历史持久化与原子回退能力-已完成.md)、[20261206-日志重构体验与工程化升级-10](待办事项-20261206-日志重构体验与工程化升级-10-设置页重构与原生对话框防误丢接入-已完成.md)
 - 外部前提：无
 - 必需交付物与调度依据：依赖 Windows `unsafeptr` vet 修复（03）、前端 Biome 脚本就绪（06）及全部 Go/前端主线改动收口（08/10），确保新增 `golangci-lint`、Biome 与无绕过 Windows `go vet` 门禁在当前代码树上一次通过；本任务与步 9 文档升级任务写入范围完全无交集，可同一步并行实施与独立验证。
 
@@ -56,12 +56,12 @@
 | A03 | R11 | `ci-test.yml` 中无 `-unsafeptr=false` 绕过，覆盖前端 Biome lint + `typecheck` + `test` + `build`、Go `-race`、`golangci-lint` 与完整 Windows `go vet`；本地复跑 `GOOS=windows GOARCH=amd64 go vet ./...`、前端 `npm run lint && npm run typecheck`（及 `golangci-lint` 若本机已安装）均通过 | 静态检查：核对 `ci-test.yml` 内容并在本机执行对应静态门禁命令（独立只读 verifier） | 无 `-unsafeptr=false` 残留，门禁命令退出码 0 |
 
 ## 执行记录、结果与证据
-- 实际修改与实施短摘要：未执行（实施自查单测不作验收证据）
-- 独立验证会话与短摘要：未执行（verifier 独立只读复验，原始日志留验证会话）
-- verifier 临时产物路径（仅 /tmp/）：无；锁核验与释放：不适用
-- 验证次数与重跑/修复原因：聚焦 0 次；回归 0 次；停止边界、收口与阻塞：未执行
+- 实际修改与实施短摘要：`ci-11` 重构 `.github/workflows/build.yml` 与 `ci-test.yml`，新建 `.golangci.yml`（v2 schema）并抽离 `build/ci/{windows-native.ps1,unix-go-test.sh,resolve-desktop-modules.sh,release-flags.sh}`：全量启用 Go/npm/Linux apt 缓存、动态解析 `desktop/go.mod` 替代硬编码 `DESKTOP_MODULES`、合并 Linux 桌面为 matrix、解除 `core` 对桌面构建串行阻塞、固定 runner 版本、补齐前端 Biome/`typecheck`/`vitest`/`build` + Go `-race` + `golangci-lint` + 无 `-unsafeptr=false` 的 Windows 完整 `go vet` + 合理 `paths` 过滤，以及 Release 智能 `--prerelease` 判定。
+- 独立验证会话与短摘要：`verifier-11`（`51e0214e-b00e-4fb7-b983-8f29a545cb7b`，`#45` 终审 `[accepted]`）核验 A01–A03 全部通过：`YAML.safe_load`、`sh -n`/`bash -n`、`resolve-desktop-modules.sh`（7 模块 100% 匹配 `desktop/go.mod`）、`release-flags.sh`（多组 tag 判定全准）、零 `-unsafeptr=false` 残留、Windows `go vet` 与前端 Biome/`typecheck` 全绿（本机未装 `golangci-lint`/`actionlint`/`pwsh` 标 `not measured`）。
+- verifier 临时产物路径（仅 /tmp/）：无；锁核验与释放：由主协调 `direct_session`（`d5630ce2-7038-4860-9c89-50eac885a8c8`）锁内归档并即时释放。
+- 验证次数与重跑/修复原因：聚焦 1 次（首轮通过）；回归 0 次；停止边界、收口与阻塞：步 8 按步收口归档，无阻塞。
 
 ## 完成与归档
-- 收口结论：未收口；迁移状态与记录：未开始
-- 初次归档路径：未归档
+- 收口结论：已验收通过并按步收口归档（2026-12-07）；迁移状态与记录：已迁至 `docs/完成事项/2026-12-07/日志重构体验与工程化升级/`
+- 初次归档路径：docs/完成事项/2026-12-07/日志重构体验与工程化升级/待办事项-20261206-日志重构体验与工程化升级-11-GitHub-Actions流水线优化与CI门禁补齐-已完成.md
 - 全系列最终归档路径：未汇总

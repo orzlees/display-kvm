@@ -1,0 +1,48 @@
+# golangci-lint v2 配置：面向 Go 标准库与跨平台 build tag 的务实静态检查门禁。
+# 仅启用高信噪比正确性/资源/并发类检查，避免风格类或跨平台系统调用误报阻塞主线。
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+  modules-download-mode: readonly
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - copyloopvar
+    - durationcheck
+    - fatcontext
+    - govet
+    - ineffassign
+    - makezero
+    - nilerr
+    - staticcheck
+  settings:
+    govet:
+      enable-all: false
+    staticcheck:
+      # 保留全部 SA* 缺陷/并发/安全规则与 S1* 简化规则，关闭主观风格 ST* 与 QF* 建议。
+      checks:
+        - "all"
+        - "-ST*"
+        - "-QF*"
+  exclusions:
+    generated: lax
+    paths:
+      - '^build/out/'
+      - '^desktop/\.cache/'
+      - '^desktop/bin/'
+      - '^desktop/frontend/'
+      - '^desktop/uiassets/dist/'
+    rules:
+      # 单测中的模拟回调与桩实现可能有意返回 nil 错误或由 httptest 管理响应体。
+      - path: '_test\.go$'
+        linters:
+          - bodyclose
+          - nilerr
+
+issues:
+  max-issues-per-linter: 50
+  max-same-issues: 5

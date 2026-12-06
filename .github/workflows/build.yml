@@ -32,8 +32,6 @@ env:
   GOTOOLCHAIN: local
   GOFLAGS: '-mod=readonly'
   GO_VERSION: '^1.26.10'
-  # 与desktop/go.mod现有锁定版本一致；显式预取阶段结束后构建入口统一离线。
-  DESKTOP_MODULES: github.com/wailsapp/wails/v3@v3.1.0 github.com/coder/websocket@v1.8.15 github.com/ebitengine/purego@v0.11.3 github.com/go-ole/go-ole@v1.3.0 github.com/godbus/dbus/v5@v5.2.4 golang.org/x/sys@v0.49.0 golang.org/x/term@v0.47.0
 
 jobs:
   prepare:
@@ -94,11 +92,12 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: 'desktop/frontend/package-lock.json'
-      - name: 前端依赖安装、类型检查、单元测试与生产构建
+      - name: 前端依赖安装、Biome检查、类型检查、单元测试与生产构建
         shell: bash
         run: |
           set -euo pipefail
           npm --prefix desktop/frontend ci
+          npm --prefix desktop/frontend run lint
           npm --prefix desktop/frontend run typecheck
           npm --prefix desktop/frontend test -- --run
           npm --prefix desktop/frontend run build
@@ -229,12 +228,23 @@ jobs:
       TOOLS_RUN_ID: ci-tools-${{ github.run_id }}-${{ github.run_attempt }}
       BUILD_ARCH: ${{ matrix.arch }}
     steps:
+      - name: 恢复 Debian 12 APT 软件包缓存
+        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-debian12-linux-tools-${{ matrix.arch }}-v1
+          restore-keys: |
+            apt-debian12-linux-tools-${{ matrix.arch }}-
       - name: 隔离容器显式准备R6工具与官方deb-src索引
         shell: bash
         run: |
           set -euo pipefail
           test "$(dpkg --print-architecture)" = "$BUILD_ARCH"
           test -f /etc/apt/sources.list.d/debian.sources
+          # 禁用 Debian slim 镜像默认 docker-clean 钩子，使 .deb 缓存可供 actions/cache 复用。
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache
+          mkdir -p /var/cache/apt/archives/partial
           sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
@@ -245,6 +255,7 @@ jobs:
             meson ninja-build gperf python3 python3-jinja2 patchelf binutils dpkg-dev apt \
             gzip xz-utils tar libglib2.0-dev libjansson-dev libacl1-dev libdrm-dev libudev-dev \
             libcap-dev libmount-dev libblkid-dev libcrypt-dev
+          rm -f /var/cache/apt/archives/lock
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.commit }}
@@ -284,32 +295,22 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            desktop/go.sum
+      - name: 恢复桌面 Go 模块与编译缓存
+        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
+        with:
+          path: |
+            desktop/.cache/gomod
+            desktop/.cache/build
+          key: go-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
+          restore-keys: |
+            go-desktop-${{ runner.os }}-${{ runner.arch }}-
       - name: Linux核心与桌面无屏单测及静态检查
         shell: bash
-        env:
-          CGO_ENABLED: '0'
-        run: |
-          set -euo pipefail
-          actual_go=$(go env GOVERSION)
-          [[ "$actual_go" =~ ^go([0-9]+)\.([0-9]+)(\.([0-9]+))? ]] || { echo "无法识别Go版本：$actual_go" >&2; exit 1; }
-          major=${BASH_REMATCH[1]}
-          minor=${BASH_REMATCH[2]}
-          patch=${BASH_REMATCH[4]:-0}
-          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
-            echo "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）" >&2
-            exit 1
-          fi
-          export GOMODCACHE="$PWD/desktop/.cache/gomod" GOCACHE="$PWD/desktop/.cache/build"
-          export GOTMPDIR="$PWD/desktop/.cache/tmp" TMPDIR="$PWD/desktop/.cache/tmp"
-          mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
-          GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go -C desktop mod download $DESKTOP_MODULES
-          export GOPROXY=off GOSUMDB=off
-          go test -count=1 ./cmd/... ./internal/... ./packaging/...
-          go vet ./cmd/... ./internal/... ./packaging/...
-          # Linux 无头 runner 不安装 GTK/WebKit 开发头，桌面契约测试使用 Wails purego 标签执行。
-          go -C desktop test -tags purego -count=1 ./...
-          go -C desktop vet -tags purego ./...
+        run: bash build/ci/unix-go-test.sh --mode linux
 
   macos-test:
     needs: prepare
@@ -323,34 +324,22 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            desktop/go.sum
+      - name: 恢复桌面 Go 模块与编译缓存
+        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
+        with:
+          path: |
+            desktop/.cache/gomod
+            desktop/.cache/build
+          key: go-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
+          restore-keys: |
+            go-desktop-${{ runner.os }}-${{ runner.arch }}-
       - name: macOS核心（含CGO）与桌面单测及静态检查
         shell: bash
-        env:
-          CGO_ENABLED: '1'
-          MACOSX_DEPLOYMENT_TARGET: '13.0'
-          CGO_CFLAGS: '-mmacosx-version-min=13.0'
-          CGO_LDFLAGS: '-mmacosx-version-min=13.0'
-        run: |
-          set -euo pipefail
-          actual_go=$(go env GOVERSION)
-          [[ "$actual_go" =~ ^go([0-9]+)\.([0-9]+)(\.([0-9]+))? ]] || { echo "无法识别Go版本：$actual_go" >&2; exit 1; }
-          major=${BASH_REMATCH[1]}
-          minor=${BASH_REMATCH[2]}
-          patch=${BASH_REMATCH[4]:-0}
-          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
-            echo "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）" >&2
-            exit 1
-          fi
-          export GOMODCACHE="$PWD/desktop/.cache/gomod" GOCACHE="$PWD/desktop/.cache/build"
-          export GOTMPDIR="$PWD/desktop/.cache/tmp" TMPDIR="$PWD/desktop/.cache/tmp"
-          mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
-          GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go -C desktop mod download $DESKTOP_MODULES
-          export GOPROXY=off GOSUMDB=off
-          go test -count=1 ./cmd/... ./internal/... ./packaging/...
-          go vet ./cmd/... ./internal/... ./packaging/...
-          go -C desktop test -count=1 ./...
-          go -C desktop vet ./...
+        run: bash build/ci/unix-go-test.sh --mode macos
 
   windows-native:
     needs: prepare
@@ -373,302 +362,28 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           architecture: ${{ matrix.arch }}
           check-latest: false
-          cache: false
-      - name: 原生Windows无屏产品测试
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            desktop/go.sum
+      - name: 恢复桌面 Go 模块与编译缓存
+        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
+        with:
+          path: |
+            desktop/.cache/gomod
+            desktop/.cache/build
+          key: go-desktop-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('desktop/go.sum') }}
+          restore-keys: |
+            go-desktop-${{ runner.os }}-${{ matrix.arch }}-
+      - name: 原生Windows无屏产品测试与完整静态检查
         shell: pwsh
         env:
           BUILD_ARCH: ${{ matrix.arch }}
           CGO_ENABLED: '0'
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $stepPhase = 'toolchain'
-          $stepReason = 'unknown'
-          $failedPhase = $null
-          $failedReason = $null
-          try {
-            if ((go env GOHOSTOS) -ne 'windows' -or (go env GOHOSTARCH) -ne $env:BUILD_ARCH) {
-              $stepReason = 'toolchain-host-mismatch'
-              throw '必须使用对应架构的原生Windows工具链'
-            }
-            $actualGo = (go env GOVERSION).Trim()
-            if ($actualGo -notmatch '^go(\d+)\.(\d+)(?:\.(\d+))?') {
-              $stepReason = 'toolchain-version-mismatch'
-              throw "无法识别工具链版本：$actualGo"
-            }
-            $goMajor = [int]$Matches[1]
-            $goMinor = [int]$Matches[2]
-            $goPatch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
-            if ($goMajor -lt 1 -or ($goMajor -eq 1 -and $goMinor -lt 26) -or ($goMajor -eq 1 -and $goMinor -eq 26 -and $goPatch -lt 10)) {
-              $stepReason = 'toolchain-version-mismatch'
-              throw "必须使用 Go >= go1.26.10 工具链（当前：$actualGo）"
-            }
-            if ($env:DISPLAYKVM_GO_VERSION) {
-              $expectedGo = $env:DISPLAYKVM_GO_VERSION.Trim()
-              if (-not $expectedGo.StartsWith('go')) { $expectedGo = 'go' + $expectedGo }
-              if ($actualGo -ne $expectedGo) {
-                $stepReason = 'toolchain-version-mismatch'
-                throw "工具链版本（$actualGo）与 DISPLAYKVM_GO_VERSION（$expectedGo）不符"
-              }
-            }
-            # PowerShell生成Windows绝对缓存路径；不复用Git Bash的/c/...路径。
-            $env:GOMODCACHE = Join-Path $env:GITHUB_WORKSPACE 'desktop/.cache/gomod'
-            $env:GOCACHE = Join-Path $env:GITHUB_WORKSPACE 'desktop/.cache/build'
-            $env:GOTMPDIR = Join-Path $env:GITHUB_WORKSPACE 'desktop/.cache/tmp'
-            New-Item -ItemType Directory -Force $env:GOMODCACHE, $env:GOCACHE, $env:GOTMPDIR | Out-Null
-            $env:GOPROXY = 'https://proxy.golang.org'
-            $env:GOSUMDB = 'sum.golang.org'
-            $modules = $env:DESKTOP_MODULES -split ' '
-            $stepPhase = 'dependency-prefetch'
-            go -C desktop mod download @modules
-            if ($LASTEXITCODE -ne 0) {
-              $stepReason = 'dependency-download-failed'
-              throw '锁定依赖预取失败'
-            }
-            $env:GOPROXY = 'off'
-            $env:GOSUMDB = 'off'
-            $stepPhase = 'test-logging'
-            $testLogDirectory = Join-Path $env:RUNNER_TEMP ('displaykvm-windows-tests-' + [Guid]::NewGuid().ToString('N'))
-            New-Item -ItemType Directory $testLogDirectory | Out-Null
-            $rootTestLog = Join-Path $testLogDirectory 'root.log'
-            $desktopTestLog = Join-Path $testLogDirectory 'desktop.log'
-            function Write-TestFailureAnnotation([string] $Phase, [string] $LogPath, [int] $TestExitCode) {
-              # 普通日志可能无法匿名读取；只从本次测试输出提取错误，不打印环境或凭据。
-              # 首个错误及随后七行保留超时后的running tests等上下文，末尾六行保留包结论。
-              # 每行至多160字符、共至多14行，连同转义及固定标题总计小于8KiB，避免泛发堆栈。
-              $firstError = [Collections.Generic.List[string]]::new()
-              $tail = [Collections.Generic.Queue[string]]::new()
-              foreach ($line in [IO.File]::ReadLines($LogPath)) {
-                $excerpt = $line
-                if ($excerpt.Length -gt 160) { $excerpt = $excerpt.Substring(0, 157) + '...' }
-                if ($tail.Count -eq 6) { $null = $tail.Dequeue() }
-                $tail.Enqueue($excerpt)
-                if (($firstError.Count -gt 0 -and $firstError.Count -lt 8) -or
-                    ($firstError.Count -eq 0 -and $line -match '(^panic:|^fatal error:|^--- FAIL:|^FAIL(?:\s|$)|^#\s|:\d+(?::\d+)?:\s)')) {
-                  $firstError.Add($excerpt)
-                }
-              }
-              $summary = "$Phase go test exit code $TestExitCode"
-              if ($firstError.Count -gt 0) { $summary += "`n首个错误及上下文：`n" + ($firstError -join "`n") }
-              $summary += "`n末尾（至多六行）：`n" + ($tail -join "`n")
-              $escaped = $summary.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-              Write-Host "::error title=Windows $Phase go test::$escaped"
-            }
-            $hadTemp = Test-Path Env:TEMP
-            $hadTmp = Test-Path Env:TMP
-            $hadGoTmpDir = Test-Path Env:GOTMPDIR
-            $originalTemp = [Environment]::GetEnvironmentVariable('TEMP', 'Process')
-            $originalTmp = [Environment]::GetEnvironmentVariable('TMP', 'Process')
-            $originalGoTmpDir = [Environment]::GetEnvironmentVariable('GOTMPDIR', 'Process')
-            $testTempCreated = $false
-            $testsSucceeded = $false
-            try {
-              $stepPhase = 'preflight-create'
-              # Go 1.27.3的t.TempDir也优先读取GOTMPDIR；只改TEMP/TMP仍会落入workspace缓存路径。
-              # 三者须在测试前统一到本次GUID根，runner默认临时目录的祖先可能具有危险写入权限。
-              # 仅为本步骤的测试及子进程选择当前账户LocalAppData，不修改账户配置或任何ACL。
-              # 这里只检查目录身份，完整祖先安全策略仍由原生settingslock测试的生产入口执行。
-              $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-              if (-not [IO.Path]::IsPathFullyQualified($localAppData)) {
-                $stepReason = 'invalidpath'
-                throw 'LocalAppData必须是既存绝对目录'
-              }
-              $localAppData = [IO.Path]::GetFullPath($localAppData)
-              $localDriveRoot = [IO.Path]::GetPathRoot($localAppData)
-              if ($localDriveRoot -notmatch '^[A-Za-z]:\\$' -or ([IO.DriveInfo]::new($localDriveRoot)).DriveType -ne [IO.DriveType]::Fixed) {
-                $stepReason = 'invalidpath'
-                throw 'LocalAppData必须位于固定本地盘'
-              }
-              $localDirectory = Get-Item -LiteralPath $localAppData -Force
-              if (-not $localDirectory.PSIsContainer -or ($localDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                $stepReason = 'invalidpath'
-                throw 'LocalAppData必须是普通非重解析目录'
-              }
-              $localAppData = $localDirectory.FullName
-              $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
-              $currentUserSid = $currentIdentity.User
-              $testTempLeaf = 'displaykvm-native-tests-' + [Guid]::NewGuid().ToString('N')
-              $testTempRoot = Join-Path $localAppData $testTempLeaf
-              if (Test-Path -LiteralPath $testTempRoot) {
-                $stepReason = 'path-already-exists'
-                throw '测试临时目录名称已存在，拒绝复用'
-              }
-              # 不使用-Force；只有独占创建成功后才记录归属，不能接管既有对象。
-              New-Item -Path $localAppData -Name $testTempLeaf -ItemType Directory | Out-Null
-              $testTempCreated = $true
-              $stepPhase = 'preflight-validate'
-              $ownerMatchesUser = 'unknown'
-              $ownerMatchesDefaultOwner = 'unknown'
-              $ownerCategory = 'other'
-              $testTempDirectory = Get-Item -LiteralPath $testTempRoot -Force
-              if (-not $testTempDirectory.PSIsContainer -or
-                  ($testTempDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
-                  -not [string]::Equals($testTempDirectory.FullName, $testTempRoot, [StringComparison]::OrdinalIgnoreCase) -or
-                  -not [string]::Equals($testTempDirectory.Parent.FullName, $localAppData, [StringComparison]::OrdinalIgnoreCase)) {
-                $stepReason = 'invalidpath'
-                throw '测试临时根目录类型或路径不符'
-              }
-              $actualOwnerSid = (Get-Acl -LiteralPath $testTempRoot).GetOwner([Security.Principal.SecurityIdentifier])
-              $tokenOwnerSid = $null
-              # 默认对象owner可能不同于令牌User；只输出关系与固定类别，不公开SID、账户名或路径。
-              # Owner诊断读取失败或返回null时标记unknown，不能因此替代原owner guard的真实异常。
-              try { $tokenOwnerSid = $currentIdentity.Owner }
-              catch { $tokenOwnerSid = $null }
-              if ($null -ne $actualOwnerSid -and $null -ne $currentUserSid) {
-                $ownerMatchesUser = 'false'
-                if ($actualOwnerSid.Value -eq $currentUserSid.Value) {
-                  $ownerMatchesUser = 'true'
-                  $ownerCategory = 'current-user'
-                }
-              }
-              if ($null -ne $actualOwnerSid -and $null -ne $tokenOwnerSid) {
-                $ownerMatchesDefaultOwner = 'false'
-                if ($actualOwnerSid.Value -eq $tokenOwnerSid.Value) { $ownerMatchesDefaultOwner = 'true' }
-              }
-              # 普通测试基目录与ConfigDir的owner策略一致，仅允许当前User或固定SYSTEM/Administrators。
-              # TokenOwner仅用于诊断，不能作为信任来源；私有锁目录/文件仍由原测试严格核验User所有权。
-              # GUID根边界已在上方检查，普通祖先的DACL等完整安全策略仍由实际生产入口测试校验。
-              if ($ownerCategory -eq 'other' -and $null -ne $actualOwnerSid -and
-                  @('S-1-5-18', 'S-1-5-32-544') -contains $actualOwnerSid.Value) {
-                $ownerCategory = 'fixed-trusted-group'
-              }
-              Write-Host "Windows preflight owner_matches_user=$ownerMatchesUser owner_matches_default_owner=$ownerMatchesDefaultOwner owner_category=$ownerCategory"
-              if (@('current-user', 'fixed-trusted-group') -notcontains $ownerCategory) {
-                $stepReason = 'owner-mismatch'
-                throw '测试临时根目录所有者必须是当前账户、SYSTEM或Administrators'
-              }
-              $env:TEMP = $testTempRoot
-              $env:TMP = $testTempRoot
-              $env:GOTMPDIR = $testTempRoot
-              # 非零退出由下面显式处理，避免原生命令错误偏好提前打断输出捕获；
-              # Tee只复制stdout/stderr，不改变测试参数，退出码须立即保存，失败不继续desktop。
-              $PSNativeCommandUseErrorActionPreference = $false
-              $stepPhase = 'root-tests'
-              go test ./cmd/... ./internal/... -count=1 2>&1 | Tee-Object -FilePath $rootTestLog
-              $rootTestExitCode = $LASTEXITCODE
-              if ($rootTestExitCode -ne 0) {
-                $failedPhase = $stepPhase
-                $failedReason = 'go-test-failed'
-                try { Write-TestFailureAnnotation 'root' $rootTestLog $rootTestExitCode }
-                catch { Write-Host '::error::无法生成root测试摘要；完整输出见当前步骤日志。' }
-                finally { exit $rootTestExitCode }
-              }
-              $stepPhase = 'root-vet'
-              # Windows Win32 syscall 封装存在历史 uintptr->unsafe.Pointer 转换，这里跳过 unsafeptr 检查其余 vet 规则。
-              go vet -unsafeptr=false ./cmd/... ./internal/... ./packaging/... 2>&1 | Tee-Object -FilePath $rootTestLog -Append
-              $rootVetExitCode = $LASTEXITCODE
-              if ($rootVetExitCode -ne 0) {
-                $failedPhase = $stepPhase
-                $failedReason = 'go-vet-failed'
-                try { Write-TestFailureAnnotation 'root-vet' $rootTestLog $rootVetExitCode }
-                catch { Write-Host '::error::无法生成root vet摘要；完整输出见当前步骤日志。' }
-                finally { exit $rootVetExitCode }
-              }
-              $stepPhase = 'desktop-tests'
-              go -C desktop test ./... -count=1 2>&1 | Tee-Object -FilePath $desktopTestLog
-              $desktopTestExitCode = $LASTEXITCODE
-              if ($desktopTestExitCode -ne 0) {
-                $failedPhase = $stepPhase
-                $failedReason = 'go-test-failed'
-                try { Write-TestFailureAnnotation 'desktop' $desktopTestLog $desktopTestExitCode }
-                catch { Write-Host '::error::无法生成desktop测试摘要；完整输出见当前步骤日志。' }
-                finally { exit $desktopTestExitCode }
-              }
-              $stepPhase = 'desktop-vet'
-              go -C desktop vet ./... 2>&1 | Tee-Object -FilePath $desktopTestLog -Append
-              $desktopVetExitCode = $LASTEXITCODE
-              if ($desktopVetExitCode -ne 0) {
-                $failedPhase = $stepPhase
-                $failedReason = 'go-vet-failed'
-                try { Write-TestFailureAnnotation 'desktop-vet' $desktopTestLog $desktopVetExitCode }
-                catch { Write-Host '::error::无法生成desktop vet摘要；完整输出见当前步骤日志。' }
-                finally { exit $desktopVetExitCode }
-              }
-              $testsSucceeded = $true
-            } catch {
-              # 在finally切换到cleanup阶段前冻结首次失败，防止owner预检被误报为清理失败。
-              if ($null -eq $failedPhase) {
-                $failedPhase = $stepPhase
-                $failedReason = $stepReason
-              }
-              throw
-            } finally {
-              $stepPhase = 'cleanup'
-              $stepReason = 'unknown'
-              # 逐一还原TEMP/TMP/GOTMPDIR的本进程原值，也区分原本未定义；
-              # 恢复或清理错误不能覆盖测试的原始失败退出码。
-              $restoreFailed = $false
-              try {
-                if ($hadTemp) { $env:TEMP = $originalTemp }
-                else { [Environment]::SetEnvironmentVariable('TEMP', $null, 'Process') }
-              } catch {
-                $restoreFailed = $true
-                Write-Host '::warning::无法恢复本步骤TEMP进程变量。'
-              }
-              try {
-                if ($hadTmp) { $env:TMP = $originalTmp }
-                else { [Environment]::SetEnvironmentVariable('TMP', $null, 'Process') }
-              } catch {
-                $restoreFailed = $true
-                Write-Host '::warning::无法恢复本步骤TMP进程变量。'
-              }
-              try {
-                if ($hadGoTmpDir) { $env:GOTMPDIR = $originalGoTmpDir }
-                else { [Environment]::SetEnvironmentVariable('GOTMPDIR', $null, 'Process') }
-              } catch {
-                $restoreFailed = $true
-                Write-Host '::warning::无法恢复本步骤GOTMPDIR进程变量。'
-              }
-              if ($testsSucceeded -and $testTempCreated -and -not $restoreFailed) {
-                try {
-                  $testTempDirectory = Get-Item -LiteralPath $testTempRoot -Force
-                  # 清理时owner必须仍等于本次已准入的User或固定可信owner快照；
-                  # 不能仅复用旧分类，也不能因等于TokenOwner就信任后来变更的owner。
-                  if (-not $testTempDirectory.PSIsContainer -or
-                      ($testTempDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
-                      -not [string]::Equals($testTempDirectory.FullName, $testTempRoot, [StringComparison]::OrdinalIgnoreCase) -or
-                      -not [string]::Equals($testTempDirectory.Parent.FullName, $localAppData, [StringComparison]::OrdinalIgnoreCase) -or
-                      (Get-Acl -LiteralPath $testTempRoot).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $actualOwnerSid.Value) {
-                    throw '本次临时根目录身份已改变，保留目录'
-                  }
-                  # 仅删除本次拥有的空根目录，不递归、不跟随链接，也不清理LocalAppData父目录。
-                  [IO.Directory]::Delete($testTempRoot, $false)
-                } catch {
-                  Write-Host '本次测试临时目录非空或无法安全确认，已保留；未递归清理。'
-                }
-              } elseif ($testTempCreated) {
-                Write-Host '测试未全部成功或临时变量未恢复，保留本次临时目录与RunnerTemp测试日志。'
-              }
-              if ($restoreFailed -and $testsSucceeded) {
-                $stepReason = 'temp-restore-failed'
-                throw '无法恢复本步骤TEMP/TMP/GOTMPDIR进程变量'
-              }
-            }
-          } catch {
-            $diagnosticPhase = [string] $stepPhase
-            $diagnosticReason = [string] $stepReason
-            if ($null -ne $failedPhase) {
-              $diagnosticPhase = [string] $failedPhase
-              $diagnosticReason = [string] $failedReason
-            }
-            # 公开注释只含受控字段及owner关系，禁止使用可能带主机身份的Message或原始SID。
-            # 字段分别截断并复用workflow命令转义，总量远小于8KiB；随后重抛原异常。
-            $diagnosticPhase = $diagnosticPhase.Substring(0, [Math]::Min(32, $diagnosticPhase.Length))
-            $diagnosticReason = $diagnosticReason.Substring(0, [Math]::Min(32, $diagnosticReason.Length))
-            $diagnosticType = [string] $_.Exception.GetType().FullName
-            $diagnosticType = $diagnosticType.Substring(0, [Math]::Min(96, $diagnosticType.Length))
-            $diagnosticLine = [string] $_.InvocationInfo.ScriptLineNumber
-            $diagnosticLine = $diagnosticLine.Substring(0, [Math]::Min(12, $diagnosticLine.Length))
-            $diagnostic = "phase=$diagnosticPhase exceptionType=$diagnosticType scriptLine=$diagnosticLine reason=$diagnosticReason"
-            if ($diagnosticPhase -eq 'preflight-validate') {
-              $diagnostic += " owner_matches_user=$ownerMatchesUser owner_matches_default_owner=$ownerMatchesDefaultOwner owner_category=$ownerCategory"
-            }
-            $escaped = $diagnostic.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-            Write-Host "::error title=Windows test step::$escaped"
-            throw
-          }
+        run: pwsh -NoProfile -File build/ci/windows-native.ps1 -BuildArch "${{ matrix.arch }}"
 
   core:
-    # 缺前端构建、任一Linux原生物料或任一平台测试失败，完整六平台候选不能开始。
+    # 缺前端构建、任一Linux原生物料或任一平台测试失败，完整六平台核心候选不能开始。
     needs: [prepare, frontend-build, linux-tools, linux-test, macos-test, windows-native]
     runs-on: macos-15
     env:
@@ -684,14 +399,18 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            desktop/go.sum
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: frontend-dist
           path: ci-input/frontend
       - name: 解压前端产物至 desktop/uiassets/dist
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           test -f ci-input/frontend/frontend-dist.tar.gz
           test -f ci-input/frontend/frontend-licenses.json
           mkdir -p desktop/uiassets/dist
@@ -703,8 +422,9 @@ jobs:
           path: ci-input/linux
           merge-multiple: true
       - name: 合并身份与双架构载荷，再构建及许可包装
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           python3 build/ci-artifacts.py merge-linux --run-id "$TOOLS_RUN_ID" --artifacts ci-input/linux
           sh build/build-core.sh --target all --version "$BUILD_VERSION" --run-id "$BUILD_RUN_ID" --linux-tools-run-id "$TOOLS_RUN_ID"
           sh packaging/package.sh core --run-id "$BUILD_RUN_ID"
@@ -722,9 +442,11 @@ jobs:
           retention-days: 30
 
   desktop-windows:
-    needs: [prepare, frontend-build, core]
+    # 桌面构建不依赖 core 归档，解除对 core/linux-tools 的串行阻塞，与 core 并行构建；
+    # 最终发布仍由 release 门控要求 core 与全部桌面归档一并通过。
+    needs: [prepare, frontend-build, windows-native]
     # Windows 核心、GUI 及 ZIP 包装均为 CGO_ENABLED=0 纯 Go 交叉构建且零 macOS 依赖，
-    # 迁移至 ubuntu-24.04 避免与 desktop-macos-arm64 并发争抢 macos-15 Runner。
+    # 运行于 ubuntu-24.04 避免与 desktop-macos-arm64/core 争抢 macos-15 Runner。
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -745,30 +467,50 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            desktop/go.sum
+      - name: 恢复桌面 Go 模块与编译缓存
+        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
+        with:
+          path: |
+            desktop/.cache/gomod
+            desktop/.cache/build
+          key: go-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
+          restore-keys: |
+            go-desktop-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: frontend-dist
           path: ci-input/frontend
       - name: 解压前端产物至 desktop/uiassets/dist
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           test -f ci-input/frontend/frontend-dist.tar.gz
           test -f ci-input/frontend/frontend-licenses.json
           mkdir -p desktop/uiassets/dist
           tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
           test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
-      - name: 显式预取锁定桌面依赖
+      - name: 动态解析并预取 desktop/go.mod 锁定依赖
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           export GOMODCACHE="$PWD/desktop/.cache/gomod" GOCACHE="$PWD/desktop/.cache/build"
           export GOTMPDIR="$PWD/desktop/.cache/tmp" TMPDIR="$PWD/desktop/.cache/tmp"
           export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
           mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
-          go -C desktop mod download $DESKTOP_MODULES
+          modules=()
+          while IFS= read -r mod; do
+            [ -n "$mod" ] && modules+=("$mod")
+          done < <(sh build/ci/resolve-desktop-modules.sh desktop/go.mod)
+          [ "${#modules[@]}" -gt 0 ] || { echo '未解析到 desktop/go.mod 依赖模块' >&2; exit 1; }
+          go -C desktop mod download "${modules[@]}"
       - name: 两角色核心、真实Windows GUI与三程序ZIP
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           sh build/build-core.sh --target "windows-$BUILD_ARCH" --version "$BUILD_VERSION" --run-id "$CORE_RUN_ID"
           sh build/build-windows.sh --target "windows-$BUILD_ARCH" --version "$BUILD_VERSION" --run-id "$GUI_RUN_ID"
           sh packaging/package.sh windows --run-id "$PACKAGE_RUN_ID" --app "build/out/$GUI_RUN_ID/displaykvm.exe" --core-run-id "$CORE_RUN_ID"
@@ -785,7 +527,8 @@ jobs:
           retention-days: 30
 
   desktop-macos-arm64:
-    needs: [prepare, frontend-build, core]
+    # 解除对 core 的串行依赖，macos-test 与 frontend-build 通过后即可启动构建，降低与 core 争抢 macos-15。
+    needs: [prepare, frontend-build, macos-test]
     runs-on: macos-15
     env:
       BUILD_RUN_ID: ci-desktop-${{ github.run_id }}-${{ github.run_attempt }}
@@ -798,31 +541,51 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            desktop/go.sum
+      - name: 恢复桌面 Go 模块与编译缓存
+        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
+        with:
+          path: |
+            desktop/.cache/gomod
+            desktop/.cache/build
+          key: go-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
+          restore-keys: |
+            go-desktop-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: frontend-dist
           path: ci-input/frontend
       - name: 解压前端产物至 desktop/uiassets/dist
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           test -f ci-input/frontend/frontend-dist.tar.gz
           test -f ci-input/frontend/frontend-licenses.json
           mkdir -p desktop/uiassets/dist
           tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
           test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
-      - name: 确认原生arm64并显式预取锁定依赖
+      - name: 确认原生arm64并动态解析预取锁定依赖
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           test "$(uname -m)" = arm64
           export GOMODCACHE="$PWD/desktop/.cache/gomod" GOCACHE="$PWD/desktop/.cache/build"
           export GOTMPDIR="$PWD/desktop/.cache/tmp" TMPDIR="$PWD/desktop/.cache/tmp"
           export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
           mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
-          go -C desktop mod download $DESKTOP_MODULES
+          modules=()
+          while IFS= read -r mod; do
+            [ -n "$mod" ] && modules+=("$mod")
+          done < <(sh build/ci/resolve-desktop-modules.sh desktop/go.mod)
+          [ "${#modules[@]}" -gt 0 ] || { echo '未解析到 desktop/go.mod 依赖模块' >&2; exit 1; }
+          go -C desktop mod download "${modules[@]}"
       - name: 原生桌面构建与只读成品包装
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           sh desktop/build-macos.sh
           sh packaging/package.sh desktop --app desktop/bin/DisplayKvm.app --run-id "$BUILD_RUN_ID"
       - name: 保留macOS arm64 GUI候选
@@ -837,23 +600,43 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  desktop-linux-amd64:
-    needs: [prepare, frontend-build, core]
-    runs-on: ubuntu-24.04
-    # 固定官方 Debian 12 多架构 index（与 linux-tools 同一 glibc 2.36 基线），原生运行 amd64 镜像。
+  desktop-linux:
+    # 合并原 desktop-linux-amd64 / desktop-linux-arm64 为 matrix，并解除对 core 的串行阻塞。
+    needs: [prepare, frontend-build, linux-test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # 固定官方 Debian 12 多架构 index（与 linux-tools 同一 glibc 2.36 基线），原生运行对应架构镜像。
     container:
       image: debian:12-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
     env:
       BUILD_VERSION: ${{ needs.prepare.outputs.version }}
-      BUILD_ARCH: amd64
-      GUI_RUN_ID: ci-linuxgui-amd64-${{ github.run_id }}-${{ github.run_attempt }}
-      PACKAGE_RUN_ID: ci-linuxpkg-amd64-${{ github.run_id }}-${{ github.run_attempt }}
+      BUILD_ARCH: ${{ matrix.arch }}
+      GUI_RUN_ID: ci-linuxgui-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+      PACKAGE_RUN_ID: ci-linuxpkg-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      - name: 恢复 Debian 12 APT 软件包缓存
+        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-debian12-desktop-linux-${{ matrix.arch }}-v1
+          restore-keys: |
+            apt-debian12-desktop-linux-${{ matrix.arch }}-
       - name: 安装 Debian 12 构建工具与 Wails v3.1.0 GTK3/WebKit2GTK/X11 开发包
         shell: bash
         run: |
           set -euo pipefail
           test "$(dpkg --print-architecture)" = "$BUILD_ARCH"
+          # 禁用 Debian slim 镜像默认 docker-clean 钩子，使 .deb 缓存可供 actions/cache 复用。
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache
+          mkdir -p /var/cache/apt/archives/partial
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           # 精确对应 Wails v3.1.0 (-tags production,gtk3) 的 cgo pkg-config 依赖：
@@ -861,6 +644,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates git tar gzip xz-utils build-essential pkg-config \
             libgtk-3-dev libwebkit2gtk-4.1-dev libglib2.0-dev libsoup-3.0-dev libx11-dev
+          rm -f /var/cache/apt/archives/lock
           pkg-config --exists gtk+-3.0 gdk-3.0 webkit2gtk-4.1 glib-2.0 gobject-2.0 gio-unix-2.0 libsoup-3.0 x11
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -869,115 +653,61 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          architecture: amd64
+          architecture: ${{ matrix.arch }}
           check-latest: false
-          cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            desktop/go.sum
+      - name: 恢复桌面 Go 模块与编译缓存
+        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
         with:
-          name: frontend-dist
-          path: ci-input/frontend
-      - name: 解压前端产物至 desktop/uiassets/dist
-        run: |
-          set -eu
-          test -f ci-input/frontend/frontend-dist.tar.gz
-          test -f ci-input/frontend/frontend-licenses.json
-          mkdir -p desktop/uiassets/dist
-          tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
-          test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
-      - name: 显式预取锁定桌面依赖
-        run: |
-          set -eu
-          export GOMODCACHE="$PWD/desktop/.cache/gomod" GOCACHE="$PWD/desktop/.cache/build"
-          export GOTMPDIR="$PWD/desktop/.cache/tmp" TMPDIR="$PWD/desktop/.cache/tmp"
-          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
-          mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
-          go -C desktop mod download $DESKTOP_MODULES
-      - name: 原生 Linux amd64 GTK3 桌面构建与离线许可包装
-        run: |
-          set -eu
-          # Debian 容器以 UID 0 读取宿主挂载工作区，显式登记 safe.directory 兜底容器内所有 git 调用。
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          sh build/build-linux-desktop.sh --target "linux-$BUILD_ARCH" --version "$BUILD_VERSION" --run-id "$GUI_RUN_ID"
-          sh packaging/package.sh linux-desktop --run-id "$PACKAGE_RUN_ID" --app "build/out/$GUI_RUN_ID/stage/displaykvm"
-      - name: 保留 Linux amd64 GUI 候选
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: candidate-linux-desktop-amd64
           path: |
-            build/out/${{ env.PACKAGE_RUN_ID }}/dist/*.tar.gz
-            build/out/${{ env.PACKAGE_RUN_ID }}/dist/*.sha256
-            build/out/${{ env.PACKAGE_RUN_ID }}/dist/archives.json
-          if-no-files-found: error
-          retention-days: 30
-
-  desktop-linux-arm64:
-    needs: [prepare, frontend-build, core]
-    runs-on: ubuntu-24.04-arm
-    # 固定官方 Debian 12 多架构 index（与 linux-tools 同一 glibc 2.36 基线），原生运行 arm64 镜像。
-    container:
-      image: debian:12-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
-    env:
-      BUILD_VERSION: ${{ needs.prepare.outputs.version }}
-      BUILD_ARCH: arm64
-      GUI_RUN_ID: ci-linuxgui-arm64-${{ github.run_id }}-${{ github.run_attempt }}
-      PACKAGE_RUN_ID: ci-linuxpkg-arm64-${{ github.run_id }}-${{ github.run_attempt }}
-    steps:
-      - name: 安装 Debian 12 构建工具与 Wails v3.1.0 GTK3/WebKit2GTK/X11 开发包
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(dpkg --print-architecture)" = "$BUILD_ARCH"
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          # 精确对应 Wails v3.1.0 (-tags production,gtk3) 的 cgo pkg-config 依赖：
-          # gtk+-3.0, gdk-3.0, webkit2gtk-4.1, glib-2.0, gobject-2.0, gio-unix-2.0, libsoup-3.0, x11。
-          apt-get install -y --no-install-recommends \
-            ca-certificates git tar gzip xz-utils build-essential pkg-config \
-            libgtk-3-dev libwebkit2gtk-4.1-dev libglib2.0-dev libsoup-3.0-dev libx11-dev
-          pkg-config --exists gtk+-3.0 gdk-3.0 webkit2gtk-4.1 glib-2.0 gobject-2.0 gio-unix-2.0 libsoup-3.0 x11
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.prepare.outputs.commit }}
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          architecture: arm64
-          check-latest: false
-          cache: false
+            desktop/.cache/gomod
+            desktop/.cache/build
+          key: go-desktop-debian12-${{ matrix.arch }}-${{ hashFiles('desktop/go.sum') }}
+          restore-keys: |
+            go-desktop-debian12-${{ matrix.arch }}-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: frontend-dist
           path: ci-input/frontend
       - name: 解压前端产物至 desktop/uiassets/dist
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           test -f ci-input/frontend/frontend-dist.tar.gz
           test -f ci-input/frontend/frontend-licenses.json
           mkdir -p desktop/uiassets/dist
           tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
           test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
-      - name: 显式预取锁定桌面依赖
+      - name: 动态解析并预取 desktop/go.mod 锁定依赖
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           export GOMODCACHE="$PWD/desktop/.cache/gomod" GOCACHE="$PWD/desktop/.cache/build"
           export GOTMPDIR="$PWD/desktop/.cache/tmp" TMPDIR="$PWD/desktop/.cache/tmp"
           export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
           mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
-          go -C desktop mod download $DESKTOP_MODULES
-      - name: 原生 Linux arm64 GTK3 桌面构建与离线许可包装
+          modules=()
+          while IFS= read -r mod; do
+            [ -n "$mod" ] && modules+=("$mod")
+          done < <(sh build/ci/resolve-desktop-modules.sh desktop/go.mod)
+          [ "${#modules[@]}" -gt 0 ] || { echo '未解析到 desktop/go.mod 依赖模块' >&2; exit 1; }
+          go -C desktop mod download "${modules[@]}"
+      - name: 原生 Linux ${{ matrix.arch }} GTK3 桌面构建与离线许可包装
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           # Debian 容器以 UID 0 读取宿主挂载工作区，显式登记 safe.directory 兜底容器内所有 git 调用。
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sh build/build-linux-desktop.sh --target "linux-$BUILD_ARCH" --version "$BUILD_VERSION" --run-id "$GUI_RUN_ID"
           sh packaging/package.sh linux-desktop --run-id "$PACKAGE_RUN_ID" --app "build/out/$GUI_RUN_ID/stage/displaykvm"
-      - name: 保留 Linux arm64 GUI 候选
+      - name: 保留 Linux ${{ matrix.arch }} GUI 候选
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: candidate-linux-desktop-arm64
+          name: candidate-linux-desktop-${{ matrix.arch }}
           path: |
             build/out/${{ env.PACKAGE_RUN_ID }}/dist/*.tar.gz
             build/out/${{ env.PACKAGE_RUN_ID }}/dist/*.sha256
@@ -986,7 +716,7 @@ jobs:
           retention-days: 30
 
   release:
-    needs: [prepare, core, desktop-windows, desktop-macos-arm64, desktop-linux-amd64, desktop-linux-arm64]
+    needs: [prepare, core, desktop-windows, desktop-macos-arm64, desktop-linux]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     # 写权限只给予全部门控通过后的发布job；构建和测试仅可读仓库。
@@ -1007,6 +737,7 @@ jobs:
           pattern: candidate-*
           path: ci-candidates
       - name: 要求全部十一份候选并复核归档摘要
+        shell: bash
         run: python3 build/ci-artifacts.py collect-release --version "$BUILD_VERSION" --artifacts ci-candidates --output ci-release
       - name: 保存通过发布前校验的下载材料
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -1015,12 +746,19 @@ jobs:
           path: ci-release/*
           if-no-files-found: error
           retention-days: 30
-      - name: 官方CLI创建草稿并上传成功后发布候选
+      - name: 官方CLI创建草稿并按语义化标签智能发布
         shell: bash
         run: |
           set -euo pipefail
           # 不覆盖既有Release；上传失败保留草稿及job错误，避免伪称发布成功。
           # --verify-tag禁止CLI隐式创建标签；普通手动构建不会进入本job。
+          # 标签含 '-'（如 v1.0.0-rc.1、v1.0.0-beta.1）自动附加 --prerelease；正式语义化标签发布正式 Release。
+          prerelease_args=()
+          release_flag=$(sh build/ci/release-flags.sh "$RELEASE_TAG")
+          if [ -n "$release_flag" ]; then
+            prerelease_args+=("$release_flag")
+          fi
           gh release create "$RELEASE_TAG" ci-release/*.zip ci-release/*.tar.gz ci-release/*.sha256 \
-            --verify-tag --draft --prerelease --title "$RELEASE_TAG" --notes-file ci-release/RELEASE-NOTES.txt
+            --verify-tag --draft ${prerelease_args[@]+"${prerelease_args[@]}"} \
+            --title "$RELEASE_TAG" --notes-file ci-release/RELEASE-NOTES.txt
           gh release edit "$RELEASE_TAG" --draft=false

@@ -1,9 +1,29 @@
-name: 跨平台 Go 单测与静态检查
+name: 跨平台 CI 测试与静态检查门禁
 
 "on":
   push:
     branches: ['main', 'master']
+    paths:
+      - 'cmd/**'
+      - 'internal/**'
+      - 'desktop/**'
+      - 'packaging/**'
+      - 'build/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.golangci.yml'
+      - '.github/workflows/**'
   pull_request:
+    paths:
+      - 'cmd/**'
+      - 'internal/**'
+      - 'desktop/**'
+      - 'packaging/**'
+      - 'build/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.golangci.yml'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 permissions:
@@ -22,11 +42,20 @@ env:
 
 jobs:
   go-test:
-    name: Go test & vet (${{ matrix.os }})
+    name: Go test & vet (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - platform: linux
+            os: ubuntu-24.04
+            arch: amd64
+          - platform: macos
+            os: macos-15
+            arch: arm64
+          - platform: windows
+            os: windows-2025
+            arch: amd64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,73 +64,93 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
+          architecture: ${{ matrix.arch }}
           check-latest: false
-          cache: false
-
-      - name: Linux 测试与静态检查
-        if: runner.os == 'Linux'
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            desktop/go.sum
+      - name: 恢复桌面 Go 模块与编译缓存
+        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
+        with:
+          path: |
+            desktop/.cache/gomod
+            desktop/.cache/build
+          key: go-desktop-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('desktop/go.sum') }}
+          restore-keys: |
+            go-desktop-${{ runner.os }}-${{ matrix.arch }}-
+      - name: Linux 测试（含 -race）与静态检查
+        if: matrix.platform == 'linux'
         shell: bash
-        env:
-          CGO_ENABLED: '0'
-        run: |
-          set -euo pipefail
-          go env GOVERSION
-          # 显式列出模块内业务包路径，避免根目录 ./... 被本地忽略快照或非产品目录干扰。
-          go test -count=1 ./cmd/... ./internal/... ./packaging/...
-          go vet ./cmd/... ./internal/... ./packaging/...
-          # Linux 无头 runner 不安装 GTK/WebKit 开发头，使用 Wails purego 标签验证桌面 Go 契约测试。
-          go -C desktop test -tags purego -count=1 ./...
-          go -C desktop vet -tags purego ./...
-
-      - name: macOS 测试与静态检查（含 CGO）
-        if: runner.os == 'macOS'
+        run: bash build/ci/unix-go-test.sh --mode linux --race
+      - name: macOS 测试（含 CGO 与 -race）与静态检查
+        if: matrix.platform == 'macos'
         shell: bash
-        env:
-          CGO_ENABLED: '1'
-          MACOSX_DEPLOYMENT_TARGET: '13.0'
-          CGO_CFLAGS: '-mmacosx-version-min=13.0'
-          CGO_LDFLAGS: '-mmacosx-version-min=13.0'
-        run: |
-          set -euo pipefail
-          go env GOVERSION
-          go test -count=1 ./cmd/... ./internal/... ./packaging/...
-          go vet ./cmd/... ./internal/... ./packaging/...
-          go -C desktop test -count=1 ./...
-          go -C desktop vet ./...
-
-      - name: Windows 测试与静态检查
-        if: runner.os == 'Windows'
+        run: bash build/ci/unix-go-test.sh --mode macos --race
+      - name: Windows 原生测试与完整静态检查（含 unsafeptr）
+        if: matrix.platform == 'windows'
         shell: pwsh
         env:
+          BUILD_ARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '0'
+        run: pwsh -NoProfile -File build/ci/windows-native.ps1 -BuildArch "${{ matrix.arch }}"
+
+  go-lint:
+    name: Go lint (golangci-lint & Windows vet)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            desktop/go.sum
+      - name: 运行 golangci-lint（根模块）
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: latest
+          args: ./cmd/... ./internal/... ./packaging/...
+      - name: 运行 golangci-lint（desktop 模块 purego）
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: latest
+          working-directory: desktop
+          args: --config ../.golangci.yml --build-tags purego ./...
+      - name: 交叉校验 Windows 全量 go vet（无 unsafeptr 绕过）
+        shell: bash
+        env:
+          GOOS: windows
+          GOARCH: amd64
           CGO_ENABLED: '0'
         run: |
-          $ErrorActionPreference = 'Stop'
-          go env GOVERSION
-          # GitHub Windows runner 默认临时目录可能不满足 settingslock 祖先安全校验，
-          # 为当前测试进程在 LocalAppData 下分配独占临时目录并在结束后还原清理。
-          $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-          $testTempRoot = Join-Path $localAppData ('displaykvm-ci-tests-' + [Guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $testTempRoot | Out-Null
-          $origTemp = $env:TEMP
-          $origTmp = $env:TMP
-          $origGoTmpDir = $env:GOTMPDIR
-          try {
-            $env:TEMP = $testTempRoot
-            $env:TMP = $testTempRoot
-            $env:GOTMPDIR = $testTempRoot
-            # packaging/notices 为 POSIX 离线打包工具（含 POSIX 执行位及 sh fixture），Windows 仅测试产品核心与桌面模块。
-            go test -count=1 ./cmd/... ./internal/...
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            # Windows Win32 syscall 封装存在既有 uintptr->unsafe.Pointer 转换，跳过 unsafeptr 检查其余 vet 规则。
-            go vet -unsafeptr=false ./cmd/... ./internal/... ./packaging/...
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            go -C desktop test -count=1 ./...
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            go -C desktop vet ./...
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            $env:TEMP = $origTemp
-            $env:TMP = $origTmp
-            $env:GOTMPDIR = $origGoTmpDir
-            Remove-Item -LiteralPath $testTempRoot -Recurse -Force -ErrorAction SilentlyContinue
-          }
+          set -euo pipefail
+          go vet ./cmd/... ./internal/... ./packaging/...
+
+  frontend-check:
+    name: Frontend lint, typecheck, test & build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'desktop/frontend/package-lock.json'
+      - name: 前端依赖安装、Biome lint、TypeScript 检查、Vitest 单测与 Vite 构建
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd desktop/frontend
+          npm ci --no-audit --no-fund
+          npm run lint
+          npm run typecheck
+          npx vitest run
+          npm run build
+          test -f ../uiassets/dist/index.html && test -s ../uiassets/dist/index.html

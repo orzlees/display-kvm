@@ -1,0 +1,426 @@
+﻿<#
+.SYNOPSIS
+原生 Windows 无屏产品测试与完整静态检查（go test + go vet），供 build.yml 与 ci-test.yml 共用。
+
+.DESCRIPTION
+1. 校验原生 Windows Go 工具链（GOHOSTOS/GOHOSTARCH 与 Go >= go1.26.10，以及可选 DISPLAYKVM_GO_VERSION）；
+2. 动态解析 desktop/go.mod 锁定外部模块并预取至 desktop/.cache/gomod，随后关闭 GOPROXY/GOSUMDB 离线测试；
+3. 在当前账户 LocalAppData 下独占创建 GUID 临时根目录并核验路径与所有者安全边界，避免 runner 默认 TEMP 祖先权限干扰 settingslock 测试；
+4. 执行根模块与 desktop 模块的 go test 与完整 go vet（启用完整 unsafeptr 校验），失败时输出脱敏截断的 GitHub Actions 注释并在 finally 中安全还原环境变量与清理空目录。
+#>
+[CmdletBinding()]
+param(
+  [Parameter()]
+  [ValidateSet('amd64', 'arm64')]
+  [string] $BuildArch = $env:BUILD_ARCH,
+
+  [Parameter()]
+  [string] $Workspace = $env:GITHUB_WORKSPACE,
+
+  [Parameter()]
+  [string] $RunnerTemp = $env:RUNNER_TEMP,
+
+  [Parameter()]
+  [string] $ExpectedGoVersion = $env:DISPLAYKVM_GO_VERSION
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+if (-not $BuildArch) {
+  throw '必须通过 -BuildArch 或 BUILD_ARCH 环境变量指定目标架构（amd64 或 arm64）'
+}
+if (-not $Workspace) {
+  $Workspace = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+}
+if (-not $RunnerTemp) {
+  $RunnerTemp = [IO.Path]::GetTempPath()
+}
+
+$env:CGO_ENABLED = '0'
+
+function Resolve-DesktopModules {
+  param(
+    [Parameter(Mandatory)]
+    [string] $GoModPath
+  )
+
+  if (-not (Test-Path -LiteralPath $GoModPath -PathType Leaf)) {
+    throw "找不到 desktop 模块文件：$GoModPath"
+  }
+
+  $rawJson = go mod edit -json $GoModPath
+  if ($LASTEXITCODE -ne 0) {
+    throw 'go mod edit -json 解析 desktop/go.mod 失败'
+  }
+
+  $modInfo = ($rawJson -join "`n") | ConvertFrom-Json
+  $localReplaces = @{}
+  $remoteReplaces = @{}
+
+  if ($null -ne $modInfo.PSObject.Properties['Replace'] -and $null -ne $modInfo.Replace) {
+    foreach ($rep in @($modInfo.Replace)) {
+      if ($null -eq $rep -or $null -eq $rep.Old -or -not $rep.Old.Path) {
+        continue
+      }
+      $newVer = if ($null -ne $rep.New -and $null -ne $rep.New.PSObject.Properties['Version']) {
+        [string] $rep.New.Version
+      } else {
+        ''
+      }
+      if (-not $newVer) {
+        $localReplaces[$rep.Old.Path] = $true
+      } elseif ($rep.New.Path) {
+        $remoteReplaces[$rep.Old.Path] = "$($rep.New.Path)@$newVer"
+      }
+    }
+  }
+
+  $seen = @{}
+  $resolved = [Collections.Generic.List[string]]::new()
+  if ($null -ne $modInfo.PSObject.Properties['Require'] -and $null -ne $modInfo.Require) {
+    foreach ($req in @($modInfo.Require)) {
+      if ($null -eq $req -or -not $req.Path -or -not $req.Version) {
+        continue
+      }
+      if ($localReplaces.ContainsKey($req.Path)) {
+        continue
+      }
+      $entry = if ($remoteReplaces.ContainsKey($req.Path)) {
+        $remoteReplaces[$req.Path]
+      } else {
+        "$($req.Path)@$($req.Version)"
+      }
+      if (-not $seen.ContainsKey($entry)) {
+        $seen[$entry] = $true
+        $resolved.Add($entry)
+      }
+    }
+  }
+
+  if ($resolved.Count -eq 0) {
+    throw "未从 $GoModPath 解析到任何外部依赖模块"
+  }
+  return $resolved.ToArray()
+}
+
+function Write-TestFailureAnnotation {
+  param(
+    [Parameter(Mandatory)]
+    [string] $Phase,
+
+    [Parameter(Mandatory)]
+    [string] $LogPath,
+
+    [Parameter(Mandatory)]
+    [int] $TestExitCode
+  )
+
+  # 普通日志可能无法匿名读取；只从本次测试输出提取错误，不打印环境或凭据。
+  # 首个错误及随后七行保留超时后的 running tests 等上下文，末尾六行保留包结论。
+  # 每行至多 160 字符、共至多 14 行，连同转义及固定标题总计小于 8KiB，避免泛发堆栈。
+  $firstError = [Collections.Generic.List[string]]::new()
+  $tail = [Collections.Generic.Queue[string]]::new()
+  foreach ($line in [IO.File]::ReadLines($LogPath)) {
+    $excerpt = $line
+    if ($excerpt.Length -gt 160) { $excerpt = $excerpt.Substring(0, 157) + '...' }
+    if ($tail.Count -eq 6) { $null = $tail.Dequeue() }
+    $tail.Enqueue($excerpt)
+    if (($firstError.Count -gt 0 -and $firstError.Count -lt 8) -or
+        ($firstError.Count -eq 0 -and $line -match '(^panic:|^fatal error:|^--- FAIL:|^FAIL(?:\s|$)|^#\s|:\d+(?::\d+)?:\s)')) {
+      $firstError.Add($excerpt)
+    }
+  }
+  $summary = "$Phase go test exit code $TestExitCode"
+  if ($firstError.Count -gt 0) { $summary += "`n首个错误及上下文：`n" + ($firstError -join "`n") }
+  $summary += "`n末尾（至多六行）：`n" + ($tail -join "`n")
+  $escaped = $summary.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+  Write-Host "::error title=Windows $Phase go test::$escaped"
+}
+
+$stepPhase = 'toolchain'
+$stepReason = 'unknown'
+$failedPhase = $null
+$failedReason = $null
+$ownerMatchesUser = 'unknown'
+$ownerMatchesDefaultOwner = 'unknown'
+$ownerCategory = 'other'
+
+try {
+  if ((go env GOHOSTOS) -ne 'windows' -or (go env GOHOSTARCH) -ne $BuildArch) {
+    $stepReason = 'toolchain-host-mismatch'
+    throw '必须使用对应架构的原生Windows工具链'
+  }
+  $actualGo = (go env GOVERSION).Trim()
+  if ($actualGo -notmatch '^go(\d+)\.(\d+)(?:\.(\d+))?') {
+    $stepReason = 'toolchain-version-mismatch'
+    throw "无法识别工具链版本：$actualGo"
+  }
+  $goMajor = [int]$Matches[1]
+  $goMinor = [int]$Matches[2]
+  $goPatch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+  if ($goMajor -lt 1 -or ($goMajor -eq 1 -and $goMinor -lt 26) -or ($goMajor -eq 1 -and $goMinor -eq 26 -and $goPatch -lt 10)) {
+    $stepReason = 'toolchain-version-mismatch'
+    throw "必须使用 Go >= go1.26.10 工具链（当前：$actualGo）"
+  }
+  if ($ExpectedGoVersion) {
+    $expectedGo = $ExpectedGoVersion.Trim()
+    if (-not $expectedGo.StartsWith('go')) { $expectedGo = 'go' + $expectedGo }
+    if ($actualGo -ne $expectedGo) {
+      $stepReason = 'toolchain-version-mismatch'
+      throw "工具链版本（$actualGo）与 DISPLAYKVM_GO_VERSION（$expectedGo）不符"
+    }
+  }
+
+  # PowerShell 生成 Windows 绝对缓存路径；不复用 Git Bash 的 /c/... 路径。
+  $env:GOMODCACHE = Join-Path $Workspace 'desktop/.cache/gomod'
+  $env:GOCACHE = Join-Path $Workspace 'desktop/.cache/build'
+  $env:GOTMPDIR = Join-Path $Workspace 'desktop/.cache/tmp'
+  New-Item -ItemType Directory -Force $env:GOMODCACHE, $env:GOCACHE, $env:GOTMPDIR | Out-Null
+
+  $stepPhase = 'dependency-prefetch'
+  $desktopGoMod = Join-Path $Workspace 'desktop/go.mod'
+  $modules = Resolve-DesktopModules -GoModPath $desktopGoMod
+  $env:GOPROXY = 'https://proxy.golang.org'
+  $env:GOSUMDB = 'sum.golang.org'
+  go -C (Join-Path $Workspace 'desktop') mod download @modules
+  if ($LASTEXITCODE -ne 0) {
+    $stepReason = 'dependency-download-failed'
+    throw '锁定依赖预取失败'
+  }
+  $env:GOPROXY = 'off'
+  $env:GOSUMDB = 'off'
+
+  $stepPhase = 'test-logging'
+  $testLogDirectory = Join-Path $RunnerTemp ('displaykvm-windows-tests-' + [Guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory $testLogDirectory | Out-Null
+  $rootTestLog = Join-Path $testLogDirectory 'root.log'
+  $desktopTestLog = Join-Path $testLogDirectory 'desktop.log'
+
+  $hadTemp = Test-Path Env:TEMP
+  $hadTmp = Test-Path Env:TMP
+  $hadGoTmpDir = Test-Path Env:GOTMPDIR
+  $originalTemp = [Environment]::GetEnvironmentVariable('TEMP', 'Process')
+  $originalTmp = [Environment]::GetEnvironmentVariable('TMP', 'Process')
+  $originalGoTmpDir = [Environment]::GetEnvironmentVariable('GOTMPDIR', 'Process')
+  $testTempCreated = $false
+  $testsSucceeded = $false
+  $testTempRoot = $null
+  $localAppData = $null
+  $actualOwnerSid = $null
+
+  Push-Location -LiteralPath $Workspace
+  try {
+    $stepPhase = 'preflight-create'
+    # Go 1.27+ 的 t.TempDir 也优先读取 GOTMPDIR；只改 TEMP/TMP 仍会落入 workspace 缓存路径。
+    # 三者须在测试前统一到本次 GUID 根，runner 默认临时目录的祖先可能具有危险写入权限。
+    # 仅为本步骤的测试及子进程选择当前账户 LocalAppData，不修改账户配置或任何 ACL。
+    # 这里只检查目录身份，完整祖先安全策略仍由原生 settingslock 测试的生产入口执行。
+    $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if (-not [IO.Path]::IsPathFullyQualified($localAppData)) {
+      $stepReason = 'invalidpath'
+      throw 'LocalAppData必须是既存绝对目录'
+    }
+    $localAppData = [IO.Path]::GetFullPath($localAppData)
+    $localDriveRoot = [IO.Path]::GetPathRoot($localAppData)
+    if ($localDriveRoot -notmatch '^[A-Za-z]:\\$' -or ([IO.DriveInfo]::new($localDriveRoot)).DriveType -ne [IO.DriveType]::Fixed) {
+      $stepReason = 'invalidpath'
+      throw 'LocalAppData必须位于固定本地盘'
+    }
+    $localDirectory = Get-Item -LiteralPath $localAppData -Force
+    if (-not $localDirectory.PSIsContainer -or ($localDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      $stepReason = 'invalidpath'
+      throw 'LocalAppData必须是普通非重解析目录'
+    }
+    $localAppData = $localDirectory.FullName
+    $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $currentUserSid = $currentIdentity.User
+    $testTempLeaf = 'displaykvm-native-tests-' + [Guid]::NewGuid().ToString('N')
+    $testTempRoot = Join-Path $localAppData $testTempLeaf
+    if (Test-Path -LiteralPath $testTempRoot) {
+      $stepReason = 'path-already-exists'
+      throw '测试临时目录名称已存在，拒绝复用'
+    }
+    # 不使用 -Force；只有独占创建成功后才记录归属，不能接管既有对象。
+    New-Item -Path $localAppData -Name $testTempLeaf -ItemType Directory | Out-Null
+    $testTempCreated = $true
+
+    $stepPhase = 'preflight-validate'
+    $ownerMatchesUser = 'unknown'
+    $ownerMatchesDefaultOwner = 'unknown'
+    $ownerCategory = 'other'
+    $testTempDirectory = Get-Item -LiteralPath $testTempRoot -Force
+    if (-not $testTempDirectory.PSIsContainer -or
+        ($testTempDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        -not [string]::Equals($testTempDirectory.FullName, $testTempRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        -not [string]::Equals($testTempDirectory.Parent.FullName, $localAppData, [StringComparison]::OrdinalIgnoreCase)) {
+      $stepReason = 'invalidpath'
+      throw '测试临时根目录类型或路径不符'
+    }
+    $actualOwnerSid = (Get-Acl -LiteralPath $testTempRoot).GetOwner([Security.Principal.SecurityIdentifier])
+    $tokenOwnerSid = $null
+    # 默认对象 owner 可能不同于令牌 User；只输出关系与固定类别，不公开 SID、账户名或路径。
+    # Owner 诊断读取失败或返回 null 时标记 unknown，不能因此替代原 owner guard 的真实异常。
+    try { $tokenOwnerSid = $currentIdentity.Owner }
+    catch { $tokenOwnerSid = $null }
+    if ($null -ne $actualOwnerSid -and $null -ne $currentUserSid) {
+      $ownerMatchesUser = 'false'
+      if ($actualOwnerSid.Value -eq $currentUserSid.Value) {
+        $ownerMatchesUser = 'true'
+        $ownerCategory = 'current-user'
+      }
+    }
+    if ($null -ne $actualOwnerSid -and $null -ne $tokenOwnerSid) {
+      $ownerMatchesDefaultOwner = 'false'
+      if ($actualOwnerSid.Value -eq $tokenOwnerSid.Value) { $ownerMatchesDefaultOwner = 'true' }
+    }
+    # 普通测试基目录与 ConfigDir 的 owner 策略一致，仅允许当前 User 或固定 SYSTEM/Administrators。
+    # TokenOwner 仅用于诊断，不能作为信任来源；私有锁目录/文件仍由原测试严格核验 User 所有权。
+    # GUID 根边界已在上方检查，普通祖先的 DACL 等完整安全策略仍由实际生产入口测试校验。
+    if ($ownerCategory -eq 'other' -and $null -ne $actualOwnerSid -and
+        @('S-1-5-18', 'S-1-5-32-544') -contains $actualOwnerSid.Value) {
+      $ownerCategory = 'fixed-trusted-group'
+    }
+    Write-Host "Windows preflight owner_matches_user=$ownerMatchesUser owner_matches_default_owner=$ownerMatchesDefaultOwner owner_category=$ownerCategory"
+    if (@('current-user', 'fixed-trusted-group') -notcontains $ownerCategory) {
+      $stepReason = 'owner-mismatch'
+      throw '测试临时根目录所有者必须是当前账户、SYSTEM或Administrators'
+    }
+
+    $env:TEMP = $testTempRoot
+    $env:TMP = $testTempRoot
+    $env:GOTMPDIR = $testTempRoot
+
+    # 非零退出由下面显式处理，避免原生命令错误偏好提前打断输出捕获；
+    # Tee 只复制 stdout/stderr，不改变测试参数，退出码须立即保存，失败不继续 desktop。
+    $PSNativeCommandUseErrorActionPreference = $false
+
+    $stepPhase = 'root-tests'
+    go test ./cmd/... ./internal/... -count=1 2>&1 | Tee-Object -FilePath $rootTestLog
+    $rootTestExitCode = $LASTEXITCODE
+    if ($rootTestExitCode -ne 0) {
+      $failedPhase = $stepPhase
+      $failedReason = 'go-test-failed'
+      try { Write-TestFailureAnnotation -Phase 'root' -LogPath $rootTestLog -TestExitCode $rootTestExitCode }
+      catch { Write-Host '::error::无法生成root测试摘要；完整输出见当前步骤日志。' }
+      finally { exit $rootTestExitCode }
+    }
+
+    $stepPhase = 'root-vet'
+    # Windows Win32 syscall 封装已完成 unsafe.Pointer 合规修复，执行全量 go vet（含 unsafeptr）。
+    go vet ./cmd/... ./internal/... ./packaging/... 2>&1 | Tee-Object -FilePath $rootTestLog -Append
+    $rootVetExitCode = $LASTEXITCODE
+    if ($rootVetExitCode -ne 0) {
+      $failedPhase = $stepPhase
+      $failedReason = 'go-vet-failed'
+      try { Write-TestFailureAnnotation -Phase 'root-vet' -LogPath $rootTestLog -TestExitCode $rootVetExitCode }
+      catch { Write-Host '::error::无法生成root vet摘要；完整输出见当前步骤日志。' }
+      finally { exit $rootVetExitCode }
+    }
+
+    $stepPhase = 'desktop-tests'
+    go -C desktop test ./... -count=1 2>&1 | Tee-Object -FilePath $desktopTestLog
+    $desktopTestExitCode = $LASTEXITCODE
+    if ($desktopTestExitCode -ne 0) {
+      $failedPhase = $stepPhase
+      $failedReason = 'go-test-failed'
+      try { Write-TestFailureAnnotation -Phase 'desktop' -LogPath $desktopTestLog -TestExitCode $desktopTestExitCode }
+      catch { Write-Host '::error::无法生成desktop测试摘要；完整输出见当前步骤日志。' }
+      finally { exit $desktopTestExitCode }
+    }
+
+    $stepPhase = 'desktop-vet'
+    go -C desktop vet ./... 2>&1 | Tee-Object -FilePath $desktopTestLog -Append
+    $desktopVetExitCode = $LASTEXITCODE
+    if ($desktopVetExitCode -ne 0) {
+      $failedPhase = $stepPhase
+      $failedReason = 'go-vet-failed'
+      try { Write-TestFailureAnnotation -Phase 'desktop-vet' -LogPath $desktopTestLog -TestExitCode $desktopVetExitCode }
+      catch { Write-Host '::error::无法生成desktop vet摘要；完整输出见当前步骤日志。' }
+      finally { exit $desktopVetExitCode }
+    }
+
+    $testsSucceeded = $true
+  } catch {
+    # 在 finally 切换到 cleanup 阶段前冻结首次失败，防止 owner 预检被误报为清理失败。
+    if ($null -eq $failedPhase) {
+      $failedPhase = $stepPhase
+      $failedReason = $stepReason
+    }
+    throw
+  } finally {
+    Pop-Location
+    $stepPhase = 'cleanup'
+    $stepReason = 'unknown'
+    # 逐一还原 TEMP/TMP/GOTMPDIR 的本进程原值，也区分原本未定义；
+    # 恢复或清理错误不能覆盖测试的原始失败退出码。
+    $restoreFailed = $false
+    try {
+      if ($hadTemp) { $env:TEMP = $originalTemp }
+      else { [Environment]::SetEnvironmentVariable('TEMP', $null, 'Process') }
+    } catch {
+      $restoreFailed = $true
+      Write-Host '::warning::无法恢复本步骤TEMP进程变量。'
+    }
+    try {
+      if ($hadTmp) { $env:TMP = $originalTmp }
+      else { [Environment]::SetEnvironmentVariable('TMP', $null, 'Process') }
+    } catch {
+      $restoreFailed = $true
+      Write-Host '::warning::无法恢复本步骤TMP进程变量。'
+    }
+    try {
+      if ($hadGoTmpDir) { $env:GOTMPDIR = $originalGoTmpDir }
+      else { [Environment]::SetEnvironmentVariable('GOTMPDIR', $null, 'Process') }
+    } catch {
+      $restoreFailed = $true
+      Write-Host '::warning::无法恢复本步骤GOTMPDIR进程变量。'
+    }
+    if ($testsSucceeded -and $testTempCreated -and -not $restoreFailed) {
+      try {
+        $testTempDirectory = Get-Item -LiteralPath $testTempRoot -Force
+        # 清理时 owner 必须仍等于本次已准入的 User 或固定可信 owner 快照；
+        # 不能仅复用旧分类，也不能因等于 TokenOwner 就信任后来变更的 owner。
+        if (-not $testTempDirectory.PSIsContainer -or
+            ($testTempDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+            -not [string]::Equals($testTempDirectory.FullName, $testTempRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals($testTempDirectory.Parent.FullName, $localAppData, [StringComparison]::OrdinalIgnoreCase) -or
+            (Get-Acl -LiteralPath $testTempRoot).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $actualOwnerSid.Value) {
+          throw '本次临时根目录身份已改变，保留目录'
+        }
+        # 仅删除本次拥有的空根目录，不递归、不跟随链接，也不清理 LocalAppData 父目录。
+        [IO.Directory]::Delete($testTempRoot, $false)
+      } catch {
+        Write-Host '本次测试临时目录非空或无法安全确认，已保留；未递归清理。'
+      }
+    } elseif ($testTempCreated) {
+      Write-Host '测试未全部成功或临时变量未恢复，保留本次临时目录与RunnerTemp测试日志。'
+    }
+    if ($restoreFailed -and $testsSucceeded) {
+      $stepReason = 'temp-restore-failed'
+      throw '无法恢复本步骤TEMP/TMP/GOTMPDIR进程变量'
+    }
+  }
+} catch {
+  $diagnosticPhase = [string] $stepPhase
+  $diagnosticReason = [string] $stepReason
+  if ($null -ne $failedPhase) {
+    $diagnosticPhase = [string] $failedPhase
+    $diagnosticReason = [string] $failedReason
+  }
+  # 公开注释只含受控字段及 owner 关系，禁止使用可能带主机身份的 Message 或原始 SID。
+  # 字段分别截断并复用 workflow 命令转义，总量远小于 8KiB；随后重抛原异常。
+  $diagnosticPhase = $diagnosticPhase.Substring(0, [Math]::Min(32, $diagnosticPhase.Length))
+  $diagnosticReason = $diagnosticReason.Substring(0, [Math]::Min(32, $diagnosticReason.Length))
+  $diagnosticType = [string] $_.Exception.GetType().FullName
+  $diagnosticType = $diagnosticType.Substring(0, [Math]::Min(96, $diagnosticType.Length))
+  $diagnosticLine = [string] $_.InvocationInfo.ScriptLineNumber
+  $diagnosticLine = $diagnosticLine.Substring(0, [Math]::Min(12, $diagnosticLine.Length))
+  $diagnostic = "phase=$diagnosticPhase exceptionType=$diagnosticType scriptLine=$diagnosticLine reason=$diagnosticReason"
+  if ($diagnosticPhase -eq 'preflight-validate') {
+    $diagnostic += " owner_matches_user=$ownerMatchesUser owner_matches_default_owner=$ownerMatchesDefaultOwner owner_category=$ownerCategory"
+  }
+  $escaped = $diagnostic.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+  Write-Host "::error title=Windows test step::$escaped"
+  throw
+}
