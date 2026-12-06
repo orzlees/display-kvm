@@ -692,6 +692,7 @@ func (s *Server) handleSettingsProfileOpen(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	m.acceptDocumentLocked(snapshot)
+	s.syncDesktopLoggingOffline(snapshot.Document.Logging)
 	m.revision++
 	s.writeJSON(w, http.StatusOK, m.viewLocked())
 }
@@ -766,6 +767,9 @@ func (s *Server) handleSettingsProfileReload(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	err := m.readLocked(r.Context(), true)
+	if m.documentAvailable {
+		s.syncDesktopLoggingOffline(m.document.Logging)
+	}
 	m.uncertain = false
 	m.pendingPath, m.pendingRevision, m.pendingDocument = "", "", nil
 	m.revision++

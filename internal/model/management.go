@@ -31,6 +31,9 @@ const (
 	ManagementVCPSet             ManagementAction = "vcp_set"
 	ManagementActionInputTest    ManagementAction = "input_test"
 	ManagementActionShutdown     ManagementAction = "shutdown"
+	ManagementLoggingGet         ManagementAction = "logging_get"
+	ManagementLoggingSet         ManagementAction = "logging_set"
+	ManagementLoggingClean       ManagementAction = "logging_clean"
 )
 
 // Data的唯一线格式如下，所有字段由对应操作严格解码，不接受其他包裹层：
@@ -63,6 +66,11 @@ const (
 // input_test: ManagementInputTestRequest；响应Data为ManagementInputTestResponse。
 // 三者均校验ExpectedGeneration，保证DisplayID绑定读取时的配置代次。
 // shutdown: 无Data，不强制校验ExpectedGeneration，触发后台优雅停止并立即返回当前运行代ACK。
+// logging_get: 无Data，不强制校验ExpectedGeneration，响应Data为ManagementLoggingState。
+// logging_set: ManagementLoggingConfig（完整5字段），不强制校验ExpectedGeneration，由后台持有唯一
+// settings.json写锁协同落盘并原地热切换日志参数（不重启运行代），响应Data为ManagementLoggingState。
+// logging_clean: 可选ManagementLoggingCleanRequest，不强制校验ExpectedGeneration，仅清理受控白名单
+// 归档（displaykvmd / desktop），响应Data为ManagementLoggingCleanResult。
 type ManagementRequest struct {
 	Action             ManagementAction  `json:"action"`
 	ExpectedGeneration RuntimeGeneration `json:"expected_generation,omitempty"`
@@ -93,6 +101,82 @@ type ManagementPreviewRulesData struct {
 
 type ManagementPreviewStartData struct {
 	Request SwitchRequest `json:"request"`
+}
+
+// ManagementLoggingConfig 描述经由管理 IPC 传递的持久化日志策略。
+// 与 settings.LoggingSettings 保持同形，避免 model 反向依赖 settings/logging 包。
+type ManagementLoggingConfig struct {
+	Dir           string `json:"dir"`
+	Level         string `json:"level"`
+	MaxSizeMB     int    `json:"max_size_mb"`
+	AutoClean     bool   `json:"auto_clean"`
+	RetentionDays int    `json:"retention_days"`
+}
+
+func (c ManagementLoggingConfig) Validate() error {
+	if strings.ContainsAny(c.Dir, "\x00\r\n") {
+		return invalid("dir", "日志目录不能包含控制字符")
+	}
+	switch c.Level {
+	case "debug", "info", "warn", "error":
+	default:
+		return invalid("level", "日志等级只接受debug、info、warn或error")
+	}
+	if c.MaxSizeMB < 1 || c.MaxSizeMB > 500 {
+		return invalid("max_size_mb", "单文件日志大小上限必须在1至500MB之间")
+	}
+	if c.RetentionDays < 0 {
+		return invalid("retention_days", "历史日志保留天数不能为负数")
+	}
+	return nil
+}
+
+// ManagementLoggingState 返回后台当前生效日志策略、解析后实际目录与活跃日志文件路径。
+type ManagementLoggingState struct {
+	Config       ManagementLoggingConfig `json:"config"`
+	EffectiveDir string                  `json:"effective_dir"`
+	ActivePath   string                  `json:"active_path"`
+	DefaultDir   string                  `json:"default_dir"`
+}
+
+func (s ManagementLoggingState) Validate() error {
+	if err := s.Config.Validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(s.EffectiveDir) == "" {
+		return invalid("effective_dir", "生效日志目录不能为空")
+	}
+	return nil
+}
+
+// ManagementLoggingCleanRequest 描述触发立即清理历史日志归档的可选参数。
+// RetentionDays 为 nil 时沿用后台当前生效的保留天数；显式传 0 表示清理全部受控归档（保留活跃日志）。
+type ManagementLoggingCleanRequest struct {
+	RetentionDays *int `json:"retention_days,omitempty"`
+}
+
+func (r ManagementLoggingCleanRequest) Validate() error {
+	if r.RetentionDays != nil && *r.RetentionDays < 0 {
+		return invalid("retention_days", "清理保留天数不能为负数")
+	}
+	return nil
+}
+
+// ManagementLoggingCleanResult 描述单次立即清理日志归档的统计结果。
+type ManagementLoggingCleanResult struct {
+	Dir          string `json:"dir"`
+	RemovedFiles int    `json:"removed_files"`
+	FreedBytes   int64  `json:"freed_bytes"`
+}
+
+func (r ManagementLoggingCleanResult) Validate() error {
+	if strings.TrimSpace(r.Dir) == "" {
+		return invalid("dir", "清理目录不能为空")
+	}
+	if r.RemovedFiles < 0 || r.FreedBytes < 0 {
+		return invalid("removed_files", "清理统计不能为负数")
+	}
+	return nil
 }
 
 // ManagementInputTestRequest描述单屏即时输入切换测试请求，不要求预先绑定目标主机。
@@ -316,7 +400,8 @@ type CommitStatus struct {
 
 func (r ManagementRequest) Validate() error {
 	switch r.Action {
-	case ManagementSnapshotAction, ManagementCommitStatus, ManagementActionShutdown:
+	case ManagementSnapshotAction, ManagementCommitStatus, ManagementActionShutdown,
+		ManagementLoggingGet, ManagementLoggingSet, ManagementLoggingClean:
 	case ManagementDiagnose, ManagementCalibrationBegin, ManagementTrialBegin,
 		ManagementTrialStep, ManagementTrialStop, ManagementPrepareConfig,
 		ManagementPrepareRules, ManagementPrepareCalibration, ManagementApplyCommit,

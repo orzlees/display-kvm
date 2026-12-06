@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/orzlee/displayKvm/desktop/i18n"
 	"github.com/orzlee/displayKvm/desktop/uiassets"
 	"github.com/orzlee/displayKvm/desktop/views/startup"
+	"github.com/orzlee/displayKvm/internal/logging"
 	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/settings"
 )
@@ -112,7 +114,47 @@ func (a hotkeyBridgeAdapter) Paused() bool {
 	return a.manager != nil && a.manager.IsPaused()
 }
 
+func initDesktopBootstrapLogging() (*logging.Manager, func()) {
+	prevDefault := slog.Default()
+	cfg := logging.DefaultConfig()
+	cfg.FileBase = "desktop"
+	mgr, err := logging.New(cfg, logging.WithFallbackWriter(os.Stderr))
+	if err != nil {
+		log.Printf("初始化桌面端兜底日志失败（继续启动）：%v", err)
+		return nil, func() {
+			slog.SetDefault(prevDefault)
+		}
+	}
+	slog.SetDefault(mgr.Logger())
+	return mgr, func() {
+		slog.SetDefault(prevDefault)
+		_ = mgr.Close()
+	}
+}
+
+func applyDesktopLoadedLogging(current *logging.Manager, cfg settings.LoggingSettings) *logging.Manager {
+	target := cfg.ToLoggingConfig("desktop")
+	if current != nil {
+		if err := current.Reconfigure(target); err != nil {
+			slog.Warn("应用配置中的桌面日志策略失败，继续沿用兜底目录", "dir", target.EffectiveDir(), "error", err)
+		}
+		return current
+	}
+	mgr, err := logging.New(target, logging.WithFallbackWriter(os.Stderr))
+	if err != nil {
+		log.Printf("按配置初始化桌面日志失败（继续启动）：%v", err)
+		return nil
+	}
+	slog.SetDefault(mgr.Logger())
+	return mgr
+}
+
 func main() {
+	// 启动最早期即以默认临时目录 + warn 兜底初始化 desktop.log，
+	// 读取 settings.json 成功后立即热切换至配置参数；日志异常绝不阻断桌面端启动。
+	logManager, closeLogging := initDesktopBootstrapLogging()
+	defer closeLogging()
+
 	var manager startup.Manager
 	loginManager, err := loginstart.New(loginstart.Options{})
 	if err != nil {
@@ -148,7 +190,9 @@ func main() {
 			}
 		} else if snapshot, readErr := files.ReadFile(profile.ConfigPath); readErr != nil {
 			log.Printf("读取选中文档的桌面偏好设置失败：%v", readErr)
+			slog.Warn("读取选中配置文件失败，桌面端保持兜底日志策略", "path", profile.ConfigPath, "error", readErr)
 		} else {
+			logManager = applyDesktopLoadedLogging(logManager, snapshot.Document.Logging)
 			if snapshot.Document.Desktop.Language != "" {
 				preference = snapshot.Document.Desktop.Language
 			}
@@ -158,6 +202,11 @@ func main() {
 			initialHotkeys = append([]settings.HotkeyBinding{}, snapshot.Document.Desktop.Hotkeys...)
 		}
 	}
+	defer func() {
+		if logManager != nil {
+			_ = logManager.Close()
+		}
+	}()
 	language, err := i18n.New(preference, preferred)
 	if err != nil {
 		log.Fatalf("初始化桌面语言失败：%v", err)
@@ -209,6 +258,7 @@ func main() {
 					service:  service,
 				},
 				Hotkeys: hotkeyBridgeAdapter{manager: hotkeys},
+				Logging: logManager,
 				Assets:  assets,
 			})
 			if srvErr != nil {

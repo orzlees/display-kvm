@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/orzlee/displayKvm/desktop/i18n"
@@ -20,11 +22,17 @@ type StartupBridge struct {
 	appCtx    context.Context
 	pick      func(context.Context, string) (string, error)
 	save      func(context.Context, string) (string, error)
+	pickDir   func(context.Context, string) (string, error)
+	openDir   func(context.Context, string) error
 	language  *i18n.Manager
 	selecting bool
 }
 
-func NewStartupBridge() *StartupBridge { return &StartupBridge{} }
+func NewStartupBridge() *StartupBridge {
+	return &StartupBridge{
+		openDir: openDirectoryInFileManager,
+	}
+}
 
 // SetLanguage注入与Service和宿主相同的实例，不改变已经打开的原生面板。
 // 下一次面板构造时再取快照，避免把界面的语言变更当成关闭或重开面板的理由。
@@ -107,6 +115,55 @@ func openDialogOptionsForOS(catalog i18n.Catalog, kind, goos string) application
 	return options
 }
 
+func openDirectoryDialogOptions(catalog i18n.Catalog, initialDir string) application.OpenFileDialogOptions {
+	return openDirectoryDialogOptionsForOS(catalog, initialDir, runtime.GOOS)
+}
+
+func openDirectoryDialogOptionsForOS(catalog i18n.Catalog, initialDir, goos string) application.OpenFileDialogOptions {
+	title := catalog.Text("host.dialog.open.log_dir.title", nil)
+	if title == "" || title == "host.dialog.open.log_dir.title" {
+		if catalog.Locale == "zh-CN" {
+			title = "选择日志目录"
+		} else {
+			title = "Choose log directory"
+		}
+	}
+	message := catalog.Text("host.dialog.open.log_dir.message", nil)
+	if message == "" || message == "host.dialog.open.log_dir.message" {
+		if catalog.Locale == "zh-CN" {
+			message = "选择用于保存 DisplayKVM 日志文件的目录。"
+		} else {
+			message = "Choose a directory for DisplayKVM log files."
+		}
+	}
+	buttonText := catalog.Text("host.dialog.open.button", nil)
+	if buttonText == "" || buttonText == "host.dialog.open.button" {
+		if catalog.Locale == "zh-CN" {
+			buttonText = "选择"
+		} else {
+			buttonText = "Choose"
+		}
+	}
+	directory := strings.TrimSpace(initialDir)
+	// Windows Common File Dialog (cfd) 与部分桌面门户会在打开前校验初始目录存在性，
+	// 仅在目录实际存在时预填，不存在则留空交由系统默认目录处理。
+	if directory != "" {
+		if info, err := os.Stat(directory); err != nil || !info.IsDir() {
+			directory = ""
+		}
+	}
+	_ = goos
+	return application.OpenFileDialogOptions{
+		Title:                title,
+		Message:              message,
+		ButtonText:           buttonText,
+		Directory:            directory,
+		CanChooseFiles:       false,
+		CanChooseDirectories: true,
+		CanCreateDirectories: true,
+	}
+}
+
 func saveDialogOptions(catalog i18n.Catalog, suggestedPath string) application.SaveFileDialogOptions {
 	return saveDialogOptionsForOS(catalog, suggestedPath, runtime.GOOS)
 }
@@ -143,6 +200,18 @@ func (b *StartupBridge) bind(ctx context.Context, pick, save func(context.Contex
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.appCtx, b.pick, b.save = ctx, pick, save
+}
+
+func (b *StartupBridge) bindDirectory(ctx context.Context, pickDir func(context.Context, string) (string, error), openDir func(context.Context, string) error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ctx != nil {
+		b.appCtx = ctx
+	}
+	b.pickDir = pickDir
+	if openDir != nil {
+		b.openDir = openDir
+	}
 }
 
 func (b *StartupBridge) bindNative(ctx context.Context, native *application.App, window application.Window) {
@@ -191,6 +260,26 @@ func (b *StartupBridge) bindNative(ctx context.Context, native *application.App,
 		path, err := dialog.PromptForSingleSelection()
 		return normalizeNativeSelection(runtime.GOOS, path, err)
 	})
+	b.bindDirectory(ctx, func(pickCtx context.Context, initialDir string) (string, error) {
+		var dialog *application.OpenFileDialogStruct
+		var prepareErr error
+		application.InvokeSync(func() {
+			if prepareErr = ctx.Err(); prepareErr != nil {
+				return
+			}
+			if prepareErr = pickCtx.Err(); prepareErr != nil {
+				return
+			}
+			options := openDirectoryDialogOptions(b.dialogCatalog(), initialDir)
+			options.Window = window
+			dialog = native.Dialog.OpenFileWithOptions(&options)
+		})
+		if prepareErr != nil {
+			return "", prepareErr
+		}
+		path, err := dialog.PromptForSingleSelection()
+		return normalizeNativeSelection(runtime.GOOS, path, err)
+	}, openDirectoryInFileManager)
 }
 
 // PickFile返回canceled=true仅表示用户关闭选择器；宿主未就绪、退出、请求取消和
@@ -201,7 +290,7 @@ func (b *StartupBridge) PickFile(ctx context.Context, kind string) (string, bool
 	default:
 		return "", false, b.dialogError("host.dialog.error.kind", map[string]string{"kind": kind}, nil)
 	}
-	return b.selectFile(ctx, kind, false)
+	return b.selectFile(ctx, kind, dialogKindPickFile)
 }
 
 // SaveFile仅选择完整配置的保存目标；第二参必须是建议的绝对文件路径。
@@ -210,19 +299,105 @@ func (b *StartupBridge) SaveFile(ctx context.Context, suggestedPath string) (pat
 	if !filepath.IsAbs(suggestedPath) {
 		return "", false, b.dialogError("host.dialog.error.absolute_path", map[string]string{"path": suggestedPath}, nil)
 	}
-	return b.selectFile(ctx, suggestedPath, true)
+	return b.selectFile(ctx, suggestedPath, dialogKindSaveFile)
 }
 
-// 打开和保存共用宿主上下文与占用状态。请求取消不会关闭原生窗口，因此
+// PickDirectory 打开跨平台原生目录选择器；仅返回用户所选目录，不修改配置或创建目录。
+func (b *StartupBridge) PickDirectory(ctx context.Context, initialDir string) (string, bool, error) {
+	if strings.ContainsAny(initialDir, "\x00\r\n") {
+		return "", false, b.dialogError("host.dialog.error.absolute_path", map[string]string{"path": initialDir}, nil)
+	}
+	return b.selectFile(ctx, initialDir, dialogKindPickDirectory)
+}
+
+// OpenDirectory 使用当前操作系统的系统文件管理器打开指定已存在目录。
+// 拒绝相对路径、控制字符、非目录与符号链接目标，避免重定向到非预期位置。
+func (b *StartupBridge) OpenDirectory(ctx context.Context, dir string) error {
+	if err := ctx.Err(); err != nil {
+		return b.dialogError("host.dialog.error.canceled", nil, err)
+	}
+	cleaned := strings.TrimSpace(dir)
+	if cleaned == "" || !filepath.IsAbs(cleaned) || strings.ContainsAny(cleaned, "\x00\r\n") {
+		return b.dialogError("host.dialog.error.absolute_path", map[string]string{"path": dir}, nil)
+	}
+	cleaned = filepath.Clean(cleaned)
+	info, err := os.Lstat(cleaned)
+	if err != nil {
+		return fmt.Errorf("无法访问目录 %q：%w", cleaned, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("目标路径 %q 不是普通目录", cleaned)
+	}
+	b.mu.Lock()
+	opener := b.openDir
+	b.mu.Unlock()
+	if opener == nil {
+		opener = openDirectoryInFileManager
+	}
+	return opener(ctx, cleaned)
+}
+
+func openDirectoryCommandForOS(goos, dir string) (string, []string, error) {
+	switch goos {
+	case "darwin":
+		return "open", []string{dir}, nil
+	case "windows":
+		return "explorer.exe", []string{dir}, nil
+	case "linux":
+		return "xdg-open", []string{dir}, nil
+	default:
+		return "", nil, fmt.Errorf("当前平台 %s 暂不支持打开系统文件管理器", goos)
+	}
+}
+
+func openDirectoryInFileManager(ctx context.Context, dir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bin, args, err := openDirectoryCommandForOS(runtime.GOOS, dir)
+	if err != nil {
+		return err
+	}
+	resolved, err := exec.LookPath(bin)
+	if err != nil {
+		return fmt.Errorf("未找到系统文件管理器命令 %s：%w", bin, err)
+	}
+	// 入口已校验 ctx.Err()，实际拉起时脱离请求上下文，避免 HTTP Handler 结束后取消
+	// r.Context() 将刚启动的系统文件管理器子进程强杀；同时保留异步 Wait 回收子进程，
+	// 防止 Windows explorer.exe 非零退出码或 Linux xdg-open 阻塞请求。
+	cmd := exec.Command(resolved, args...)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动系统文件管理器失败：%w", err)
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
+type dialogKind int
+
+const (
+	dialogKindPickFile dialogKind = iota
+	dialogKindSaveFile
+	dialogKindPickDirectory
+)
+
+// 打开、保存与目录选择共用宿主上下文与占用状态。请求取消不会关闭原生窗口，因此
 // 必须由同一个等待流程管理占用，避免跨类型重试时叠加对话框。
-func (b *StartupBridge) selectFile(ctx context.Context, argument string, saving bool) (string, bool, error) {
+func (b *StartupBridge) selectFile(ctx context.Context, argument string, kind dialogKind) (string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return "", false, b.dialogError("host.dialog.error.canceled", nil, err)
 	}
 	b.mu.Lock()
-	choose := b.pick
-	if saving {
+	var choose func(context.Context, string) (string, error)
+	switch kind {
+	case dialogKindSaveFile:
 		choose = b.save
+	case dialogKindPickDirectory:
+		choose = b.pickDir
+	default:
+		choose = b.pick
 	}
 	if choose == nil || b.appCtx == nil {
 		b.mu.Unlock()

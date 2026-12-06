@@ -1,0 +1,138 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/orzlee/displayKvm/internal/model"
+)
+
+func TestCLIDefaultDoesNotCreateLogFiles(t *testing.T) {
+	// 将临时目录隔离到单测沙箱，确保默认执行绝不创建 displaykvm.log。
+	isolatedTmp := t.TempDir()
+	t.Setenv("TMPDIR", isolatedTmp)
+	t.Setenv("TEMP", isolatedTmp)
+	t.Setenv("TMP", isolatedTmp)
+
+	fake := &fakeClient{
+		cfg:     fixtureConfig(),
+		devices: []model.Device{{BackendID: "dev-1", Name: "Studio Display"}},
+	}
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"--json", "list"}, Options{
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+		Connect: func(string) (Client, error) { return fake, nil },
+	})
+	if code != ExitOK {
+		t.Fatalf("默认 list --json 失败: code=%d stderr=%s", code, stderr.String())
+	}
+	defaultLogPath := filepath.Join(isolatedTmp, "displaykvm", "logs", "displaykvm.log")
+	if _, err := os.Stat(defaultLogPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CLI 默认模式不应创建日志文件: %s (err=%v)", defaultLogPath, err)
+	}
+}
+
+func TestCLIExplicitLoggingFlagsPreAndPostCommandPreserveJSONAndExitCode(t *testing.T) {
+	fake := &fakeClient{
+		cfg:     fixtureConfig(),
+		devices: []model.Device{{BackendID: "dev-1", Name: "Studio Display"}},
+	}
+
+	for _, tc := range []struct {
+		name string
+		args func(dir string) []string
+	}{
+		{
+			name: "prefix_flags",
+			args: func(dir string) []string {
+				return []string{"--json", "--log-level", "info", "--log-dir", dir, "list"}
+			},
+		},
+		{
+			name: "postfix_flags",
+			args: func(dir string) []string {
+				return []string{"list", "--json", "--log-level", "debug", "--log-dir", dir}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logDir := filepath.Join(t.TempDir(), "cli-logs")
+			var stdout, stderr bytes.Buffer
+			code := Run(context.Background(), tc.args(logDir), Options{
+				Stdout:  &stdout,
+				Stderr:  &stderr,
+				Connect: func(string) (Client, error) { return fake, nil },
+			})
+			if code != ExitOK {
+				t.Fatalf("带日志参数执行失败: code=%d stderr=%s", code, stderr.String())
+			}
+			var env Envelope
+			if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+				t.Fatalf("启用临时日志后 --json 输出被污染: err=%v raw=%q", err, stdout.String())
+			}
+			if !env.OK || env.Command != "list" || env.Error != nil {
+				t.Fatalf("JSON 外壳异常: %+v", env)
+			}
+			data, err := os.ReadFile(filepath.Join(logDir, "displaykvm.log"))
+			if err != nil {
+				t.Fatalf("显式日志参数未生成 displaykvm.log: %v", err)
+			}
+			if !strings.Contains(string(data), "cli command completed") || !strings.Contains(string(data), "command=list") {
+				t.Fatalf("临时日志内容不符合预期: %s", string(data))
+			}
+		})
+	}
+}
+
+func TestCLILogDirOnlyLogsErrorAndRejectsInvalidLogFlags(t *testing.T) {
+	// 仅传 --log-dir（默认 warn 等级）在命令失败时写入错误日志并保留原退出码。
+	logDir := filepath.Join(t.TempDir(), "cli-err-logs")
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"list", "--json", "--log-dir", logDir}, Options{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Connect: func(string) (Client, error) {
+			return nil, model.NewError(model.CodeDaemonUnavailable, "后台未运行", nil)
+		},
+	})
+	if code != ExitUnavailable {
+		t.Fatalf("原退出码被改变: got=%d want=%d", code, ExitUnavailable)
+	}
+	var env Envelope
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil || env.OK || env.Error == nil {
+		t.Fatalf("失败场景 JSON 外壳异常: err=%v raw=%q", err, stdout.String())
+	}
+	data, err := os.ReadFile(filepath.Join(logDir, "displaykvm.log"))
+	if err != nil {
+		t.Fatalf("仅传 --log-dir 未生成日志文件: %v", err)
+	}
+	if !strings.Contains(string(data), "cli command failed") || !strings.Contains(string(data), string(model.CodeDaemonUnavailable)) {
+		t.Fatalf("错误日志未写入预期记录: %s", string(data))
+	}
+
+	// 非法参数返回 ExitUsage 并输出结构化错误。
+	for name, args := range map[string][]string{
+		"bad_level_prefix":  {"--json", "--log-level", "verbose", "help"},
+		"bad_level_postfix": {"help", "--json", "--log-level", "trace"},
+		"empty_dir":         {"--json", "--log-dir", "   ", "help"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			gotCode := Run(context.Background(), args, Options{Stdout: &out, Stderr: &errBuf})
+			if gotCode != ExitUsage {
+				t.Fatalf("非法日志参数应返回 ExitUsage(%d): got=%d out=%s", ExitUsage, gotCode, out.String())
+			}
+			var errEnv Envelope
+			if err := json.Unmarshal(out.Bytes(), &errEnv); err != nil || errEnv.OK || errEnv.Error == nil {
+				t.Fatalf("非法参数 --json 输出异常: err=%v raw=%q", err, out.String())
+			}
+		})
+	}
+}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/orzlee/displayKvm/internal/client"
 	"github.com/orzlee/displayKvm/internal/config"
+	"github.com/orzlee/displayKvm/internal/logging"
 	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
@@ -63,9 +64,44 @@ type Envelope struct {
 }
 
 type runner struct {
-	opts      Options
-	json      bool
-	directory string
+	opts        Options
+	json        bool
+	directory   string
+	logLevel    string
+	logDir      string
+	logLevelSet bool
+	logDirSet   bool
+	logManager  *logging.Manager
+}
+
+// cliLogLevelFlag 与 cliLogDirFlag 在 flag.FlagSet.Parse 阶段同步校验前置或后置的日志参数，
+// 既兼容全部既有子命令的 r.flags() 习惯，又保证 CLI 未显式传参时绝不创建任何日志文件。
+type cliLogLevelFlag struct{ r *runner }
+
+func (f cliLogLevelFlag) String() string { return f.r.logLevel }
+
+func (f cliLogLevelFlag) Set(value string) error {
+	norm, err := logging.NormalizeLevel(value)
+	if err != nil {
+		return err
+	}
+	f.r.logLevel = norm
+	f.r.logLevelSet = true
+	return nil
+}
+
+type cliLogDirFlag struct{ r *runner }
+
+func (f cliLogDirFlag) String() string { return f.r.logDir }
+
+func (f cliLogDirFlag) Set(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
+		return errors.New("日志目录不能为空且不能包含控制字符")
+	}
+	f.r.logDir = trimmed
+	f.r.logDirSet = true
+	return nil
 }
 
 type outcome struct {
@@ -75,7 +111,7 @@ type outcome struct {
 }
 
 const usage = `DisplayKVM 命令行
-用法: displaykvm [--json] [--config-dir DIR] COMMAND [参数]
+用法: displaykvm [--json] [--config-dir DIR] [--log-level LEVEL] [--log-dir DIR] COMMAND [参数]
   list                         枚举后台发现的设备
   status [--probe]             查看后台、配置、运行代及事件能力；--probe实时探测已配置显示器
   switch --target ID [--display ID ... | --group ID] [--timeout-ms N] [--dry-run]
@@ -162,6 +198,7 @@ func Run(ctx context.Context, args []string, opts Options) int {
 		opts.NewSettings = func() (*settings.Store, error) { return settings.NewStore(settings.Options{}) }
 	}
 	r := &runner{opts: opts}
+	defer r.closeLogger()
 	// 即使其他参数解析失败，显式--json仍应得到相同的结构化错误外壳。
 	for _, arg := range args {
 		if arg == "--json" || arg == "--json=true" || arg == "-json" || arg == "-json=true" {
@@ -171,6 +208,9 @@ func Run(ctx context.Context, args []string, opts Options) int {
 	root := r.flags("displaykvm")
 	if err := root.Parse(args); err != nil {
 		return r.finish("help", r.parseFailure(err))
+	}
+	if err := r.ensureLogger(); err != nil {
+		return r.finish("help", failure(err))
 	}
 	remaining := root.Args()
 	if len(remaining) == 0 {
@@ -222,7 +262,49 @@ func (r *runner) flags(name string) *flag.FlagSet {
 	fs.SetOutput(io.Discard)
 	fs.BoolVar(&r.json, "json", r.json, "输出JSON")
 	fs.StringVar(&r.directory, "config-dir", r.directory, "用户配置目录")
+	fs.Var(cliLogLevelFlag{r: r}, "log-level", "临时启用文件日志等级（debug|info|warn|error）；默认不写日志文件")
+	fs.Var(cliLogDirFlag{r: r}, "log-dir", "临时启用文件日志输出目录；默认不写日志文件")
 	return fs
+}
+
+func (r *runner) loggingRequested() bool {
+	return r.logLevelSet || r.logDirSet
+}
+
+func (r *runner) ensureLogger() error {
+	if !r.loggingRequested() {
+		return nil
+	}
+	cfg := logging.DefaultConfig()
+	cfg.FileBase = "displaykvm"
+	// 一次性 CLI 进程仅临时记录当前命令排障日志，不启动后台周期清理协程。
+	cfg.AutoClean = false
+	if r.logDirSet {
+		cfg.Dir = r.logDir
+	}
+	if r.logLevelSet {
+		cfg.Level = r.logLevel
+	}
+	if r.logManager != nil {
+		if err := r.logManager.Reconfigure(cfg); err != nil {
+			return model.NewError(model.CodeIO, "更新临时CLI日志配置失败", err)
+		}
+		return nil
+	}
+	// Fallback 设为 io.Discard，确保任何日志写入异常绝不向 Stdout/Stderr 输出杂讯污染 --json 外壳。
+	mgr, err := logging.New(cfg, logging.WithFallbackWriter(io.Discard))
+	if err != nil {
+		return model.NewError(model.CodeIO, "初始化临时CLI日志失败", err)
+	}
+	r.logManager = mgr
+	return nil
+}
+
+func (r *runner) closeLogger() {
+	if r.logManager != nil {
+		_ = r.logManager.Close()
+		r.logManager = nil
+	}
 }
 
 func parse(fs *flag.FlagSet, args []string) error {
@@ -243,6 +325,9 @@ func (r *runner) parseFailure(err error) outcome {
 }
 
 func (r *runner) connect(ctx context.Context) (Client, error) {
+	if err := r.ensureLogger(); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -300,6 +385,30 @@ func publicError(err error) *model.Error {
 }
 
 func (r *runner) finish(command string, result outcome) int {
+	if r.loggingRequested() {
+		if err := r.ensureLogger(); err != nil {
+			if result.err == nil && result.code == ExitOK {
+				result = failure(err)
+			}
+		} else if r.logManager != nil {
+			logger := r.logManager.Logger()
+			if result.err != nil {
+				pub := publicError(result.err)
+				logger.Error("cli command failed",
+					"command", command,
+					"exit_code", result.code,
+					"error_code", pub.Code,
+					"error", pub.Message,
+				)
+			} else {
+				logger.Info("cli command completed",
+					"command", command,
+					"exit_code", result.code,
+					"json", r.json,
+				)
+			}
+		}
+	}
 	if r.json {
 		encoded, err := json.Marshal(Envelope{Version: 1, Command: command, OK: result.code == ExitOK, Data: result.data, Error: publicError(result.err)})
 		if err == nil {

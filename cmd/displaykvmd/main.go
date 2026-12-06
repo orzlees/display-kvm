@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	windowsbackend "github.com/orzlee/displayKvm/internal/backend/windows"
 	"github.com/orzlee/displayKvm/internal/controltools"
 	"github.com/orzlee/displayKvm/internal/ipc"
+	"github.com/orzlee/displayKvm/internal/logging"
 	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
@@ -110,25 +112,46 @@ func parseOptions(args []string, load func(string) (loginstart.ServiceProfile, e
 }
 
 func run(ctx context.Context, opts options) (result error) {
+	// 启动早期即以默认临时目录 + warn 兜底初始化 displaykvmd.log，
+	// 保证在读取 settings.json 之前、读取失败或被桌面 DaemonLauncher 脱离拉起（无 stdout/stderr）时
+	// 都能稳定记录启动诊断；日志目录异常绝不阻断守护进程启动。
+	logManager, closeLogging := initBootstrapLogging("displaykvmd")
+	defer closeLogging()
+
 	// 程序位置与后端同时绑定，并贯穿后续失败重读。命令行和文档不提供
 	// 解析器入口，避免随包工具被PATH或另一套安装位置配置悄悄覆盖。
 	if opts.toolResolver == (controltools.Resolver{}) {
 		resolver, err := controltools.Current()
 		if err != nil {
+			slog.Error("解析随包控制工具位置失败", "error", ipc.PublicError(err))
 			return err
 		}
 		opts.toolResolver = resolver
 	}
 	store, err := settings.NewStore(settings.Options{})
 	if err != nil {
+		slog.Error("初始化完整配置存储失败", "error", ipc.PublicError(err))
 		return err
 	}
 	unified, err := openUnifiedSettings(ctx, opts.settingsPath, opts.toolResolver, store)
 	if err != nil {
+		slog.Error("加载完整配置文件失败", "settings_path", opts.settingsPath, "error", ipc.PublicError(err))
 		return err
 	}
 	defer func() { result = errors.Join(result, unified.writer.Close()) }()
 	document := unified.snapshot.Document
+	// 加载配置后立即热切换至配置中的日志策略，无需重启进程。
+	logManager = applyLoadedLogging(logManager, document.Logging, "displaykvmd")
+	var activeManager *runtimeManager
+	defer func() {
+		if activeManager != nil {
+			activeManager.closeLogging()
+			return
+		}
+		if logManager != nil {
+			_ = logManager.Close()
+		}
+	}()
 	cfg, rules, schedules := document.Configuration, document.Rules, document.Schedules
 	opts.toolPath, opts.busctlPath, opts.udevadmPath = unified.resolved.ToolPath, unified.resolved.BusctlPath, unified.resolved.UdevadmPath
 	configDirectory, err := os.UserConfigDir()
@@ -137,6 +160,7 @@ func run(ctx context.Context, opts options) (result error) {
 	}
 	instance, err := ipc.Acquire(configDirectory)
 	if err != nil {
+		slog.Error("获取后台独占实例锁失败", "error", ipc.PublicError(err))
 		return err
 	}
 	defer func() { result = errors.Join(result, instance.Close()) }()
@@ -159,14 +183,58 @@ func run(ctx context.Context, opts options) (result error) {
 	if len(schedules) > 0 {
 		fmt.Fprintf(os.Stderr, "已加载%d条显式日程；恢复跳过保证取决于真实恢复来源。\n", len(schedules))
 	}
+	slog.Info("displaykvmd 启动配置加载完成", "rules", len(rules), "schedules", len(schedules))
 	// 队列与只读发现快照使用同一次严格加载的cfg，期间不重读原文件。必须先
 	// 完成私有快照再发布端点，防止界面连入已运行后台后找不到真实分组和目标。
 	manager := newRuntimeManager(opts, instance, selected, schedules)
 	manager.settingsWriter, manager.settingsSnapshot, manager.saveSettings = unified.writer, unified.snapshot, unified.writer.Save
+	manager.settingsMu.Lock()
+	manager.logManager = logManager
+	manager.settingsMu.Unlock()
+	activeManager = manager
 	err = manager.run(ctx, cfg, rules)
 	// 仅纯取消表示正常停止；若取消与清理错误一起返回，仍继续向外报告真实失败。
 	if err == context.Canceled {
+		slog.Info("displaykvmd 收到停止信号并正常退出")
 		return nil
 	}
+	if err != nil {
+		slog.Error("displaykvmd 异常退出", "error", ipc.PublicError(err))
+	}
 	return err
+}
+
+func initBootstrapLogging(fileBase string) (*logging.Manager, func()) {
+	prevDefault := slog.Default()
+	cfg := logging.DefaultConfig()
+	cfg.FileBase = fileBase
+	mgr, err := logging.New(cfg, logging.WithFallbackWriter(os.Stderr))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "初始化兜底日志失败（继续启动）：%v\n", err)
+		return nil, func() {
+			slog.SetDefault(prevDefault)
+		}
+	}
+	slog.SetDefault(mgr.Logger())
+	return mgr, func() {
+		slog.SetDefault(prevDefault)
+		_ = mgr.Close()
+	}
+}
+
+func applyLoadedLogging(current *logging.Manager, cfg settings.LoggingSettings, fileBase string) *logging.Manager {
+	target := cfg.ToLoggingConfig(fileBase)
+	if current != nil {
+		if err := current.Reconfigure(target); err != nil {
+			slog.Warn("应用配置中的日志策略失败，继续沿用兜底日志目录", "dir", target.EffectiveDir(), "error", err)
+		}
+		return current
+	}
+	mgr, err := logging.New(target, logging.WithFallbackWriter(os.Stderr))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "按配置初始化日志失败（继续启动）：%v\n", err)
+		return nil
+	}
+	slog.SetDefault(mgr.Logger())
+	return mgr
 }

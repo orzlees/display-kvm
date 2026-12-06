@@ -27,6 +27,7 @@ import (
 	"github.com/orzlee/displayKvm/desktop/i18n"
 	"github.com/orzlee/displayKvm/desktop/uiassets"
 	"github.com/orzlee/displayKvm/desktop/views/startup"
+	"github.com/orzlee/displayKvm/internal/logging"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
 )
@@ -81,6 +82,16 @@ type DialogBridge interface {
 	SaveFile(ctx context.Context, suggestedPath string) (path string, canceled bool, err error)
 }
 
+// DirectoryDialogBridge 为可选原生目录选择能力；*host.StartupBridge 直接满足该契约。
+type DirectoryDialogBridge interface {
+	PickDirectory(ctx context.Context, initialDir string) (path string, canceled bool, err error)
+}
+
+// DirectoryOpener 为可选系统文件管理器打开目录能力；*host.StartupBridge 直接满足该契约。
+type DirectoryOpener interface {
+	OpenDirectory(ctx context.Context, dir string) error
+}
+
 // Options 配置统一桌面 API 服务器的所有可注入依赖。
 type Options struct {
 	Service  *app.Service
@@ -88,6 +99,7 @@ type Options struct {
 	Dialogs  DialogBridge
 	Host     HostBridge
 	Hotkeys  HotkeyBridge
+	Logging  *logging.Manager
 	Assets   fs.FS
 }
 
@@ -134,6 +146,7 @@ type Server struct {
 	language *i18n.Manager
 	host     HostBridge
 	hotkeys  HotkeyBridge
+	logging  *logging.Manager
 	assets   fs.FS
 	token    string
 	mux      *http.ServeMux
@@ -184,6 +197,7 @@ func NewServer(opts Options) (*Server, error) {
 		language:    lang,
 		host:        opts.Host,
 		hotkeys:     opts.Hotkeys,
+		logging:     opts.Logging,
 		assets:      assets,
 		token:       hex.EncodeToString(raw[:]),
 		mux:         http.NewServeMux(),
@@ -243,6 +257,8 @@ func (s *Server) registerRoutes() {
 	s.registerDiagnosticRoutes()
 	// 设置、外观主题、自启、档案管理与独立运行时路径
 	s.registerSettingsRoutes()
+	// 日志策略管理、原生目录选择/打开与受控归档清理（不提供应用内实时日志查看器）
+	s.registerLoggingRoutes()
 }
 
 // ServeHTTP 统一执行同源校验、写操作 CSRF 令牌门禁、/api/v1/* 分发与 SPA 回退。

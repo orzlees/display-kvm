@@ -13,6 +13,7 @@ import (
 	"github.com/orzlee/displayKvm/internal/automation"
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/controltools"
+	"github.com/orzlee/displayKvm/internal/logging"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/scheduler"
 )
@@ -38,6 +39,77 @@ type DesktopSettings struct {
 	Hotkeys  []HotkeyBinding `json:"hotkeys,omitempty"`
 }
 
+// LoggingSettings 描述完整配置文档中的持久化日志策略。
+// Dir 为空字符串代表运行时动态解析为 <os.TempDir()>/displaykvm/logs，不把具体 OS 临时路径写死进配置文件。
+type LoggingSettings struct {
+	Dir           string `json:"dir"`
+	Level         string `json:"level"`
+	MaxSizeMB     int    `json:"max_size_mb"`
+	AutoClean     bool   `json:"auto_clean"`
+	RetentionDays int    `json:"retention_days"`
+}
+
+// DefaultLoggingSettings 返回与 internal/logging.DefaultConfig 对齐的默认日志策略。
+func DefaultLoggingSettings() LoggingSettings {
+	def := logging.DefaultConfig()
+	return LoggingSettings{
+		Dir:           def.Dir,
+		Level:         def.Level,
+		MaxSizeMB:     def.MaxSizeMB,
+		AutoClean:     def.AutoClean,
+		RetentionDays: def.RetentionDays,
+	}
+}
+
+func (l LoggingSettings) isZero() bool {
+	return l == (LoggingSettings{})
+}
+
+// Effective 返回生效的日志策略；未填写新增分区的内存零值自动回退默认策略。
+func (l LoggingSettings) Effective() LoggingSettings {
+	if l.isZero() {
+		return DefaultLoggingSettings()
+	}
+	return l
+}
+
+// ToLoggingConfig 将持久化日志策略转换为指定进程文件基名（如 displaykvmd / desktop）的运行时 logging.Config。
+func (l LoggingSettings) ToLoggingConfig(fileBase string) logging.Config {
+	eff := l.Effective()
+	return logging.Config{
+		Dir:           eff.Dir,
+		Level:         eff.Level,
+		MaxSizeMB:     eff.MaxSizeMB,
+		AutoClean:     eff.AutoClean,
+		RetentionDays: eff.RetentionDays,
+		FileBase:      fileBase,
+	}
+}
+
+// Validate 严格校验日志策略字段；非空目录必须为绝对路径，避免后台守护进程工作目录不确定时落盘到不可控位置。
+func (l LoggingSettings) Validate() error {
+	if l.Dir != "" {
+		if strings.TrimSpace(l.Dir) != l.Dir || strings.ContainsAny(l.Dir, "\x00\r\n") || !filepath.IsAbs(l.Dir) {
+			return documentError("logging.dir", "非空日志目录必须是有效绝对路径", nil)
+		}
+	}
+	switch l.Level {
+	case logging.LevelDebug, logging.LevelInfo, logging.LevelWarn, logging.LevelError:
+	default:
+		return documentError("logging.level", "日志等级只接受debug、info、warn或error", nil)
+	}
+	if l.MaxSizeMB < logging.MinMaxSizeMB || l.MaxSizeMB > logging.MaxMaxSizeMB {
+		return documentError("logging.max_size_mb", fmt.Sprintf("单文件日志大小上限必须在%d至%dMB之间", logging.MinMaxSizeMB, logging.MaxMaxSizeMB), nil)
+	}
+	if l.RetentionDays < logging.MinRetentionDays {
+		return documentError("logging.retention_days", "历史日志保留天数不能为负数", nil)
+	}
+	if err := l.ToLoggingConfig(logging.DefaultFileBase).Validate(); err != nil {
+		return documentError("logging", "日志配置无效", err)
+	}
+	return nil
+}
+
 type Document struct {
 	Kind          string               `json:"kind"`
 	Version       int                  `json:"version"`
@@ -46,6 +118,7 @@ type Document struct {
 	Schedules     []scheduler.Schedule `json:"schedules"`
 	Runtime       RuntimeSettings      `json:"runtime"`
 	Desktop       DesktopSettings      `json:"desktop"`
+	Logging       LoggingSettings      `json:"logging"`
 }
 
 func NewDocument() Document {
@@ -58,6 +131,7 @@ func NewDocument() Document {
 		},
 		Rules: []automation.Rule{}, Schedules: []scheduler.Schedule{},
 		Desktop: DesktopSettings{Language: "system"},
+		Logging: DefaultLoggingSettings(),
 	}
 }
 
@@ -78,7 +152,7 @@ func Load(reader io.Reader) (Document, error) {
 	}
 	// Go结构体解码会接受大小写别名，并将缺失/null标量化为零值。完整文档的
 	// 原有分区和tool_path必须显式出现，不能把拼写错误或丢失字段解释为空设置。
-	root, err := documentFields(data, []string{"kind", "version", "configuration", "rules", "schedules", "runtime"}, []string{"desktop"})
+	root, err := documentFields(data, []string{"kind", "version", "configuration", "rules", "schedules", "runtime"}, []string{"desktop", "logging"})
 	if err != nil {
 		return Document{}, err
 	}
@@ -98,6 +172,18 @@ func Load(reader io.Reader) (Document, error) {
 		}
 	} else {
 		doc.Desktop.Language = "system"
+	}
+	// 旧版不含logging分区的完整文档在内存自动补齐默认策略，不改写磁盘原件；
+	// 一旦显式出现logging分区，则要求全部5个字段完整、非null且无未知键，避免静默把缺省项覆盖为零值。
+	if loggingRaw, present := root["logging"]; present {
+		if _, err := documentFields(loggingRaw, []string{"dir", "level", "max_size_mb", "auto_clean", "retention_days"}, nil); err != nil {
+			return Document{}, documentError("logging", "日志设置字段无效", err)
+		}
+		if err := doc.Logging.Validate(); err != nil {
+			return Document{}, err
+		}
+	} else {
+		doc.Logging = DefaultLoggingSettings()
 	}
 	if err := doc.Validate(); err != nil {
 		return Document{}, err
@@ -165,6 +251,13 @@ func (d Document) Validate() error {
 	for field, path := range map[string]string{"tool_path": d.Runtime.ToolPath, "busctl_path": d.Runtime.BusctlPath, "udevadm_path": d.Runtime.UdevadmPath} {
 		if path != "" && (!filepath.IsAbs(path) || strings.IndexByte(path, 0) >= 0) {
 			return documentError("runtime."+field, "非空运行工具位置必须是绝对路径", nil)
+		}
+	}
+	// 内存直接构造的旧草稿可能未填写新增logging分区，仅在全零值时放行并交由Encode补齐默认；
+	// 文件输入的坏logging已在Load阶段严格拒绝。
+	if !d.Logging.isZero() {
+		if err := d.Logging.Validate(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -354,6 +447,9 @@ func Encode(writer io.Writer, doc Document) error {
 	// 也不修改仍由界面持有的草稿。Load对显式空语言的严格检查保持独立。
 	if doc.Desktop.Language == "" {
 		doc.Desktop.Language = "system"
+	}
+	if doc.Logging.isZero() {
+		doc.Logging = DefaultLoggingSettings()
 	}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

@@ -416,3 +416,78 @@ func (s *Service) DiagnoseDisplay(ctx context.Context, generation model.RuntimeG
 	return result, response.Generation, nil
 }
 
+// LoggingState 查询在线后台当前生效的日志配置与活跃日志路径。
+func (s *Service) LoggingState(ctx context.Context) (model.ManagementLoggingState, error) {
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action: model.ManagementLoggingGet,
+	})
+	if err != nil {
+		return model.ManagementLoggingState{}, err
+	}
+	var state model.ManagementLoggingState
+	if err := model.DecodeJSON(response.Data, &state); err != nil {
+		return model.ManagementLoggingState{}, model.NewError(model.CodeInvalidRequest, "后台日志状态响应格式无效", err)
+	}
+	if err := state.Validate(); err != nil {
+		return model.ManagementLoggingState{}, err
+	}
+	return state, nil
+}
+
+// UpdateLogging 经由在线后台唯一 settings.json 写锁协同落盘日志配置并原地热切换后台日志参数。
+func (s *Service) UpdateLogging(ctx context.Context, cfg model.ManagementLoggingConfig) (model.ManagementLoggingState, error) {
+	if err := cfg.Validate(); err != nil {
+		return model.ManagementLoggingState{}, err
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return model.ManagementLoggingState{}, err
+	}
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action: model.ManagementLoggingSet,
+		Data:   data,
+	})
+	if err != nil {
+		return model.ManagementLoggingState{}, err
+	}
+	var state model.ManagementLoggingState
+	if err := model.DecodeJSON(response.Data, &state); err != nil {
+		return model.ManagementLoggingState{}, model.NewError(model.CodeInvalidRequest, "后台日志更新响应格式无效", err)
+	}
+	if err := state.Validate(); err != nil {
+		return model.ManagementLoggingState{}, err
+	}
+	return state, nil
+}
+
+// CleanLogs 触发在线后台立即清理当前生效目录下的受控日志归档（displaykvmd / desktop）。
+func (s *Service) CleanLogs(ctx context.Context, retentionDays *int) (model.ManagementLoggingCleanResult, error) {
+	req := model.ManagementLoggingCleanRequest{RetentionDays: retentionDays}
+	if err := req.Validate(); err != nil {
+		return model.ManagementLoggingCleanResult{}, err
+	}
+	var data json.RawMessage
+	if retentionDays != nil {
+		encoded, err := json.Marshal(req)
+		if err != nil {
+			return model.ManagementLoggingCleanResult{}, err
+		}
+		data = encoded
+	}
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action: model.ManagementLoggingClean,
+		Data:   data,
+	})
+	if err != nil {
+		return model.ManagementLoggingCleanResult{}, err
+	}
+	var result model.ManagementLoggingCleanResult
+	if err := model.DecodeJSON(response.Data, &result); err != nil {
+		return model.ManagementLoggingCleanResult{}, model.NewError(model.CodeInvalidRequest, "后台日志清理响应格式无效", err)
+	}
+	if err := result.Validate(); err != nil {
+		return model.ManagementLoggingCleanResult{}, err
+	}
+	return result, nil
+}
+

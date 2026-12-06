@@ -18,6 +18,7 @@ import (
 	"github.com/orzlee/displayKvm/internal/daemon"
 	"github.com/orzlee/displayKvm/internal/diagnostics"
 	"github.com/orzlee/displayKvm/internal/ipc"
+	"github.com/orzlee/displayKvm/internal/logging"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/scheduler"
 	"github.com/orzlee/displayKvm/internal/settings"
@@ -82,9 +83,11 @@ type runtimeManager struct {
 	requests         chan *managedCommit
 	drain            func(context.Context, *daemon.Daemon) error
 	registerSources  func(*daemon.Daemon, options) error
+	settingsMu       sync.Mutex
 	settingsWriter   *settings.Writer
 	settingsSnapshot settings.Snapshot
 	saveSettings     func(context.Context, settings.Document, settings.Revision) (settings.SaveResult, error)
+	logManager       *logging.Manager
 }
 
 func newRuntimeManager(opts options, instance *ipc.Instance, selected backend.Backend, schedules []scheduler.Schedule) *runtimeManager {
@@ -682,7 +685,11 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 		m.mu.Unlock()
 		return response, model.NewError(model.CodeBackendUnavailable, "运行代正在关停或已更换，请重新连接后查询", nil)
 	}
-	if request.Action != model.ManagementSnapshotAction && request.ExpectedGeneration != round.generation {
+	if request.Action != model.ManagementSnapshotAction &&
+		request.Action != model.ManagementLoggingGet &&
+		request.Action != model.ManagementLoggingSet &&
+		request.Action != model.ManagementLoggingClean &&
+		request.ExpectedGeneration != round.generation {
 		m.mu.Unlock()
 		return response, managementError("expected_generation", "草稿运行代已过期，请重新读取后编辑")
 	}
@@ -947,9 +954,10 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 				err = scheduler.ValidateSchedulesWithConfig(commit.cfg, round.schedules)
 			}
 			if err == nil && m.settingsWriter != nil {
-				m.mu.Lock()
+				// settingsSnapshot 由 settingsMu 保护，须与 updateLogging / saveCandidate 使用同一把锁。
+				m.settingsMu.Lock()
 				candidate := m.settingsSnapshot.Document
-				m.mu.Unlock()
+				m.settingsMu.Unlock()
 				if candidate.Kind == settings.Kind {
 					// 同步核验桌面快捷键等完整文档跨分区引用，避免到Apply落盘才失败。
 					candidate.Configuration = commit.cfg
@@ -1101,6 +1109,40 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 		}
 		if err := result.Validate(); err != nil {
 			return response, model.NewError(model.CodeInternal, "单屏输入测试结果无效", err)
+		}
+		response.Data, err = json.Marshal(result)
+		if err != nil {
+			return response, err
+		}
+	case model.ManagementLoggingGet:
+		if len(request.Data) != 0 || request.SessionID != "" || request.CommitID != "" || request.Confirmed {
+			return response, managementError("data", "读取后台日志配置不接受负载或会话参数")
+		}
+		state := m.currentLoggingState()
+		var err error
+		response.Data, err = json.Marshal(state)
+		if err != nil {
+			return response, err
+		}
+	case model.ManagementLoggingSet:
+		if request.SessionID != "" || request.CommitID != "" || request.Confirmed {
+			return response, managementError("data", "更新后台日志配置仅接受日志策略参数")
+		}
+		state, err := m.updateLogging(ctx, request.Data)
+		if err != nil {
+			return response, err
+		}
+		response.Data, err = json.Marshal(state)
+		if err != nil {
+			return response, err
+		}
+	case model.ManagementLoggingClean:
+		if request.SessionID != "" || request.CommitID != "" || request.Confirmed {
+			return response, managementError("data", "清理历史日志归档仅接受可选保留天数参数")
+		}
+		result, err := m.cleanLogs(request.Data)
+		if err != nil {
+			return response, err
 		}
 		response.Data, err = json.Marshal(result)
 		if err != nil {

@@ -1,0 +1,385 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/orzlee/displayKvm/internal/client"
+	"github.com/orzlee/displayKvm/internal/logging"
+	"github.com/orzlee/displayKvm/internal/model"
+	"github.com/orzlee/displayKvm/internal/settings"
+)
+
+func TestDaemonLoggingOnlineHotReconfigureNoLockConflictAndClean(t *testing.T) {
+	m, wanted, root := unifiedRuntimeFixture(t)
+
+	dir1 := filepath.Join(root, "logs-initial")
+	dir2 := filepath.Join(root, "logs-hot-switched")
+	wanted.Logging = settings.LoggingSettings{
+		Dir:           dir1,
+		Level:         logging.LevelWarn,
+		MaxSizeMB:     10,
+		AutoClean:     true,
+		RetentionDays: 7,
+	}
+	managementSetDocument(t, m, wanted)
+
+	logMgr, err := logging.New(wanted.Logging.ToLoggingConfig("displaykvmd"))
+	if err != nil {
+		t.Fatalf("初始化日志管理器失败: %v", err)
+	}
+	defer logMgr.Close()
+	m.logManager = logMgr
+
+	connection, snapshot := managementStart(t, m, wanted.Configuration, wanted.Rules, root)
+	initialGen := snapshot.Generation
+
+	// 证明守护进程在线期间确实持有 settings.json 排他写锁，外部直写会被拒绝。
+	externalStore, err := settings.NewStore(settings.Options{
+		Environment: func() (settings.Environment, error) {
+			return settings.Environment{ConfigDir: root, UID: os.Getuid()}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockCtx, cancelLock := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	_, lockErr := externalStore.OpenWriter(lockCtx, m.opts.settingsPath)
+	cancelLock()
+	if lockErr == nil {
+		t.Fatal("守护进程在线持锁期间，外部直接 OpenWriter 必须冲突失败")
+	}
+
+	// 1. 读取当前日志状态。
+	state, err := connection.LoggingState(context.Background())
+	if err != nil {
+		t.Fatalf("LoggingState 失败: %v", err)
+	}
+	if state.Config.Level != "warn" || state.EffectiveDir != dir1 || state.ActivePath != filepath.Join(dir1, "displaykvmd.log") {
+		t.Fatalf("初始日志状态异常: %+v", state)
+	}
+
+	// 2. 经 IPC 热更新到新目录 + debug 等级，验证不换代（不重启进程）、原子落盘且立即生效。
+	updated, err := connection.UpdateLogging(context.Background(), model.ManagementLoggingConfig{
+		Dir:           dir2,
+		Level:         "debug",
+		MaxSizeMB:     25,
+		AutoClean:     false,
+		RetentionDays: 3,
+	})
+	if err != nil {
+		t.Fatalf("UpdateLogging 失败: %v", err)
+	}
+	if updated.EffectiveDir != dir2 || updated.ActivePath != filepath.Join(dir2, "displaykvmd.log") || updated.Config.Level != "debug" {
+		t.Fatalf("热更新返回状态异常: %+v", updated)
+	}
+
+	// 确认运行代保持不变（原地热切换，无重建队列或重启）。
+	afterSnap, err := connection.Management(context.Background(), model.ManagementRequest{Action: model.ManagementSnapshotAction})
+	if err != nil || afterSnap.Generation != initialGen {
+		t.Fatalf("日志热更新不应重启运行代: before=%s after=%s err=%v", initialGen, afterSnap.Generation, err)
+	}
+
+	// 确认新目录 displaykvmd.log 能立即记录 debug 日志。
+	logMgr.Logger().Debug("hot-reconfigured-debug-event", "token", "secret-should-redact")
+	rawLog, err := os.ReadFile(filepath.Join(dir2, "displaykvmd.log"))
+	if err != nil {
+		t.Fatalf("读取新目录 displaykvmd.log 失败: %v", err)
+	}
+	if !strings.Contains(string(rawLog), "hot-reconfigured-debug-event") {
+		t.Fatalf("新目录日志未写入热切换后的 debug 记录: %s", string(rawLog))
+	}
+	if strings.Contains(string(rawLog), "secret-should-redact") {
+		t.Fatalf("日志未脱敏敏感 token: %s", string(rawLog))
+	}
+
+	// 确认磁盘 settings.json 已更新且保留原有配置与桌面偏好。
+	persistedSnap, err := externalStore.ReadFile(m.opts.settingsPath)
+	if err != nil {
+		t.Fatalf("读取落盘 settings.json 失败: %v", err)
+	}
+	if persistedSnap.Document.Logging.Dir != dir2 || persistedSnap.Document.Logging.Level != "debug" || persistedSnap.Document.Logging.MaxSizeMB != 25 || persistedSnap.Document.Logging.AutoClean || persistedSnap.Document.Logging.RetentionDays != 3 {
+		t.Fatalf("落盘 logging 分区不一致: %+v", persistedSnap.Document.Logging)
+	}
+	if persistedSnap.Document.Desktop.Language != "en" || len(persistedSnap.Document.Schedules) != len(wanted.Schedules) {
+		t.Fatalf("更新 logging 破坏了其他配置分区: %+v", persistedSnap.Document)
+	}
+
+	// 3. 并发调用 UpdateLogging 在 -race 下串行安全。
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		level := "info"
+		if i%2 == 0 {
+			level = "debug"
+		}
+		go func(lvl string) {
+			defer wg.Done()
+			_, callErr := connection.UpdateLogging(context.Background(), model.ManagementLoggingConfig{
+				Dir:           dir2,
+				Level:         lvl,
+				MaxSizeMB:     20,
+				AutoClean:     true,
+				RetentionDays: 5,
+			})
+			if callErr != nil {
+				errs <- callErr
+			}
+		}(level)
+	}
+	wg.Wait()
+	close(errs)
+	for callErr := range errs {
+		t.Fatalf("并发 UpdateLogging 出错: %v", callErr)
+	}
+
+	// 4. 立即清理仅删除受控白名单归档（displaykvmd / desktop），绝不误删活跃日志或无关文件。
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+	daemonArchive := filepath.Join(dir2, "displaykvmd-20200101-010203.log")
+	desktopArchive := filepath.Join(dir2, "desktop-20200101-010203.log")
+	unrelatedFile := filepath.Join(dir2, "unrelated-20200101-010203.log")
+	userNotes := filepath.Join(dir2, "notes.txt")
+	desktopActive := filepath.Join(dir2, "desktop.log")
+	for _, p := range []string{daemonArchive, desktopArchive, unrelatedFile, userNotes, desktopActive} {
+		if err := os.WriteFile(p, []byte("sample-log-data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cleanRes, err := connection.CleanLogs(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("CleanLogs 失败: %v", err)
+	}
+	if cleanRes.RemovedFiles != 2 || cleanRes.Dir != dir2 || cleanRes.FreedBytes != int64(2*len("sample-log-data")) {
+		t.Fatalf("CleanLogs 统计异常: %+v", cleanRes)
+	}
+	for _, shouldGone := range []string{daemonArchive, desktopArchive} {
+		if _, err := os.Stat(shouldGone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("受控过期归档未被清理: %s", shouldGone)
+		}
+	}
+	for _, shouldKeep := range []string{filepath.Join(dir2, "displaykvmd.log"), desktopActive, unrelatedFile, userNotes} {
+		if _, err := os.Stat(shouldKeep); err != nil {
+			t.Fatalf("活跃日志或无关文件被误删: %s (%v)", shouldKeep, err)
+		}
+	}
+}
+
+func TestDaemonLoggingUpdateRollsBackOnPersistFailure(t *testing.T) {
+	m, wanted, root := unifiedRuntimeFixture(t)
+	dir1 := filepath.Join(root, "logs-origin")
+	dir2 := filepath.Join(root, "logs-rollback")
+	wanted.Logging = settings.LoggingSettings{
+		Dir:           dir1,
+		Level:         logging.LevelWarn,
+		MaxSizeMB:     10,
+		AutoClean:     true,
+		RetentionDays: 7,
+	}
+	managementSetDocument(t, m, wanted)
+
+	logMgr, err := logging.New(wanted.Logging.ToLoggingConfig("displaykvmd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logMgr.Close()
+	m.logManager = logMgr
+
+	// 模拟磁盘落盘失败，验证 logManager 自动回滚至 dir1 + warn。
+	m.saveSettings = func(context.Context, settings.Document, settings.Revision) (settings.SaveResult, error) {
+		return settings.SaveResult{Saved: known(false)}, model.NewError(model.CodeIO, "模拟磁盘写入失败", nil)
+	}
+
+	connection, _ := managementStart(t, m, wanted.Configuration, wanted.Rules, root)
+	if _, err := connection.UpdateLogging(context.Background(), model.ManagementLoggingConfig{
+		Dir:           dir2,
+		Level:         "debug",
+		MaxSizeMB:     20,
+		AutoClean:     false,
+		RetentionDays: 1,
+	}); err == nil {
+		t.Fatal("磁盘保存失败时 UpdateLogging 必须返回错误")
+	}
+
+	if got := logMgr.EffectiveConfig(); got.Dir != dir1 || got.Level != logging.LevelWarn {
+		t.Fatalf("保存失败后 logManager 未回滚至原配置: got=%+v", got)
+	}
+
+	// 若目标目录实为普通文件，必须在落盘前被拒绝。
+	blockingFile := filepath.Join(root, "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connection.UpdateLogging(context.Background(), model.ManagementLoggingConfig{
+		Dir:           blockingFile,
+		Level:         "info",
+		MaxSizeMB:     10,
+		AutoClean:     true,
+		RetentionDays: 7,
+	}); err == nil {
+		t.Fatal("目标路径为普通文件时必须拒绝切换")
+	}
+}
+
+func TestDaemonBootstrapAndLoadedLoggingFallback(t *testing.T) {
+	// 启动兜底初始化 -> 加载自定义配置后热切换 -> 无需 stdout/stderr 即可落盘 displaykvmd.log。
+	mgr, cleanup := initBootstrapLogging("displaykvmd")
+	defer cleanup()
+	if mgr == nil {
+		t.Fatal("兜底日志管理器初始化失败")
+	}
+	if mgr.EffectiveConfig().Dir != logging.DefaultDir() || mgr.EffectiveConfig().Level != logging.LevelWarn {
+		t.Fatalf("兜底配置不符合默认临时目录+warn策略: %+v", mgr.EffectiveConfig())
+	}
+
+	targetDir := filepath.Join(t.TempDir(), "daemon-run-logs")
+	loadedCfg := settings.LoggingSettings{
+		Dir:           targetDir,
+		Level:         logging.LevelInfo,
+		MaxSizeMB:     15,
+		AutoClean:     true,
+		RetentionDays: 7,
+	}
+	mgr = applyLoadedLogging(mgr, loadedCfg, "displaykvmd")
+	mgr.Logger().Info("daemon-detached-bootstrap-ok")
+
+	data, err := os.ReadFile(filepath.Join(targetDir, "displaykvmd.log"))
+	if err != nil {
+		t.Fatalf("读取热切换后的 displaykvmd.log 失败: %v", err)
+	}
+	if !strings.Contains(string(data), "daemon-detached-bootstrap-ok") {
+		t.Fatalf("未在 displaykvmd.log 中找到预期日志: %s", string(data))
+	}
+}
+
+func TestDaemonPrepareConfigConcurrentWithUpdateLoggingRace(t *testing.T) {
+	m, wanted, root := unifiedRuntimeFixture(t)
+	logDir := filepath.Join(root, "logs-race")
+	wanted.Logging = settings.LoggingSettings{
+		Dir:           logDir,
+		Level:         logging.LevelWarn,
+		MaxSizeMB:     10,
+		AutoClean:     true,
+		RetentionDays: 7,
+	}
+	managementSetDocument(t, m, wanted)
+
+	logMgr, err := logging.New(wanted.Logging.ToLoggingConfig("displaykvmd"))
+	if err != nil {
+		t.Fatalf("初始化日志管理器失败: %v", err)
+	}
+	defer logMgr.Close()
+	m.logManager = logMgr
+
+	connection, snapshot := managementStart(t, m, wanted.Configuration, wanted.Rules, root)
+	encodedCfg, err := encodeManagedConfig(wanted.Configuration)
+	if err != nil {
+		t.Fatalf("序列化配置失败: %v", err)
+	}
+
+	const iterations = 10
+	var wg sync.WaitGroup
+	errs := make(chan error, iterations*4)
+
+	// 并发触发 ManagementPrepareConfig（读 m.settingsSnapshot.Document）与 UpdateLogging（写 m.settingsSnapshot），
+	// 在 -race 下验证两者严格共用 m.settingsMu，不存在数据竞争。
+	for worker := 0; worker < 2; worker++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				commitID, cidErr := client.NewCommitID(snapshot.Generation)
+				if cidErr != nil {
+					errs <- fmt.Errorf("prepare worker=%d iter=%d commitID: %w", id, i, cidErr)
+					return
+				}
+				if _, callErr := connection.Management(context.Background(), model.ManagementRequest{
+					Action:             model.ManagementPrepareConfig,
+					ExpectedGeneration: snapshot.Generation,
+					CommitID:           commitID,
+					Data:               encodedCfg,
+				}); callErr != nil {
+					errs <- fmt.Errorf("prepare worker=%d iter=%d: %w", id, i, callErr)
+					return
+				}
+			}
+		}(worker)
+	}
+	for worker := 0; worker < 2; worker++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				lvl := "info"
+				if (id+i)%2 == 0 {
+					lvl = "debug"
+				}
+				if _, callErr := connection.UpdateLogging(context.Background(), model.ManagementLoggingConfig{
+					Dir:           logDir,
+					Level:         lvl,
+					MaxSizeMB:     10 + (i % 5),
+					AutoClean:     i%2 == 0,
+					RetentionDays: 7,
+				}); callErr != nil {
+					errs <- fmt.Errorf("updateLogging worker=%d iter=%d: %w", id, i, callErr)
+					return
+				}
+			}
+		}(worker)
+	}
+
+	wg.Wait()
+	close(errs)
+	for callErr := range errs {
+		t.Fatalf("并发 PrepareConfig 与 UpdateLogging 失败: %v", callErr)
+	}
+}
+
+func TestRuntimeManagerCloseLoggingClosesDynamicallyCreatedManager(t *testing.T) {
+	m, wanted, root := unifiedRuntimeFixture(t)
+	logDir := filepath.Join(root, "logs-dynamic")
+	managementSetDocument(t, m, wanted)
+	// 模拟启动阶段日志初始化失败（manager.logManager 为 nil），由运行期 updateLogging 动态创建。
+	m.logManager = nil
+
+	connection, _ := managementStart(t, m, wanted.Configuration, wanted.Rules, root)
+	if _, err := connection.UpdateLogging(context.Background(), model.ManagementLoggingConfig{
+		Dir:           logDir,
+		Level:         "info",
+		MaxSizeMB:     10,
+		AutoClean:     true,
+		RetentionDays: 7,
+	}); err != nil {
+		t.Fatalf("动态创建 logManager 的 UpdateLogging 失败: %v", err)
+	}
+
+	m.settingsMu.Lock()
+	created := m.logManager
+	m.settingsMu.Unlock()
+	if created == nil {
+		t.Fatal("UpdateLogging 后 manager.logManager 应已被创建")
+	}
+
+	m.closeLogging()
+
+	m.settingsMu.Lock()
+	after := m.logManager
+	m.settingsMu.Unlock()
+	if after != nil {
+		t.Fatal("closeLogging 后 manager.logManager 应置空")
+	}
+	if err := created.Reconfigure(logging.DefaultConfig()); !errors.Is(err, logging.ErrClosed) {
+		t.Fatalf("closeLogging 未实际关闭运行期新建的 logManager: got=%v want=%v", err, logging.ErrClosed)
+	}
+}

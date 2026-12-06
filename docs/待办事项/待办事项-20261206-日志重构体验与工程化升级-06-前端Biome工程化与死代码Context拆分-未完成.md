@@ -24,7 +24,7 @@
 - 写入范围：`desktop/frontend/package.json`、`desktop/frontend/package-lock.json`、`desktop/frontend/biome.json`、`desktop/frontend/src/context/`、`desktop/frontend/src/lib/`、`desktop/frontend/src/types/`、`desktop/frontend/src/pages/core/DisplaysCommitModal.tsx`（删除）、`desktop/frontend/src/pages/core/TargetsCommitModal.tsx`（删除），以及因 Biome 规则或 Context 拆分的必要导入适配。
 
 ## 前置依赖与开始条件
-- 前置任务：[20261206-日志重构体验与工程化升级-02](待办事项-20261206-日志重构体验与工程化升级-02-日志配置模型与双端热生效接入-未完成.md)
+- 前置任务：[20261206-日志重构体验与工程化升级-02](../完成事项/2026-12-07/日志重构体验与工程化升级/待办事项-20261206-日志重构体验与工程化升级-02-日志配置模型与双端热生效接入-已完成.md)
 - 外部前提：无
 - 必需交付物与调度依据：日志系统已于步 1–2 完成；本任务位于 `desktop/frontend/`，与步 3 另一任务（Go Windows 安全底座）文件范围与工具链完全独立，可同一步并行实施与独立验证。
 
