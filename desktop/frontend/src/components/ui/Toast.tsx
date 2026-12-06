@@ -1,6 +1,6 @@
-import React from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
-import type { ToastItem, ToastTone } from '../../context/AppContext';
+import type React from 'react';
+import type { ToastItem, ToastTone } from '../../context/ToastContext';
 
 export interface ToastViewportProps {
   toasts: ToastItem[];
@@ -9,8 +9,12 @@ export interface ToastViewportProps {
 
 const ICON_MAP: Record<ToastTone, React.ReactNode> = {
   info: <Info className="h-4 w-4 text-[var(--accent)] shrink-0" aria-hidden="true" />,
-  success: <CheckCircle2 className="h-4 w-4 text-[var(--success-dot)] shrink-0" aria-hidden="true" />,
-  warning: <AlertTriangle className="h-4 w-4 text-[var(--warning-dot)] shrink-0" aria-hidden="true" />,
+  success: (
+    <CheckCircle2 className="h-4 w-4 text-[var(--success-dot)] shrink-0" aria-hidden="true" />
+  ),
+  warning: (
+    <AlertTriangle className="h-4 w-4 text-[var(--warning-dot)] shrink-0" aria-hidden="true" />
+  ),
   danger: <AlertCircle className="h-4 w-4 text-[var(--danger-dot)] shrink-0" aria-hidden="true" />,
 };
 

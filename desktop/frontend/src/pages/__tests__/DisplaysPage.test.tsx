@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppProvider } from '../../context/AppContext';
 import { setToken } from '../../lib/api';
-import { VCP_CODE, type BootstrapResponse, type DisplaysStateResponse } from '../../types/api';
+import { type BootstrapResponse, type DisplaysStateResponse, VCP_CODE } from '../../types/api';
 import { clearDisplayVcpCache } from '../core/DisplayVcpStrip';
 import { DisplaysPage } from '../DisplaysPage';
 
@@ -83,7 +83,13 @@ function makeDisplaysState(overrides?: Partial<DisplaysStateResponse>): Displays
       },
     ],
     candidates: [],
-    targets: [{ id: 'tgt-work', name: 'Work MacBook', inputs: [{ display_id: 'disp-main', scheme_id: 'in-1' }] }],
+    targets: [
+      {
+        id: 'tgt-work',
+        name: 'Work MacBook',
+        inputs: [{ display_id: 'disp-main', scheme_id: 'in-1' }],
+      },
+    ],
     input_schemes: [{ id: 'in-1', protocol: 'vcp', vcp_code: 0x60, value: 15 }],
     input_presets: [
       { id: 'dp1', label: 'DisplayPort 1', protocol: 'vcp', vcp_code: 0x60, value: 15 },
@@ -198,7 +204,9 @@ describe('DisplaysPage', () => {
     await waitFor(() => {
       expect(probeBodies).toEqual([{ force: false }]);
       expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC 正常');
-      expect(screen.getByTestId('display-current-input').textContent).toContain('DisplayPort 1 (15)');
+      expect(screen.getByTestId('display-current-input').textContent).toContain(
+        'DisplayPort 1 (15)',
+      );
     });
 
     // 切换至 DDC 读回不可用的歧义显示器，验证显式状态、原因与歧义告警
@@ -208,7 +216,9 @@ describe('DisplaysPage', () => {
       expect(screen.getByTestId('display-ddc-message').textContent).toContain(
         'HDMI hub does not support DDC/CI readback',
       );
-      expect(screen.getByTestId('display-current-input').textContent).toContain('无法读回（仍可尝试切换）');
+      expect(screen.getByTestId('display-current-input').textContent).toContain(
+        '无法读回（仍可尝试切换）',
+      );
       expect(screen.getByText(/Multiple identical monitors matched/)).toBeTruthy();
     });
 
@@ -329,7 +339,8 @@ describe('DisplaysPage', () => {
       const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
       if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(currentState);
-      if (url === '/api/v1/displays/probe-all' && method === 'POST') return jsonResponse(currentState);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST')
+        return jsonResponse(currentState);
       if (url === '/api/v1/displays/disp-main/schemes' && method === 'POST') {
         const body = JSON.parse(String(init?.body)) as {
           name?: string;
@@ -400,7 +411,9 @@ describe('DisplaysPage', () => {
 
     // 2. 标准 DDC/CI 模式下默认占位符 15，选 HDMI 2 (18) 后提交固定 vcp_code: 96 (0x60)
     const addForm = screen.getByTestId('add-port-form');
-    const valueInput = within(addForm).getByLabelText('输入值（十进制或 0x 十六进制）') as HTMLInputElement;
+    const valueInput = within(addForm).getByLabelText(
+      '输入值（十进制或 0x 十六进制）',
+    ) as HTMLInputElement;
     expect(valueInput.placeholder).toBe('15');
     expect(valueInput.value).toBe('15');
     expect(within(addForm).getByTestId('protocol-guidance').textContent).toContain('VCP 0x60');
@@ -411,7 +424,9 @@ describe('DisplaysPage', () => {
     expect(valueInput.placeholder).toBe('208');
     expect(within(addForm).queryByLabelText('VCP 特性码')).toBeNull();
     expect(within(addForm).getByTestId('protocol-guidance').textContent).toContain('0x50 / 0xF4');
-    expect(within(addForm).getByTestId('lg-display-unsupported-hint').textContent).toContain('lg_input_alt');
+    expect(within(addForm).getByTestId('lg-display-unsupported-hint').textContent).toContain(
+      'lg_input_alt',
+    );
 
     const presetsList = within(addForm).getByTestId('port-presets-list');
     expect(within(presetsList).getByRole('button', { name: 'HDMI 1 (144)' })).toBeTruthy();
@@ -486,7 +501,8 @@ describe('DisplaysPage', () => {
       const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
       if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(probedState);
-      if (url === '/api/v1/displays/probe-all' && method === 'POST') return jsonResponse(probedState);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST')
+        return jsonResponse(probedState);
       if (url === '/api/v1/displays/disp-main/test-input' && method === 'POST') {
         testCall += 1;
         if (testCall === 1) {
@@ -536,7 +552,9 @@ describe('DisplaysPage', () => {
     await waitFor(() => {
       const feedback = screen.getByTestId('test-input-result');
       expect(feedback.textContent).toContain('输入切换测试失败');
-      expect(screen.getByTestId('test-input-detail').textContent).toContain('DDC communication failure');
+      expect(screen.getByTestId('test-input-detail').textContent).toContain(
+        'DDC communication failure',
+      );
     });
   });
 
@@ -552,7 +570,8 @@ describe('DisplaysPage', () => {
       const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
       if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(probedState);
-      if (url === '/api/v1/displays/probe-all' && method === 'POST') return jsonResponse(probedState);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST')
+        return jsonResponse(probedState);
 
       if (url.startsWith('/api/v1/displays/disp-main/vcp') && method === 'GET') {
         inFlight++;
@@ -601,7 +620,12 @@ describe('DisplaysPage', () => {
             display_id: 'disp-main',
             code: body.code,
             value: body.value,
-            observation: { code: body.code, value: body.value, max_value: 100, observed_at: '2026-12-01T10:00:05Z' },
+            observation: {
+              code: body.code,
+              value: body.value,
+              max_value: 100,
+              observed_at: '2026-12-01T10:00:05Z',
+            },
           },
         });
       }

@@ -188,12 +188,18 @@ describe('SettingsPage', () => {
 
     // 2. 校验独立自启开关状态（Service 可用，Desktop 不可用禁用）
     await waitFor(() => {
-      const serviceSwitch = document.getElementById('settings-service-autostart') as HTMLButtonElement;
-      const desktopSwitch = document.getElementById('settings-desktop-autostart') as HTMLButtonElement;
+      const serviceSwitch = document.getElementById(
+        'settings-service-autostart',
+      ) as HTMLButtonElement;
+      const desktopSwitch = document.getElementById(
+        'settings-desktop-autostart',
+      ) as HTMLButtonElement;
       expect(serviceSwitch.disabled).toBe(false);
       expect(desktopSwitch.disabled).toBe(true);
     });
-    fireEvent.click(document.getElementById('settings-service-autostart')!);
+    const serviceSwitchBtn = document.getElementById('settings-service-autostart');
+    expect(serviceSwitchBtn).not.toBeNull();
+    if (serviceSwitchBtn) fireEvent.click(serviceSwitchBtn);
     await waitFor(() => {
       expect(settingsPutPayloads.some((p) => p.service_enabled === true)).toBe(true);
     });
@@ -285,7 +291,9 @@ describe('SettingsPage', () => {
     });
 
     // 切换语言
-    fireEvent.click(document.getElementById('settings-language-select')!);
+    const langSelectBtn = document.getElementById('settings-language-select');
+    expect(langSelectBtn).not.toBeNull();
+    if (langSelectBtn) fireEvent.click(langSelectBtn);
     fireEvent.click(screen.getByRole('option', { name: '简体中文 (zh-CN)' }));
     await waitFor(() => {
       expect(languagePayload).toEqual({ language: 'zh-CN' });
@@ -350,7 +358,9 @@ describe('SettingsPage', () => {
     fireEvent.click(screen.getByTestId('settings-daemon-toggle'));
     await waitFor(() => {
       expect(stopCalls).toBe(1);
-      expect(screen.getByTestId('settings-daemon-toggle').getAttribute('aria-checked')).toBe('false');
+      expect(screen.getByTestId('settings-daemon-toggle').getAttribute('aria-checked')).toBe(
+        'false',
+      );
       expect(screen.getByText('已停止')).toBeTruthy();
     });
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -359,7 +369,9 @@ describe('SettingsPage', () => {
     fireEvent.click(screen.getByTestId('settings-daemon-toggle'));
     await waitFor(() => {
       expect(startCalls).toBe(1);
-      expect(screen.getByTestId('settings-daemon-toggle').getAttribute('aria-checked')).toBe('true');
+      expect(screen.getByTestId('settings-daemon-toggle').getAttribute('aria-checked')).toBe(
+        'true',
+      );
       expect(screen.getByText('运行中')).toBeTruthy();
     });
   });

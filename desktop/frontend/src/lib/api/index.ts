@@ -1,0 +1,29 @@
+import { automationApi } from './automation';
+import { diagnosticsApi } from './diagnostics';
+import { displaysApi } from './displays';
+import { hotkeysApi } from './hotkeys';
+import { loggingApi } from './logging';
+import { settingsApi } from './settings';
+import { targetsApi } from './targets';
+import { workbenchApi } from './workbench';
+
+export { automationApi } from './automation';
+export { ApiError, getToken, setToken, TOKEN_HEADER } from './client';
+export { diagnosticsApi } from './diagnostics';
+export { displaysApi } from './displays';
+export { hotkeysApi } from './hotkeys';
+export { loggingApi } from './logging';
+export { settingsApi } from './settings';
+export { targetsApi } from './targets';
+export { workbenchApi } from './workbench';
+
+export const api = {
+  ...workbenchApi,
+  ...displaysApi,
+  ...targetsApi,
+  ...automationApi,
+  ...hotkeysApi,
+  ...diagnosticsApi,
+  ...settingsApi,
+  ...loggingApi,
+};

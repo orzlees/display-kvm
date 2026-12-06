@@ -76,7 +76,9 @@ function makeConnectedWorkbench(overrides?: Partial<WorkbenchResponse>): Workben
       },
     ],
     unconfigured_count: 0,
-    start_commands: ['displaykvmd --config ~/Library/Application\\ Support/DisplayKVM/settings.json'],
+    start_commands: [
+      'displaykvmd --config ~/Library/Application\\ Support/DisplayKVM/settings.json',
+    ],
     ...overrides,
   };
 }

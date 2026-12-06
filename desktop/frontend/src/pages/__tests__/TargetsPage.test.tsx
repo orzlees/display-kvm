@@ -247,7 +247,9 @@ describe('TargetsPage', () => {
     });
 
     // 放弃更改恢复服务器快照（不调用 window.confirm）
-    fireEvent.click(within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '放弃更改' }));
+    fireEvent.click(
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '放弃更改' }),
+    );
     await waitFor(() => {
       expect(screen.queryByTestId('draft-save-bar')).toBeNull();
       expect(screen.getByTestId('targets-matrix')).toBeTruthy();

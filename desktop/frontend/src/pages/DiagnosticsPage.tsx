@@ -1,4 +1,3 @@
-import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -12,11 +11,12 @@ import {
   RefreshCw,
   WifiOff,
 } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
-import { Badge, Button, Card, CardHeader, EmptyState, SkeletonCard } from '../components/ui';
 import type { BadgeTone } from '../components/ui';
+import { Badge, Button, Card, CardHeader, EmptyState, SkeletonCard } from '../components/ui';
 import { useApp } from '../context/AppContext';
-import { api, ApiError } from '../lib/api';
+import { ApiError, api } from '../lib/api';
 import type {
   DiagnosticsHealth,
   DiagnosticsStateResponse,
@@ -70,8 +70,16 @@ function hasDisplayIssues(diag: HardwareDiagnostic): boolean {
 }
 
 export function DiagnosticsPage() {
-  const { daemon, loading: appLoading, startDaemon, startingDaemon, reconnect, t, locale, toast } =
-    useApp();
+  const {
+    daemon,
+    loading: appLoading,
+    startDaemon,
+    startingDaemon,
+    reconnect,
+    t,
+    locale,
+    toast,
+  } = useApp();
 
   const [loading, setLoading] = useState(true);
   const [state, setState] = useState<DiagnosticsStateResponse | null>(null);
@@ -300,11 +308,15 @@ export function DiagnosticsPage() {
 
               <dl className="space-y-2 text-[12.5px]">
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-[var(--text-secondary)]">{t('diagnostics.platform', 'Platform')}</dt>
+                  <dt className="text-[var(--text-secondary)]">
+                    {t('diagnostics.platform', 'Platform')}
+                  </dt>
                   <dd className="font-mono text-[var(--text-primary)]">{state.platform}</dd>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-[var(--text-secondary)]">{t('diagnostics.last_run', 'Last Run')}</dt>
+                  <dt className="text-[var(--text-secondary)]">
+                    {t('diagnostics.last_run', 'Last Run')}
+                  </dt>
                   <dd className="tabular-nums text-[var(--text-primary)]">
                     {state.last_run_at ? formatTimestamp(state.last_run_at, locale) : '—'}
                   </dd>
@@ -312,7 +324,9 @@ export function DiagnosticsPage() {
                 {state.backend && (
                   <>
                     <div className="flex items-center justify-between gap-2">
-                      <dt className="text-[var(--text-secondary)]">{t('devices.backend', 'Control Backend')}</dt>
+                      <dt className="text-[var(--text-secondary)]">
+                        {t('devices.backend', 'Control Backend')}
+                      </dt>
                       <dd>
                         <Badge tone={state.backend.Available ? 'success' : 'danger'} size="sm">
                           {state.backend.Available
@@ -322,7 +336,9 @@ export function DiagnosticsPage() {
                       </dd>
                     </div>
                     <div className="flex items-center justify-between gap-2">
-                      <dt className="text-[var(--text-secondary)]">{t('displays.configured', 'Detected Devices')}</dt>
+                      <dt className="text-[var(--text-secondary)]">
+                        {t('displays.configured', 'Detected Devices')}
+                      </dt>
                       <dd className="tabular-nums font-medium text-[var(--text-primary)]">
                         {state.backend.Devices?.length ?? 0}
                       </dd>
@@ -352,11 +368,16 @@ export function DiagnosticsPage() {
             <Card>
               <CardHeader
                 title={t('diagnostics.capabilities', 'Platform Capabilities')}
-                description={t('diagnostics.timer_state', 'OS event sources and timer runtime health.')}
+                description={t(
+                  'diagnostics.timer_state',
+                  'OS event sources and timer runtime health.',
+                )}
                 action={
                   <Badge tone={state.timer.running ? 'success' : 'neutral'} dot size="sm">
                     <Cpu className="h-3 w-3" />
-                    {state.timer.running ? t('common.active', 'Timer Active') : t('common.inactive', 'Timer Idle')}
+                    {state.timer.running
+                      ? t('common.active', 'Timer Active')
+                      : t('common.inactive', 'Timer Idle')}
                   </Badge>
                 }
               />
@@ -377,7 +398,9 @@ export function DiagnosticsPage() {
                           {t(`rules.event.${cap.kind}`, cap.kind)}
                         </div>
                         {cap.reason && (
-                          <div className="text-[11.5px] text-[var(--text-secondary)]">{cap.reason}</div>
+                          <div className="text-[11.5px] text-[var(--text-secondary)]">
+                            {cap.reason}
+                          </div>
                         )}
                       </div>
                       <Badge tone={cap.available ? 'success' : 'warning'} size="sm">
@@ -396,7 +419,10 @@ export function DiagnosticsPage() {
           <Card>
             <CardHeader
               title={t('diagnostics.per_display', 'Per-Display Diagnostics')}
-              description={t('devices.advanced_description', 'Run targeted identity, capability, and readback checks per display.')}
+              description={t(
+                'devices.advanced_description',
+                'Run targeted identity, capability, and readback checks per display.',
+              )}
             />
 
             {state.displays.length === 0 ? (
@@ -424,9 +450,15 @@ export function DiagnosticsPage() {
                           <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
                             {disp.name || disp.id}
                           </span>
-                          <span className="font-mono text-[11.5px] text-[var(--text-tertiary)]">{disp.id}</span>
+                          <span className="font-mono text-[11.5px] text-[var(--text-tertiary)]">
+                            {disp.id}
+                          </span>
                           {diag && (
-                            <Badge tone={hasDisplayIssues(diag) ? 'warning' : 'success'} dot size="sm">
+                            <Badge
+                              tone={hasDisplayIssues(diag) ? 'warning' : 'success'}
+                              dot
+                              size="sm"
+                            >
                               {hasDisplayIssues(diag)
                                 ? t('diagnostics.health.degraded', 'Issue Detected')
                                 : t('diagnostics.health.healthy', 'OK')}
@@ -474,7 +506,8 @@ export function DiagnosticsPage() {
                               ) : (
                                 <AlertTriangle className="h-3 w-3" />
                               )}
-                              CanCalibrate: {diag.CanCalibrate ? t('common.yes', 'Yes') : t('common.no', 'No')}
+                              CanCalibrate:{' '}
+                              {diag.CanCalibrate ? t('common.yes', 'Yes') : t('common.no', 'No')}
                             </Badge>
                             <Badge tone="neutral" size="sm">
                               Confidence: {diag.InputConfidence}
@@ -493,13 +526,22 @@ export function DiagnosticsPage() {
 
                           {diag.Note && <p className="text-[var(--text-secondary)]">{diag.Note}</p>}
 
-                          {(diag.BackendIssue || diag.IdentityIssue || diag.CapabilityIssue || diag.ObservationIssue) && (
+                          {(diag.BackendIssue ||
+                            diag.IdentityIssue ||
+                            diag.CapabilityIssue ||
+                            diag.ObservationIssue) && (
                             <div className="space-y-1 text-[var(--danger)]">
                               {diag.BackendIssue && <div>Backend: {diag.BackendIssue.message}</div>}
-                              {diag.IdentityIssue && <div>Identity: {diag.IdentityIssue.message}</div>}
-                              {diag.CapabilityIssue && <div>Capability: {diag.CapabilityIssue.message}</div>}
+                              {diag.IdentityIssue && (
+                                <div>Identity: {diag.IdentityIssue.message}</div>
+                              )}
+                              {diag.CapabilityIssue && (
+                                <div>Capability: {diag.CapabilityIssue.message}</div>
+                              )}
                               {diag.ObservationIssue && (
-                                <div className="text-[var(--warning)]">Readback: {diag.ObservationIssue.message}</div>
+                                <div className="text-[var(--warning)]">
+                                  Readback: {diag.ObservationIssue.message}
+                                </div>
                               )}
                             </div>
                           )}
@@ -534,7 +576,10 @@ export function DiagnosticsPage() {
                   {t('diagnostics.raw_details', 'Structured Raw Diagnostics')}
                 </h3>
                 <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                  {t('common.original_detail', 'Inspect raw backend, capabilities, and timer fields.')}
+                  {t(
+                    'common.original_detail',
+                    'Inspect raw backend, capabilities, and timer fields.',
+                  )}
                 </p>
               </div>
               {backendRawOpen ? (

@@ -1,4 +1,3 @@
-import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
@@ -10,6 +9,8 @@ import {
   Save,
   Trash2,
 } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import type { SelectOption } from '../../components/ui';
 import {
   Badge,
   Button,
@@ -22,14 +23,9 @@ import {
   Select,
   Switch,
 } from '../../components/ui';
-import type { SelectOption } from '../../components/ui';
 import { useApp } from '../../context/AppContext';
-import { api, ApiError } from '../../lib/api';
-import type {
-  ScheduleItem,
-  SchedulesStateResponse,
-  SwitchRequest,
-} from '../../types/api';
+import { ApiError, api } from '../../lib/api';
+import type { ScheduleItem, SchedulesStateResponse, SwitchRequest } from '../../types/api';
 import { formatOptionName, formatTimestamp, summarizeSwitchScope } from './formatters';
 import { detectLocalTimezone, listTimezones } from './timezones';
 
@@ -71,7 +67,7 @@ function createEmptyScheduleForm(state: SchedulesStateResponse): ScheduleFormSta
 }
 
 function scheduleToForm(item: ScheduleItem, state: SchedulesStateResponse): ScheduleFormState {
-  const hasAction = Boolean(item.action && item.action.target_id);
+  const hasAction = Boolean(item.action?.target_id);
   let scope: ScopeMode = 'all';
   if (item.action?.group_id) {
     scope = 'group';
@@ -142,7 +138,9 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
     sun: t('automation.weekday.sun', 'Sun'),
   };
 
-  const buildScheduleFromForm = (draft: ScheduleFormState): { item?: ScheduleItem; error?: string } => {
+  const buildScheduleFromForm = (
+    draft: ScheduleFormState,
+  ): { item?: ScheduleItem; error?: string } => {
     const id = draft.id.trim();
     if (!id) {
       return { error: t('schedules.id', 'Schedule ID is required.') };
@@ -196,7 +194,9 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
     const item = built.item;
     if (draft.isNew) {
       if (state.schedules.some((existing) => existing.id === item.id)) {
-        return { error: t('automation.duplicate_schedule_id', 'A schedule with this ID already exists.') };
+        return {
+          error: t('automation.duplicate_schedule_id', 'A schedule with this ID already exists.'),
+        };
       }
       return { schedules: [...state.schedules, item], item };
     }
@@ -377,16 +377,30 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
               <span className="text-[12px] text-[var(--text-secondary)]">{state.timer.reason}</span>
             )}
           </div>
-          <Button size="sm" variant="ghost" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => void onRefresh()}>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<RefreshCw className="h-3.5 w-3.5" />}
+            onClick={() => void onRefresh()}
+          >
             {t('common.refresh', 'Refresh')}
           </Button>
         </div>
       </Card>
 
       {!state.writable && (
-        <Card subtle padding="sm" className="flex items-center gap-2 text-[12.5px] text-[var(--warning)]">
+        <Card
+          subtle
+          padding="sm"
+          className="flex items-center gap-2 text-[12.5px] text-[var(--warning)]"
+        >
           <AlertTriangle className="h-4 w-4 shrink-0" />
-          <span>{t('schedules.readonly_path', 'Schedules are read-only because no writable schedules file is configured.')}</span>
+          <span>
+            {t(
+              'schedules.readonly_path',
+              'Schedules are read-only because no writable schedules file is configured.',
+            )}
+          </span>
         </Card>
       )}
 
@@ -394,7 +408,10 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
       <Card>
         <CardHeader
           title={t('schedules.your_schedules', 'Schedules')}
-          description={t('schedules.description', 'Schedule daily input switches with explicit IANA timezones.')}
+          description={t(
+            'schedules.description',
+            'Schedule daily input switches with explicit IANA timezones.',
+          )}
           action={
             <Button
               variant="primary"
@@ -417,7 +434,10 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
             compact
             icon={<CalendarClock className="h-5 w-5" />}
             title={t('automation.empty_schedules', 'No schedules configured')}
-            description={t('schedules.empty_hint', 'Create a daily schedule to switch to a target automatically.')}
+            description={t(
+              'schedules.empty_hint',
+              'Create a daily schedule to switch to a target automatically.',
+            )}
           />
         ) : (
           <div className="space-y-2.5">
@@ -446,12 +466,16 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
                       <span className="font-mono text-[14px] font-semibold text-[var(--text-primary)] tabular-nums">
                         {item.time}
                       </span>
-                      <span className="text-[13px] font-semibold text-[var(--text-primary)]">{item.id}</span>
+                      <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                        {item.id}
+                      </span>
                       <Badge tone="neutral" size="sm">
                         {item.timezone}
                       </Badge>
                       <Badge tone={item.enabled ? 'success' : 'neutral'} dot size="sm">
-                        {item.enabled ? t('common.enabled', 'Enabled') : t('common.disabled', 'Disabled')}
+                        {item.enabled
+                          ? t('common.enabled', 'Enabled')
+                          : t('common.disabled', 'Disabled')}
                       </Badge>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-secondary)]">
@@ -510,8 +534,15 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
       {form && (
         <Card>
           <CardHeader
-            title={form.isNew ? t('schedules.add', 'Add Schedule') : `${t('schedules.edit', 'Edit Schedule')}: ${form.id}`}
-            description={t('schedules.start_hint', 'Configure time, IANA timezone, and direct switch target.')}
+            title={
+              form.isNew
+                ? t('schedules.add', 'Add Schedule')
+                : `${t('schedules.edit', 'Edit Schedule')}: ${form.id}`
+            }
+            description={t(
+              'schedules.start_hint',
+              'Configure time, IANA timezone, and direct switch target.',
+            )}
             action={
               <Switch
                 checked={form.enabled}
@@ -537,7 +568,9 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
                   disabled={!form.isNew}
                   placeholder="e.g. morning-work"
                   value={form.id}
-                  onChange={(ev) => setForm((prev) => (prev ? { ...prev, id: ev.target.value } : prev))}
+                  onChange={(ev) =>
+                    setForm((prev) => (prev ? { ...prev, id: ev.target.value } : prev))
+                  }
                 />
               </div>
 
@@ -553,7 +586,9 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
                   type="time"
                   className="dk-input tabular-nums font-mono"
                   value={form.time}
-                  onChange={(ev) => setForm((prev) => (prev ? { ...prev, time: ev.target.value } : prev))}
+                  onChange={(ev) =>
+                    setForm((prev) => (prev ? { ...prev, time: ev.target.value } : prev))
+                  }
                 />
               </div>
             </div>
@@ -565,10 +600,16 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
                   {t('schedules.daily', 'Repeat Days')}
                 </span>
                 <span className="text-[11.5px] text-[var(--text-tertiary)]">
-                  {t('automation.daily_schedule_note', 'Daemon schedules run daily at the configured wall-clock time.')}
+                  {t(
+                    'automation.daily_schedule_note',
+                    'Daemon schedules run daily at the configured wall-clock time.',
+                  )}
                 </span>
               </div>
-              <div className="flex flex-wrap gap-1.5" role="group" aria-label={t('schedules.daily', 'Repeat Days')}>
+              <fieldset
+                className="flex flex-wrap gap-1.5 border-0 p-0 m-0"
+                aria-label={t('schedules.daily', 'Repeat Days')}
+              >
                 {WEEKDAY_KEYS.map((day) => {
                   const selected = form.weekdays.includes(day);
                   return (
@@ -588,7 +629,7 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
                     </button>
                   );
                 })}
-              </div>
+              </fieldset>
             </div>
 
             {/* IANA 时区搜索下拉 + 一键使用本机时区 + 下次触发预览 */}
@@ -619,7 +660,9 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
             {previewNext && (
               <div className="text-[12px] text-[var(--text-secondary)] tabular-nums">
                 {t('automation.next_trigger', 'Next trigger')}:{' '}
-                <span className="font-medium text-[var(--text-primary)]">{formatTimestamp(previewNext, locale)}</span>
+                <span className="font-medium text-[var(--text-primary)]">
+                  {formatTimestamp(previewNext, locale)}
+                </span>
               </div>
             )}
 
@@ -632,10 +675,21 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
                 <SegmentedControl<ActionMode>
                   ariaLabel={t('automation.schedule_mode', 'Execution Action')}
                   value={form.actionMode}
-                  onChange={(actionMode) => setForm((prev) => (prev ? { ...prev, actionMode } : prev))}
+                  onChange={(actionMode) =>
+                    setForm((prev) => (prev ? { ...prev, actionMode } : prev))
+                  }
                   options={[
-                    { value: 'direct', label: t('automation.schedule_direct', 'Direct Switch Target') },
-                    { value: 'timer_only', label: t('automation.schedule_timer_only', 'Emit timer event only (Advanced)') },
+                    {
+                      value: 'direct',
+                      label: t('automation.schedule_direct', 'Direct Switch Target'),
+                    },
+                    {
+                      value: 'timer_only',
+                      label: t(
+                        'automation.schedule_timer_only',
+                        'Emit timer event only (Advanced)',
+                      ),
+                    },
                   ]}
                 />
               </div>
@@ -649,7 +703,9 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
                       options={targetOptions}
                       value={form.targetId}
                       placeholder={t('rules.choose_target', 'Select target…')}
-                      onChange={(targetId) => setForm((prev) => (prev ? { ...prev, targetId } : prev))}
+                      onChange={(targetId) =>
+                        setForm((prev) => (prev ? { ...prev, targetId } : prev))
+                      }
                     />
                     <div>
                       <div className="block mb-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]">
@@ -662,7 +718,11 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
                         onChange={(scope) => setForm((prev) => (prev ? { ...prev, scope } : prev))}
                         options={[
                           { value: 'all', label: t('rules.scope_target', 'All Mapped') },
-                          { value: 'group', label: t('rules.scope_group', 'Group'), disabled: state.groups.length === 0 },
+                          {
+                            value: 'group',
+                            label: t('rules.scope_group', 'Group'),
+                            disabled: state.groups.length === 0,
+                          },
                           {
                             value: 'displays',
                             label: t('rules.scope_displays', 'Displays'),
@@ -680,7 +740,9 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
                       options={groupOptions}
                       value={form.groupId}
                       placeholder={t('rules.choose_group', 'Select group…')}
-                      onChange={(groupId) => setForm((prev) => (prev ? { ...prev, groupId } : prev))}
+                      onChange={(groupId) =>
+                        setForm((prev) => (prev ? { ...prev, groupId } : prev))
+                      }
                     />
                   )}
 
@@ -710,7 +772,10 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
                 </div>
               ) : (
                 <p className="text-[12px] text-[var(--text-secondary)]">
-                  {t('schedules.footer_rules', 'Emits a timer event matched by event rules without binding a direct switch target.')}
+                  {t(
+                    'schedules.footer_rules',
+                    'Emits a timer event matched by event rules without binding a direct switch target.',
+                  )}
                 </p>
               )}
             </div>
@@ -753,7 +818,9 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
         onConfirm={() => void handleConfirmDelete()}
         title={t('common.delete', 'Delete Schedule')}
         description={
-          deleteTarget ? `${deleteTarget.id} · ${deleteTarget.time} (${deleteTarget.timezone})` : undefined
+          deleteTarget
+            ? `${deleteTarget.id} · ${deleteTarget.time} (${deleteTarget.timezone})`
+            : undefined
         }
         confirmLabel={t('common.delete', 'Delete')}
         cancelLabel={t('common.cancel', 'Cancel')}

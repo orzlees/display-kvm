@@ -1,5 +1,5 @@
-import type { InputProtocol, InputScheme, PresentationDiagnostic } from '../../types/api';
 import { ApiError } from '../../lib/api';
+import type { InputProtocol, InputScheme, PresentationDiagnostic } from '../../types/api';
 
 export interface QuickPortPreset {
   id: string;
@@ -14,11 +14,46 @@ export interface QuickPortPreset {
  * 标准 MCCS VCP 0x60 常用输入口预设，用于显示器快捷配置及目标映射矩阵一键选用。
  */
 export const BUILT_IN_PORT_PRESETS: QuickPortPreset[] = [
-  { id: 'dp1', schemeId: 'preset-dp1', label: 'DisplayPort 1 (15)', protocol: 'vcp', vcp_code: 0x60, value: 15 },
-  { id: 'dp2', schemeId: 'preset-dp2', label: 'DisplayPort 2 (16)', protocol: 'vcp', vcp_code: 0x60, value: 16 },
-  { id: 'hdmi1', schemeId: 'preset-hdmi1', label: 'HDMI 1 (17)', protocol: 'vcp', vcp_code: 0x60, value: 17 },
-  { id: 'hdmi2', schemeId: 'preset-hdmi2', label: 'HDMI 2 (18)', protocol: 'vcp', vcp_code: 0x60, value: 18 },
-  { id: 'usbc', schemeId: 'preset-usbc', label: 'USB-C (27)', protocol: 'vcp', vcp_code: 0x60, value: 27 },
+  {
+    id: 'dp1',
+    schemeId: 'preset-dp1',
+    label: 'DisplayPort 1 (15)',
+    protocol: 'vcp',
+    vcp_code: 0x60,
+    value: 15,
+  },
+  {
+    id: 'dp2',
+    schemeId: 'preset-dp2',
+    label: 'DisplayPort 2 (16)',
+    protocol: 'vcp',
+    vcp_code: 0x60,
+    value: 16,
+  },
+  {
+    id: 'hdmi1',
+    schemeId: 'preset-hdmi1',
+    label: 'HDMI 1 (17)',
+    protocol: 'vcp',
+    vcp_code: 0x60,
+    value: 17,
+  },
+  {
+    id: 'hdmi2',
+    schemeId: 'preset-hdmi2',
+    label: 'HDMI 2 (18)',
+    protocol: 'vcp',
+    vcp_code: 0x60,
+    value: 18,
+  },
+  {
+    id: 'usbc',
+    schemeId: 'preset-usbc',
+    label: 'USB-C (27)',
+    protocol: 'vcp',
+    vcp_code: 0x60,
+    value: 27,
+  },
 ];
 
 /**
@@ -30,11 +65,46 @@ export const INPUT_PRESETS: QuickPortPreset[] = BUILT_IN_PORT_PRESETS;
  * LG 专用替代输入协议（lg_input_alt，底层自动走 0x50 / 0xF4，vcp_code 固定为 0）常用输入口预设。
  */
 export const LG_INPUT_PRESETS: QuickPortPreset[] = [
-  { id: 'lg-hdmi1', schemeId: 'preset-lg-hdmi1', label: 'HDMI 1 (144)', protocol: 'lg_input_alt', vcp_code: 0, value: 144 },
-  { id: 'lg-hdmi2', schemeId: 'preset-lg-hdmi2', label: 'HDMI 2 (145)', protocol: 'lg_input_alt', vcp_code: 0, value: 145 },
-  { id: 'lg-dp1', schemeId: 'preset-lg-dp1', label: 'DisplayPort 1 (208)', protocol: 'lg_input_alt', vcp_code: 0, value: 208 },
-  { id: 'lg-dp2', schemeId: 'preset-lg-dp2', label: 'DisplayPort 2 (209)', protocol: 'lg_input_alt', vcp_code: 0, value: 209 },
-  { id: 'lg-usbc', schemeId: 'preset-lg-usbc', label: 'USB-C / DP 3 (210)', protocol: 'lg_input_alt', vcp_code: 0, value: 210 },
+  {
+    id: 'lg-hdmi1',
+    schemeId: 'preset-lg-hdmi1',
+    label: 'HDMI 1 (144)',
+    protocol: 'lg_input_alt',
+    vcp_code: 0,
+    value: 144,
+  },
+  {
+    id: 'lg-hdmi2',
+    schemeId: 'preset-lg-hdmi2',
+    label: 'HDMI 2 (145)',
+    protocol: 'lg_input_alt',
+    vcp_code: 0,
+    value: 145,
+  },
+  {
+    id: 'lg-dp1',
+    schemeId: 'preset-lg-dp1',
+    label: 'DisplayPort 1 (208)',
+    protocol: 'lg_input_alt',
+    vcp_code: 0,
+    value: 208,
+  },
+  {
+    id: 'lg-dp2',
+    schemeId: 'preset-lg-dp2',
+    label: 'DisplayPort 2 (209)',
+    protocol: 'lg_input_alt',
+    vcp_code: 0,
+    value: 209,
+  },
+  {
+    id: 'lg-usbc',
+    schemeId: 'preset-lg-usbc',
+    label: 'USB-C / DP 3 (210)',
+    protocol: 'lg_input_alt',
+    vcp_code: 0,
+    value: 210,
+  },
 ];
 
 const VCP_TO_LG_VALUE_MAP: Record<number, number> = {

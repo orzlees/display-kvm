@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
 import { Contrast, Monitor, RefreshCw, Sun, Volume2, VolumeX } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge, Button, Card, CardHeader, Skeleton, Slider, Switch } from '../../components/ui';
 import { useApp } from '../../context/AppContext';
-import { api, ApiError } from '../../lib/api';
-import { VCP_CODE, type DisplayID } from '../../types/api';
+import { ApiError, api } from '../../lib/api';
+import { type DisplayID, VCP_CODE } from '../../types/api';
 import { extractErrorMessage } from './format';
 
 const VCP_DEBOUNCE_MS = 180;
@@ -85,71 +85,86 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
     };
   }, []);
 
-  const readSerial = useCallback(async (targetDisplayId: DisplayID, force: boolean, signal?: AbortSignal) => {
-    if (!force) {
-      const cached = vcpClientCache.get(targetDisplayId);
-      if (cached && !cached.loading) {
-        setState(cached);
-        return;
+  const readSerial = useCallback(
+    async (targetDisplayId: DisplayID, force: boolean, signal?: AbortSignal) => {
+      if (!force) {
+        const cached = vcpClientCache.get(targetDisplayId);
+        if (cached && !cached.loading) {
+          setState(cached);
+          return;
+        }
       }
-    }
 
-    setState(initialDisplayVcpState());
+      setState(initialDisplayVcpState());
 
-    const next: DisplayVcpState = {
-      loading: false,
-      brightness: { ...emptyFeature(100), loading: false },
-      contrast: { ...emptyFeature(100), loading: false },
-      volume: { ...emptyFeature(100), loading: false },
-      mute: { ...emptyFeature(2), loading: false },
-    };
+      const next: DisplayVcpState = {
+        loading: false,
+        brightness: { ...emptyFeature(100), loading: false },
+        contrast: { ...emptyFeature(100), loading: false },
+        volume: { ...emptyFeature(100), loading: false },
+        mute: { ...emptyFeature(2), loading: false },
+      };
 
-    // 严格串行逐项读取，避免同一显示器 DDC/CI I2C 总线并发冲突
-    for (const spec of FEATURE_SPECS) {
+      // 严格串行逐项读取，避免同一显示器 DDC/CI I2C 总线并发冲突
+      for (const spec of FEATURE_SPECS) {
+        if (
+          signal?.aborted ||
+          !mountedRef.current ||
+          activeDisplayRef.current !== targetDisplayId
+        ) {
+          return;
+        }
+        try {
+          const resp = await api.getDisplayVCP(targetDisplayId, spec.code, undefined, signal);
+          if (
+            signal?.aborted ||
+            !mountedRef.current ||
+            activeDisplayRef.current !== targetDisplayId
+          ) {
+            return;
+          }
+          if (resp.result.error) {
+            next[spec.key] = { ...emptyFeature(spec.defaultMax), loading: false, supported: false };
+            continue;
+          }
+          const obs = resp.result.observation;
+          const rawVal = obs !== undefined ? obs.value : resp.result.value;
+          if (typeof rawVal !== 'number') {
+            next[spec.key] = { ...emptyFeature(spec.defaultMax), loading: false, supported: false };
+            continue;
+          }
+          const maxVal =
+            obs && typeof obs.max_value === 'number' && obs.max_value > 0
+              ? obs.max_value
+              : spec.defaultMax;
+          next[spec.key] = {
+            supported: true,
+            loading: false,
+            value: rawVal,
+            max: maxVal,
+            saving: false,
+          };
+        } catch {
+          if (
+            signal?.aborted ||
+            !mountedRef.current ||
+            activeDisplayRef.current !== targetDisplayId
+          ) {
+            return;
+          }
+          next[spec.key] = { ...emptyFeature(spec.defaultMax), loading: false, supported: false };
+        }
+      }
+
       if (signal?.aborted || !mountedRef.current || activeDisplayRef.current !== targetDisplayId) {
         return;
       }
-      try {
-        const resp = await api.getDisplayVCP(targetDisplayId, spec.code, undefined, signal);
-        if (signal?.aborted || !mountedRef.current || activeDisplayRef.current !== targetDisplayId) {
-          return;
-        }
-        if (resp.result.error) {
-          next[spec.key] = { ...emptyFeature(spec.defaultMax), loading: false, supported: false };
-          continue;
-        }
-        const obs = resp.result.observation;
-        const rawVal = obs !== undefined ? obs.value : resp.result.value;
-        if (typeof rawVal !== 'number') {
-          next[spec.key] = { ...emptyFeature(spec.defaultMax), loading: false, supported: false };
-          continue;
-        }
-        const maxVal =
-          obs && typeof obs.max_value === 'number' && obs.max_value > 0
-            ? obs.max_value
-            : spec.defaultMax;
-        next[spec.key] = {
-          supported: true,
-          loading: false,
-          value: rawVal,
-          max: maxVal,
-          saving: false,
-        };
-      } catch {
-        if (signal?.aborted || !mountedRef.current || activeDisplayRef.current !== targetDisplayId) {
-          return;
-        }
-        next[spec.key] = { ...emptyFeature(spec.defaultMax), loading: false, supported: false };
-      }
-    }
 
-    if (signal?.aborted || !mountedRef.current || activeDisplayRef.current !== targetDisplayId) {
-      return;
-    }
-
-    vcpClientCache.set(targetDisplayId, next);
-    setState(next);
-  }, []);
+      vcpClientCache.set(targetDisplayId, next);
+      setState(next);
+    },
+    [],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -259,18 +274,26 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
     [displayId, sendVcpWrite],
   );
 
-  const hasAnySlider = state.brightness.supported || state.contrast.supported || state.volume.supported;
+  const hasAnySlider =
+    state.brightness.supported || state.contrast.supported || state.volume.supported;
   const hasAnyControl = hasAnySlider || state.mute.supported;
   const isMuted = state.mute.value === 1;
 
   return (
-    <Card padding="md" data-vcp-display={displayId} data-testid="display-vcp-panel" className="space-y-4">
+    <Card
+      padding="md"
+      data-vcp-display={displayId}
+      data-testid="display-vcp-panel"
+      className="space-y-4"
+    >
       <CardHeader
         className="mb-0"
         title={
           <span className="inline-flex items-center gap-2">
             <Monitor className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
-            <span>{t('displays.vcp_controlling', { name: displayName }, `正在调节：${displayName}`)}</span>
+            <span>
+              {t('displays.vcp_controlling', { name: displayName }, `正在调节：${displayName}`)}
+            </span>
           </span>
         }
         description={t(
@@ -283,7 +306,11 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
             size="sm"
             onClick={() => void readSerial(displayId, true)}
             disabled={state.loading}
-            icon={<RefreshCw className={['h-3.5 w-3.5', state.loading ? 'animate-spin' : ''].join(' ')} />}
+            icon={
+              <RefreshCw
+                className={['h-3.5 w-3.5', state.loading ? 'animate-spin' : ''].join(' ')}
+              />
+            }
           >
             {t('displays.vcp_reread', '重新读取')}
           </Button>
@@ -291,7 +318,11 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
       />
 
       {state.loading ? (
-        <div className="space-y-3" aria-label={t('workbench.vcp.loading', 'Reading display controls…')}>
+        <div
+          role="status"
+          className="space-y-3"
+          aria-label={t('workbench.vcp.loading', 'Reading display controls…')}
+        >
           <Skeleton height={12} width="38%" />
           <Skeleton height={8} width="100%" />
           <Skeleton height={12} width="32%" />
@@ -352,9 +383,7 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
 
           {state.mute.supported && (
             <div
-              className={[
-                hasAnySlider ? 'pt-3 border-t border-[var(--border-subtle)]' : '',
-              ]
+              className={[hasAnySlider ? 'pt-3 border-t border-[var(--border-subtle)]' : '']
                 .filter(Boolean)
                 .join(' ')}
             >
@@ -367,7 +396,10 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
                     {isMuted ? (
                       <VolumeX className="h-3.5 w-3.5 text-[var(--warning)]" aria-hidden="true" />
                     ) : (
-                      <Volume2 className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
+                      <Volume2
+                        className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
+                        aria-hidden="true"
+                      />
                     )}
                     <span>{t('workbench.vcp.mute', 'Mute')}</span>
                     {isMuted && (

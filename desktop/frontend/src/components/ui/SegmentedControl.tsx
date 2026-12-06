@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 
 export interface SegmentedOption<T extends string> {
   value: T;
@@ -59,6 +59,7 @@ export function SegmentedControl<T extends string>({
         const active = opt.value === value;
         const optDisabled = disabled || opt.disabled;
         return (
+          // biome-ignore lint/a11y/useSemanticElements: 自定义分段控件使用 button[role=radio] 以兼容键盘焦点与测试选择器
           <button
             key={opt.value}
             type="button"

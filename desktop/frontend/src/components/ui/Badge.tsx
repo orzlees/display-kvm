@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 
 export type BadgeTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
 
@@ -38,7 +38,9 @@ export function Badge({
     <span
       className={[
         'inline-flex items-center gap-1.5 rounded-[var(--radius-pill)] border font-medium whitespace-nowrap',
-        size === 'sm' ? 'px-2 py-0.5 text-[11px] leading-tight' : 'px-2.5 py-0.5 text-[11.5px] leading-snug',
+        size === 'sm'
+          ? 'px-2 py-0.5 text-[11px] leading-tight'
+          : 'px-2.5 py-0.5 text-[11.5px] leading-snug',
         TONE_CLASSES[tone],
         className,
       ]

@@ -1,4 +1,5 @@
-import React, { useId } from 'react';
+import type React from 'react';
+import { useId } from 'react';
 
 export interface SwitchProps {
   checked: boolean;
@@ -54,7 +55,9 @@ export function Switch({
         'transition-colors duration-[var(--duration-fast)] ease-[var(--ease-standard)]',
         'cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed',
         trackClass,
-        checked ? 'bg-[var(--accent)]' : 'bg-[var(--bg-control-hover)] border border-[var(--border-default)]',
+        checked
+          ? 'bg-[var(--accent)]'
+          : 'bg-[var(--bg-control-hover)] border border-[var(--border-default)]',
       ].join(' ')}
     >
       <span

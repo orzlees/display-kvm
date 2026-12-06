@@ -1,14 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  Keyboard,
-  Plus,
-  RefreshCw,
-  Save,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { AlertTriangle, Keyboard, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
+import type { BadgeTone, SelectOption } from '../components/ui';
 import {
   Badge,
   Button,
@@ -21,14 +15,13 @@ import {
   SkeletonCard,
   Switch,
 } from '../components/ui';
-import type { BadgeTone, SelectOption } from '../components/ui';
 import { useApp } from '../context/AppContext';
-import { api, ApiError } from '../lib/api';
+import { ApiError, api } from '../lib/api';
 import type {
   HotkeyBinding,
-  HotkeysResponse,
   HotkeyStatus,
   HotkeyStatusState,
+  HotkeysResponse,
   SwitchRequest,
 } from '../types/api';
 import { captureKeyboardEvent, splitAcceleratorParts } from './ops/hotkeyFormat';
@@ -115,8 +108,9 @@ export function HotkeysPage() {
     try {
       const resp = await api.resumeHotkeys();
       if (resp.statuses) {
-        setHotkeys(resp.statuses);
-        setData((prev) => (prev ? { ...prev, statuses: resp.statuses!, paused: false } : prev));
+        const nextStatuses = resp.statuses;
+        setHotkeys(nextStatuses);
+        setData((prev) => (prev ? { ...prev, statuses: nextStatuses, paused: false } : prev));
       }
     } catch (err) {
       toast({ title: err instanceof ApiError ? err.message : String(err), tone: 'warning' });
@@ -216,16 +210,22 @@ export function HotkeysPage() {
     }
     if (captured.kind === 'missing_modifier') {
       setRecordHint(
-        t('hotkeys.error.modifier_required', 'Please include at least one modifier key (Cmd / Ctrl / Alt / Shift).'),
+        t(
+          'hotkeys.error.modifier_required',
+          'Please include at least one modifier key (Cmd / Ctrl / Alt / Shift).',
+        ),
       );
       return;
     }
     if (captured.kind === 'unsupported_key' || !captured.accelerator) {
-      setRecordHint(t('hotkeys.error.unsupported_key', 'This key is not supported as a global shortcut.'));
+      setRecordHint(
+        t('hotkeys.error.unsupported_key', 'This key is not supported as a global shortcut.'),
+      );
       return;
     }
 
-    updateBinding(bindingId, (b) => ({ ...b, accelerator: captured.accelerator! }));
+    const accelerator = captured.accelerator;
+    updateBinding(bindingId, (b) => ({ ...b, accelerator }));
     exitRecording();
   };
 
@@ -348,7 +348,10 @@ export function HotkeysPage() {
           <div className="flex items-center gap-2 text-[12.5px] text-[var(--accent)] font-medium">
             <Keyboard className="h-4 w-4 shrink-0" />
             <span>
-              {t('hotkeys.paused_notice', 'Global hotkeys are paused while recording so existing shortcuts will not trigger.')}
+              {t(
+                'hotkeys.paused_notice',
+                'Global hotkeys are paused while recording so existing shortcuts will not trigger.',
+              )}
             </span>
           </div>
           <Button size="sm" variant="secondary" onClick={exitRecording}>
@@ -359,9 +362,18 @@ export function HotkeysPage() {
 
       {/* 平台受限提醒 */}
       {data && !data.supported && (
-        <Card subtle padding="sm" className="flex items-center gap-2 text-[12.5px] text-[var(--warning)]">
+        <Card
+          subtle
+          padding="sm"
+          className="flex items-center gap-2 text-[12.5px] text-[var(--warning)]"
+        >
           <AlertTriangle className="h-4 w-4 shrink-0" />
-          <span>{t('hotkeys.unsupported_banner', 'Global hotkeys are not supported in the current runtime environment.')}</span>
+          <span>
+            {t(
+              'hotkeys.unsupported_banner',
+              'Global hotkeys are not supported in the current runtime environment.',
+            )}
+          </span>
         </Card>
       )}
 
@@ -374,9 +386,16 @@ export function HotkeysPage() {
         <EmptyState
           icon={<Keyboard className="h-5 w-5" />}
           title={t('hotkeys.empty_title', 'No global hotkeys configured')}
-          description={t('hotkeys.empty_desc', 'Add a shortcut binding to switch display inputs from anywhere.')}
+          description={t(
+            'hotkeys.empty_desc',
+            'Add a shortcut binding to switch display inputs from anywhere.',
+          )}
           action={
-            <Button variant="primary" icon={<Plus className="h-3.5 w-3.5" />} onClick={handleAddBinding}>
+            <Button
+              variant="primary"
+              icon={<Plus className="h-3.5 w-3.5" />}
+              onClick={handleAddBinding}
+            >
               {t('hotkeys.add', 'Add Hotkey')}
             </Button>
           }
@@ -388,7 +407,7 @@ export function HotkeysPage() {
             const status = statusById.get(binding.id);
             const effectiveState: HotkeyStatusState = !binding.enabled
               ? 'disabled'
-              : status?.state ?? (data?.supported ? 'active' : 'unsupported');
+              : (status?.state ?? (data?.supported ? 'active' : 'unsupported'));
             const scope = getScopeMode(binding.action);
             const parts = splitAcceleratorParts(binding.accelerator);
 
@@ -408,7 +427,9 @@ export function HotkeysPage() {
                       <Switch
                         size="sm"
                         checked={binding.enabled}
-                        onChange={(enabled) => updateBinding(binding.id, (b) => ({ ...b, enabled }))}
+                        onChange={(enabled) =>
+                          updateBinding(binding.id, (b) => ({ ...b, enabled }))
+                        }
                       />
                       <Button
                         size="sm"
@@ -422,20 +443,21 @@ export function HotkeysPage() {
                 />
 
                 {/* 冲突或受限原因提示 */}
-                {status?.reason && (effectiveState === 'conflict' || effectiveState === 'unsupported') && (
-                  <div
-                    role="alert"
-                    className={[
-                      'mb-3 flex items-center gap-2 rounded-[var(--radius-sm)] border px-3 py-2 text-[12px]',
-                      effectiveState === 'conflict'
-                        ? 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]'
-                        : 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]',
-                    ].join(' ')}
-                  >
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                    <span>{status.reason}</span>
-                  </div>
-                )}
+                {status?.reason &&
+                  (effectiveState === 'conflict' || effectiveState === 'unsupported') && (
+                    <div
+                      role="alert"
+                      className={[
+                        'mb-3 flex items-center gap-2 rounded-[var(--radius-sm)] border px-3 py-2 text-[12px]',
+                        effectiveState === 'conflict'
+                          ? 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]'
+                          : 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]',
+                      ].join(' ')}
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>{status.reason}</span>
+                    </div>
+                  )}
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 items-start">
                   {/* 快捷键聚焦录制控件 */}
@@ -479,9 +501,9 @@ export function HotkeysPage() {
                           </span>
                         ) : parts.length > 0 ? (
                           <span className="flex flex-wrap items-center gap-1">
-                            {parts.map((part, i) => (
+                            {parts.map((part) => (
                               <kbd
-                                key={`${part}-${i}`}
+                                key={part}
                                 className="px-1.5 py-0.5 rounded-[4px] border border-[var(--border-default)] bg-[var(--bg-surface)] font-mono text-[11.5px] font-medium text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
                               >
                                 {part}
@@ -501,7 +523,9 @@ export function HotkeysPage() {
                           variant="ghost"
                           aria-label={`${t('hotkeys.clear', 'Clear')} ${binding.id}`}
                           icon={<X className="h-3.5 w-3.5" />}
-                          onClick={() => updateBinding(binding.id, (b) => ({ ...b, accelerator: '' }))}
+                          onClick={() =>
+                            updateBinding(binding.id, (b) => ({ ...b, accelerator: '' }))
+                          }
                         />
                       )}
                     </div>

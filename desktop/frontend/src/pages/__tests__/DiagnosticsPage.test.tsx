@@ -5,6 +5,15 @@ import { setToken } from '../../lib/api';
 import type { BootstrapResponse, DiagnosticsStateResponse } from '../../types/api';
 import { DiagnosticsPage } from '../DiagnosticsPage';
 
+function StopTrigger() {
+  const { stopDaemon } = useApp();
+  return (
+    <button type="button" data-testid="test-stop-daemon" onClick={() => void stopDaemon()}>
+      Stop
+    </button>
+  );
+}
+
 function makeBootstrap(): BootstrapResponse {
   return {
     token: 'tok-diag',
@@ -53,7 +62,12 @@ function makeDiagnosticsState(): DiagnosticsStateResponse {
     health: 'healthy',
     capabilities: [
       { kind: 'usb_added', available: true, filter_fields: ['source', 'usb.vendor_id'] },
-      { kind: 'resume', available: false, reason: 'logind D-Bus permission denied', filter_fields: ['source'] },
+      {
+        kind: 'resume',
+        available: false,
+        reason: 'logind D-Bus permission denied',
+        filter_fields: ['source'],
+      },
     ],
     timer: {
       configured: true,
@@ -99,11 +113,11 @@ describe('DiagnosticsPage', () => {
     const revokeObjectUrlSpy = vi.fn();
     URL.createObjectURL = createObjectUrlSpy;
     URL.revokeObjectURL = revokeObjectUrlSpy;
-    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
-      this: HTMLAnchorElement,
-    ) {
-      downloadedName = this.download;
-    });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        downloadedName = this.download;
+      });
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -230,15 +244,6 @@ describe('DiagnosticsPage', () => {
       }
       return jsonResponse({});
     }) as typeof fetch;
-
-    function StopTrigger() {
-      const { stopDaemon } = useApp();
-      return (
-        <button type="button" data-testid="test-stop-daemon" onClick={() => void stopDaemon()}>
-          Stop
-        </button>
-      );
-    }
 
     render(
       <AppProvider initialPage="diagnostics">

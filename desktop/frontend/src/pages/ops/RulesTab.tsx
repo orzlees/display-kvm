@@ -1,14 +1,6 @@
-import { useMemo, useState } from 'react';
-import {
-  AlertTriangle,
-  Edit3,
-  Plus,
-  RefreshCw,
-  Save,
-  Trash2,
-  Usb,
-  Zap,
-} from 'lucide-react';
+import { AlertTriangle, Edit3, Plus, RefreshCw, Save, Trash2, Usb, Zap } from 'lucide-react';
+import { useCallback, useMemo, useState } from 'react';
+import type { SelectOption } from '../../components/ui';
 import {
   Badge,
   Button,
@@ -21,9 +13,8 @@ import {
   Select,
   Switch,
 } from '../../components/ui';
-import type { SelectOption } from '../../components/ui';
 import { useApp } from '../../context/AppContext';
-import { api, ApiError } from '../../lib/api';
+import { ApiError, api } from '../../lib/api';
 import type {
   AutomationRule,
   EventKind,
@@ -182,17 +173,20 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
     return new Set(activeCapability?.filter_fields ?? []);
   }, [form, state.usb_state_filter_fields, activeCapability]);
 
-  const eventKindLabel = (kind: EventKind): string => {
-    const fallbacks: Record<EventKind, string> = {
-      usb_added: 'USB Device Added',
-      usb_removed: 'USB Device Removed',
-      session_started: 'Session Started',
-      resume: 'System Wake / Resume',
-      timer: 'Timer Event',
-      custom: 'Custom Event',
-    };
-    return t(`rules.event.${kind}`, fallbacks[kind]);
-  };
+  const eventKindLabel = useCallback(
+    (kind: EventKind): string => {
+      const fallbacks: Record<EventKind, string> = {
+        usb_added: 'USB Device Added',
+        usb_removed: 'USB Device Removed',
+        session_started: 'Session Started',
+        resume: 'System Wake / Resume',
+        timer: 'Timer Event',
+        custom: 'Custom Event',
+      };
+      return t(`rules.event.${kind}`, fallbacks[kind]);
+    },
+    [t],
+  );
 
   const eventOptions: SelectOption[] = useMemo(() => {
     return ALL_EVENT_KINDS.map((kind) => {
@@ -201,12 +195,17 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
       return {
         value: kind,
         label: unavailable
-          ? t('rules.event_unavailable', { event: eventKindLabel(kind) }, `${eventKindLabel(kind)} (Unavailable)`)
+          ? t(
+              'rules.event_unavailable',
+              { event: eventKindLabel(kind) },
+              `${eventKindLabel(kind)} (Unavailable)`,
+            )
           : eventKindLabel(kind),
-        description: cap?.reason || (cap?.filter_fields?.length ? cap.filter_fields.join(', ') : undefined),
+        description:
+          cap?.reason || (cap?.filter_fields?.length ? cap.filter_fields.join(', ') : undefined),
       };
     });
-  }, [capabilityMap, t]);
+  }, [capabilityMap, t, eventKindLabel]);
 
   const targetOptions: SelectOption[] = useMemo(
     () => state.targets.map((item) => ({ value: item.id, label: item.name || item.id })),
@@ -224,16 +223,20 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
         ? t('automation.usb_present', 'USB Present')
         : t('automation.usb_absent', 'USB Absent');
       const details: string[] = [];
-      if (when.usb?.vendor_id !== undefined) details.push(`VID ${formatHexUint16(when.usb.vendor_id)}`);
-      if (when.usb?.product_id !== undefined) details.push(`PID ${formatHexUint16(when.usb.product_id)}`);
+      if (when.usb?.vendor_id !== undefined)
+        details.push(`VID ${formatHexUint16(when.usb.vendor_id)}`);
+      if (when.usb?.product_id !== undefined)
+        details.push(`PID ${formatHexUint16(when.usb.product_id)}`);
       if (when.usb?.serial) details.push(`SN ${when.usb.serial}`);
       return details.length > 0 ? `${base} (${details.join(' · ')})` : base;
     }
     const kindText = when.kind ? eventKindLabel(when.kind) : t('common.unknown', 'Unknown');
     const extras: string[] = [];
     if (when.name) extras.push(when.name);
-    if (when.usb?.vendor_id !== undefined) extras.push(`VID ${formatHexUint16(when.usb.vendor_id)}`);
-    if (when.usb?.product_id !== undefined) extras.push(`PID ${formatHexUint16(when.usb.product_id)}`);
+    if (when.usb?.vendor_id !== undefined)
+      extras.push(`VID ${formatHexUint16(when.usb.vendor_id)}`);
+    if (when.usb?.product_id !== undefined)
+      extras.push(`PID ${formatHexUint16(when.usb.product_id)}`);
     if (when.attributes?.session_id) extras.push(`session=${when.attributes.session_id}`);
     return extras.length > 0 ? `${kindText} (${extras.join(' · ')})` : kindText;
   };
@@ -249,11 +252,15 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
 
     const vidParsed = parseUint16Input(draft.vid);
     if (vidParsed.error) {
-      return { error: t('automation.invalid_vid', 'Invalid VID: enter decimal or 0x hex (0–65535).') };
+      return {
+        error: t('automation.invalid_vid', 'Invalid VID: enter decimal or 0x hex (0–65535).'),
+      };
     }
     const pidParsed = parseUint16Input(draft.pid);
     if (pidParsed.error) {
-      return { error: t('automation.invalid_pid', 'Invalid PID: enter decimal or 0x hex (0–65535).') };
+      return {
+        error: t('automation.invalid_pid', 'Invalid PID: enter decimal or 0x hex (0–65535).'),
+      };
     }
 
     const usb: RuleCondition['usb'] = {};
@@ -319,11 +326,15 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
     }
     const debounceMs = parseOptionalInt(draft.debounceMs, false);
     if (debounceMs === null) {
-      return { error: t('automation.invalid_debounce', 'Debounce must be a non-negative integer (ms).') };
+      return {
+        error: t('automation.invalid_debounce', 'Debounce must be a non-negative integer (ms).'),
+      };
     }
     const cooldownMs = parseOptionalInt(draft.cooldownMs, false);
     if (cooldownMs === null) {
-      return { error: t('automation.invalid_cooldown', 'Cooldown must be a non-negative integer (ms).') };
+      return {
+        error: t('automation.invalid_cooldown', 'Cooldown must be a non-negative integer (ms).'),
+      };
     }
 
     const rule: AutomationRule = {
@@ -338,7 +349,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
     return { rule };
   };
 
-  const buildNextRules = (draft: RuleFormState): { rules?: AutomationRule[]; rule?: AutomationRule; error?: string } => {
+  const buildNextRules = (
+    draft: RuleFormState,
+  ): { rules?: AutomationRule[]; rule?: AutomationRule; error?: string } => {
     const built = buildRuleFromForm(draft);
     if (built.error || !built.rule) {
       return { error: built.error };
@@ -513,11 +526,22 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
             <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0" />
             <span>
               {!state.writable
-                ? t('rules.readonly_hint', 'Rules are currently read-only because no writable rules file is configured.')
-                : t('rules.connected_stopped', 'Daemon connected, but the automation rule engine is currently stopped.')}
+                ? t(
+                    'rules.readonly_hint',
+                    'Rules are currently read-only because no writable rules file is configured.',
+                  )
+                : t(
+                    'rules.connected_stopped',
+                    'Daemon connected, but the automation rule engine is currently stopped.',
+                  )}
             </span>
           </div>
-          <Button size="sm" variant="ghost" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => void onRefresh()}>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<RefreshCw className="h-3.5 w-3.5" />}
+            onClick={() => void onRefresh()}
+          >
             {t('common.refresh', 'Refresh')}
           </Button>
         </Card>
@@ -527,7 +551,10 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
       <Card>
         <CardHeader
           title={t('rules.library', 'Automation Rules')}
-          description={t('rules.description', 'Switch inputs automatically when matching events or USB states occur.')}
+          description={t(
+            'rules.description',
+            'Switch inputs automatically when matching events or USB states occur.',
+          )}
           action={
             <Button
               variant="primary"
@@ -549,7 +576,10 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
             compact
             icon={<Zap className="h-5 w-5" />}
             title={t('automation.empty_rules', 'No automation rules')}
-            description={t('rules.empty_hint', 'Create a rule triggered by a USB event, wake event, or persistent USB state.')}
+            description={t(
+              'rules.empty_hint',
+              'Create a rule triggered by a USB event, wake event, or persistent USB state.',
+            )}
           />
         ) : (
           <div className="space-y-2.5">
@@ -570,12 +600,18 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">{rule.id}</span>
+                      <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                        {rule.id}
+                      </span>
                       <Badge tone={isStateRule ? 'accent' : 'neutral'} size="sm">
-                        {isStateRule ? t('automation.mode.usb_state', 'USB State') : t('automation.mode.event', 'Event')}
+                        {isStateRule
+                          ? t('automation.mode.usb_state', 'USB State')
+                          : t('automation.mode.event', 'Event')}
                       </Badge>
                       <Badge tone={rule.enabled ? 'success' : 'neutral'} dot size="sm">
-                        {rule.enabled ? t('common.enabled', 'Enabled') : t('common.disabled', 'Disabled')}
+                        {rule.enabled
+                          ? t('common.enabled', 'Enabled')
+                          : t('common.disabled', 'Disabled')}
                       </Badge>
                     </div>
                     <div className="text-[12.5px] text-[var(--text-secondary)]">
@@ -585,7 +621,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                       <span className="mx-1 text-[var(--text-tertiary)]">·</span>
                       <span>{scopeLabel}</span>
                     </div>
-                    {(rule.priority !== undefined || rule.debounce_ms !== undefined || rule.cooldown_ms !== undefined) && (
+                    {(rule.priority !== undefined ||
+                      rule.debounce_ms !== undefined ||
+                      rule.cooldown_ms !== undefined) && (
                       <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
                         {rule.priority !== undefined && (
                           <span>
@@ -645,8 +683,15 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
       {form && (
         <Card>
           <CardHeader
-            title={form.isNew ? t('rules.new', 'New Rule') : `${t('rules.edit', 'Edit Rule')}: ${form.id}`}
-            description={t('rules.draft_save_hint', '配置触发条件与切屏目标后，点击「保存生效」即可立即启用。')}
+            title={
+              form.isNew
+                ? t('rules.new', 'New Rule')
+                : `${t('rules.edit', 'Edit Rule')}: ${form.id}`
+            }
+            description={t(
+              'rules.draft_save_hint',
+              '配置触发条件与切屏目标后，点击「保存生效」即可立即启用。',
+            )}
             action={
               <Switch
                 checked={form.enabled}
@@ -673,7 +718,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                   disabled={!form.isNew}
                   placeholder={t('rules.id_placeholder', 'e.g. work-usb-dock')}
                   value={form.id}
-                  onChange={(ev) => setForm((prev) => (prev ? { ...prev, id: ev.target.value } : prev))}
+                  onChange={(ev) =>
+                    setForm((prev) => (prev ? { ...prev, id: ev.target.value } : prev))
+                  }
                 />
               </div>
 
@@ -685,7 +732,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                   fullWidth
                   ariaLabel={t('automation.trigger_mode', 'Trigger Mode')}
                   value={form.triggerMode}
-                  onChange={(triggerMode) => setForm((prev) => (prev ? { ...prev, triggerMode } : prev))}
+                  onChange={(triggerMode) =>
+                    setForm((prev) => (prev ? { ...prev, triggerMode } : prev))
+                  }
                   options={[
                     {
                       value: 'event',
@@ -701,7 +750,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                   ]}
                 />
                 {!state.usb_state_available && state.usb_state_reason && (
-                  <p className="mt-1 text-[11.5px] text-[var(--warning)]">{state.usb_state_reason}</p>
+                  <p className="mt-1 text-[11.5px] text-[var(--warning)]">
+                    {state.usb_state_reason}
+                  </p>
                 )}
               </div>
             </div>
@@ -719,7 +770,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                     label={t('rules.when', 'Event Kind')}
                     options={eventOptions}
                     value={form.eventKind}
-                    onChange={(val) => setForm((prev) => (prev ? { ...prev, eventKind: val as EventKind } : prev))}
+                    onChange={(val) =>
+                      setForm((prev) => (prev ? { ...prev, eventKind: val as EventKind } : prev))
+                    }
                   />
                   <div>
                     <label
@@ -734,7 +787,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                       className="dk-input"
                       placeholder={t('rules.source_placeholder', 'Leave empty to match any source')}
                       value={form.source}
-                      onChange={(ev) => setForm((prev) => (prev ? { ...prev, source: ev.target.value } : prev))}
+                      onChange={(ev) =>
+                        setForm((prev) => (prev ? { ...prev, source: ev.target.value } : prev))
+                      }
                     />
                   </div>
                   {showNameInput && (
@@ -751,7 +806,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                         className="dk-input"
                         placeholder={t('rules.name_placeholder', 'Optional event or schedule ID')}
                         value={form.name}
-                        onChange={(ev) => setForm((prev) => (prev ? { ...prev, name: ev.target.value } : prev))}
+                        onChange={(ev) =>
+                          setForm((prev) => (prev ? { ...prev, name: ev.target.value } : prev))
+                        }
                       />
                     </div>
                   )}
@@ -769,7 +826,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                         className="dk-input"
                         placeholder="e.g. session-1"
                         value={form.sessionId}
-                        onChange={(ev) => setForm((prev) => (prev ? { ...prev, sessionId: ev.target.value } : prev))}
+                        onChange={(ev) =>
+                          setForm((prev) => (prev ? { ...prev, sessionId: ev.target.value } : prev))
+                        }
                       />
                     </div>
                   )}
@@ -782,9 +841,14 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                   <SegmentedControl<'present' | 'absent'>
                     ariaLabel={t('automation.usb_state_condition', 'Desired USB Presence')}
                     value={form.usbPresent}
-                    onChange={(usbPresent) => setForm((prev) => (prev ? { ...prev, usbPresent } : prev))}
+                    onChange={(usbPresent) =>
+                      setForm((prev) => (prev ? { ...prev, usbPresent } : prev))
+                    }
                     options={[
-                      { value: 'present', label: t('automation.usb_present', 'USB Device Present') },
+                      {
+                        value: 'present',
+                        label: t('automation.usb_present', 'USB Device Present'),
+                      },
                       { value: 'absent', label: t('automation.usb_absent', 'USB Device Absent') },
                     ]}
                   />
@@ -806,7 +870,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                       className="dk-input font-mono"
                       placeholder="0x1234"
                       value={form.vid}
-                      onChange={(ev) => setForm((prev) => (prev ? { ...prev, vid: ev.target.value } : prev))}
+                      onChange={(ev) =>
+                        setForm((prev) => (prev ? { ...prev, vid: ev.target.value } : prev))
+                      }
                     />
                   </div>
                   <div>
@@ -822,7 +888,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                       className="dk-input font-mono"
                       placeholder="0x5678"
                       value={form.pid}
-                      onChange={(ev) => setForm((prev) => (prev ? { ...prev, pid: ev.target.value } : prev))}
+                      onChange={(ev) =>
+                        setForm((prev) => (prev ? { ...prev, pid: ev.target.value } : prev))
+                      }
                     />
                   </div>
                   <div>
@@ -838,7 +906,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                       className="dk-input font-mono"
                       placeholder={t('rules.usb_serial_placeholder', 'Optional')}
                       value={form.serial}
-                      onChange={(ev) => setForm((prev) => (prev ? { ...prev, serial: ev.target.value } : prev))}
+                      onChange={(ev) =>
+                        setForm((prev) => (prev ? { ...prev, serial: ev.target.value } : prev))
+                      }
                     />
                   </div>
                   <div>
@@ -854,7 +924,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                       className="dk-input font-mono"
                       placeholder={t('rules.usb_path_placeholder', 'Optional')}
                       value={form.path}
-                      onChange={(ev) => setForm((prev) => (prev ? { ...prev, path: ev.target.value } : prev))}
+                      onChange={(ev) =>
+                        setForm((prev) => (prev ? { ...prev, path: ev.target.value } : prev))
+                      }
                     />
                   </div>
                 </div>
@@ -886,7 +958,11 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                     onChange={(scope) => setForm((prev) => (prev ? { ...prev, scope } : prev))}
                     options={[
                       { value: 'all', label: t('rules.scope_target', 'All Mapped') },
-                      { value: 'group', label: t('rules.scope_group', 'Group'), disabled: state.groups.length === 0 },
+                      {
+                        value: 'group',
+                        label: t('rules.scope_group', 'Group'),
+                        disabled: state.groups.length === 0,
+                      },
                       {
                         value: 'displays',
                         label: t('rules.scope_displays', 'Displays'),
@@ -953,7 +1029,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                   className="dk-input tabular-nums"
                   placeholder="0"
                   value={form.priority}
-                  onChange={(ev) => setForm((prev) => (prev ? { ...prev, priority: ev.target.value } : prev))}
+                  onChange={(ev) =>
+                    setForm((prev) => (prev ? { ...prev, priority: ev.target.value } : prev))
+                  }
                 />
               </div>
               <div>
@@ -970,7 +1048,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                   className="dk-input tabular-nums"
                   placeholder="0"
                   value={form.debounceMs}
-                  onChange={(ev) => setForm((prev) => (prev ? { ...prev, debounceMs: ev.target.value } : prev))}
+                  onChange={(ev) =>
+                    setForm((prev) => (prev ? { ...prev, debounceMs: ev.target.value } : prev))
+                  }
                 />
               </div>
               <div>
@@ -987,7 +1067,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                   className="dk-input tabular-nums"
                   placeholder="0"
                   value={form.cooldownMs}
-                  onChange={(ev) => setForm((prev) => (prev ? { ...prev, cooldownMs: ev.target.value } : prev))}
+                  onChange={(ev) =>
+                    setForm((prev) => (prev ? { ...prev, cooldownMs: ev.target.value } : prev))
+                  }
                 />
               </div>
             </div>
@@ -1030,9 +1112,7 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
         onConfirm={() => void handleConfirmDelete()}
         title={t('common.delete', 'Delete Rule')}
         description={
-          deleteTarget
-            ? `${deleteTarget.id} — ${summarizeTrigger(deleteTarget.when)}`
-            : undefined
+          deleteTarget ? `${deleteTarget.id} — ${summarizeTrigger(deleteTarget.when)}` : undefined
         }
         confirmLabel={t('common.delete', 'Delete')}
         cancelLabel={t('common.cancel', 'Cancel')}

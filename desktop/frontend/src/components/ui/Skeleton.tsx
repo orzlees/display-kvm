@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 
 export interface SkeletonProps extends React.HTMLAttributes<HTMLDivElement> {
   width?: string | number;
@@ -31,7 +31,13 @@ export function Skeleton({
   );
 }
 
-export function SkeletonCard({ lines = 3, className = '' }: { lines?: number; className?: string }) {
+export function SkeletonCard({
+  lines = 3,
+  className = '',
+}: {
+  lines?: number;
+  className?: string;
+}) {
   return (
     <div
       aria-hidden="true"
@@ -47,8 +53,11 @@ export function SkeletonCard({ lines = 3, className = '' }: { lines?: number; cl
         <Skeleton width={64} height={20} rounded="full" />
       </div>
       <div className="space-y-2">
-        {Array.from({ length: lines }).map((_, idx) => (
-          <Skeleton key={idx} width={idx === lines - 1 ? '68%' : '100%'} height={12} />
+        {Array.from({ length: lines }, (_, idx) => ({
+          id: `skeleton-line-${idx}`,
+          isLast: idx === lines - 1,
+        })).map((line) => (
+          <Skeleton key={line.id} width={line.isLast ? '68%' : '100%'} height={12} />
         ))}
       </div>
     </div>

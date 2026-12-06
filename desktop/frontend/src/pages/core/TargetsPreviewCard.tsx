@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
 import { Clock, RefreshCw, ShieldAlert } from 'lucide-react';
-import { Badge, Button, Card, CardHeader } from '../../components/ui';
+import { useEffect, useState } from 'react';
 import type { BadgeTone } from '../../components/ui';
+import { Badge, Button, Card, CardHeader } from '../../components/ui';
 import { useApp } from '../../context/AppContext';
 import type { DisplayID, TargetID, TargetPreviewView } from '../../types/api';
 
@@ -78,7 +78,7 @@ export function TargetsPreviewCard({
       setNowMs(Date.now());
     }, 200);
     return () => window.clearInterval(timer);
-  }, [preview.active, status?.hold_until, status?.started_at]);
+  }, [preview.active]);
 
   if (!preview.active && !status && !preview.unknown && !preview.error) {
     return null;
@@ -95,7 +95,10 @@ export function TargetsPreviewCard({
         remainingSec = Math.ceil(remMs / 1000);
         progressPct = Math.min(
           100,
-          Math.max(0, ((PREVIEW_HOLD_SECONDS * 1000 - remMs) / (PREVIEW_HOLD_SECONDS * 1000)) * 100),
+          Math.max(
+            0,
+            ((PREVIEW_HOLD_SECONDS * 1000 - remMs) / (PREVIEW_HOLD_SECONDS * 1000)) * 100,
+          ),
         );
       }
     } else if (status.started_at) {

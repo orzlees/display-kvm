@@ -8,12 +8,9 @@ export interface WailsEvent<T = unknown> {
 }
 
 export interface WailsEventsRuntime {
-  On<T = unknown>(
-    eventName: string,
-    callback: (event: WailsEvent<T>) => void,
-  ): () => void;
+  On<T = unknown>(eventName: string, callback: (event: WailsEvent<T>) => void): () => void;
   Off?(eventName: string, ...additionalEventNames: string[]): void;
-  Emit?(name: string, data?: unknown): Promise<boolean> | void;
+  Emit?(name: string, data?: unknown): Promise<boolean> | undefined;
 }
 
 export interface WailsRuntimeGlobal {
@@ -42,5 +39,3 @@ declare global {
     };
   }
 }
-
-export {};

@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { CommitStatus } from '../../types/api';
 import {
   DEFAULT_QUERY_DELAYS_MS,
   DEFAULT_RECONNECT_DELAYS_MS,
   reconcileAfterCommitApply,
 } from '../commitSync';
-import type { CommitStatus } from '../../types/api';
 
 function makeCommit(overrides?: Partial<CommitStatus>): CommitStatus {
   return {

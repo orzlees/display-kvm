@@ -2,16 +2,16 @@
 - 系列标识：20261206-日志重构体验与工程化升级
 - 任务编号：20261206-日志重构体验与工程化升级-06
 - 任务类型：实施任务
-- 总计划：[日志重构体验与工程化升级](../任务计划/【20261206-日志重构体验与工程化升级】.md)
+- 总计划：[日志重构体验与工程化升级](../../../任务计划/【20261206-日志重构体验与工程化升级】.md)
 - 对应需求：R06
-- 状态：未完成
-- 实际完成时间：未完成
-- 当前文件位置：docs/待办事项/待办事项-20261206-日志重构体验与工程化升级-06-前端Biome工程化与死代码Context拆分-未完成.md
+- 状态：已完成
+- 实际完成时间：2026-12-07
+- 当前文件位置：docs/完成事项/2026-12-07/日志重构体验与工程化升级/待办事项-20261206-日志重构体验与工程化升级-06-前端Biome工程化与死代码Context拆分-已完成.md
 - 步号：3
-- 项目归属：`/Users/orzlee/work/project/other/displayKvm`（displayKvm）；组内序号：06；创建/更新时间：2026-12-06T23:12:26+08:00 / 2026-12-06T23:12:26+08:00
-- 系列占用主会话 ID：无；文档操作执行者：串行 self（holder_type=document_executor）
-- 实施执行者/会话：未分配；独立验证者/会话：未分配
-- 选中范围与硬停止边界：未选中（当前仅落盘计划）
+- 项目归属：`/Users/orzlee/work/project/other/displayKvm`（displayKvm）；组内序号：06；创建/更新时间：2026-12-06T23:12:26+08:00 / 2026-12-07T00:26:09+08:00
+- 系列占用主会话 ID：d5630ce2-7038-4860-9c89-50eac885a8c8；文档操作执行者：direct_session（d5630ce2-7038-4860-9c89-50eac885a8c8，holder_type=direct_session）
+- 实施执行者/会话：swarm worker `fe-biome-06`（`9136ab34-0628-4ef6-ab2b-998993b16137`，workspace=share）；独立验证者/会话：swarm worker `verifier-06`（`2872facf-1d49-4d7c-8eed-a4c325781cac`，只读 workspace=inherit）
+- 选中范围与硬停止边界：已选中（本轮选中 03–14；步 3 与 03 并行实施并分别独立聚焦验证）
 
 ## 目标与必要背景
 当前前端（`desktop/frontend/`）缺少统一的 lint 与 format 门禁，存在零引用死代码组件（`DisplaysCommitModal.tsx`、`TargetsCommitModal.tsx`），且 `AppContext.tsx` 将 Toast、主题、语言、守护进程状态与工作台数据混在单一 Context 中导致任意 Toast 触发全应用重渲染；`lib/api.ts` 与 `types/api.ts` 也随功能增长变得臃肿。按与用户确认的方案，前端引入单一轻量开发依赖 Biome，清理死代码并完成 Context / API / 类型层解耦，为后续超大页面组件拆分与 UI 升级奠定干净底座。
@@ -24,7 +24,7 @@
 - 写入范围：`desktop/frontend/package.json`、`desktop/frontend/package-lock.json`、`desktop/frontend/biome.json`、`desktop/frontend/src/context/`、`desktop/frontend/src/lib/`、`desktop/frontend/src/types/`、`desktop/frontend/src/pages/core/DisplaysCommitModal.tsx`（删除）、`desktop/frontend/src/pages/core/TargetsCommitModal.tsx`（删除），以及因 Biome 规则或 Context 拆分的必要导入适配。
 
 ## 前置依赖与开始条件
-- 前置任务：[20261206-日志重构体验与工程化升级-02](../完成事项/2026-12-07/日志重构体验与工程化升级/待办事项-20261206-日志重构体验与工程化升级-02-日志配置模型与双端热生效接入-已完成.md)
+- 前置任务：[20261206-日志重构体验与工程化升级-02](待办事项-20261206-日志重构体验与工程化升级-02-日志配置模型与双端热生效接入-已完成.md)
 - 外部前提：无
 - 必需交付物与调度依据：日志系统已于步 1–2 完成；本任务位于 `desktop/frontend/`，与步 3 另一任务（Go Windows 安全底座）文件范围与工具链完全独立，可同一步并行实施与独立验证。
 
@@ -56,12 +56,12 @@
 | A03 | R06 | `AppContext` 已按职责拆分，触发/关闭 Toast 时不触发仅订阅其他状态的组件重渲染；`lib/api.ts` 与 `types/api.ts` 完成按域拆分且全套前端聚焦单元测试通过 | 单元测试：`cd desktop/frontend && npx vitest run`（含新增 Context 重渲染隔离单测）（独立只读 verifier） | 全部单元测试通过，Toast 重渲染计数断言为 0 次额外渲染 |
 
 ## 执行记录、结果与证据
-- 实际修改与实施短摘要：未执行（实施自查单测不作验收证据）
-- 独立验证会话与短摘要：未执行（verifier 独立只读复验，原始日志留验证会话）
-- verifier 临时产物路径（仅 /tmp/）：无；锁核验与释放：不适用
-- 验证次数与重跑/修复原因：聚焦 0 次；回归 0 次；停止边界、收口与阻塞：未执行
+- 实际修改与实施短摘要：`fe-biome-06` 在 `desktop/frontend` 引入单一 devDependency `@biomejs/biome`（`^2.6.10`）与 `biome.json`/`lint`/`format:check` 脚本并清零全量 Biome 告警；删除 `DisplaysCommitModal.tsx` 与 `TargetsCommitModal.tsx`；将 `AppContext.tsx` 拆分为 `ToastContext`（State/Actions 分离）、`NavigationContext`/`ThemeContext`/`I18nContext`/`DaemonContext`（保留 `AppProvider`/`useApp` 兼容）；按域拆分 `src/lib/api/`（10 文件，覆盖 `/api/v1/logging` 6 端点）与 `src/types/api/`（9 文件）并保留 barrel 重导出；补齐重渲染隔离与 API 单测。
+- 独立验证会话与短摘要：`verifier-06`（`2872facf-1d49-4d7c-8eed-a4c325781cac`，`#9` 终审 `[accepted]`）核验 A01–A03 全部通过：`npm run lint`（82 文件零错零警告）、`npm run format:check`、`npm run typecheck` 全绿；死代码全仓（非 docs）检索零命中；`npx vitest run` 11 文件 42 用例全绿（含 Toast 渲染隔离 0 次额外渲染断言）。
+- verifier 临时产物路径（仅 /tmp/）：无；锁核验与释放：由主协调 `direct_session`（`d5630ce2-7038-4860-9c89-50eac885a8c8`）锁内归档并即时释放。
+- 验证次数与重跑/修复原因：聚焦 1 次（首轮通过）；回归 0 次；停止边界、收口与阻塞：步 3 按步收口归档，无阻塞。
 
 ## 完成与归档
-- 收口结论：未收口；迁移状态与记录：未开始
-- 初次归档路径：未归档
+- 收口结论：已验收通过并按步收口归档（2026-12-07）；迁移状态与记录：已迁至 `docs/完成事项/2026-12-07/日志重构体验与工程化升级/`
+- 初次归档路径：docs/完成事项/2026-12-07/日志重构体验与工程化升级/待办事项-20261206-日志重构体验与工程化升级-06-前端Biome工程化与死代码Context拆分-已完成.md
 - 全系列最终归档路径：未汇总

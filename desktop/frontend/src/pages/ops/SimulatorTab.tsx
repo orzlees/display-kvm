@@ -1,20 +1,31 @@
-import React, { useMemo, useState } from 'react';
 import { FlaskConical, Play, Plus, ShieldCheck, Trash2 } from 'lucide-react';
-import { Badge, Button, Card, CardFooter, CardHeader, EmptyState, Select } from '../../components/ui';
+import type React from 'react';
+import { useMemo, useState } from 'react';
 import type { BadgeTone, SelectOption } from '../../components/ui';
+import {
+  Badge,
+  Button,
+  Card,
+  CardFooter,
+  CardHeader,
+  EmptyState,
+  Select,
+} from '../../components/ui';
 import { useApp } from '../../context/AppContext';
-import { api, ApiError } from '../../lib/api';
-import type {
-  EventKind,
-  HardwareEvent,
-  RuleDecision,
-  RulesStateResponse,
-} from '../../types/api';
+import { ApiError, api } from '../../lib/api';
+import type { EventKind, HardwareEvent, RuleDecision, RulesStateResponse } from '../../types/api';
 import { formatOptionName, parseUint16Input } from './formatters';
 
 interface AttrRow {
+  id: string;
   key: string;
   value: string;
+}
+
+let attrRowSeq = 0;
+function nextAttrRowId(): string {
+  attrRowSeq += 1;
+  return `attr-${attrRowSeq}`;
 }
 
 const DEFAULT_SOURCES: Record<EventKind, string> = {
@@ -50,8 +61,7 @@ export interface SimulatorTabProps {
 export function SimulatorTab({ state }: SimulatorTabProps) {
   const { t, toast } = useApp();
 
-  const initialKind: EventKind =
-    state.capabilities.find((c) => c.available)?.kind ?? 'usb_added';
+  const initialKind: EventKind = state.capabilities.find((c) => c.available)?.kind ?? 'usb_added';
 
   const [kind, setKind] = useState<EventKind>(initialKind);
   const [source, setSource] = useState(DEFAULT_SOURCES[initialKind]);
@@ -82,7 +92,10 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
       const label = t(`rules.event.${k}`, k);
       return {
         value: k,
-        label: cap && !cap.available ? `${label} (${t('diagnostics.unavailable', 'Unavailable')})` : label,
+        label:
+          cap && !cap.available
+            ? `${label} (${t('diagnostics.unavailable', 'Unavailable')})`
+            : label,
         description: cap?.reason,
       };
     });
@@ -129,7 +142,12 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
         setErrorMsg(t('automation.invalid_pid', 'Invalid PID: enter decimal or 0x hex (0–65535).'));
         return;
       }
-      if (vidRes.value !== undefined || pidRes.value !== undefined || serial.trim() || path.trim()) {
+      if (
+        vidRes.value !== undefined ||
+        pidRes.value !== undefined ||
+        serial.trim() ||
+        path.trim()
+      ) {
         event.usb = {
           vendor_id: vidRes.value ?? 0,
           product_id: pidRes.value ?? 0,
@@ -177,7 +195,10 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
       <Card>
         <CardHeader
           title={t('automation.tab.simulator', 'Event Simulator')}
-          description={t('automation.simulation_safe', 'Read-only dry run against active daemon rules. Displays will not switch.')}
+          description={t(
+            'automation.simulation_safe',
+            'Read-only dry run against active daemon rules. Displays will not switch.',
+          )}
           action={
             <Badge tone="accent" size="sm">
               <ShieldCheck className="h-3 w-3" />
@@ -265,10 +286,7 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
                   onChange={(ev) => setObservedAt(ev.target.value)}
                 />
               </div>
-              <Button
-                variant="secondary"
-                onClick={() => setObservedAt(new Date().toISOString())}
-              >
+              <Button variant="secondary" onClick={() => setObservedAt(new Date().toISOString())}>
                 {t('automation.set_now', 'Now')}
               </Button>
             </div>
@@ -350,19 +368,22 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-                {t('automation.extra_attributes', 'Additional Attributes')} ({t('common.optional', 'Optional')})
+                {t('automation.extra_attributes', 'Additional Attributes')} (
+                {t('common.optional', 'Optional')})
               </span>
               <Button
                 size="sm"
                 variant="ghost"
                 icon={<Plus className="h-3.5 w-3.5" />}
-                onClick={() => setExtraAttrs((prev) => [...prev, { key: '', value: '' }])}
+                onClick={() =>
+                  setExtraAttrs((prev) => [...prev, { id: nextAttrRowId(), key: '', value: '' }])
+                }
               >
                 {t('common.add', 'Add')}
               </Button>
             </div>
-            {extraAttrs.map((row, idx) => (
-              <div key={idx} className="flex items-center gap-2">
+            {extraAttrs.map((row) => (
+              <div key={row.id} className="flex items-center gap-2">
                 <input
                   type="text"
                   className="dk-input"
@@ -370,7 +391,9 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
                   value={row.key}
                   onChange={(ev) =>
                     setExtraAttrs((prev) =>
-                      prev.map((item, i) => (i === idx ? { ...item, key: ev.target.value } : item)),
+                      prev.map((item) =>
+                        item.id === row.id ? { ...item, key: ev.target.value } : item,
+                      ),
                     )
                   }
                 />
@@ -381,7 +404,9 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
                   value={row.value}
                   onChange={(ev) =>
                     setExtraAttrs((prev) =>
-                      prev.map((item, i) => (i === idx ? { ...item, value: ev.target.value } : item)),
+                      prev.map((item) =>
+                        item.id === row.id ? { ...item, value: ev.target.value } : item,
+                      ),
                     )
                   }
                 />
@@ -390,7 +415,7 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
                   variant="ghost"
                   aria-label={t('common.remove', 'Remove')}
                   icon={<Trash2 className="h-3.5 w-3.5" />}
-                  onClick={() => setExtraAttrs((prev) => prev.filter((_, i) => i !== idx))}
+                  onClick={() => setExtraAttrs((prev) => prev.filter((item) => item.id !== row.id))}
                 />
               </div>
             ))}
@@ -441,7 +466,7 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
             />
           ) : (
             <div className="space-y-2">
-              {decisions.map((dec, idx) => {
+              {decisions.map((dec) => {
                 const reasonLabel = t(`rules.reason.${dec.reason}`, dec.reason);
                 const targetName = formatOptionName(dec.request?.target_id, state.targets);
                 const displayList = dec.display_ids?.length
@@ -449,7 +474,7 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
                   : t('rules.all_displays', 'All mapped displays');
                 return (
                   <div
-                    key={`${dec.rule_id || 'rule'}-${idx}`}
+                    key={`${dec.rule_id || 'rule'}-${dec.event_id || 'ev'}-${dec.reason}-${dec.request?.target_id || ''}-${displayList}`}
                     className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/70 px-3.5 py-2.5"
                   >
                     <div className="space-y-0.5">

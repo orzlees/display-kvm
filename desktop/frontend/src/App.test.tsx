@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { api, ApiError, setToken, TOKEN_HEADER } from './lib/api';
+import { ApiError, api, setToken, TOKEN_HEADER } from './lib/api';
 import type { BootstrapResponse } from './types/api';
 
 function makeBootstrap(overrides?: Partial<BootstrapResponse>): BootstrapResponse {

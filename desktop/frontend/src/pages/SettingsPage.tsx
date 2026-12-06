@@ -1,4 +1,3 @@
-import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -13,7 +12,10 @@ import {
   Sun,
   Wrench,
 } from 'lucide-react';
+import type React from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
+import type { SelectOption } from '../components/ui';
 import {
   Badge,
   Button,
@@ -25,9 +27,8 @@ import {
   Select,
   Switch,
 } from '../components/ui';
-import type { SelectOption } from '../components/ui';
 import { useApp } from '../context/AppContext';
-import { api, ApiError } from '../lib/api';
+import { ApiError, api } from '../lib/api';
 import type {
   LanguagePreference,
   LoginState,
@@ -170,7 +171,10 @@ export function SettingsPage() {
 
       if (problems.length > 0 || failedOutcome) {
         toast({
-          title: t('settings.notice.partial_save', 'Startup setting update did not fully complete.'),
+          title: t(
+            'settings.notice.partial_save',
+            'Startup setting update did not fully complete.',
+          ),
           description: problems[0]?.message,
           tone: 'warning',
         });
@@ -187,10 +191,7 @@ export function SettingsPage() {
     }
   };
 
-  const runProfileAction = async (
-    action: () => Promise<SettingsResponse>,
-    successMsg: string,
-  ) => {
+  const runProfileAction = async (action: () => Promise<SettingsResponse>, successMsg: string) => {
     setProfileBusy(true);
     try {
       const resp = await action();
@@ -202,7 +203,10 @@ export function SettingsPage() {
         });
       } else if (resp.overwrite_required || resp.pending_overwrite?.path) {
         toast({
-          title: t('settings.notice.overwrite', 'Target file already exists. Please confirm overwrite.'),
+          title: t(
+            'settings.notice.overwrite',
+            'Target file already exists. Please confirm overwrite.',
+          ),
           tone: 'warning',
         });
       } else {
@@ -280,7 +284,11 @@ export function SettingsPage() {
   };
 
   const themeOptions: Array<{ value: ThemePreference; label: string; icon: React.ReactNode }> = [
-    { value: 'system', label: t('theme.system', 'System'), icon: <Monitor className="h-3.5 w-3.5" /> },
+    {
+      value: 'system',
+      label: t('theme.system', 'System'),
+      icon: <Monitor className="h-3.5 w-3.5" />,
+    },
     { value: 'light', label: t('theme.light', 'Light'), icon: <Sun className="h-3.5 w-3.5" /> },
     { value: 'dark', label: t('theme.dark', 'Dark'), icon: <Moon className="h-3.5 w-3.5" /> },
   ];
@@ -311,7 +319,10 @@ export function SettingsPage() {
         <CardHeader
           className="mb-0"
           title={t('theme.label', 'Appearance')}
-          description={t('settings.ui.theme_hint', 'Choose light, dark, or match your operating system.')}
+          description={t(
+            'settings.ui.theme_hint',
+            'Choose light, dark, or match your operating system.',
+          )}
           action={
             <SegmentedControl
               ariaLabel={t('theme.label', 'Appearance')}
@@ -328,7 +339,10 @@ export function SettingsPage() {
         <CardHeader
           className="mb-0"
           title={t('settings.ui.language_title', 'Language')}
-          description={t('settings.ui.language_hint', 'Applied immediately to the main window and tray menu.')}
+          description={t(
+            'settings.ui.language_hint',
+            'Applied immediately to the main window and tray menu.',
+          )}
           action={
             <div className="w-[210px]">
               <Select
@@ -446,8 +460,8 @@ export function SettingsPage() {
             >
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
               <div className="space-y-0.5">
-                {settings.result.problems.map((p, idx) => (
-                  <div key={idx}>{p.message}</div>
+                {settings.result.problems.map((p) => (
+                  <div key={`${p.field ?? 'problem'}-${p.message}`}>{p.message}</div>
                 ))}
               </div>
             </div>
@@ -459,7 +473,10 @@ export function SettingsPage() {
       <Card>
         <CardHeader
           title={t('settings.ui.profile_title', 'Configuration Profile')}
-          description={t('settings.ui.profile_hint', 'Create, open, save as, or reload the complete configuration file.')}
+          description={t(
+            'settings.ui.profile_hint',
+            'Create, open, save as, or reload the complete configuration file.',
+          )}
           action={
             settings?.unsaved_document ? (
               <Badge tone="warning" size="sm">
@@ -480,7 +497,9 @@ export function SettingsPage() {
               Path
             </span>
             <code data-selectable="true" className="font-mono text-[var(--text-primary)] truncate">
-              {settings?.config_path || settings?.active_config_path || t('common.none', 'None (unsaved draft)')}
+              {settings?.config_path ||
+                settings?.active_config_path ||
+                t('common.none', 'None (unsaved draft)')}
             </code>
           </div>
 
@@ -566,7 +585,10 @@ export function SettingsPage() {
                 {t('settings.ui.runtime_title', 'Advanced: Runtime Tool Paths')}
               </h3>
               <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                {t('settings.ui.runtime_hint', 'Optional absolute paths for display control and OS helper tools.')}
+                {t(
+                  'settings.ui.runtime_hint',
+                  'Optional absolute paths for display control and OS helper tools.',
+                )}
               </p>
             </div>
           </div>
@@ -580,7 +602,9 @@ export function SettingsPage() {
         {runtimeOpen && (
           <div className="mt-4 pt-4 border-t border-[var(--border-subtle)] space-y-3.5">
             {runtimeLoading ? (
-              <p className="text-[12.5px] text-[var(--text-secondary)]">{t('common.loading', 'Loading…')}</p>
+              <p className="text-[12.5px] text-[var(--text-secondary)]">
+                {t('common.loading', 'Loading…')}
+              </p>
             ) : (
               <>
                 <div>
@@ -636,7 +660,8 @@ export function SettingsPage() {
 
                 <CardFooter>
                   <span className="text-[11.5px] text-[var(--text-tertiary)]">
-                    {runtimeState?.path || t('common.optional', 'Saved via dedicated runtime endpoint')}
+                    {runtimeState?.path ||
+                      t('common.optional', 'Saved via dedicated runtime endpoint')}
                   </span>
                   <Button
                     size="sm"

@@ -1,4 +1,3 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Cable,
@@ -13,7 +12,9 @@ import {
   Sliders,
   Trash2,
 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
+import type { BadgeTone } from '../components/ui';
 import {
   Badge,
   Button,
@@ -24,7 +25,6 @@ import {
   SegmentedControl,
   SkeletonCard,
 } from '../components/ui';
-import type { BadgeTone } from '../components/ui';
 import { useApp } from '../context/AppContext';
 import { api } from '../lib/api';
 import type {
@@ -41,11 +41,11 @@ import type {
 import { DisplayVcpPanel } from './core/DisplayVcpStrip';
 import {
   BUILT_IN_PORT_PRESETS,
-  LG_INPUT_PRESETS,
   extractDiagnostic,
   extractErrorMessage,
   formatHexByte,
   formatInputPortValue,
+  LG_INPUT_PRESETS,
   mapInputValueBetweenProtocols,
   parseInputValue,
   type QuickPortPreset,
@@ -137,10 +137,7 @@ function ddcBadgeInfo(
   };
 }
 
-function schemeReadableTitle(
-  scheme: InputScheme,
-  t: (k: string, fb?: string) => string,
-): string {
+function schemeReadableTitle(scheme: InputScheme, t: (k: string, fb?: string) => string): string {
   if (scheme.protocol === 'lg_input_alt') {
     return `${t('displays.scheme_lg_prefix', 'LG 专用')} · ${formatInputPortValue(scheme.value, 'lg_input_alt')}`;
   }
@@ -152,7 +149,8 @@ function schemeReadableTitle(
 }
 
 export function DisplaysPage() {
-  const { daemon, platform, t, toast, reconnect, startDaemon, startingDaemon, setWorkbench } = useApp();
+  const { daemon, platform, t, toast, reconnect, startDaemon, startingDaemon, setWorkbench } =
+    useApp();
 
   const [state, setState] = useState<DisplaysStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -280,10 +278,12 @@ export function DisplaysPage() {
   }, [state, selection]);
 
   // 切换选中显示器时清空上一次测试结果提示
+  const selectedDisplayId = selectedDisplay?.id;
   useEffect(() => {
+    if (selectedDisplayId === undefined) return;
     setTestResult(null);
     setPortFormError('');
-  }, [selectedDisplay?.id]);
+  }, [selectedDisplayId]);
 
   const handleReprobeAll = useCallback(async () => {
     setProbing(true);
@@ -333,7 +333,11 @@ export function DisplaysPage() {
 
   const handleQuickBind = useCallback(
     async (candidate: DisplayCandidateView, existingDisplayId?: DisplayID) => {
-      const customName = (candidateNameDrafts[candidate.backend_id] ?? candidate.name ?? candidate.backend_id).trim();
+      const customName = (
+        candidateNameDrafts[candidate.backend_id] ??
+        candidate.name ??
+        candidate.backend_id
+      ).trim();
       const finalName = customName || candidate.name || candidate.backend_id;
       setBindingBackendId(candidate.backend_id);
       try {
@@ -348,14 +352,19 @@ export function DisplaysPage() {
         setState(next);
         const newlyAdded = existingDisplayId
           ? next.displays.find((d) => d.id === existingDisplayId)
-          : next.displays.find((d) => !prevIds.has(d.id)) ?? next.displays[next.displays.length - 1];
+          : (next.displays.find((d) => !prevIds.has(d.id)) ??
+            next.displays[next.displays.length - 1]);
         if (newlyAdded) {
           setSelection({ type: 'display', id: newlyAdded.id });
           setDetailTab('ports');
         }
         syncWorkbenchSilently();
         toast({
-          title: t('displays.notice.quick_bound', { name: finalName }, `已纳管显示器「${finalName}」`),
+          title: t(
+            'displays.notice.quick_bound',
+            { name: finalName },
+            `已纳管显示器「${finalName}」`,
+          ),
           tone: 'success',
           duration: 2600,
         });
@@ -402,7 +411,9 @@ export function DisplaysPage() {
     setPortFormError('');
     const parsedVal = parseInputValue(portValue);
     if (parsedVal === null) {
-      setPortFormError(t('devices.error.input_value', '输入值必须是 1–65535 的十进制或 0x 十六进制整数'));
+      setPortFormError(
+        t('devices.error.input_value', '输入值必须是 1–65535 的十进制或 0x 十六进制整数'),
+      );
       return null;
     }
     return {
@@ -483,7 +494,12 @@ export function DisplaysPage() {
       toast({
         title: feedback.message,
         description: feedback.detail,
-        tone: feedback.state === 'failed' ? 'danger' : feedback.state === 'confirmed' ? 'success' : 'info',
+        tone:
+          feedback.state === 'failed'
+            ? 'danger'
+            : feedback.state === 'confirmed'
+              ? 'success'
+              : 'info',
         duration: feedback.state === 'failed' ? 5000 : 4000,
       });
       if (feedback.state === 'confirmed') {
@@ -496,7 +512,14 @@ export function DisplaysPage() {
     } finally {
       if (mountedRef.current) setTestingKey(null);
     }
-  }, [selectedDisplay, parseFormPortInputs, presentTestInputError, syncWorkbenchSilently, t, toast]);
+  }, [
+    selectedDisplay,
+    parseFormPortInputs,
+    presentTestInputError,
+    syncWorkbenchSilently,
+    t,
+    toast,
+  ]);
 
   const handleTestSavedScheme = useCallback(
     async (scheme: InputScheme) => {
@@ -506,12 +529,20 @@ export function DisplaysPage() {
       try {
         const resp = await api.testDisplayInput(selectedDisplay.id, { scheme_id: scheme.id });
         if (!mountedRef.current) return;
-        const feedback = normalizeTestInputFeedback(resp, t('displays.test_done', '输入测试已完成'));
+        const feedback = normalizeTestInputFeedback(
+          resp,
+          t('displays.test_done', '输入测试已完成'),
+        );
         setTestResult(feedback);
         toast({
           title: feedback.message,
           description: feedback.detail,
-          tone: feedback.state === 'failed' ? 'danger' : feedback.state === 'confirmed' ? 'success' : 'info',
+          tone:
+            feedback.state === 'failed'
+              ? 'danger'
+              : feedback.state === 'confirmed'
+                ? 'success'
+                : 'info',
           duration: feedback.state === 'failed' ? 5000 : 4000,
         });
         if (feedback.state === 'confirmed') {
@@ -660,10 +691,10 @@ export function DisplaysPage() {
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  {state!.displays.map((disp) => {
+                  {(state?.displays ?? []).map((disp) => {
                     const isSelected = selection?.type === 'display' && selection.id === disp.id;
-                    const badge = ddcBadgeInfo(disp, state!.diagnostics, probing, t);
-                    const diag = resolveDisplayDiag(disp, state!.diagnostics);
+                    const badge = ddcBadgeInfo(disp, state?.diagnostics, probing, t);
+                    const diag = resolveDisplayDiag(disp, state?.diagnostics);
                     return (
                       <button
                         key={disp.id}
@@ -689,7 +720,10 @@ export function DisplaysPage() {
                           {diag.currentInputLabel
                             ? `${t('displays.current_input_prefix', '当前输入：')}${diag.currentInputLabel}`
                             : diag.probed
-                              ? t('displays.current_input_unreadable', '当前输入：无法读回（仍可尝试切换）')
+                              ? t(
+                                  'displays.current_input_unreadable',
+                                  '当前输入：无法读回（仍可尝试切换）',
+                                )
                               : t('displays.current_input_pending', '当前输入：待探测')}
                         </div>
                       </button>
@@ -713,7 +747,8 @@ export function DisplaysPage() {
 
                 <div className="space-y-2">
                   {unclaimedCandidates.map((cand) => {
-                    const isSelected = selection?.type === 'candidate' && selection.backendId === cand.backend_id;
+                    const isSelected =
+                      selection?.type === 'candidate' && selection.backendId === cand.backend_id;
                     const busy = bindingBackendId === cand.backend_id;
                     return (
                       <div
@@ -728,7 +763,9 @@ export function DisplaysPage() {
                       >
                         <button
                           type="button"
-                          onClick={() => setSelection({ type: 'candidate', backendId: cand.backend_id })}
+                          onClick={() =>
+                            setSelection({ type: 'candidate', backendId: cand.backend_id })
+                          }
                           className="w-full text-left cursor-pointer"
                         >
                           <div className="text-[13px] font-medium text-[var(--text-primary)] truncate">
@@ -768,7 +805,9 @@ export function DisplaysPage() {
                 const idChips = [
                   selectedDisplay.identity.manufacturer,
                   selectedDisplay.identity.product_code,
-                  selectedDisplay.identity.serial ? `SN ${selectedDisplay.identity.serial}` : undefined,
+                  selectedDisplay.identity.serial
+                    ? `SN ${selectedDisplay.identity.serial}`
+                    : undefined,
                   selectedDisplay.binding?.path || selectedDisplay.identity.path,
                 ].filter(Boolean);
 
@@ -782,12 +821,7 @@ export function DisplaysPage() {
                             <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
                               {selectedDisplay.name}
                             </h2>
-                            <Badge
-                              tone={badge.tone}
-                              dot
-                              size="sm"
-                              data-testid="display-ddc-badge"
-                            >
+                            <Badge tone={badge.tone} dot size="sm" data-testid="display-ddc-badge">
                               {badge.label}
                             </Badge>
                           </div>
@@ -799,12 +833,17 @@ export function DisplaysPage() {
                             {diag.currentInputLabel ? (
                               <span className="font-medium text-[var(--text-primary)]">
                                 {t('displays.current_input_prefix', '当前输入：')}
-                                <span className="text-[var(--accent)]">{diag.currentInputLabel}</span>
+                                <span className="text-[var(--accent)]">
+                                  {diag.currentInputLabel}
+                                </span>
                               </span>
                             ) : (
                               <span className="text-[var(--text-secondary)]">
                                 {diag.probed
-                                  ? t('displays.current_input_unreadable', '当前输入：无法读回（仍可尝试切换）')
+                                  ? t(
+                                      'displays.current_input_unreadable',
+                                      '当前输入：无法读回（仍可尝试切换）',
+                                    )
                                   : t('displays.current_input_pending', '当前输入：待探测')}
                               </span>
                             )}
@@ -815,16 +854,19 @@ export function DisplaysPage() {
                               data-testid="display-ddc-message"
                               className="text-[12px] text-[var(--warning)] flex items-start gap-1.5"
                             >
-                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                              <AlertTriangle
+                                className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                                aria-hidden="true"
+                              />
                               <span>{badge.detail}</span>
                             </p>
                           )}
 
                           {idChips.length > 0 && (
                             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                              {idChips.map((chip, idx) => (
+                              {idChips.map((chip) => (
                                 <span
-                                  key={idx}
+                                  key={chip}
                                   className="px-2 py-0.5 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] border border-[var(--border-subtle)] text-[11px] font-mono text-[var(--text-tertiary)]"
                                 >
                                   {chip}
@@ -900,7 +942,7 @@ export function DisplaysPage() {
                             </div>
                           ) : (
                             <div className="space-y-2" data-testid="saved-schemes-list">
-                              {state!.input_schemes.map((scheme) => {
+                              {(state?.input_schemes ?? []).map((scheme) => {
                                 const usedBy = schemeTargetsMap.get(scheme.id) ?? [];
                                 const isTesting = testingKey === scheme.id;
                                 return (
@@ -946,7 +988,9 @@ export function DisplaysPage() {
                                         size="sm"
                                         disabled={deletingScheme !== null}
                                         aria-label={`${t('common.delete', 'Delete')} ${scheme.id}`}
-                                        icon={<Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />}
+                                        icon={
+                                          <Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />
+                                        }
                                         onClick={() => setDeletingScheme(scheme)}
                                       />
                                     </div>
@@ -971,11 +1015,20 @@ export function DisplaysPage() {
                             >
                               <div className="flex items-start gap-1.5 min-w-0 flex-1">
                                 {testResult.state === 'confirmed' ? (
-                                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                                  <CheckCircle2
+                                    className="h-4 w-4 shrink-0 mt-0.5"
+                                    aria-hidden="true"
+                                  />
                                 ) : testResult.state === 'failed' ? (
-                                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                                  <AlertTriangle
+                                    className="h-4 w-4 shrink-0 mt-0.5"
+                                    aria-hidden="true"
+                                  />
                                 ) : (
-                                  <Play className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                                  <Play
+                                    className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                                    aria-hidden="true"
+                                  />
                                 )}
                                 <div className="space-y-0.5 min-w-0">
                                   <div>{testResult.message}</div>
@@ -1021,7 +1074,10 @@ export function DisplaysPage() {
                                 onChange={handleProtocolChange}
                                 options={[
                                   { value: 'vcp', label: t('devices.protocol_vcp', '标准 DDC/CI') },
-                                  { value: 'lg_input_alt', label: t('devices.protocol_lg', 'LG 专用协议') },
+                                  {
+                                    value: 'lg_input_alt',
+                                    label: t('devices.protocol_lg', 'LG 专用协议'),
+                                  },
                                 ]}
                               />
                             </div>
@@ -1056,7 +1112,10 @@ export function DisplaysPage() {
                                       data-testid="lg-platform-warning"
                                       className="text-[11.5px] text-[var(--warning)] flex items-start gap-1.5"
                                     >
-                                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                                      <AlertTriangle
+                                        className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                                        aria-hidden="true"
+                                      />
                                       <span>
                                         {t(
                                           'displays.lg_platform_linux_warn',
@@ -1065,21 +1124,25 @@ export function DisplaysPage() {
                                       </span>
                                     </p>
                                   )}
-                                  {diag.protocols.length > 0 && !diag.protocols.includes('lg_input_alt') && (
-                                    <p
-                                      data-testid="lg-display-unsupported-hint"
-                                      className="text-[11.5px] text-[var(--warning)] flex items-start gap-1.5"
-                                    >
-                                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
-                                      <span>
-                                        {t(
-                                          'displays.lg_display_unsupported_hint',
-                                          { protocols: diag.protocols.join(', ') },
-                                          `当前显示器探测到的协议列表未包含 lg_input_alt（已知协议：${diag.protocols.join(', ')}），当前环境或硬件可能不支持该协议，仍可保存或尝试测试。`,
-                                        )}
-                                      </span>
-                                    </p>
-                                  )}
+                                  {diag.protocols.length > 0 &&
+                                    !diag.protocols.includes('lg_input_alt') && (
+                                      <p
+                                        data-testid="lg-display-unsupported-hint"
+                                        className="text-[11.5px] text-[var(--warning)] flex items-start gap-1.5"
+                                      >
+                                        <AlertTriangle
+                                          className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                                          aria-hidden="true"
+                                        />
+                                        <span>
+                                          {t(
+                                            'displays.lg_display_unsupported_hint',
+                                            { protocols: diag.protocols.join(', ') },
+                                            `当前显示器探测到的协议列表未包含 lg_input_alt（已知协议：${diag.protocols.join(', ')}），当前环境或硬件可能不支持该协议，仍可保存或尝试测试。`,
+                                          )}
+                                        </span>
+                                      </p>
+                                    )}
                                 </>
                               )}
                             </div>
@@ -1093,28 +1156,30 @@ export function DisplaysPage() {
                                 : t('displays.presets', '常用输入口预设')}
                             </div>
                             <div className="flex flex-wrap gap-2" data-testid="port-presets-list">
-                              {(portProtocol === 'lg_input_alt' ? LG_INPUT_PRESETS : BUILT_IN_PORT_PRESETS).map(
-                                (preset) => {
-                                  const parsedCurrentValue = parseInputValue(portValue);
-                                  const isActive =
-                                    portProtocol === preset.protocol && parsedCurrentValue === preset.value;
-                                  return (
-                                    <button
-                                      key={preset.id}
-                                      type="button"
-                                      onClick={() => applyPresetChip(preset)}
-                                      className={[
-                                        'px-3 py-1.5 rounded-[var(--radius-pill)] border text-[12px] font-medium transition-colors cursor-pointer',
-                                        isActive
-                                          ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)]'
-                                          : 'bg-[var(--bg-surface)] border-[var(--border-default)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
-                                      ].join(' ')}
-                                    >
-                                      {preset.label}
-                                    </button>
-                                  );
-                                },
-                              )}
+                              {(portProtocol === 'lg_input_alt'
+                                ? LG_INPUT_PRESETS
+                                : BUILT_IN_PORT_PRESETS
+                              ).map((preset) => {
+                                const parsedCurrentValue = parseInputValue(portValue);
+                                const isActive =
+                                  portProtocol === preset.protocol &&
+                                  parsedCurrentValue === preset.value;
+                                return (
+                                  <button
+                                    key={preset.id}
+                                    type="button"
+                                    onClick={() => applyPresetChip(preset)}
+                                    className={[
+                                      'px-3 py-1.5 rounded-[var(--radius-pill)] border text-[12px] font-medium transition-colors cursor-pointer',
+                                      isActive
+                                        ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)]'
+                                        : 'bg-[var(--bg-surface)] border-[var(--border-default)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
+                                    ].join(' ')}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                );
+                              })}
                             </div>
                           </div>
 
@@ -1130,7 +1195,10 @@ export function DisplaysPage() {
                                 id="port-name-input"
                                 type="text"
                                 className="dk-input"
-                                placeholder={t('devices.port_name_placeholder', '例如：DisplayPort 1 或 MacBook USB-C')}
+                                placeholder={t(
+                                  'devices.port_name_placeholder',
+                                  '例如：DisplayPort 1 或 MacBook USB-C',
+                                )}
                                 value={portName}
                                 onChange={(ev) => setPortName(ev.target.value)}
                               />
@@ -1226,13 +1294,15 @@ export function DisplaysPage() {
                   {[
                     selectedCandidate.identity.manufacturer,
                     selectedCandidate.identity.product_code,
-                    selectedCandidate.identity.serial ? `SN ${selectedCandidate.identity.serial}` : undefined,
+                    selectedCandidate.identity.serial
+                      ? `SN ${selectedCandidate.identity.serial}`
+                      : undefined,
                     selectedCandidate.identity.path || selectedCandidate.backend_id,
                   ]
-                    .filter(Boolean)
-                    .map((chip, idx) => (
+                    .filter((chip): chip is string => Boolean(chip))
+                    .map((chip) => (
                       <span
-                        key={idx}
+                        key={chip}
                         className="px-2 py-0.5 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] border border-[var(--border-subtle)] text-[11px] font-mono text-[var(--text-tertiary)]"
                       >
                         {chip}

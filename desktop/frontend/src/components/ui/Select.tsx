@@ -1,5 +1,6 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
+import type React from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 
 export interface SelectOption {
   value: string;
@@ -60,7 +61,7 @@ export function Select({
       (opt) =>
         opt.label.toLowerCase().includes(q) ||
         opt.value.toLowerCase().includes(q) ||
-        (opt.description && opt.description.toLowerCase().includes(q)),
+        Boolean(opt.description?.toLowerCase().includes(q)),
     );
   }, [options, query]);
 
@@ -69,12 +70,16 @@ export function Select({
       setQuery('');
       return;
     }
-    const idx = filtered.findIndex((o) => o.value === value && !o.disabled);
-    setHighlightedIndex(idx >= 0 ? idx : filtered.findIndex((o) => !o.disabled));
     if (searchable) {
       window.requestAnimationFrame(() => searchRef.current?.focus());
     }
   }, [open, searchable]);
+
+  useEffect(() => {
+    if (!open) return;
+    const idx = filtered.findIndex((o) => o.value === value && !o.disabled);
+    setHighlightedIndex(idx >= 0 ? idx : filtered.findIndex((o) => !o.disabled));
+  }, [open, filtered, value]);
 
   useEffect(() => {
     if (!open) return;
@@ -236,7 +241,9 @@ export function Select({
                       'w-full px-2.5 py-1.5 rounded-[var(--radius-sm)] text-left flex items-center justify-between gap-2 text-[13px]',
                       'transition-colors duration-[var(--duration-fast)] cursor-pointer',
                       isHighlighted ? 'bg-[var(--bg-surface-hover)]' : '',
-                      isSelected ? 'text-[var(--accent)] font-medium' : 'text-[var(--text-primary)]',
+                      isSelected
+                        ? 'text-[var(--accent)] font-medium'
+                        : 'text-[var(--text-primary)]',
                       opt.disabled ? 'opacity-45 cursor-not-allowed' : '',
                     ]
                       .filter(Boolean)
@@ -251,7 +258,10 @@ export function Select({
                       )}
                     </div>
                     {isSelected && (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                      <Check
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]"
+                        aria-hidden="true"
+                      />
                     )}
                   </button>
                 );

@@ -38,7 +38,7 @@ input,
 textarea,
 code,
 pre,
-[data-selectable='true'] {
+[data-selectable="true"] {
   user-select: text;
 }
 
@@ -75,17 +75,14 @@ pre,
   font-family: inherit;
   font-size: 13px;
   line-height: 1.4;
-  transition: border-color var(--duration-fast) var(--ease-standard),
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
     box-shadow var(--duration-fast) var(--ease-standard),
     background-color var(--duration-fast) var(--ease-standard);
 }
 
 .dk-input::placeholder {
   color: var(--text-tertiary);
-}
-
-.dk-input:hover:not(:disabled) {
-  border-color: var(--border-strong);
 }
 
 .dk-input:focus {
@@ -98,6 +95,10 @@ pre,
   opacity: 0.55;
   cursor: not-allowed;
   background-color: var(--bg-surface-subtle);
+}
+
+.dk-input:hover:not(:disabled) {
+  border-color: var(--border-strong);
 }
 
 /* 硬件控制台自定义 Range Slider（覆盖全部原生浏览器粗糙样式） */
@@ -127,8 +128,20 @@ pre,
   background: #ffffff;
   border: 1px solid rgba(15, 18, 24, 0.16);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
-  transition: transform var(--duration-fast) var(--ease-standard),
+  transition:
+    transform var(--duration-fast) var(--ease-standard),
     box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.dk-range:focus-visible {
+  box-shadow: none;
+}
+
+.dk-range:focus-visible::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 3px var(--accent-soft),
+    0 1px 3px rgba(0, 0, 0, 0.25);
+  border-color: var(--accent);
 }
 
 .dk-range:not(:disabled):hover::-webkit-slider-thumb {
@@ -138,15 +151,6 @@ pre,
 
 .dk-range:not(:disabled):active::-webkit-slider-thumb {
   transform: scale(0.98);
-}
-
-.dk-range:focus-visible {
-  box-shadow: none;
-}
-
-.dk-range:focus-visible::-webkit-slider-thumb {
-  box-shadow: 0 0 0 3px var(--accent-soft), 0 1px 3px rgba(0, 0, 0, 0.25);
-  border-color: var(--accent);
 }
 
 .dk-range::-moz-range-thumb {

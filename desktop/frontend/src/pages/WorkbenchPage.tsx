@@ -1,4 +1,3 @@
-import { useCallback, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -16,9 +15,10 @@ import {
   Terminal,
   WifiOff,
 } from 'lucide-react';
+import { useCallback, useMemo, useState } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
-import { Badge, Button, Card, SkeletonCard } from '../components/ui';
 import type { BadgeTone } from '../components/ui';
+import { Badge, Button, Card, SkeletonCard } from '../components/ui';
 import { useApp } from '../context/AppContext';
 import { api } from '../lib/api';
 import type {
@@ -93,7 +93,8 @@ function SwitchTargetCard({
   const { t } = useApp();
   const disabled = !card.ready || busy || isSending;
   const hasResults = isActive && results.length > 0;
-  const allConfirmed = hasResults && results.every((r) => r.manualConfirmed || r.state === 'confirmed');
+  const allConfirmed =
+    hasResults && results.every((r) => r.manualConfirmed || r.state === 'confirmed');
   const anyFailed = hasResults && results.some((r) => r.state === 'failed');
   const anySent = hasResults && results.some((r) => r.state === 'sent' || r.state === 'unknown');
 
@@ -138,7 +139,9 @@ function SwitchTargetCard({
           : isActive
             ? 'border-[var(--accent)] ring-1 ring-[var(--accent-border)] bg-[var(--accent-soft)]/25'
             : 'border-[var(--border-default)]',
-        !disabled ? 'hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-md)]' : 'opacity-75',
+        !disabled
+          ? 'hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-md)]'
+          : 'opacity-75',
       ].join(' ')}
     >
       <button
@@ -158,12 +161,14 @@ function SwitchTargetCard({
               {card.target_name}
             </div>
             <div className="mt-0.5 text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
-              {t('targets.group_count', { count: card.display_count }, `${card.display_count} display(s)`)}
+              {t(
+                'targets.group_count',
+                { count: card.display_count },
+                `${card.display_count} display(s)`,
+              )}
             </div>
           </div>
-          <div className="shrink-0 flex items-center gap-1.5">
-            {statusBadge}
-          </div>
+          <div className="shrink-0 flex items-center gap-1.5">{statusBadge}</div>
         </div>
 
         <div className="flex items-center justify-between gap-2 pt-1">
@@ -172,7 +177,11 @@ function SwitchTargetCard({
               ? card.blocked_reason
               : isSending
                 ? t('app.switch.waiting', 'Waiting for switch result…')
-                : t('workbench.switch_to', { target: card.target_name }, `Switch to ${card.target_name}`)}
+                : t(
+                    'workbench.switch_to',
+                    { target: card.target_name },
+                    `Switch to ${card.target_name}`,
+                  )}
           </span>
           <span
             aria-hidden="true"
@@ -198,7 +207,7 @@ function SwitchTargetCard({
         <div className="px-4 pb-3.5 pt-2.5 border-t border-[var(--border-subtle)] space-y-2">
           {results.map((res) => {
             const showConfirm = canConfirmResult(res, requestId);
-            const hasObservedVal = res.observation !== undefined && typeof res.observation.value === 'number';
+            const observedValue = res.observation?.value;
             return (
               <div
                 key={res.displayID}
@@ -208,9 +217,9 @@ function SwitchTargetCard({
                   <Badge tone={resultTone(res)} size="sm" dot>
                     {res.name || res.displayID}: {res.label || res.state}
                   </Badge>
-                  {hasObservedVal && (
+                  {typeof observedValue === 'number' && (
                     <span className="text-[11px] font-mono text-[var(--text-tertiary)] tabular-nums">
-                      #{res.observation!.value}
+                      #{observedValue}
                     </span>
                   )}
                   {res.sentAt && (
@@ -324,7 +333,12 @@ export function WorkbenchPage() {
   const handleSwitch = useCallback(
     async (
       key: string,
-      payload: { kind: 'group' | 'display'; group_id?: string; display_id?: string; target_id: string },
+      payload: {
+        kind: 'group' | 'display';
+        group_id?: string;
+        display_id?: string;
+        target_id: string;
+      },
     ) => {
       if (!view) return;
       setSubmittingKey(key);
@@ -375,12 +389,8 @@ export function WorkbenchPage() {
     return map;
   }, [displays]);
 
-  const groupsWithTargets = useMemo(
-    () => groups.filter((g) => g.targets.length > 0),
-    [groups],
-  );
-  const hasAnyTargets =
-    groupsWithTargets.length > 0 || displays.some((d) => d.targets.length > 0);
+  const groupsWithTargets = useMemo(() => groups.filter((g) => g.targets.length > 0), [groups]);
+  const hasAnyTargets = groupsWithTargets.length > 0 || displays.some((d) => d.targets.length > 0);
 
   // 判定最新切换结果是否已内联展示于某张激活卡片上，未命中时兜底展示独立结果条（如热键/CLI 触发的切换）
   const activeSelectionMatchesCard = useMemo(() => {
@@ -534,15 +544,21 @@ export function WorkbenchPage() {
                 <Button
                   variant="ghost"
                   size="sm"
-                  icon={copiedCmd ? <Check className="h-3.5 w-3.5 text-[var(--success)]" /> : <Copy className="h-3.5 w-3.5" />}
+                  icon={
+                    copiedCmd ? (
+                      <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )
+                  }
                   onClick={() => void handleCopyCommand(startCommands[0])}
                 >
                   {copiedCmd ? t('common.copied', 'Copied') : t('common.copy', 'Copy')}
                 </Button>
               </div>
-              {startCommands.map((cmd, index) => (
+              {startCommands.map((cmd) => (
                 <pre
-                  key={index}
+                  key={cmd}
                   data-selectable="true"
                   className="m-0 overflow-x-auto rounded-[var(--radius-sm)] bg-[var(--bg-surface)] border border-[var(--border-default)] px-3 py-2 text-[12px] font-mono text-[var(--text-primary)]"
                 >
@@ -555,23 +571,19 @@ export function WorkbenchPage() {
       ) : (
         <>
           {/* 未配置显示器提醒条 */}
-          {(workbench?.unconfigured_count ?? 0) > 0 && (
+          {workbench && workbench.unconfigured_count > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-4 py-2.5">
               <div className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--warning)]">
                 <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>
                   {t(
                     'workbench.unconfigured_banner',
-                    { count: workbench!.unconfigured_count },
-                    `${workbench!.unconfigured_count} unconfigured display(s) detected.`,
+                    { count: workbench.unconfigured_count },
+                    `${workbench.unconfigured_count} unconfigured display(s) detected.`,
                   )}
                 </span>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => navigate('displays')}
-              >
+              <Button variant="secondary" size="sm" onClick={() => navigate('displays')}>
                 {t('workbench.go_displays', 'Configure Displays')}
               </Button>
             </div>
@@ -611,7 +623,11 @@ export function WorkbenchPage() {
                       </span>
                       {displays.length > 0 && (
                         <Badge tone="success" size="sm" dot>
-                          {t('devices.display_count', { count: displays.length }, `${displays.length} 台`)}
+                          {t(
+                            'devices.display_count',
+                            { count: displays.length },
+                            `${displays.length} 台`,
+                          )}
                         </Badge>
                       )}
                     </div>
@@ -666,9 +682,15 @@ export function WorkbenchPage() {
             <div className="space-y-6">
               {/* 屏组一键切屏矩阵 */}
               {groupsWithTargets.length > 0 && (
-                <section aria-label={t('workbench.groups_section', 'Screen Groups')} className="space-y-3">
+                <section
+                  aria-label={t('workbench.groups_section', 'Screen Groups')}
+                  className="space-y-3"
+                >
                   <div className="flex items-center gap-2">
-                    <Layers className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
+                    <Layers
+                      className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
+                      aria-hidden="true"
+                    />
                     <h2 className="text-[13px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
                       {t('workbench.groups_section', 'Screen Groups')}
                     </h2>
@@ -685,7 +707,11 @@ export function WorkbenchPage() {
                                 {group.name}
                               </h3>
                               <Badge tone="neutral" size="sm">
-                                {t('targets.group_count', { count: group.display_ids.length }, `${group.display_ids.length} displays`)}
+                                {t(
+                                  'targets.group_count',
+                                  { count: group.display_ids.length },
+                                  `${group.display_ids.length} displays`,
+                                )}
                               </Badge>
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -699,7 +725,9 @@ export function WorkbenchPage() {
                                     size="sm"
                                   >
                                     {disp?.name || did}
-                                    {disp?.current_input_label ? ` · ${disp.current_input_label}` : ''}
+                                    {disp?.current_input_label
+                                      ? ` · ${disp.current_input_label}`
+                                      : ''}
                                   </Badge>
                                 );
                               })}
@@ -747,9 +775,15 @@ export function WorkbenchPage() {
 
               {/* 单屏一键切屏矩阵 */}
               {displays.length > 0 && (
-                <section aria-label={t('workbench.displays_section', 'Individual Displays')} className="space-y-3">
+                <section
+                  aria-label={t('workbench.displays_section', 'Individual Displays')}
+                  className="space-y-3"
+                >
                   <div className="flex items-center gap-2">
-                    <Monitor className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
+                    <Monitor
+                      className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
+                      aria-hidden="true"
+                    />
                     <h2 className="text-[13px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
                       {t('workbench.displays_section', 'Individual Displays')}
                     </h2>
@@ -765,17 +799,17 @@ export function WorkbenchPage() {
                               <h3 className="text-[14px] font-semibold text-[var(--text-primary)] truncate">
                                 {display.name}
                               </h3>
-                              <Badge
-                                tone={display.available ? 'success' : 'danger'}
-                                dot
-                                size="sm"
-                              >
+                              <Badge tone={display.available ? 'success' : 'danger'} dot size="sm">
                                 {display.available
                                   ? t('overview.available', 'Available')
                                   : t('overview.unavailable', 'Unavailable')}
                               </Badge>
                               {display.current_input_label && (
-                                <Badge tone="accent" size="sm" data-testid={`current-port-${display.id}`}>
+                                <Badge
+                                  tone="accent"
+                                  size="sm"
+                                  data-testid={`current-port-${display.id}`}
+                                >
                                   {display.current_input_label}
                                 </Badge>
                               )}
@@ -796,11 +830,7 @@ export function WorkbenchPage() {
                                   `${display.name} has no confirmed input mapping yet.`,
                                 )}
                               </span>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => navigate('targets')}
-                              >
+                              <Button variant="ghost" size="sm" onClick={() => navigate('targets')}>
                                 {t('workbench.go_targets', 'Configure Targets')}
                               </Button>
                             </div>
@@ -852,7 +882,11 @@ export function WorkbenchPage() {
                     <div className="space-y-0.5">
                       <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
                         {view.attemptTarget
-                          ? t('overview.last_target', { name: view.attemptTarget }, `Latest · ${view.attemptTarget}`)
+                          ? t(
+                              'overview.last_target',
+                              { name: view.attemptTarget },
+                              `Latest · ${view.attemptTarget}`,
+                            )
                           : t('workbench.results_title', 'Recent Switch Results')}
                       </h3>
                       {view.summary && (
@@ -875,11 +909,12 @@ export function WorkbenchPage() {
                             <Badge tone={resultTone(res)} dot size="sm">
                               {res.label || res.state}
                             </Badge>
-                            {res.observation !== undefined && typeof res.observation.value === 'number' && (
-                              <span className="text-[11.5px] font-mono text-[var(--text-tertiary)] tabular-nums">
-                                #{res.observation.value}
-                              </span>
-                            )}
+                            {res.observation !== undefined &&
+                              typeof res.observation.value === 'number' && (
+                                <span className="text-[11.5px] font-mono text-[var(--text-tertiary)] tabular-nums">
+                                  #{res.observation.value}
+                                </span>
+                              )}
                             {res.detail && (
                               <span className="text-[12px] text-[var(--text-secondary)]">
                                 {res.detail}

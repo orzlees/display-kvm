@@ -109,14 +109,13 @@ export async function reconcileAfterCommitApply<TState = unknown>(
     signal,
   } = options;
 
-  const wait = (ms: number) =>
-    options.sleep ? options.sleep(ms) : defaultSleep(ms, signal);
+  const wait = (ms: number) => (options.sleep ? options.sleep(ms) : defaultSleep(ms, signal));
 
   let latestCommit: CommitStatus | null = commit ?? null;
   let commitPhase: CommitPhase | undefined = commit?.phase;
   let latestState: TState | null = null;
   let reconnected = alreadyConnected;
-  let lastError: unknown = undefined;
+  let lastError: unknown;
 
   // 1. 有界只读重连循环：等待 displaykvmd 完成新 RuntimeGeneration 切换并重新建立连接。
   if (!reconnected) {

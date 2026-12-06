@@ -1,5 +1,6 @@
-import React, { useEffect, useId, useRef } from 'react';
 import { X } from 'lucide-react';
+import type React from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { Button } from './Button';
 
 export interface ModalProps {
@@ -55,6 +56,7 @@ export function Modal({
   if (!open) return null;
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 点击遮罩空白处关闭弹窗，键盘交互由 Escape 监听处理
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--bg-overlay)] backdrop-blur-[2px]"
       onMouseDown={(ev) => {
@@ -154,11 +156,7 @@ export function ConfirmModal({
           <Button variant="secondary" onClick={onClose} disabled={loading}>
             {cancelLabel}
           </Button>
-          <Button
-            variant={danger ? 'danger' : 'primary'}
-            onClick={onConfirm}
-            loading={loading}
-          >
+          <Button variant={danger ? 'danger' : 'primary'} onClick={onConfirm} loading={loading}>
             {confirmLabel}
           </Button>
         </>

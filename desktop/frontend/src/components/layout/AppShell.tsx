@@ -1,4 +1,3 @@
-import React from 'react';
 import {
   Activity,
   Keyboard,
@@ -12,7 +11,8 @@ import {
   Settings,
   Workflow,
 } from 'lucide-react';
-import { useApp } from '../../context/AppContext';
+import type React from 'react';
+import { useDaemon, useI18n, useNavigation, useToast } from '../../context/AppContext';
 import type { PageId } from '../../types/api';
 import { ToastViewport } from '../ui/Toast';
 
@@ -61,6 +61,11 @@ export function PageHeader({ title, description, actions, badge }: PageHeaderPro
   );
 }
 
+function ShellToastViewport() {
+  const { toasts, dismissToast } = useToast();
+  return <ToastViewport toasts={toasts} onDismiss={dismissToast} />;
+}
+
 export interface AppShellProps {
   children: React.ReactNode;
 }
@@ -68,20 +73,17 @@ export interface AppShellProps {
 export function AppShell({ children }: AppShellProps) {
   const {
     platform,
-    activePage,
-    navigate,
     daemon,
     workbench,
     hotkeys,
-    t,
     refresh,
     startDaemon,
     startingDaemon,
     stopDaemon,
     stoppingDaemon,
-    toasts,
-    dismissToast,
-  } = useApp();
+  } = useDaemon();
+  const { activePage, navigate } = useNavigation();
+  const { t } = useI18n();
 
   const isMac = platform === 'darwin';
   const titlebarHeightClass = isMac
@@ -92,25 +94,23 @@ export function AppShell({ children }: AppShellProps) {
 
   const daemonTransitioning = startingDaemon || stoppingDaemon || daemon.connecting;
 
-  const statusTone =
-    daemonTransitioning
-      ? 'warning'
+  const statusTone = daemonTransitioning
+    ? 'warning'
+    : daemon.connected
+      ? daemon.busy
+        ? 'accent'
+        : 'success'
+      : 'danger';
+
+  const statusLabel = stoppingDaemon
+    ? t('nav.daemon_stopping', 'Stopping…')
+    : daemon.connecting || startingDaemon
+      ? t('nav.daemon_connecting', 'Connecting…')
       : daemon.connected
         ? daemon.busy
-          ? 'accent'
-          : 'success'
-        : 'danger';
-
-  const statusLabel =
-    stoppingDaemon
-      ? t('nav.daemon_stopping', 'Stopping…')
-      : daemon.connecting || startingDaemon
-        ? t('nav.daemon_connecting', 'Connecting…')
-        : daemon.connected
-          ? daemon.busy
-            ? t('nav.daemon_busy', 'Switching…')
-            : t('nav.daemon_connected', 'Service Online')
-          : t('nav.daemon_disconnected', 'Service Offline');
+          ? t('nav.daemon_busy', 'Switching…')
+          : t('nav.daemon_connected', 'Service Online')
+        : t('nav.daemon_disconnected', 'Service Offline');
 
   const statusDotClass =
     statusTone === 'success'
@@ -316,9 +316,7 @@ export function AppShell({ children }: AppShellProps) {
           </div>
           <div className="wails-nodrag flex items-center gap-2 text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
             {workbench && workbench.displays.length > 0 && (
-              <span>
-                {t('devices.display_count', { count: workbench.displays.length })}
-              </span>
+              <span>{t('devices.display_count', { count: workbench.displays.length })}</span>
             )}
           </div>
         </header>
@@ -329,7 +327,7 @@ export function AppShell({ children }: AppShellProps) {
         </main>
       </div>
 
-      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+      <ShellToastViewport />
     </div>
   );
 }

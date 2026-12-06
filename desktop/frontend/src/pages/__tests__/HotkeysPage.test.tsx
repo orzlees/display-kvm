@@ -125,12 +125,19 @@ describe('HotkeysPage', () => {
       }
       if (url === '/api/v1/hotkeys/resume' && init?.method === 'POST') {
         resumeCalls += 1;
-        return jsonResponse({ paused: false, supported: true, statuses: makeHotkeysResponse().statuses });
+        return jsonResponse({
+          paused: false,
+          supported: true,
+          statuses: makeHotkeysResponse().statuses,
+        });
       }
       if (url === '/api/v1/hotkeys' && init?.method === 'PUT') {
         savedPayload = JSON.parse(String(init.body));
         const next = makeHotkeysResponse();
-        return jsonResponse({ ...next, bindings: (savedPayload as { hotkeys: HotkeysResponse['bindings'] }).hotkeys });
+        return jsonResponse({
+          ...next,
+          bindings: (savedPayload as { hotkeys: HotkeysResponse['bindings'] }).hotkeys,
+        });
       }
       return jsonResponse({});
     }) as typeof fetch;

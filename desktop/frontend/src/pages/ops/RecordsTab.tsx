@@ -1,9 +1,9 @@
-import { useState } from 'react';
 import { AlertTriangle, History, RefreshCw } from 'lucide-react';
-import { Badge, Button, Card, CardHeader, EmptyState } from '../../components/ui';
+import { useState } from 'react';
 import type { BadgeTone } from '../../components/ui';
+import { Badge, Button, Card, CardHeader, EmptyState } from '../../components/ui';
 import { useApp } from '../../context/AppContext';
-import { api, ApiError } from '../../lib/api';
+import { ApiError, api } from '../../lib/api';
 import type { AutomationRecord, NamedOption } from '../../types/api';
 import { formatOptionName, formatTimestamp } from './formatters';
 
@@ -62,7 +62,10 @@ export function RecordsTab({
     <Card>
       <CardHeader
         title={t('rules.records_title', 'Execution Records')}
-        description={t('rules.records_source', 'Timeline of recent automation rule evaluations and switch decisions.')}
+        description={t(
+          'rules.records_source',
+          'Timeline of recent automation rule evaluations and switch decisions.',
+        )}
         action={
           <Button
             size="sm"
@@ -88,14 +91,20 @@ export function RecordsTab({
           compact
           icon={<History className="h-5 w-5" />}
           title={t('rules.records.stopped', 'Rule engine is not running')}
-          description={t('rules.records.empty', 'No execution records are available while the engine is stopped.')}
+          description={t(
+            'rules.records.empty',
+            'No execution records are available while the engine is stopped.',
+          )}
         />
       ) : records.length === 0 ? (
         <EmptyState
           compact
           icon={<History className="h-5 w-5" />}
           title={t('automation.empty_records', 'No execution records yet')}
-          description={t('rules.records.empty', 'Event simulations are dry runs and do not create execution records.')}
+          description={t(
+            'rules.records.empty',
+            'Event simulations are dry runs and do not create execution records.',
+          )}
         />
       ) : (
         <div className="overflow-x-auto">
@@ -103,13 +112,17 @@ export function RecordsTab({
             <thead>
               <tr className="border-b border-[var(--border-subtle)] text-[11.5px] uppercase tracking-wide text-[var(--text-tertiary)]">
                 <th className="py-2 pr-3 font-medium">{t('automation.col.time', 'Time')}</th>
-                <th className="py-2 pr-3 font-medium">{t('automation.col.source', 'Trigger Source')}</th>
-                <th className="py-2 pr-3 font-medium">{t('automation.col.decision', 'Rule & Target')}</th>
+                <th className="py-2 pr-3 font-medium">
+                  {t('automation.col.source', 'Trigger Source')}
+                </th>
+                <th className="py-2 pr-3 font-medium">
+                  {t('automation.col.decision', 'Rule & Target')}
+                </th>
                 <th className="py-2 font-medium">{t('common.status', 'Outcome')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
-              {records.map((rec, idx) => {
+              {records.map((rec) => {
                 const reasonLabel = t(`rules.reason.${rec.decision.reason}`, rec.decision.reason);
                 const triggerLabel = rec.event
                   ? `${t(`rules.event.${rec.event.kind}`, rec.event.kind)} · ${rec.event.source}`
@@ -117,18 +130,25 @@ export function RecordsTab({
                 const displaySummary = rec.decision.display_ids?.length
                   ? rec.decision.display_ids.map((id) => formatOptionName(id, displays)).join(', ')
                   : rec.result?.displays?.length
-                    ? rec.result.displays.map((d) => `${formatOptionName(d.display_id, displays)} (${d.state})`).join(', ')
+                    ? rec.result.displays
+                        .map((d) => `${formatOptionName(d.display_id, displays)} (${d.state})`)
+                        .join(', ')
                     : t('rules.no_display_action', 'No display action');
 
                 return (
-                  <tr key={`${rec.at}-${rec.decision.rule_id || 'none'}-${idx}`} className="align-top">
+                  <tr
+                    key={`${rec.at}-${rec.event?.id || rec.trigger}-${rec.decision.rule_id || 'none'}-${rec.decision.reason}`}
+                    className="align-top"
+                  >
                     <td className="py-2.5 pr-3 whitespace-nowrap font-mono text-[11.5px] text-[var(--text-secondary)] tabular-nums">
                       {formatTimestamp(rec.at, locale)}
                     </td>
                     <td className="py-2.5 pr-3">
                       <div className="font-medium text-[var(--text-primary)]">{triggerLabel}</div>
                       {rec.event?.name && (
-                        <div className="text-[11.5px] text-[var(--text-tertiary)]">{rec.event.name}</div>
+                        <div className="text-[11.5px] text-[var(--text-tertiary)]">
+                          {rec.event.name}
+                        </div>
                       )}
                     </td>
                     <td className="py-2.5 pr-3">
@@ -141,7 +161,9 @@ export function RecordsTab({
                           </span>
                         )}
                       </div>
-                      <div className="text-[11.5px] text-[var(--text-tertiary)]">{displaySummary}</div>
+                      <div className="text-[11.5px] text-[var(--text-tertiary)]">
+                        {displaySummary}
+                      </div>
                     </td>
                     <td className="py-2.5">
                       <div className="flex flex-col items-start gap-1">
@@ -149,7 +171,9 @@ export function RecordsTab({
                           {reasonLabel}
                         </Badge>
                         {rec.error && (
-                          <span className="text-[11.5px] text-[var(--danger)]">{rec.error.message}</span>
+                          <span className="text-[11.5px] text-[var(--danger)]">
+                            {rec.error.message}
+                          </span>
                         )}
                       </div>
                     </td>

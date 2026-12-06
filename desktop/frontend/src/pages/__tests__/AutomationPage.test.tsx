@@ -9,6 +9,15 @@ import type {
 } from '../../types/api';
 import { AutomationPage } from '../AutomationPage';
 
+function StopTrigger() {
+  const { stopDaemon } = useApp();
+  return (
+    <button type="button" data-testid="test-stop-daemon" onClick={() => void stopDaemon()}>
+      Stop
+    </button>
+  );
+}
+
 function makeBootstrap(): BootstrapResponse {
   return {
     token: 'tok-auto',
@@ -78,7 +87,11 @@ function makeRulesState(overrides?: Partial<RulesStateResponse>): RulesStateResp
         filter_fields: ['source', 'usb.vendor_id', 'usb.product_id', 'usb.serial', 'usb.path'],
       },
       { kind: 'resume', available: true, filter_fields: ['source'] },
-      { kind: 'session_started', available: true, filter_fields: ['source', 'attributes.session_id'] },
+      {
+        kind: 'session_started',
+        available: true,
+        filter_fields: ['source', 'attributes.session_id'],
+      },
       { kind: 'timer', available: true, filter_fields: ['source', 'name'] },
     ],
     usb_state_available: true,
@@ -188,7 +201,10 @@ describe('AutomationPage', () => {
       if (url === '/api/v1/rules') return jsonResponse(makeRulesState());
       if (url === '/api/v1/schedules') return jsonResponse(makeSchedulesState());
       if (url === '/api/v1/rules/save' && init?.method === 'POST') {
-        const body = JSON.parse(String(init.body)) as { generation: string; rules: RulesStateResponse['rules'] };
+        const body = JSON.parse(String(init.body)) as {
+          generation: string;
+          rules: RulesStateResponse['rules'];
+        };
         savedPayload = body;
         return jsonResponse(makeRulesState({ generation: 'gen-2', rules: body.rules }));
       }
@@ -249,7 +265,12 @@ describe('AutomationPage', () => {
         }) as unknown as Intl.DateTimeFormat,
     );
 
-    let savedScheduleBody: { generation: string; schedules: Array<Record<string, unknown>> } | null = null;
+    const savedScheduleRef: {
+      current: {
+        generation: string;
+        schedules: Array<Record<string, unknown>>;
+      } | null;
+    } = { current: null };
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -258,7 +279,7 @@ describe('AutomationPage', () => {
       if (url === '/api/v1/schedules') return jsonResponse(makeSchedulesState());
       if (url === '/api/v1/schedules/save' && init?.method === 'POST') {
         const body = JSON.parse(String(init.body));
-        savedScheduleBody = body;
+        savedScheduleRef.current = body;
         return jsonResponse(makeSchedulesState({ generation: 'gen-2', schedules: body.schedules }));
       }
       return jsonResponse({});
@@ -287,12 +308,12 @@ describe('AutomationPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存生效' }));
 
     await waitFor(() => {
-      expect(savedScheduleBody).not.toBeNull();
+      expect(savedScheduleRef.current).not.toBeNull();
       expect(screen.getByText('morning-mac')).toBeTruthy();
     });
     expect(screen.queryByRole('dialog')).toBeNull();
 
-    const created = savedScheduleBody!.schedules.find((s) => s.id === 'morning-mac');
+    const created = savedScheduleRef.current?.schedules.find((s) => s.id === 'morning-mac');
     expect(created).toEqual({
       id: 'morning-mac',
       enabled: true,
@@ -306,21 +327,27 @@ describe('AutomationPage', () => {
 
   it('toggles and deletes rules & schedules via 1-click save with ConfirmModal only on delete', async () => {
     const ruleSaves: Array<{ generation?: string; rules: RulesStateResponse['rules'] }> = [];
-    const schedSaves: Array<{ generation?: string; schedules: SchedulesStateResponse['schedules'] }> = [];
+    const schedSaves: Array<{
+      generation?: string;
+      schedules: SchedulesStateResponse['schedules'];
+    }> = [];
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
       if (url === '/api/v1/rules' && method === 'GET') return jsonResponse(makeRulesState());
-      if (url === '/api/v1/schedules' && method === 'GET') return jsonResponse(makeSchedulesState());
+      if (url === '/api/v1/schedules' && method === 'GET')
+        return jsonResponse(makeSchedulesState());
       if (url === '/api/v1/rules/save' && method === 'POST') {
         const body = JSON.parse(String(init?.body)) as {
           generation?: string;
           rules: RulesStateResponse['rules'];
         };
         ruleSaves.push(body);
-        return jsonResponse(makeRulesState({ generation: `gen-r-${ruleSaves.length}`, rules: body.rules }));
+        return jsonResponse(
+          makeRulesState({ generation: `gen-r-${ruleSaves.length}`, rules: body.rules }),
+        );
       }
       if (url === '/api/v1/schedules/save' && method === 'POST') {
         const body = JSON.parse(String(init?.body)) as {
@@ -329,7 +356,10 @@ describe('AutomationPage', () => {
         };
         schedSaves.push(body);
         return jsonResponse(
-          makeSchedulesState({ generation: `gen-s-${schedSaves.length}`, schedules: body.schedules }),
+          makeSchedulesState({
+            generation: `gen-s-${schedSaves.length}`,
+            schedules: body.schedules,
+          }),
         );
       }
       return jsonResponse({});
@@ -480,15 +510,6 @@ describe('AutomationPage', () => {
       }
       return jsonResponse({});
     }) as typeof fetch;
-
-    function StopTrigger() {
-      const { stopDaemon } = useApp();
-      return (
-        <button type="button" data-testid="test-stop-daemon" onClick={() => void stopDaemon()}>
-          Stop
-        </button>
-      );
-    }
 
     render(
       <AppProvider initialPage="automation">

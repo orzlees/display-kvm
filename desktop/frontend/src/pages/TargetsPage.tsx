@@ -1,4 +1,3 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -12,7 +11,9 @@ import {
   Save,
   Trash2,
 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
+import type { SelectOption } from '../components/ui';
 import {
   Badge,
   Button,
@@ -23,7 +24,6 @@ import {
   Select,
   SkeletonCard,
 } from '../components/ui';
-import type { SelectOption } from '../components/ui';
 import { useApp } from '../context/AppContext';
 import { api } from '../lib/api';
 import type {
@@ -35,13 +35,13 @@ import type {
   TargetInput,
   TargetsStateResponse,
 } from '../types/api';
-import { TargetsPreviewCard } from './core/TargetsPreviewCard';
 import {
   BUILT_IN_PORT_PRESETS,
   extractErrorMessage,
   formatInputPortValue,
   formatSchemeLabel,
 } from './core/format';
+import { TargetsPreviewCard } from './core/TargetsPreviewCard';
 
 type PendingConfirmAction =
   | { kind: 'delete-group'; groupIndex: number; group: Group }
@@ -82,7 +82,8 @@ function schemeDisplayOptionLabel(scheme: InputScheme): string {
 }
 
 export function TargetsPage() {
-  const { daemon, navigate, t, toast, reconnect, startDaemon, startingDaemon, setWorkbench } = useApp();
+  const { daemon, navigate, t, toast, reconnect, startDaemon, startingDaemon, setWorkbench } =
+    useApp();
 
   const [state, setState] = useState<TargetsStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -137,6 +138,7 @@ export function TargetsPage() {
   );
 
   useEffect(() => {
+    void daemon.connected;
     const controller = new AbortController();
     void loadTargets(controller.signal);
     return () => controller.abort();
@@ -211,7 +213,11 @@ export function TargetsPage() {
       if (existingIds.has(preset.schemeId)) continue;
       opts.push({
         value: preset.schemeId,
-        label: t('targets.quick_preset_option', { label: preset.label }, `快速选用：${preset.label}`),
+        label: t(
+          'targets.quick_preset_option',
+          { label: preset.label },
+          `快速选用：${preset.label}`,
+        ),
       });
     }
     return opts;
@@ -267,7 +273,9 @@ export function TargetsPage() {
       setDraftTargets((prev) =>
         prev.map((item, idx) => {
           if (idx !== targetIndex) return item;
-          const filtered: TargetInput[] = item.inputs.filter((inItem) => inItem.display_id !== displayId);
+          const filtered: TargetInput[] = item.inputs.filter(
+            (inItem) => inItem.display_id !== displayId,
+          );
           const nextInputs: TargetInput[] = schemeId
             ? [...filtered, { display_id: displayId, scheme_id: schemeId }]
             : filtered;
@@ -282,8 +290,7 @@ export function TargetsPage() {
 
   const handleAddGroup = useCallback(() => {
     const name =
-      newGroupName.trim() ||
-      `${t('targets.new_group', '新屏组')} ${draftGroups.length + 1}`;
+      newGroupName.trim() || `${t('targets.new_group', '新屏组')} ${draftGroups.length + 1}`;
     const localKey = `local-group-${localSeqRef.current++}`;
     setDraftGroups((prev) => [
       ...prev,
@@ -395,7 +402,16 @@ export function TargetsPage() {
     } finally {
       if (mountedRef.current) setSaving(false);
     }
-  }, [state, draftTargets, draftGroups, presetBySchemeId, applyServerState, setWorkbench, t, toast]);
+  }, [
+    state,
+    draftTargets,
+    draftGroups,
+    presetBySchemeId,
+    applyServerState,
+    setWorkbench,
+    t,
+    toast,
+  ]);
 
   const handleStartPreview = useCallback(
     async (targetId: TargetID) => {
@@ -509,10 +525,7 @@ export function TargetsPage() {
         <EmptyState
           icon={<Layers className="h-5 w-5" />}
           title={t('targets.error_unready', 'Configuration Not Loaded')}
-          description={t(
-            'targets.connection_hint',
-            '重新读取后台配置后即可开始编辑。',
-          )}
+          description={t('targets.connection_hint', '重新读取后台配置后即可开始编辑。')}
           action={
             <Button variant="primary" onClick={() => void handleReload()}>
               {t('common.reload', 'Reload')}
@@ -534,7 +547,10 @@ export function TargetsPage() {
                 />
                 <div className="min-w-0">
                   <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                    {t('targets.ui.unsaved_bar', '有未保存的更改，点击「保存生效」即可立即更新工作台。')}
+                    {t(
+                      'targets.ui.unsaved_bar',
+                      '有未保存的更改，点击「保存生效」即可立即更新工作台。',
+                    )}
                   </div>
                   {saveError && (
                     <div className="text-[12px] text-[var(--danger)] flex items-center gap-1 mt-0.5">
@@ -602,7 +618,10 @@ export function TargetsPage() {
                 type="text"
                 aria-label={t('targets.new_target_input', '新电脑名称')}
                 className="dk-input max-w-[280px]"
-                placeholder={t('targets.new_target_placeholder', '输入电脑名称，如：MacBook / Windows PC')}
+                placeholder={t(
+                  'targets.new_target_placeholder',
+                  '输入电脑名称，如：MacBook / Windows PC',
+                )}
                 value={newTargetName}
                 onChange={(ev) => setNewTargetName(ev.target.value)}
                 onKeyDown={(ev) => {
@@ -740,6 +759,7 @@ export function TargetsPage() {
                                   {disp.name}
                                 </label>
                                 <span
+                                  role="img"
                                   aria-label={isOnline ? 'online' : 'offline'}
                                   className={[
                                     'h-2 w-2 rounded-full shrink-0',
@@ -891,7 +911,9 @@ export function TargetsPage() {
                                   aria-hidden="true"
                                   className={[
                                     'h-1.5 w-1.5 rounded-full shrink-0',
-                                    isOnline ? 'bg-[var(--success-dot)]' : 'bg-[var(--text-tertiary)]',
+                                    isOnline
+                                      ? 'bg-[var(--success-dot)]'
+                                      : 'bg-[var(--text-tertiary)]',
                                   ].join(' ')}
                                 />
                               )}

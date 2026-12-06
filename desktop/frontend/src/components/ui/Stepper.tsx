@@ -1,5 +1,5 @@
-import React from 'react';
 import { AlertCircle, Check } from 'lucide-react';
+import type React from 'react';
 
 export type StepStatus = 'upcoming' | 'current' | 'completed' | 'error';
 
@@ -73,7 +73,12 @@ export function Stepper({ steps, onStepClick, className = '' }: StepperProps) {
         );
 
         return (
-          <li key={step.id} className={['flex items-center gap-2', isLast ? 'shrink-0' : 'flex-1 min-w-0'].join(' ')}>
+          <li
+            key={step.id}
+            className={['flex items-center gap-2', isLast ? 'shrink-0' : 'flex-1 min-w-0'].join(
+              ' ',
+            )}
+          >
             {clickable ? (
               <button
                 type="button"
@@ -90,7 +95,9 @@ export function Stepper({ steps, onStepClick, className = '' }: StepperProps) {
                 aria-hidden="true"
                 className={[
                   'h-[1px] flex-1 min-w-[16px]',
-                  step.status === 'completed' ? 'bg-[var(--accent-border)]' : 'bg-[var(--border-default)]',
+                  step.status === 'completed'
+                    ? 'bg-[var(--accent-border)]'
+                    : 'bg-[var(--border-default)]',
                 ].join(' ')}
               />
             )}

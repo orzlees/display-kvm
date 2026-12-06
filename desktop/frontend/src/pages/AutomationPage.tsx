@@ -1,27 +1,11 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import {
-  CalendarClock,
-  FlaskConical,
-  History,
-  Play,
-  RefreshCw,
-  WifiOff,
-  Zap,
-} from 'lucide-react';
+import { CalendarClock, FlaskConical, History, Play, RefreshCw, WifiOff, Zap } from 'lucide-react';
+import type React from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
-import {
-  Button,
-  EmptyState,
-  SegmentedControl,
-  SkeletonCard,
-} from '../components/ui';
+import { Button, EmptyState, SegmentedControl, SkeletonCard } from '../components/ui';
 import { useApp } from '../context/AppContext';
-import { api, ApiError } from '../lib/api';
-import type {
-  AutomationRecord,
-  RulesStateResponse,
-  SchedulesStateResponse,
-} from '../types/api';
+import { ApiError, api } from '../lib/api';
+import type { AutomationRecord, RulesStateResponse, SchedulesStateResponse } from '../types/api';
 import { RecordsTab } from './ops/RecordsTab';
 import { RulesTab } from './ops/RulesTab';
 import { SchedulesTab } from './ops/SchedulesTab';
@@ -30,7 +14,15 @@ import { SimulatorTab } from './ops/SimulatorTab';
 type AutomationTabId = 'rules' | 'schedules' | 'records' | 'simulator';
 
 export function AutomationPage() {
-  const { daemon, loading: appLoading, startDaemon, startingDaemon, reconnect, t, toast } = useApp();
+  const {
+    daemon,
+    loading: appLoading,
+    startDaemon,
+    startingDaemon,
+    reconnect,
+    t,
+    toast,
+  } = useApp();
 
   const [activeTab, setActiveTab] = useState<AutomationTabId>('rules');
   const [loading, setLoading] = useState(true);
@@ -54,10 +46,7 @@ export function AutomationPage() {
     setLoading(true);
     setErrorText('');
     try {
-      const [rulesRes, schedRes] = await Promise.allSettled([
-        api.getRules(),
-        api.getSchedules(),
-      ]);
+      const [rulesRes, schedRes] = await Promise.allSettled([api.getRules(), api.getSchedules()]);
       if (rulesRes.status === 'fulfilled') {
         setRulesState(rulesRes.value);
       }
@@ -103,7 +92,9 @@ export function AutomationPage() {
 
   const handleRecordsUpdated = (records: AutomationRecord[], engineAvailable: boolean) => {
     setRulesState((prev) =>
-      prev ? { ...prev, records, engine_available: engineAvailable, records_error: undefined } : prev,
+      prev
+        ? { ...prev, records, engine_available: engineAvailable, records_error: undefined }
+        : prev,
     );
   };
 
@@ -112,7 +103,11 @@ export function AutomationPage() {
     label: string;
     icon: React.ReactNode;
   }> = [
-    { value: 'rules', label: t('automation.tab.rules', 'Event Rules'), icon: <Zap className="h-3.5 w-3.5" /> },
+    {
+      value: 'rules',
+      label: t('automation.tab.rules', 'Event Rules'),
+      icon: <Zap className="h-3.5 w-3.5" />,
+    },
     {
       value: 'schedules',
       label: t('automation.tab.schedules', 'Schedules'),
