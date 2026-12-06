@@ -167,8 +167,17 @@ func (m *runtimeManager) persist(ctx context.Context, commit *managedCommit) (co
 		})
 	case model.ManagementPrepareSchedules:
 		schedules = cloneSchedules(commit.schedules)
+	case model.ManagementHistoryUndo, model.ManagementHistoryRestore:
+		result = m.persistHistoryRollback(ctx, commit)
+		if commit.doc != nil {
+			cfg = commit.doc.Configuration
+			rules = commit.doc.Rules
+			schedules = cloneSchedules(commit.doc.Schedules)
+		}
 	}
-	if commit.status.Kind != model.ManagementPrepareCalibration {
+	if commit.status.Kind != model.ManagementPrepareCalibration &&
+		commit.status.Kind != model.ManagementHistoryUndo &&
+		commit.status.Kind != model.ManagementHistoryRestore {
 		result = m.saveCandidate(ctx, commit.status.Kind, cfg, rules, schedules)
 	}
 	err = errors.Join(err, result.err)

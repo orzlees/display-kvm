@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"time"
 
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/ipc"
@@ -201,6 +202,144 @@ func (c *Client) CleanLogs(ctx context.Context, retentionDays *int) (model.Manag
 	}
 	if err := result.Validate(); err != nil {
 		return model.ManagementLoggingCleanResult{}, err
+	}
+	return result, nil
+}
+
+// HistoryList 查询后台当前配置改动历史列表与保存步数配置。
+func (c *Client) HistoryList(ctx context.Context) (model.ManagementHistoryListResponse, error) {
+	resp, err := c.Management(ctx, model.ManagementRequest{Action: model.ManagementHistoryList})
+	if err != nil {
+		return model.ManagementHistoryListResponse{}, err
+	}
+	var out model.ManagementHistoryListResponse
+	if err := model.DecodeJSON(resp.Data, &out); err != nil {
+		return model.ManagementHistoryListResponse{}, model.NewError(model.CodeInvalidRequest, "后台配置历史列表响应格式无效", err)
+	}
+	if err := out.Validate(); err != nil {
+		return model.ManagementHistoryListResponse{}, err
+	}
+	if out.Items == nil {
+		out.Items = []model.ManagementHistoryEntry{}
+	}
+	return out, nil
+}
+
+// HistorySetConfig 通过后台唯一写锁更新 settings.json 中的 history_max_steps（0–50）并立即裁剪历史快照。
+func (c *Client) HistorySetConfig(ctx context.Context, maxSteps int) (model.ManagementHistoryConfig, error) {
+	cfg := model.ManagementHistoryConfig{MaxSteps: maxSteps}
+	if err := cfg.Validate(); err != nil {
+		return model.ManagementHistoryConfig{}, err
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return model.ManagementHistoryConfig{}, err
+	}
+	resp, err := c.Management(ctx, model.ManagementRequest{
+		Action: model.ManagementHistorySetConfig,
+		Data:   data,
+	})
+	if err != nil {
+		return model.ManagementHistoryConfig{}, err
+	}
+	var out model.ManagementHistoryConfig
+	if err := model.DecodeJSON(resp.Data, &out); err != nil {
+		return model.ManagementHistoryConfig{}, model.NewError(model.CodeInvalidRequest, "后台配置历史步数响应格式无效", err)
+	}
+	if err := out.Validate(); err != nil {
+		return model.ManagementHistoryConfig{}, err
+	}
+	return out, nil
+}
+
+// HistoryUndo 触发后台一键撤销上一步配置变更，并等待全量热重载提交进入终态。
+func (c *Client) HistoryUndo(ctx context.Context) (model.ManagementHistoryActionResult, error) {
+	resp, err := c.Management(ctx, model.ManagementRequest{Action: model.ManagementHistoryUndo})
+	if err != nil {
+		return model.ManagementHistoryActionResult{}, err
+	}
+	return c.decodeAndSettleHistoryAction(ctx, resp)
+}
+
+// HistoryRestore 触发后台按快照 ID 回退到指定历史版本，并等待全量热重载提交进入终态。
+func (c *Client) HistoryRestore(ctx context.Context, snapshotID string) (model.ManagementHistoryActionResult, error) {
+	req := model.ManagementHistoryRestoreRequest{SnapshotID: snapshotID}
+	if err := req.Validate(); err != nil {
+		return model.ManagementHistoryActionResult{}, err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return model.ManagementHistoryActionResult{}, err
+	}
+	resp, err := c.Management(ctx, model.ManagementRequest{
+		Action: model.ManagementHistoryRestore,
+		Data:   data,
+	})
+	if err != nil {
+		return model.ManagementHistoryActionResult{}, err
+	}
+	return c.decodeAndSettleHistoryAction(ctx, resp)
+}
+
+func (c *Client) decodeAndSettleHistoryAction(ctx context.Context, resp model.ManagementResponse) (model.ManagementHistoryActionResult, error) {
+	var result model.ManagementHistoryActionResult
+	if err := model.DecodeJSON(resp.Data, &result); err != nil {
+		return model.ManagementHistoryActionResult{}, model.NewError(model.CodeInvalidRequest, "后台历史回退响应格式无效", err)
+	}
+	if err := result.Validate(); err != nil {
+		return model.ManagementHistoryActionResult{}, err
+	}
+	if resp.Commit == nil || resp.Commit.ID == "" {
+		if result.Generation == "" {
+			result.Generation = resp.Generation
+		}
+		return result, nil
+	}
+	commit := *resp.Commit
+	pollDelays := [...]time.Duration{
+		0,
+		20 * time.Millisecond,
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		150 * time.Millisecond,
+		250 * time.Millisecond,
+		400 * time.Millisecond,
+	}
+	for _, delay := range pollDelays {
+		if commit.Phase == model.CommitApplied || commit.Phase == model.CommitFailed {
+			break
+		}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return result, ipc.PublicError(ctx.Err())
+			case <-timer.C:
+			}
+		}
+		stResp, err := c.Management(ctx, model.ManagementRequest{
+			Action:   model.ManagementCommitStatus,
+			CommitID: commit.ID,
+		})
+		if err != nil {
+			return result, err
+		}
+		if stResp.Commit != nil && stResp.Commit.ID == commit.ID {
+			commit = *stResp.Commit
+			if stResp.Generation != "" {
+				result.Generation = stResp.Generation
+			}
+		}
+	}
+	if commit.Phase == model.CommitFailed {
+		if commit.Error != nil {
+			return result, commit.Error
+		}
+		return result, model.NewError(model.CodeIO, "后台配置历史回退未生效", nil)
+	}
+	if commit.EffectiveGeneration != "" {
+		result.Generation = commit.EffectiveGeneration
 	}
 	return result, nil
 }

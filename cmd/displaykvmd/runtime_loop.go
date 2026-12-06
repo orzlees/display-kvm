@@ -232,6 +232,11 @@ func (m *runtimeManager) applyCommit(ctx context.Context, round *runtimeRound, r
 	case model.ManagementPrepareSchedules:
 		// 日程提交只能以真实重建使用的日程判断生效；配置不变不能作为证据。
 		matches = reflect.DeepEqual(nextSchedules, commit.schedules)
+	case model.ManagementHistoryUndo, model.ManagementHistoryRestore:
+		matches = commit.doc != nil &&
+			reflect.DeepEqual(nextCfg, commit.doc.Configuration) &&
+			rulesEqual(nextRules, commit.doc.Rules) &&
+			schedulesEqual(nextSchedules, commit.doc.Schedules)
 	default:
 		matches = reflect.DeepEqual(nextCfg, commit.cfg)
 	}

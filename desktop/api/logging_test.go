@@ -260,12 +260,17 @@ func TestLoggingAPIOnlineDualEndHotReconfigureAndClean(t *testing.T) {
 		t.Fatalf("连接模拟后台失败: %v", err)
 	}
 
+	histStore, err := settings.NewHistoryStore(settings.HistoryStoreOptions{ConfigDir: filepath.Join(root, "history")})
+	if err != nil {
+		t.Fatal(err)
+	}
 	dialogs := &dirDialogStub{pickDirPath: dir2}
 	srv, err := api.NewServer(api.Options{
-		Service:  svc,
-		Settings: &realFileStartupBackend{store: store, settingsPath: settingsPath},
-		Dialogs:  dialogs,
-		Logging:  desktopLogMgr,
+		Service:      svc,
+		Settings:     &realFileStartupBackend{store: store, settingsPath: settingsPath},
+		Dialogs:      dialogs,
+		Logging:      desktopLogMgr,
+		HistoryStore: histStore,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -426,11 +431,16 @@ func TestLoggingAPIOfflinePersistRollbackCleanAndDirectoryBridges(t *testing.T) 
 	}
 	defer desktopLogMgr.Close()
 
+	histStore, err := settings.NewHistoryStore(settings.HistoryStoreOptions{ConfigDir: filepath.Join(root, "history")})
+	if err != nil {
+		t.Fatal(err)
+	}
 	dialogs := &dirDialogStub{pickDirPath: dir2}
 	srv, err := api.NewServer(api.Options{
-		Settings: &realFileStartupBackend{store: store, settingsPath: settingsPath},
-		Dialogs:  dialogs,
-		Logging:  desktopLogMgr,
+		Settings:     &realFileStartupBackend{store: store, settingsPath: settingsPath},
+		Dialogs:      dialogs,
+		Logging:      desktopLogMgr,
+		HistoryStore: histStore,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -591,10 +601,15 @@ func TestLoggingAPIOnlinePartialFailureAndFullUpdateSkipGet(t *testing.T) {
 		t.Fatalf("连接模拟后台失败: %v", err)
 	}
 
+	histStore, err := settings.NewHistoryStore(settings.HistoryStoreOptions{ConfigDir: filepath.Join(root, "history")})
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv, err := api.NewServer(api.Options{
-		Service:  svc,
-		Settings: &realFileStartupBackend{store: store, settingsPath: settingsPath},
-		Logging:  desktopLogMgr,
+		Service:      svc,
+		Settings:     &realFileStartupBackend{store: store, settingsPath: settingsPath},
+		Logging:      desktopLogMgr,
+		HistoryStore: histStore,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -699,10 +714,15 @@ func TestLoggingAPIOnlineReconfigureFailureStillRefreshesRevision(t *testing.T) 
 		t.Fatalf("连接模拟后台失败: %v", err)
 	}
 
+	histStore, err := settings.NewHistoryStore(settings.HistoryStoreOptions{ConfigDir: filepath.Join(root, "history")})
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv, err := api.NewServer(api.Options{
-		Service:  svc,
-		Settings: &realFileStartupBackend{store: store, settingsPath: settingsPath},
-		Logging:  desktopLogMgr,
+		Service:      svc,
+		Settings:     &realFileStartupBackend{store: store, settingsPath: settingsPath},
+		Logging:      desktopLogMgr,
+		HistoryStore: histStore,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -103,7 +103,7 @@ func (s *Server) handleSettingsProfileSave(w http.ResponseWriter, r *http.Reques
 	existing, err := backend.ReadDocument(r.Context(), targetPath)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		outcome, writeErr := m.writeDocument(r.Context(), backend, targetPath, "", candidate)
+		outcome, writeErr := m.writeDocument(r.Context(), backend, targetPath, "", nil, candidate)
 		m.mu.Lock()
 		m.revision++
 		resp := m.viewLocked()
@@ -125,6 +125,8 @@ func (s *Server) handleSettingsProfileSave(w http.ResponseWriter, r *http.Reques
 		m.pendingRevision = existing.Revision
 		docCopy := candidate
 		m.pendingDocument = &docCopy
+		existingCopy := existing.Document
+		m.pendingExistingDoc = &existingCopy
 		m.revision++
 		resp := m.viewLocked()
 		m.mu.Unlock()
@@ -219,11 +221,11 @@ func (s *Server) handleSettingsProfileConfirmOverwrite(w http.ResponseWriter, r 
 		return
 	}
 	backend := m.backend
-	path, rev, doc := m.pendingPath, m.pendingRevision, *m.pendingDocument
-	m.pendingPath, m.pendingRevision, m.pendingDocument = "", "", nil
+	path, rev, doc, existingDoc := m.pendingPath, m.pendingRevision, *m.pendingDocument, m.pendingExistingDoc
+	m.pendingPath, m.pendingRevision, m.pendingDocument, m.pendingExistingDoc = "", "", nil, nil
 	m.mu.Unlock()
 
-	outcome, writeErr := m.writeDocument(r.Context(), backend, path, rev, doc)
+	outcome, writeErr := m.writeDocument(r.Context(), backend, path, rev, existingDoc, doc)
 	m.mu.Lock()
 	m.revision++
 	resp := m.viewLocked()
@@ -247,6 +249,7 @@ func (s *Server) handleSettingsProfileCancelOverwrite(w http.ResponseWriter, r *
 	m.pendingPath = ""
 	m.pendingRevision = ""
 	m.pendingDocument = nil
+	m.pendingExistingDoc = nil
 	m.revision++
 	resp := m.viewLocked()
 	m.mu.Unlock()
@@ -289,7 +292,7 @@ func (s *Server) handleSettingsProfileReload(w http.ResponseWriter, r *http.Requ
 
 	m.mu.Lock()
 	m.uncertain = false
-	m.pendingPath, m.pendingRevision, m.pendingDocument = "", "", nil
+	m.pendingPath, m.pendingRevision, m.pendingDocument, m.pendingExistingDoc = "", "", nil, nil
 	m.revision++
 	docAvail := m.documentAvailable
 	loggingCfg := m.document.Logging
@@ -308,12 +311,20 @@ func (s *Server) handleSettingsProfileReload(w http.ResponseWriter, r *http.Requ
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
-func (m *settingsModule) writeDocument(ctx context.Context, backend startup.Backend, path string, rev settings.Revision, doc settings.Document) (startup.Outcome, error) {
+func (m *settingsModule) writeDocument(ctx context.Context, backend startup.Backend, path string, rev settings.Revision, existingDoc *settings.Document, doc settings.Document) (startup.Outcome, error) {
 	m.mu.Lock()
-	m.pendingPath, m.pendingRevision, m.pendingDocument = "", "", nil
+	m.pendingPath, m.pendingRevision, m.pendingDocument, m.pendingExistingDoc = "", "", nil, nil
 	m.mu.Unlock()
 
-	res, err := backend.SaveDocument(ctx, path, doc, rev)
+	var (
+		res settings.SaveResult
+		err error
+	)
+	if rev != "" && existingDoc != nil {
+		res, err = m.saveDocumentWithHistory(ctx, backend, path, *existingDoc, doc, rev, "profile", true)
+	} else {
+		res, err = backend.SaveDocument(ctx, path, doc, rev)
+	}
 	outcome := startup.Outcome{Attempted: true}
 	if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
 		m.mu.Lock()

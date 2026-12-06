@@ -491,3 +491,96 @@ func (s *Service) CleanLogs(ctx context.Context, retentionDays *int) (model.Mana
 	return result, nil
 }
 
+// HistoryList 查询在线后台当前配置改动历史列表与保存步数配置。
+func (s *Service) HistoryList(ctx context.Context) (model.ManagementHistoryListResponse, error) {
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action: model.ManagementHistoryList,
+	})
+	if err != nil {
+		return model.ManagementHistoryListResponse{}, err
+	}
+	var out model.ManagementHistoryListResponse
+	if err := model.DecodeJSON(response.Data, &out); err != nil {
+		return model.ManagementHistoryListResponse{}, model.NewError(model.CodeInvalidRequest, "后台配置历史列表响应格式无效", err)
+	}
+	if err := out.Validate(); err != nil {
+		return model.ManagementHistoryListResponse{}, err
+	}
+	if out.Items == nil {
+		out.Items = []model.ManagementHistoryEntry{}
+	}
+	return out, nil
+}
+
+// HistorySetConfig 经由在线后台唯一写锁更新 history_max_steps（0–50）并立即裁剪历史快照。
+func (s *Service) HistorySetConfig(ctx context.Context, maxSteps int) (model.ManagementHistoryConfig, error) {
+	cfg := model.ManagementHistoryConfig{MaxSteps: maxSteps}
+	if err := cfg.Validate(); err != nil {
+		return model.ManagementHistoryConfig{}, err
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return model.ManagementHistoryConfig{}, err
+	}
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action: model.ManagementHistorySetConfig,
+		Data:   data,
+	})
+	if err != nil {
+		return model.ManagementHistoryConfig{}, err
+	}
+	var out model.ManagementHistoryConfig
+	if err := model.DecodeJSON(response.Data, &out); err != nil {
+		return model.ManagementHistoryConfig{}, model.NewError(model.CodeInvalidRequest, "后台配置历史步数响应格式无效", err)
+	}
+	if err := out.Validate(); err != nil {
+		return model.ManagementHistoryConfig{}, err
+	}
+	return out, nil
+}
+
+// HistoryUndo 触发在线后台一键撤销上一步配置变更（返回完整 ManagementResponse 供调用方等待热重载终态）。
+func (s *Service) HistoryUndo(ctx context.Context) (model.ManagementResponse, model.ManagementHistoryActionResult, error) {
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action: model.ManagementHistoryUndo,
+	})
+	if err != nil {
+		return model.ManagementResponse{}, model.ManagementHistoryActionResult{}, err
+	}
+	var out model.ManagementHistoryActionResult
+	if err := model.DecodeJSON(response.Data, &out); err != nil {
+		return response, model.ManagementHistoryActionResult{}, model.NewError(model.CodeInvalidRequest, "后台历史撤销响应格式无效", err)
+	}
+	if err := out.Validate(); err != nil {
+		return response, model.ManagementHistoryActionResult{}, err
+	}
+	return response, out, nil
+}
+
+// HistoryRestore 触发在线后台按快照 ID 回退配置（返回完整 ManagementResponse 供调用方等待热重载终态）。
+func (s *Service) HistoryRestore(ctx context.Context, snapshotID string) (model.ManagementResponse, model.ManagementHistoryActionResult, error) {
+	req := model.ManagementHistoryRestoreRequest{SnapshotID: snapshotID}
+	if err := req.Validate(); err != nil {
+		return model.ManagementResponse{}, model.ManagementHistoryActionResult{}, err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return model.ManagementResponse{}, model.ManagementHistoryActionResult{}, err
+	}
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action: model.ManagementHistoryRestore,
+		Data:   data,
+	})
+	if err != nil {
+		return model.ManagementResponse{}, model.ManagementHistoryActionResult{}, err
+	}
+	var out model.ManagementHistoryActionResult
+	if err := model.DecodeJSON(response.Data, &out); err != nil {
+		return response, model.ManagementHistoryActionResult{}, model.NewError(model.CodeInvalidRequest, "后台历史回退响应格式无效", err)
+	}
+	if err := out.Validate(); err != nil {
+		return response, model.ManagementHistoryActionResult{}, err
+	}
+	return response, out, nil
+}
+

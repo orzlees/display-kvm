@@ -55,7 +55,8 @@ func openUnifiedSettings(ctx context.Context, path string, resolver controltools
 func (m *runtimeManager) saveCandidate(ctx context.Context, kind model.ManagementAction, cfg config.Config, rules []automation.Rule, schedules []scheduler.Schedule) persistenceResult {
 	m.settingsMu.Lock()
 	defer m.settingsMu.Unlock()
-	document := m.settingsSnapshot.Document
+	beforeDoc := m.settingsSnapshot.Document
+	document := beforeDoc
 	switch kind {
 	case model.ManagementPrepareConfig, model.ManagementPrepareCalibration:
 		document.Configuration = cfg
@@ -66,7 +67,14 @@ func (m *runtimeManager) saveCandidate(ctx context.Context, kind model.Managemen
 	default:
 		return persistenceResult{saved: known(false), err: managementError("kind", "未知完整配置保存分区")}
 	}
+	if err := document.Validate(); err != nil {
+		return persistenceResult{saved: known(false), err: err}
+	}
+	preSnapshotID := m.recordPreSaveSnapshotLocked(ctx, beforeDoc, document, historySourceForCommitKind(kind))
 	result, err := m.saveSettings(ctx, document, m.settingsSnapshot.Revision)
+	if result.Saved != nil && !*result.Saved {
+		m.rollbackPreSaveSnapshotLocked(ctx, preSnapshotID)
+	}
 	if result.Snapshot != nil {
 		m.settingsSnapshot = *result.Snapshot
 	}
@@ -179,7 +187,8 @@ func (m *runtimeManager) updateLogging(ctx context.Context, raw json.RawMessage)
 	if m.saveSettings == nil {
 		return model.ManagementLoggingState{}, model.NewError(model.CodeBackendUnavailable, "后台未绑定可写完整配置存储，无法保存日志配置", nil)
 	}
-	candidateDoc := m.settingsSnapshot.Document
+	beforeDoc := m.settingsSnapshot.Document
+	candidateDoc := beforeDoc
 	candidateDoc.Logging = nextSettings
 	if err := candidateDoc.Validate(); err != nil {
 		return model.ManagementLoggingState{}, err
@@ -205,8 +214,12 @@ func (m *runtimeManager) updateLogging(ctx context.Context, raw json.RawMessage)
 		createdMgr = mgr
 	}
 
+	preSnapshotID := m.recordPreSaveSnapshotLocked(ctx, beforeDoc, candidateDoc, "logging")
 	result, err := m.saveSettings(ctx, candidateDoc, m.settingsSnapshot.Revision)
 	if err != nil || result.Saved == nil || !*result.Saved || result.Snapshot == nil {
+		if result.Saved != nil && !*result.Saved {
+			m.rollbackPreSaveSnapshotLocked(ctx, preSnapshotID)
+		}
 		if switched {
 			_ = m.logManager.Reconfigure(prevLogCfg)
 		}

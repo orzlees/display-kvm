@@ -39,9 +39,10 @@ type settingsModule struct {
 	documentAvailable bool
 	documentError     string
 	fileUnknown       string
-	pendingPath       string
-	pendingRevision   settings.Revision
-	pendingDocument   *settings.Document
+	pendingPath        string
+	pendingRevision    settings.Revision
+	pendingDocument    *settings.Document
+	pendingExistingDoc *settings.Document
 }
 
 func newSettingsModule(server *Server, backend startup.Backend, dialogs DialogBridge) *settingsModule {
@@ -83,6 +84,7 @@ type settingsResponse struct {
 	FileUnknown       bool                     `json:"file_unknown"`
 	Language          string                   `json:"language"`
 	Theme             string                   `json:"theme"`
+	HistoryMaxSteps   int                      `json:"history_max_steps"`
 	ConfigPath        string                   `json:"config_path"`
 	ActiveConfigPath  string                   `json:"active_config_path"`
 	ConfigKnown       bool                     `json:"config_known"`
@@ -231,7 +233,8 @@ func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.Ho
 		m.mu.Unlock()
 		return nil, config.Config{}, false, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "配置文件写入结果未知，请先重新读取配置后再保存快捷键"}
 	}
-	candidate := m.document
+	beforeDoc := m.document
+	candidate := beforeDoc
 	candidate.Desktop.Hotkeys = append([]settings.HotkeyBinding{}, bindings...)
 	unsaved := m.unsavedDocument
 	backend := m.backend
@@ -253,7 +256,7 @@ func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.Ho
 	}
 
 	if backend != nil && !unsaved && savePath != "" {
-		res, err := backend.SaveDocument(ctx, savePath, candidate, docRev)
+		res, err := m.saveDocumentWithHistory(ctx, backend, savePath, beforeDoc, candidate, docRev, "hotkeys", true)
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
@@ -284,6 +287,7 @@ func (m *settingsModule) acceptDocumentLocked(snapshot settings.Snapshot) {
 	m.documentAvailable, m.unsavedDocument = true, false
 	m.documentError, m.pendingPath = "", ""
 	m.pendingDocument = nil
+	m.pendingExistingDoc = nil
 }
 
 func (m *settingsModule) canEditAnyLocked() bool {
@@ -310,6 +314,7 @@ func (m *settingsModule) viewLocked() settingsResponse {
 		FileUnknown:       m.fileUnknown != "",
 		Language:          lang,
 		Theme:             theme,
+		HistoryMaxSteps:   m.document.EffectiveHistoryMaxSteps(),
 		ConfigPath:        m.path,
 		ActiveConfigPath:  m.state.ConfigPath,
 		ConfigKnown:       m.state.ConfigKnown,
@@ -366,11 +371,12 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Revision       *uint64 `json:"revision,omitempty"`
-		Language       *string `json:"language,omitempty"`
-		Theme          *string `json:"theme,omitempty"`
-		ServiceEnabled *bool   `json:"service_enabled,omitempty"`
-		DesktopEnabled *bool   `json:"desktop_enabled,omitempty"`
+		Revision        *uint64 `json:"revision,omitempty"`
+		Language        *string `json:"language,omitempty"`
+		Theme           *string `json:"theme,omitempty"`
+		HistoryMaxSteps *int    `json:"history_max_steps,omitempty"`
+		ServiceEnabled  *bool   `json:"service_enabled,omitempty"`
+		DesktopEnabled  *bool   `json:"desktop_enabled,omitempty"`
 	}
 	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
 		return
@@ -409,18 +415,32 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.HistoryMaxSteps != nil {
+		if err := settings.ValidateHistoryMaxSteps(*req.HistoryMaxSteps); err != nil {
+			m.mu.Unlock()
+			s.writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
 
-	// 普通设置更新只修改 Desktop.Language / Desktop.Theme，绝不触碰 Document.Runtime 或 Desktop.Hotkeys。
-	docChanged := false
-	candidate := m.document
+	// 普通设置更新只修改 Desktop.Language / Desktop.Theme / HistoryMaxSteps，绝不触碰 Document.Runtime 或 Desktop.Hotkeys。
+	beforeDoc := m.document
+	candidate := beforeDoc
+	prefChanged := false
+	historyStepsChanged := false
 	if req.Language != nil && candidate.Desktop.Language != *req.Language {
 		candidate.Desktop.Language = *req.Language
-		docChanged = true
+		prefChanged = true
 	}
 	if req.Theme != nil && candidate.Desktop.Theme != *req.Theme {
 		candidate.Desktop.Theme = *req.Theme
-		docChanged = true
+		prefChanged = true
 	}
+	if req.HistoryMaxSteps != nil && candidate.EffectiveHistoryMaxSteps() != *req.HistoryMaxSteps {
+		candidate.SetHistoryMaxSteps(*req.HistoryMaxSteps)
+		historyStepsChanged = true
+	}
+	docChanged := prefChanged || historyStepsChanged
 
 	backend := m.backend
 	fileUnknown := m.fileUnknown
@@ -439,8 +459,28 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		if needDocSave {
-			res, err := backend.SaveDocument(r.Context(), savePath, candidate, docRev)
+		if historyStepsChanged && !prefChanged && s.daemonConnected() {
+			if _, err := s.service.HistorySetConfig(r.Context(), *req.HistoryMaxSteps); err != nil {
+				s.writeError(w, 0, err)
+				return
+			}
+			var refreshed *settings.Snapshot
+			if backend != nil && savePath != "" {
+				if snap, readErr := backend.ReadDocument(r.Context(), savePath); readErr == nil {
+					refreshed = &snap
+				}
+			}
+			outcome := startup.Outcome{Attempted: true, Succeeded: true}
+			fileOutcome = &outcome
+			m.mu.Lock()
+			if refreshed != nil {
+				m.acceptDocumentLocked(*refreshed)
+			} else {
+				m.document.SetHistoryMaxSteps(*req.HistoryMaxSteps)
+			}
+			m.mu.Unlock()
+		} else if needDocSave {
+			res, err := m.saveDocumentWithHistory(r.Context(), backend, savePath, beforeDoc, candidate, docRev, "desktop", prefChanged)
 			outcome := startup.Outcome{Attempted: true}
 			m.mu.Lock()
 			if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
@@ -664,7 +704,8 @@ func (s *Server) handleSettingsRuntimePut(w http.ResponseWriter, r *http.Request
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "配置文件上次写入结果未知，请先重新读取"})
 		return
 	}
-	candidate := m.document
+	beforeDoc := m.document
+	candidate := beforeDoc
 	if req.ToolPath != nil {
 		candidate.Runtime.ToolPath = strings.TrimSpace(*req.ToolPath)
 	}
@@ -685,7 +726,7 @@ func (s *Server) handleSettingsRuntimePut(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if needSave {
-		res, err := backend.SaveDocument(r.Context(), savePath, candidate, docRev)
+		res, err := m.saveDocumentWithHistory(r.Context(), backend, savePath, beforeDoc, candidate, docRev, "runtime", true)
 		m.mu.Lock()
 		if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
 			m.fileUnknown = savePath

@@ -19,10 +19,23 @@ import (
 )
 
 const (
-	Kind     = "displaykvm-settings"
-	Version  = 1
-	MaxBytes = config.MaxConfigBytes
+	Kind                   = "displaykvm-settings"
+	Version                = 1
+	MaxBytes               = config.MaxConfigBytes
+	DefaultHistoryMaxSteps = 10
+	MinHistoryMaxSteps     = 0
+	MaxHistoryMaxSteps     = 50
 )
+
+func intPtr(v int) *int { return &v }
+
+// ValidateHistoryMaxSteps 严格校验配置历史保存步数范围（0–50，0 表示禁用快照）。
+func ValidateHistoryMaxSteps(steps int) error {
+	if steps < MinHistoryMaxSteps || steps > MaxHistoryMaxSteps {
+		return documentError("history_max_steps", fmt.Sprintf("配置历史保存步数必须在%d至%d之间", MinHistoryMaxSteps, MaxHistoryMaxSteps), nil)
+	}
+	return nil
+}
 
 type RuntimeSettings = controltools.Paths
 
@@ -111,14 +124,28 @@ func (l LoggingSettings) Validate() error {
 }
 
 type Document struct {
-	Kind          string               `json:"kind"`
-	Version       int                  `json:"version"`
-	Configuration config.Config        `json:"configuration"`
-	Rules         []automation.Rule    `json:"rules"`
-	Schedules     []scheduler.Schedule `json:"schedules"`
-	Runtime       RuntimeSettings      `json:"runtime"`
-	Desktop       DesktopSettings      `json:"desktop"`
-	Logging       LoggingSettings      `json:"logging"`
+	Kind            string               `json:"kind"`
+	Version         int                  `json:"version"`
+	Configuration   config.Config        `json:"configuration"`
+	Rules           []automation.Rule    `json:"rules"`
+	Schedules       []scheduler.Schedule `json:"schedules"`
+	Runtime         RuntimeSettings      `json:"runtime"`
+	Desktop         DesktopSettings      `json:"desktop"`
+	Logging         LoggingSettings      `json:"logging"`
+	HistoryMaxSteps *int                 `json:"history_max_steps,omitempty"`
+}
+
+// EffectiveHistoryMaxSteps 返回生效的配置历史保存步数；缺省或旧文档未填写时默认 10 步。
+func (d Document) EffectiveHistoryMaxSteps() int {
+	if d.HistoryMaxSteps == nil {
+		return DefaultHistoryMaxSteps
+	}
+	return *d.HistoryMaxSteps
+}
+
+// SetHistoryMaxSteps 分配独立指针设置历史保存步数，避免浅拷贝 Document 共享指针被意外联动修改。
+func (d *Document) SetHistoryMaxSteps(steps int) {
+	d.HistoryMaxSteps = intPtr(steps)
 }
 
 func NewDocument() Document {
@@ -130,8 +157,9 @@ func NewDocument() Document {
 			Targets: []model.Target{}, Groups: []model.Group{},
 		},
 		Rules: []automation.Rule{}, Schedules: []scheduler.Schedule{},
-		Desktop: DesktopSettings{Language: "system"},
-		Logging: DefaultLoggingSettings(),
+		Desktop:         DesktopSettings{Language: "system"},
+		Logging:         DefaultLoggingSettings(),
+		HistoryMaxSteps: intPtr(DefaultHistoryMaxSteps),
 	}
 }
 
@@ -152,7 +180,7 @@ func Load(reader io.Reader) (Document, error) {
 	}
 	// Go结构体解码会接受大小写别名，并将缺失/null标量化为零值。完整文档的
 	// 原有分区和tool_path必须显式出现，不能把拼写错误或丢失字段解释为空设置。
-	root, err := documentFields(data, []string{"kind", "version", "configuration", "rules", "schedules", "runtime"}, []string{"desktop", "logging"})
+	root, err := documentFields(data, []string{"kind", "version", "configuration", "rules", "schedules", "runtime"}, []string{"desktop", "logging", "history_max_steps"})
 	if err != nil {
 		return Document{}, err
 	}
@@ -184,6 +212,18 @@ func Load(reader io.Reader) (Document, error) {
 		}
 	} else {
 		doc.Logging = DefaultLoggingSettings()
+	}
+	// 旧版不含 history_max_steps 的完整文档在内存自动补齐默认 10 步，不改写磁盘原件；
+	// 显式提供时允许 0–50（含 0 禁用快照），null 或越界值在 documentFields/Validate 严格拒绝。
+	if _, present := root["history_max_steps"]; present {
+		if doc.HistoryMaxSteps == nil {
+			return Document{}, documentError("history_max_steps", "配置历史保存步数无效", nil)
+		}
+		if err := ValidateHistoryMaxSteps(*doc.HistoryMaxSteps); err != nil {
+			return Document{}, err
+		}
+	} else {
+		doc.HistoryMaxSteps = intPtr(DefaultHistoryMaxSteps)
 	}
 	if err := doc.Validate(); err != nil {
 		return Document{}, err
@@ -257,6 +297,11 @@ func (d Document) Validate() error {
 	// 文件输入的坏logging已在Load阶段严格拒绝。
 	if !d.Logging.isZero() {
 		if err := d.Logging.Validate(); err != nil {
+			return err
+		}
+	}
+	if d.HistoryMaxSteps != nil {
+		if err := ValidateHistoryMaxSteps(*d.HistoryMaxSteps); err != nil {
 			return err
 		}
 	}
@@ -450,6 +495,9 @@ func Encode(writer io.Writer, doc Document) error {
 	}
 	if doc.Logging.isZero() {
 		doc.Logging = DefaultLoggingSettings()
+	}
+	if doc.HistoryMaxSteps == nil {
+		doc.HistoryMaxSteps = intPtr(DefaultHistoryMaxSteps)
 	}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

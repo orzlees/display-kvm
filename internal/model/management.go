@@ -34,6 +34,10 @@ const (
 	ManagementLoggingGet         ManagementAction = "logging_get"
 	ManagementLoggingSet         ManagementAction = "logging_set"
 	ManagementLoggingClean       ManagementAction = "logging_clean"
+	ManagementHistoryList        ManagementAction = "history_list"
+	ManagementHistoryUndo        ManagementAction = "history_undo"
+	ManagementHistoryRestore     ManagementAction = "history_restore"
+	ManagementHistorySetConfig   ManagementAction = "history_set_config"
 )
 
 // Data的唯一线格式如下，所有字段由对应操作严格解码，不接受其他包裹层：
@@ -71,6 +75,13 @@ const (
 // settings.json写锁协同落盘并原地热切换日志参数（不重启运行代），响应Data为ManagementLoggingState。
 // logging_clean: 可选ManagementLoggingCleanRequest，不强制校验ExpectedGeneration，仅清理受控白名单
 // 归档（displaykvmd / desktop），响应Data为ManagementLoggingCleanResult。
+// history_list: 无Data，不强制校验ExpectedGeneration，响应Data为ManagementHistoryListResponse。
+// history_set_config: ManagementHistoryConfig（必须显式含max_steps，范围0-50），不强制校验ExpectedGeneration，
+// 由后台持写锁原子落盘并按新上限裁剪历史，响应Data为ManagementHistoryConfig。
+// history_undo: 无Data，不强制校验ExpectedGeneration，校验并原子回退到最新历史快照且触发全量热重载，
+// 响应Commit为Applying状态（可查询CommitStatus等待Applied），Data为ManagementHistoryActionResult。
+// history_restore: ManagementHistoryRestoreRequest（含snapshot_id），不强制校验ExpectedGeneration，
+// 校验目标快照并原子落盘且触发全量热重载，响应Commit与Data同history_undo。
 type ManagementRequest struct {
 	Action             ManagementAction  `json:"action"`
 	ExpectedGeneration RuntimeGeneration `json:"expected_generation,omitempty"`
@@ -175,6 +186,113 @@ func (r ManagementLoggingCleanResult) Validate() error {
 	}
 	if r.RemovedFiles < 0 || r.FreedBytes < 0 {
 		return invalid("removed_files", "清理统计不能为负数")
+	}
+	return nil
+}
+
+const (
+	HistoryMinMaxSteps     = 0
+	HistoryMaxMaxSteps     = 50
+	HistoryDefaultMaxSteps = 10
+)
+
+// ManagementHistoryEntry 描述经由管理 IPC 传递的单条配置改动历史快照元数据。
+type ManagementHistoryEntry struct {
+	ID        string    `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	Source    string    `json:"source"`
+	Summary   string    `json:"summary"`
+	Revision  string    `json:"revision"`
+}
+
+func (e ManagementHistoryEntry) Validate() error {
+	if !ValidID(e.ID) {
+		return invalid("id", "历史快照ID无效")
+	}
+	if e.CreatedAt.IsZero() {
+		return invalid("created_at", "历史快照时间戳无效")
+	}
+	if strings.TrimSpace(e.Summary) == "" {
+		return invalid("summary", "历史快照摘要不能为空")
+	}
+	return nil
+}
+
+// ManagementHistoryConfig 描述配置改动历史保存步数配置（0-50，0 表示禁用快照）。
+type ManagementHistoryConfig struct {
+	MaxSteps int `json:"max_steps"`
+}
+
+func (c ManagementHistoryConfig) Validate() error {
+	if c.MaxSteps < HistoryMinMaxSteps || c.MaxSteps > HistoryMaxMaxSteps {
+		return invalid("max_steps", "配置历史保存步数必须在0至50之间")
+	}
+	return nil
+}
+
+// ManagementHistoryListResponse 描述 history_list 返回的策略与历史快照列表。
+type ManagementHistoryListResponse struct {
+	MaxSteps     int                      `json:"max_steps"`
+	Enabled      bool                     `json:"enabled"`
+	SettingsPath string                   `json:"settings_path,omitempty"`
+	Items        []ManagementHistoryEntry `json:"items"`
+}
+
+func (r ManagementHistoryListResponse) Validate() error {
+	if r.MaxSteps < HistoryMinMaxSteps || r.MaxSteps > HistoryMaxMaxSteps {
+		return invalid("max_steps", "配置历史保存步数必须在0至50之间")
+	}
+	for _, item := range r.Items {
+		if err := item.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ManagementHistoryRestoreRequest 描述回退到指定历史快照 ID 的管理请求负载。
+type ManagementHistoryRestoreRequest struct {
+	SnapshotID string `json:"snapshot_id"`
+}
+
+func (r ManagementHistoryRestoreRequest) Validate() error {
+	if !ValidID(r.SnapshotID) {
+		return invalid("snapshot_id", "历史快照ID无效")
+	}
+	return nil
+}
+
+// ManagementHistoryActionResult 描述一次撤销上一步或指定步回退的执行结果。
+type ManagementHistoryActionResult struct {
+	Action           ManagementAction        `json:"action"`
+	Changed          bool                    `json:"changed"`
+	RestoredSnapshot *ManagementHistoryEntry `json:"restored_snapshot,omitempty"`
+	BackupSnapshotID string                  `json:"backup_snapshot_id,omitempty"`
+	MaxSteps         int                     `json:"max_steps"`
+	Generation       RuntimeGeneration       `json:"generation,omitempty"`
+	CommitID         RequestID               `json:"commit_id,omitempty"`
+}
+
+func (r ManagementHistoryActionResult) Validate() error {
+	if r.Action != ManagementHistoryUndo && r.Action != ManagementHistoryRestore {
+		return invalid("action", "历史回退动作类型无效")
+	}
+	if r.MaxSteps < HistoryMinMaxSteps || r.MaxSteps > HistoryMaxMaxSteps {
+		return invalid("max_steps", "配置历史保存步数必须在0至50之间")
+	}
+	if r.RestoredSnapshot != nil {
+		if err := r.RestoredSnapshot.Validate(); err != nil {
+			return err
+		}
+	}
+	if r.BackupSnapshotID != "" && !ValidID(r.BackupSnapshotID) {
+		return invalid("backup_snapshot_id", "回退前备份快照ID无效")
+	}
+	if r.Generation != "" && !ValidID(string(r.Generation)) {
+		return invalid("generation", "运行代标识无效")
+	}
+	if r.CommitID != "" && !ValidID(string(r.CommitID)) {
+		return invalid("commit_id", "提交ID无效")
 	}
 	return nil
 }
@@ -401,7 +519,8 @@ type CommitStatus struct {
 func (r ManagementRequest) Validate() error {
 	switch r.Action {
 	case ManagementSnapshotAction, ManagementCommitStatus, ManagementActionShutdown,
-		ManagementLoggingGet, ManagementLoggingSet, ManagementLoggingClean:
+		ManagementLoggingGet, ManagementLoggingSet, ManagementLoggingClean,
+		ManagementHistoryList, ManagementHistoryUndo, ManagementHistoryRestore, ManagementHistorySetConfig:
 	case ManagementDiagnose, ManagementCalibrationBegin, ManagementTrialBegin,
 		ManagementTrialStep, ManagementTrialStop, ManagementPrepareConfig,
 		ManagementPrepareRules, ManagementPrepareCalibration, ManagementApplyCommit,

@@ -101,6 +101,7 @@ type Options struct {
 	Host            HostBridge
 	Hotkeys         HotkeyBridge
 	Logging         *logging.Manager
+	HistoryStore    *settings.HistoryStore
 	Assets          fs.FS
 	BeforeCommitApp CommitHookFunc
 }
@@ -142,9 +143,13 @@ type Server struct {
 	service  *app.Service
 	language *i18n.Manager
 	host     HostBridge
-	hotkeys  HotkeyBridge
-	logging  *logging.Manager
-	assets   fs.FS
+	hotkeys         HotkeyBridge
+	logging         *logging.Manager
+	historyStore    *settings.HistoryStore
+	historyExplicit bool
+	historyMu       sync.Mutex
+	historyInFlight bool
+	assets          fs.FS
 	token    string
 	mux      *http.ServeMux
 
@@ -194,12 +199,24 @@ func NewServer(opts Options) (*Server, error) {
 	commits := newCommitPipeline(opts.Service)
 	commits.beforeApply = opts.BeforeCommitApp
 
+	historyStore := opts.HistoryStore
+	historyExplicit := historyStore != nil
+	if historyStore == nil {
+		if store, storeErr := settings.NewHistoryStore(settings.HistoryStoreOptions{}); storeErr == nil {
+			historyStore = store
+		} else {
+			slog.Warn("初始化默认配置改动历史仓库失败，离线历史快照将不可用", "error", storeErr)
+		}
+	}
+
 	s := &Server{
 		service:              opts.Service,
 		language:             lang,
 		host:                 opts.Host,
 		hotkeys:              opts.Hotkeys,
 		logging:              opts.Logging,
+		historyStore:         historyStore,
+		historyExplicit:      historyExplicit,
 		assets:               assets,
 		token:                hex.EncodeToString(raw[:]),
 		mux:                  http.NewServeMux(),
@@ -263,6 +280,8 @@ func (s *Server) registerRoutes() {
 	s.registerSettingsRoutes()
 	// 日志策略管理、原生目录选择/打开与受控归档清理（不提供应用内实时日志查看器）
 	s.registerLoggingRoutes()
+	// 配置改动历史列表、保存步数配置、一键撤销与按快照 ID 原子回退
+	s.registerHistoryRoutes()
 }
 
 // ServeHTTP 统一执行同源校验、写操作 CSRF 令牌门禁、/api/v1/* 分发与 SPA 回退。

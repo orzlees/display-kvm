@@ -346,7 +346,8 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 	}
 
 	// 离线模式：仅在锁内快照文档与版本，随后释放 mu 在锁外执行日志目录热切换与磁盘原子保存。
-	candidateDoc := m.document
+	beforeDoc := m.document
+	candidateDoc := beforeDoc
 	candidateDoc.Logging = candidate
 	backend := m.backend
 	needPersist := backend != nil && !m.unsavedDocument && m.path != ""
@@ -380,7 +381,7 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 
 	persisted := false
 	if needPersist {
-		res, err := backend.SaveDocument(r.Context(), savePath, candidateDoc, docRev)
+		res, err := m.saveDocumentWithHistory(r.Context(), backend, savePath, beforeDoc, candidateDoc, docRev, "logging", true)
 		if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
 			if desktopSynced {
 				if rollbackErr := s.logging.Reconfigure(prevDesktopCfg); rollbackErr != nil {

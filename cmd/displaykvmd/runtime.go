@@ -52,13 +52,16 @@ type managedSession struct {
 }
 
 type managedCommit struct {
-	status      model.CommitStatus
-	expires     time.Time
-	cfg         config.Config
-	rules       []automation.Rule
-	schedules   []scheduler.Schedule
-	calibration *diagnostics.Calibration
-	round       *runtimeRound
+	status       model.CommitStatus
+	expires      time.Time
+	cfg          config.Config
+	rules        []automation.Rule
+	schedules    []scheduler.Schedule
+	calibration  *diagnostics.Calibration
+	doc          *settings.Document
+	historyEntry *settings.HistoryEntry
+	isUndo       bool
+	round        *runtimeRound
 }
 
 // runtimeManager 贯穿全部运行代，拥有提交表及唯一的 Apply 执行通道。
@@ -84,6 +87,7 @@ type runtimeManager struct {
 	settingsWriter   *settings.Writer
 	settingsSnapshot settings.Snapshot
 	saveSettings     func(context.Context, settings.Document, settings.Revision) (settings.SaveResult, error)
+	historyStore     *settings.HistoryStore
 	logManager       *logging.Manager
 }
 

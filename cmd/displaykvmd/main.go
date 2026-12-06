@@ -188,6 +188,11 @@ func run(ctx context.Context, opts options) (result error) {
 	// 完成私有快照再发布端点，防止界面连入已运行后台后找不到真实分组和目标。
 	manager := newRuntimeManager(opts, instance, selected, schedules)
 	manager.settingsWriter, manager.settingsSnapshot, manager.saveSettings = unified.writer, unified.snapshot, unified.writer.Save
+	if historyStore, histErr := settings.NewHistoryStore(settings.HistoryStoreOptions{ConfigDir: configDirectory}); histErr == nil {
+		manager.historyStore = historyStore
+	} else {
+		slog.Warn("初始化配置改动历史仓库失败，自动快照与历史回退将不可用", "error", ipc.PublicError(histErr))
+	}
 	manager.settingsMu.Lock()
 	manager.logManager = logManager
 	manager.settingsMu.Unlock()

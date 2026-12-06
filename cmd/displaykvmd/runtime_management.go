@@ -106,12 +106,19 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 		request.Action != model.ManagementLoggingGet &&
 		request.Action != model.ManagementLoggingSet &&
 		request.Action != model.ManagementLoggingClean &&
+		request.Action != model.ManagementHistoryList &&
+		request.Action != model.ManagementHistoryUndo &&
+		request.Action != model.ManagementHistoryRestore &&
+		request.Action != model.ManagementHistorySetConfig &&
 		request.ExpectedGeneration != round.generation {
 		m.mu.Unlock()
 		return response, managementError("expected_generation", "草稿运行代已过期，请重新读取后编辑")
 	}
 	if request.Action == model.ManagementApplyCommit {
 		return m.handleApplyCommitLocked(round, request, response)
+	}
+	if request.Action == model.ManagementHistoryUndo || request.Action == model.ManagementHistoryRestore {
+		return m.handleHistoryRollbackLocked(ctx, round, request, response)
 	}
 	// 登记屏障与 applying 共用锁；Apply 之后仅保留取消既有试切的通道，换代先等待
 	// Daemon 的最终响应屏障，再等待这些管理操作退出，不能与新登记操作并发 Wait。
@@ -146,6 +153,10 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 		return m.handleInputTest(ctx, round, request, response)
 	case model.ManagementLoggingGet, model.ManagementLoggingSet, model.ManagementLoggingClean:
 		return m.handleLoggingManagement(ctx, request, response)
+	case model.ManagementHistoryList:
+		return m.handleHistoryList(request, response)
+	case model.ManagementHistorySetConfig:
+		return m.handleHistorySetConfig(ctx, request, response)
 	default:
 		return response, model.NewError(model.CodeUnsupportedOperation, "不支持的管理动作", nil)
 	}
