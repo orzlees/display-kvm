@@ -56,10 +56,11 @@ export function TargetsMatrixCard({
             </Badge>
           </span>
         }
-        description={t(
+        tooltip={t(
           'targets.matrix_guide',
           '每一行代表一台电脑，选择切换到该电脑时每块显示器要切换到的输入口；留空表示不改动该屏',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
       />
 
       {/* 内联快捷添加电脑目标 */}

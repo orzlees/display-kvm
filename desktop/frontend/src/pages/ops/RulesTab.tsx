@@ -8,6 +8,7 @@ import {
   SegmentedControl,
   Switch,
 } from '../../components/ui';
+import { usePageShortcuts } from '../../hooks/useAppShortcuts';
 import type { RulesStateResponse } from '../../types/api';
 import type { RuleFormState, TriggerMode } from './rules/formModel';
 import { RuleActionEditor } from './rules/RuleActionEditor';
@@ -49,6 +50,10 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
   const patchForm = (patch: Partial<RuleFormState>) => {
     setForm((prev) => (prev ? { ...prev, ...patch } : prev));
   };
+
+  usePageShortcuts({
+    onSave: form && state.writable && !busy ? () => void handleSaveOneClick() : undefined,
+  });
 
   return (
     <div className="space-y-4">
@@ -101,10 +106,12 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                 ? t('rules.new', 'New Rule')
                 : `${t('rules.edit', 'Edit Rule')}: ${form.id}`
             }
-            description={t(
+            description={undefined}
+            tooltip={t(
               'rules.draft_save_hint',
               '配置触发条件与切屏目标后，点击「保存生效」即可立即启用。',
             )}
+            tooltipLabel={t('common.more_info', 'More information')}
             action={
               <Switch
                 checked={form.enabled}

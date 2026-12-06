@@ -1,5 +1,6 @@
 import { PageHeader } from '../components/layout/AppShell';
-import { ConfirmModal } from '../components/ui';
+import { ConfirmModal, ErrorState } from '../components/ui';
+import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { AutostartCard } from './settings/AutostartCard';
 import { GeneralSettingsCards } from './settings/GeneralSettingsCards';
 import { ProfileSettingsCard } from './settings/ProfileSettingsCard';
@@ -14,6 +15,8 @@ export function SettingsPage() {
     daemonTransitioning,
     t,
     settings,
+    loadError,
+    loadSettings,
     savingStartup,
     profileBusy,
     runtimeOpen,
@@ -40,15 +43,35 @@ export function SettingsPage() {
   const overwritePath = settings?.pending_overwrite?.path;
   const showOverwriteModal = Boolean(settings?.overwrite_required || overwritePath);
 
+  usePageShortcuts({
+    onSave: runtimeOpen && !runtimeSaving ? () => void handleSaveRuntime() : undefined,
+    onRefresh: () => void loadSettings(),
+  });
+
   return (
     <section data-page="settings" className="space-y-4">
       <PageHeader
         title={t('settings.ui.title', 'Settings')}
         description={t(
+          'settings.ui.short_subtitle',
+          'Appearance, language, autostart, and profiles',
+        )}
+        tooltip={t(
           'settings.ui.subtitle',
           '调整界面外观与语言、设置开机自动启动、管理配置文件，以及按需指定底层控制工具路径。',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
       />
+
+      {loadError && !settings && (
+        <ErrorState
+          compact
+          title={t('common.error_load_failed', 'Failed to load data')}
+          description={loadError}
+          retryLabel={t('common.retry', 'Retry')}
+          onRetry={() => void loadSettings()}
+        />
+      )}
 
       <GeneralSettingsCards
         theme={theme}
@@ -104,6 +127,7 @@ export function SettingsPage() {
         )}
         confirmLabel={t('common.confirm', 'Overwrite')}
         cancelLabel={t('common.cancel', 'Cancel')}
+        closeLabel={t('common.close', 'Close')}
         danger
         loading={profileBusy}
       >

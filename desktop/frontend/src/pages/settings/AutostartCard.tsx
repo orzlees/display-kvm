@@ -44,10 +44,11 @@ export function AutostartCard({
     <Card>
       <CardHeader
         title={t('settings.ui.autostart_title', 'Login Autostart')}
-        description={t(
+        tooltip={t(
           'settings.ui.autostart_hint',
           'Control login startup independently for the background daemon and desktop app.',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
       />
 
       <div className="space-y-3.5">

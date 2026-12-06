@@ -33,6 +33,13 @@ body {
   user-select: none;
 }
 
+/* Windows Mica 模式下强制根文档透明，确保 WebView2 透出底层系统材质 */
+html[data-platform="windows"],
+html[data-platform="windows"] body,
+html[data-platform="windows"] #root {
+  background-color: transparent;
+}
+
 /* 允许正文、表单输入与诊断数据自由选中复制 */
 input,
 textarea,
@@ -207,8 +214,104 @@ pre,
   animation: dk-shimmer 1.5s ease-in-out infinite;
 }
 
+/* Toast 平滑进出动效 */
+@keyframes dk-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dk-toast-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+}
+
+.dk-toast-enter {
+  animation: dk-toast-in var(--duration-normal) var(--ease-spring) both;
+}
+
+.dk-toast-exit {
+  animation: dk-toast-out var(--duration-fast) var(--ease-standard) both;
+}
+
+/* Modal 平滑进出动效 */
+@keyframes dk-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dk-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dk-modal-backdrop {
+  animation: dk-fade-in var(--duration-fast) var(--ease-standard) both;
+}
+
+.dk-modal-panel {
+  animation: dk-modal-in var(--duration-normal) var(--ease-spring) both;
+}
+
+/* Tooltip 轻盈浮现动效 */
+@keyframes dk-tooltip-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.dk-tooltip-pop {
+  animation: dk-tooltip-in 120ms var(--ease-standard) both;
+}
+
+/* 全面遵守操作系统减弱动态效果偏好 */
 @media (prefers-reduced-motion: reduce) {
-  .dk-skeleton {
+  :root {
+    --duration-fast: 0.01ms;
+    --duration-normal: 0.01ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+    scroll-behavior: auto;
+  }
+
+  .dk-skeleton,
+  .dk-toast-enter,
+  .dk-toast-exit,
+  .dk-modal-backdrop,
+  .dk-modal-panel,
+  .dk-tooltip-pop {
     animation: none;
   }
 }

@@ -20,10 +20,11 @@ export function ProfileSettingsCard({
     <Card>
       <CardHeader
         title={t('settings.ui.profile_title', 'Configuration Profile')}
-        description={t(
+        tooltip={t(
           'settings.ui.profile_hint',
           'Create, open, save as, or reload the complete configuration file.',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
         action={
           settings?.unsaved_document ? (
             <Badge tone="warning" size="sm">
@@ -41,7 +42,7 @@ export function ProfileSettingsCard({
         <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 flex items-center justify-between gap-2 text-[12px]">
           <span className="text-[var(--text-secondary)] shrink-0">
             <Globe className="inline h-3.5 w-3.5 mr-1.5 align-text-bottom" />
-            Path
+            {t('settings.ui.config_path', 'Path')}
           </span>
           <code data-selectable="true" className="font-mono text-[var(--text-primary)] truncate">
             {settings?.config_path ||

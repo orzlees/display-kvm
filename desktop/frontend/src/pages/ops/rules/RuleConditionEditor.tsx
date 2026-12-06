@@ -83,7 +83,7 @@ export function RuleConditionEditor({
                 id="rule-session-id-input"
                 type="text"
                 className="dk-input"
-                placeholder="e.g. session-1"
+                placeholder={t('automation.session_placeholder', 'e.g. session-1')}
                 value={form.sessionId}
                 onChange={(ev) => onPatchForm({ sessionId: ev.target.value })}
               />

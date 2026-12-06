@@ -1,6 +1,7 @@
 import { Layers, Play, Power, RefreshCw, Save } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
-import { Button, ConfirmModal, EmptyState, SkeletonCard } from '../components/ui';
+import { Button, ConfirmModal, EmptyState, ErrorState, PageSkeleton } from '../components/ui';
+import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { TargetsPreviewCard } from './core/TargetsPreviewCard';
 import { GroupsCard } from './targets/GroupsCard';
 import { TargetsDraftBar } from './targets/TargetsDraftBar';
@@ -17,6 +18,8 @@ export function TargetsPage() {
     startingDaemon,
     state,
     loading,
+    loadError,
+    retryLoad,
     saving,
     reloading,
     saveError,
@@ -49,14 +52,24 @@ export function TargetsPage() {
     handleConfirmDelete,
   } = useTargetsState();
 
+  usePageShortcuts({
+    onSave:
+      connected && (dirty || Boolean(saveError)) && !saving
+        ? () => void handleSaveOneClick()
+        : undefined,
+    onRefresh: connected && !saving ? () => void handleReload() : () => void retryLoad(),
+  });
+
   return (
     <section data-page="targets" className="space-y-5">
       <PageHeader
         title={t('targets.ui.title', 'Targets & Groups')}
-        description={t(
+        description={t('targets.ui.short_subtitle', 'Map computers to display input ports')}
+        tooltip={t(
           'targets.ui.subtitle',
           '为每台电脑创建切换目标并指定各显示器对应的输入口；支持直接选用常用接口，一键保存立即生效。',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
         actions={
           connected ? (
             <div className="flex items-center gap-2">
@@ -86,10 +99,7 @@ export function TargetsPage() {
       />
 
       {loading ? (
-        <div className="space-y-4">
-          <SkeletonCard lines={4} />
-          <SkeletonCard lines={3} />
-        </div>
+        <PageSkeleton variant="list" label={t('common.loading_page', 'Loading page content…')} />
       ) : !connected ? (
         <EmptyState
           icon={<Power className="h-5 w-5" />}
@@ -113,6 +123,13 @@ export function TargetsPage() {
               {t('workbench.reconnect', 'Reconnect')}
             </Button>
           }
+        />
+      ) : loadError && !state ? (
+        <ErrorState
+          title={t('common.error_load_failed', 'Failed to load data')}
+          description={loadError}
+          retryLabel={t('common.retry', 'Retry')}
+          onRetry={() => void retryLoad()}
         />
       ) : !state?.ready ? (
         <EmptyState
@@ -203,6 +220,7 @@ export function TargetsPage() {
             }
             confirmLabel={t('common.remove', 'Remove')}
             cancelLabel={t('common.cancel', 'Cancel')}
+            closeLabel={t('common.close', 'Close')}
             danger
           />
         </>

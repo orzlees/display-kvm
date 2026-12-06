@@ -30,6 +30,7 @@ export function useDisplaysState() {
 
   const [state, setState] = useState<DisplaysStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string>('');
   const [probing, setProbing] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [bindingBackendId, setBindingBackendId] = useState<string | null>(null);
@@ -94,10 +95,12 @@ export function useDisplaysState() {
 
   const loadDisplaysAndAutoProbe = useCallback(
     async (signal?: AbortSignal) => {
+      setLoadError('');
       try {
         const next = await api.getDisplays(signal);
         if (signal?.aborted || !mountedRef.current) return;
         setState(next);
+        setLoadError('');
         syncSelection(next);
         setLoading(false);
 
@@ -121,13 +124,20 @@ export function useDisplaysState() {
         }
       } catch (err) {
         if (!signal?.aborted && mountedRef.current) {
-          toast({ title: extractErrorMessage(err), tone: 'danger' });
+          const msg = extractErrorMessage(err);
+          setLoadError(msg);
+          toast({ title: msg, tone: 'danger' });
           setLoading(false);
         }
       }
     },
     [syncSelection, toast],
   );
+
+  const retryLoad = useCallback(async () => {
+    setLoading(true);
+    await loadDisplaysAndAutoProbe();
+  }, [loadDisplaysAndAutoProbe]);
 
   useEffect(() => {
     if (!daemon.connected) {
@@ -489,6 +499,8 @@ export function useDisplaysState() {
     startingDaemon,
     state,
     loading,
+    loadError,
+    retryLoad,
     probing,
     scanning,
     bindingBackendId,

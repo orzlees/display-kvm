@@ -2,8 +2,9 @@ import { CalendarClock, FlaskConical, History, Play, RefreshCw, WifiOff, Zap } f
 import type React from 'react';
 import { useCallback, useEffect, useState } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
-import { Button, EmptyState, SegmentedControl, SkeletonCard } from '../components/ui';
+import { Button, EmptyState, ErrorState, PageSkeleton, SegmentedControl } from '../components/ui';
 import { useApp } from '../context/AppContext';
+import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { ApiError, api } from '../lib/api';
 import type { AutomationRecord, RulesStateResponse, SchedulesStateResponse } from '../types/api';
 import { RecordsTab } from './ops/RecordsTab';
@@ -125,16 +126,23 @@ export function AutomationPage() {
     },
   ];
 
-  const isDisconnected = !daemon.connected || (!loading && !rulesState && !schedulesState);
+  const isOffline = !daemon.connected;
+  const hasLoadFailure = !isOffline && !loading && !rulesState && !schedulesState;
+
+  usePageShortcuts({
+    onRefresh: daemon.connected && !loading ? () => void loadAll() : undefined,
+  });
 
   return (
     <section data-page="automation" className="space-y-5">
       <PageHeader
         title={t('automation.title', 'Automation')}
-        description={t(
+        description={t('automation.short_subtitle', 'Manage event rules, schedules, and dry runs')}
+        tooltip={t(
           'automation.subtitle',
           '设置插拔 USB 扩展坞、系统唤醒或每天固定时间时自动切换显示器输入，无需手动操作。',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
         actions={
           <Button
             size="sm"
@@ -156,21 +164,15 @@ export function AutomationPage() {
       />
 
       {appLoading || loading ? (
-        <div className="space-y-3">
-          <SkeletonCard lines={3} />
-          <SkeletonCard lines={4} />
-        </div>
-      ) : isDisconnected ? (
+        <PageSkeleton variant="list" label={t('common.loading_page', 'Loading page content…')} />
+      ) : isOffline ? (
         <EmptyState
           icon={<WifiOff className="h-5 w-5" />}
           title={t('rules.disconnected', 'Automation backend unavailable')}
-          description={
-            errorText ||
-            t(
-              'automation.offline_desc',
-              '启动 displaykvmd 后台服务后，即可配置和管理自动化事件规则与定时任务。',
-            )
-          }
+          description={t(
+            'automation.offline_desc',
+            '启动 displaykvmd 后台服务后，即可配置和管理自动化事件规则与定时任务。',
+          )}
           action={
             <Button
               variant="primary"
@@ -186,6 +188,13 @@ export function AutomationPage() {
               {t('workbench.reconnect', 'Reconnect')}
             </Button>
           }
+        />
+      ) : hasLoadFailure ? (
+        <ErrorState
+          title={t('common.error_load_failed', 'Failed to load data')}
+          description={errorText || t('rules.disconnected', 'Automation backend unavailable')}
+          retryLabel={t('common.retry', 'Retry')}
+          onRetry={() => void loadAll()}
         />
       ) : (
         <>

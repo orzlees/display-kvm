@@ -81,8 +81,9 @@ func launchOptionsForPlatform(args []string, restore func(), goos string, theme 
 	if theme != nil {
 		backgroundColour = theme.BackgroundColour()
 	}
-	// Windows 11 Mica 材质在 Wails v3.1.0 中要求 BackgroundTypeTranslucent 才会生效；
-	// macOS 坚持纯公开 API（不启用 -tags private_mac_apis），保持实底色配合 SetBackgroundColour 消除浅色闪黑。
+	// Windows 11 Mica 材质在 Wails v3.1.0 中要求 BackgroundTypeTranslucent 与前端透明根背景
+	// （data-platform="windows"）联动才会透出系统材质；macOS 与 Linux 坚持纯公开实底色，
+	// 配合 SetBackgroundColour 消除首帧闪黑并杜绝非 Mica 平台出现透明残影。
 	backgroundType := application.BackgroundTypeSolid
 	if goos == "windows" {
 		backgroundType = application.BackgroundTypeTranslucent

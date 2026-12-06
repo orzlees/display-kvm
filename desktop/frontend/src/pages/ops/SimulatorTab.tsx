@@ -263,7 +263,7 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
                   id="sim-session-id"
                   type="text"
                   className="dk-input"
-                  placeholder="e.g. session-1"
+                  placeholder={t('automation.session_placeholder', 'e.g. session-1')}
                   value={sessionId}
                   onChange={(ev) => setSessionId(ev.target.value)}
                 />
@@ -295,7 +295,7 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
           {showUsb && (
             <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/60 p-3.5">
               <div className="mb-2.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
-                USB Device Attributes
+                {t('automation.usb_attributes', 'USB Device Attributes')}
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
@@ -387,7 +387,7 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
                 <input
                   type="text"
                   className="dk-input"
-                  placeholder="Key"
+                  placeholder={t('automation.attr_key', 'Key')}
                   value={row.key}
                   onChange={(ev) =>
                     setExtraAttrs((prev) =>
@@ -400,7 +400,7 @@ export function SimulatorTab({ state }: SimulatorTabProps) {
                 <input
                   type="text"
                   className="dk-input"
-                  placeholder="Value"
+                  placeholder={t('automation.attr_value', 'Value')}
                   value={row.value}
                   onChange={(ev) =>
                     setExtraAttrs((prev) =>

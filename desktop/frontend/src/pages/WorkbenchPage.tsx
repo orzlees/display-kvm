@@ -1,6 +1,7 @@
 import { AlertTriangle, Layers, Monitor, Play, RefreshCw } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
-import { Badge, Button, Card, SkeletonCard } from '../components/ui';
+import { Badge, Button, Card, ErrorState, PageSkeleton } from '../components/ui';
+import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { DaemonOfflineCard } from './workbench/DaemonOfflineCard';
 import { FallbackResultsCard } from './workbench/FallbackResultsCard';
 import { OnboardingCard } from './workbench/OnboardingCard';
@@ -10,6 +11,7 @@ import { useWorkbenchState } from './workbench/useWorkbenchState';
 export function WorkbenchPage() {
   const {
     loading,
+    error,
     daemon,
     workbench,
     view,
@@ -17,6 +19,7 @@ export function WorkbenchPage() {
     startCommands,
     navigate,
     t,
+    reloadBootstrap,
     startingDaemon,
     reconnecting,
     refreshing,
@@ -37,14 +40,20 @@ export function WorkbenchPage() {
     handleConfirmPicture,
   } = useWorkbenchState();
 
+  usePageShortcuts({
+    onRefresh: daemon.connected ? () => void handleRefresh() : () => void reloadBootstrap(),
+  });
+
   return (
     <section data-page="workbench" className="space-y-6">
       <PageHeader
         title={t('workbench.title', 'Workbench')}
-        description={t(
+        description={t('workbench.short_subtitle', 'Switch display or group inputs in one click')}
+        tooltip={t(
           'workbench.subtitle',
           '一键将显示器或屏组切换到指定电脑；亮度、对比度与音量调节请前往「显示器」页。',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
         actions={
           daemon.connected ? (
             <Button
@@ -71,13 +80,17 @@ export function WorkbenchPage() {
       />
 
       {loading ? (
-        <div className="space-y-4">
-          <SkeletonCard lines={3} />
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <SkeletonCard lines={2} />
-            <SkeletonCard lines={2} />
-          </div>
-        </div>
+        <PageSkeleton
+          variant="workbench"
+          label={t('common.loading_page', 'Loading page content…')}
+        />
+      ) : error && !workbench ? (
+        <ErrorState
+          title={t('common.error_load_failed', 'Failed to load data')}
+          description={error.message}
+          retryLabel={t('common.retry', 'Retry')}
+          onRetry={() => void reloadBootstrap()}
+        />
       ) : !daemon.connected ? (
         /* 守护进程离线一键启动与恢复卡片（终端命令折叠至高级区） */
         <DaemonOfflineCard

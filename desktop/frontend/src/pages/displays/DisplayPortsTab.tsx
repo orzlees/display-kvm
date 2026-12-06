@@ -1,5 +1,12 @@
 import { AlertTriangle, CheckCircle2, Play, Plus, Trash2 } from 'lucide-react';
-import { Badge, Button, Card, CardHeader, SegmentedControl } from '../../components/ui';
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  InfoTooltip,
+  SegmentedControl,
+} from '../../components/ui';
 import type { DisplayItemView, InputProtocol, InputScheme, TargetID } from '../../types/api';
 import {
   BUILT_IN_PORT_PRESETS,
@@ -68,10 +75,11 @@ export function DisplayPortsTab({
         <CardHeader
           className="mb-0"
           title={t('displays.saved_schemes_title', '已配置的输入端口')}
-          description={t(
+          tooltip={t(
             'displays.saved_schemes_desc',
             '点击「测试切换」可直接验证该输入口是否有效；随后到「目标与分组」中关联电脑即可一键切屏。',
           )}
+          tooltipLabel={t('common.more_info', 'More information')}
         />
 
         {inputSchemes.length === 0 ? (
@@ -186,10 +194,11 @@ export function DisplayPortsTab({
         <CardHeader
           className="mb-0"
           title={t('displays.add_port_title', '添加输入端口')}
-          description={t(
+          tooltip={t(
             'displays.add_port_desc',
             '点击下方常用接口一键填充参数，可先测试或直接保存生效。',
           )}
+          tooltipLabel={t('common.more_info', 'More information')}
         />
 
         {/* 协议选择与只读特性码 / 平台支持说明 */}
@@ -217,26 +226,40 @@ export function DisplayPortsTab({
             className="space-y-1.5 text-[12px] text-[var(--text-secondary)]"
           >
             {portProtocol === 'vcp' ? (
-              <p>
-                {t(
-                  'displays.protocol_vcp_readonly',
-                  '标准 DDC/CI 固定使用 VCP 0x60 切换输入源；若 LG 显示器切不动，可改试「LG 专用协议」。',
-                )}
-              </p>
+              <div className="flex items-center gap-1.5">
+                <span>{t('displays.protocol_vcp_short', 'Fixed VCP code: VCP 0x60')}</span>
+                <InfoTooltip
+                  label={t('common.more_info', 'More information')}
+                  content={t(
+                    'displays.protocol_vcp_readonly',
+                    '标准 DDC/CI 固定使用 VCP 0x60 切换输入源；若 LG 显示器切不动，可改试「LG 专用协议」。',
+                  )}
+                />
+              </div>
             ) : (
               <>
-                <p>
-                  {t(
-                    'displays.protocol_lg_readonly',
-                    'LG 专用协议自动使用 0x50 / 0xF4（无需手动填写 VCP 码），仅在标准 VCP 0x60 切不动 LG 显示器时选用。',
-                  )}
-                </p>
-                <p className="text-[11.5px] text-[var(--text-tertiary)]">
-                  {t(
-                    'displays.lg_platform_support',
-                    '平台支持：Apple Silicon macOS 与 Windows（AMD / NVIDIA）支持；Linux 与 Intel Mac 不支持。',
-                  )}
-                </p>
+                <div className="flex items-center gap-1.5">
+                  <span>{t('displays.protocol_lg_short', 'Auto protocol: 0x50 / 0xF4')}</span>
+                  <InfoTooltip
+                    label={t('common.more_info', 'More information')}
+                    content={
+                      <div className="space-y-1">
+                        <p>
+                          {t(
+                            'displays.protocol_lg_readonly',
+                            'LG 专用协议自动使用 0x50 / 0xF4（无需手动填写 VCP 码），仅在标准 VCP 0x60 切不动 LG 显示器时选用。',
+                          )}
+                        </p>
+                        <p className="opacity-85">
+                          {t(
+                            'displays.lg_platform_support',
+                            '平台支持：Apple Silicon macOS 与 Windows（AMD / NVIDIA）支持；Linux 与 Intel Mac 不支持。',
+                          )}
+                        </p>
+                      </div>
+                    }
+                  />
+                </div>
                 {platform === 'linux' && (
                   <p
                     data-testid="lg-platform-warning"

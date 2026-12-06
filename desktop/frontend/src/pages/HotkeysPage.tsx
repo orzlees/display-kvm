@@ -1,6 +1,7 @@
 import { AlertTriangle, Keyboard, Plus, RefreshCw, Save } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
-import { Button, Card, ConfirmModal, EmptyState, SkeletonCard } from '../components/ui';
+import { Button, Card, ConfirmModal, EmptyState, ErrorState, PageSkeleton } from '../components/ui';
+import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { HotkeyBindingCard } from './hotkeys/HotkeyBindingCard';
 import { useHotkeysState } from './hotkeys/useHotkeysState';
 
@@ -8,6 +9,7 @@ export function HotkeysPage() {
   const {
     t,
     loading,
+    loadError,
     saving,
     data,
     draft,
@@ -32,14 +34,25 @@ export function HotkeysPage() {
     handleDiscard,
   } = useHotkeysState();
 
+  usePageShortcuts({
+    onSave: dirty && !saving && !recordingId ? () => void handleSave() : undefined,
+    onRefresh: !loading && !saving && !recordingId ? () => void loadHotkeys() : undefined,
+  });
+
   return (
-    <section data-page="hotkeys" className="space-y-5">
+    <section
+      data-page="hotkeys"
+      data-hotkey-recording={recordingId ? 'true' : undefined}
+      className="space-y-5"
+    >
       <PageHeader
         title={t('hotkeys.title', 'Global Hotkeys')}
-        description={t(
+        description={t('hotkeys.short_subtitle', 'Configure system-wide switch shortcuts')}
+        tooltip={t(
           'hotkeys.subtitle',
           '绑定系统级键盘快捷键，在任意应用前台按下组合键即可立刻切换显示器输入。',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
         actions={
           <>
             <Button
@@ -120,10 +133,14 @@ export function HotkeysPage() {
       )}
 
       {loading ? (
-        <div className="space-y-3">
-          <SkeletonCard lines={3} />
-          <SkeletonCard lines={3} />
-        </div>
+        <PageSkeleton variant="list" label={t('common.loading_page', 'Loading page content…')} />
+      ) : loadError && !data ? (
+        <ErrorState
+          title={t('common.error_load_failed', 'Failed to load data')}
+          description={loadError}
+          retryLabel={t('common.retry', 'Retry')}
+          onRetry={() => void loadHotkeys()}
+        />
       ) : draft.length === 0 ? (
         <EmptyState
           icon={<Keyboard className="h-5 w-5" />}
@@ -182,6 +199,7 @@ export function HotkeysPage() {
         }
         confirmLabel={t('common.delete', 'Remove')}
         cancelLabel={t('common.cancel', 'Cancel')}
+        closeLabel={t('common.close', 'Close')}
         danger
       />
     </section>

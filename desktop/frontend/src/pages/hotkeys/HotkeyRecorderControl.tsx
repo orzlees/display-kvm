@@ -37,6 +37,7 @@ export function HotkeyRecorderControl({
         <button
           type="button"
           data-recorder-id={bindingId}
+          data-hotkey-recording={isRecording ? 'true' : undefined}
           aria-label={
             isRecording
               ? t('hotkeys.recording', 'Press shortcut… (Esc to cancel)')

@@ -1,69 +1,77 @@
-/* Native Minimalist Hardware Console Design Tokens
- * 表面底色严格与 Wails 原生窗口底色对齐（Light #F5F5F7 / Dark #141518），避免首帧与主题切换色差。
+/* Refined Native Desktop Hardware Console Design Tokens
+ * 非 Windows 平台表面底色严格与 Wails 原生窗口底色对齐（Light #F5F5F7 / Dark #141518），避免首帧与主题切换色差；
+ * Windows 11 Mica 模式下通过 :root[data-platform="windows"] 透出系统材质，同时维持卡片与文字高对比度。
  */
 
 :root,
 :root[data-theme="light"] {
-  /* Surfaces */
-  --bg-app: #f5f5f7;
-  --bg-sidebar: #ededf0;
+  /* Surfaces: 清晰拉开 canvas / sidebar / card / elevated 四个层级 */
+  --bg-app: #f3f4f7;
+  --bg-header: #f3f4f7;
+  --bg-sidebar: #e9ebf0;
   --bg-surface: #ffffff;
-  --bg-surface-subtle: #f7f7f9;
-  --bg-surface-hover: #f0f1f4;
-  --bg-surface-active: #e6e8ed;
-  --bg-control: #eceef2;
-  --bg-control-hover: #e2e5eb;
-  --bg-overlay: rgba(15, 18, 24, 0.32);
+  --bg-surface-elevated: #ffffff;
+  --bg-surface-subtle: #f6f7fa;
+  --bg-surface-hover: #eceef3;
+  --bg-surface-active: #e1e4ec;
+  --bg-control: #e8ebf1;
+  --bg-control-hover: #dde1ea;
+  --bg-overlay: rgba(15, 18, 24, 0.36);
+  --bg-tooltip: #181c24;
+  --text-tooltip: #f7f8fb;
+  --border-tooltip: rgba(255, 255, 255, 0.12);
 
   /* Ink / Typography */
-  --text-primary: #14161a;
-  --text-secondary: #535966;
-  --text-tertiary: #7d8594;
+  --text-primary: #12151c;
+  --text-secondary: #4e5563;
+  --text-tertiary: #757e8f;
   --text-inverse: #ffffff;
 
   /* Hairline Borders */
-  --border-subtle: rgba(20, 22, 26, 0.06);
-  --border-default: rgba(20, 22, 26, 0.11);
-  --border-strong: rgba(20, 22, 26, 0.18);
+  --border-subtle: rgba(18, 21, 28, 0.07);
+  --border-default: rgba(18, 21, 28, 0.13);
+  --border-strong: rgba(18, 21, 28, 0.22);
 
-  /* Accent (macOS Hardware Blue) */
+  /* Accent (macOS / Native Hardware Blue) */
   --accent: #0a66e6;
   --accent-hover: #0857c5;
   --accent-active: #0649a6;
-  --accent-soft: rgba(10, 102, 230, 0.1);
-  --accent-border: rgba(10, 102, 230, 0.28);
+  --accent-soft: rgba(10, 102, 230, 0.11);
+  --accent-border: rgba(10, 102, 230, 0.3);
 
   /* Restrained Hardware Semantics */
   --success: #15803d;
   --success-dot: #16a34a;
-  --success-soft: rgba(22, 163, 74, 0.11);
-  --success-border: rgba(22, 163, 74, 0.25);
+  --success-soft: rgba(22, 163, 74, 0.12);
+  --success-border: rgba(22, 163, 74, 0.28);
 
   --warning: #b45309;
   --warning-dot: #d97706;
-  --warning-soft: rgba(217, 119, 6, 0.11);
-  --warning-border: rgba(217, 119, 6, 0.26);
+  --warning-soft: rgba(217, 119, 6, 0.12);
+  --warning-border: rgba(217, 119, 6, 0.28);
 
   --danger: #dc2626;
   --danger-hover: #b91c1c;
   --danger-dot: #ef4444;
-  --danger-soft: rgba(220, 38, 38, 0.1);
-  --danger-border: rgba(220, 38, 38, 0.25);
+  --danger-soft: rgba(220, 38, 38, 0.11);
+  --danger-border: rgba(220, 38, 38, 0.28);
 
   /* Shadows & Elevation */
-  --shadow-xs: 0 1px 2px rgba(15, 18, 24, 0.04);
-  --shadow-sm: 0 1px 3px rgba(15, 18, 24, 0.06), 0 1px 1px rgba(15, 18, 24, 0.03);
-  --shadow-md: 0 6px 18px rgba(15, 18, 24, 0.08), 0 1px 3px rgba(15, 18, 24, 0.05);
-  --shadow-lg: 0 18px 42px rgba(15, 18, 24, 0.16), 0 4px 12px rgba(15, 18, 24, 0.08);
-  --shadow-pill: 0 1px 2.5px rgba(15, 18, 24, 0.09), 0 0 0 0.5px rgba(15, 18, 24, 0.05);
+  --shadow-xs: 0 1px 2px rgba(15, 18, 24, 0.05);
+  --shadow-sm: 0 1px 3px rgba(15, 18, 24, 0.07), 0 1px 2px rgba(15, 18, 24, 0.04);
+  --shadow-md: 0 8px 22px rgba(15, 18, 24, 0.1), 0 2px 5px rgba(15, 18, 24, 0.05);
+  --shadow-lg: 0 20px 46px rgba(15, 18, 24, 0.18), 0 4px 14px rgba(15, 18, 24, 0.08);
+  --shadow-pill: 0 1px 2.5px rgba(15, 18, 24, 0.1), 0 0 0 0.5px rgba(15, 18, 24, 0.06);
+  --shadow-primary-btn: 0 1px 2px rgba(10, 102, 230, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.2);
 
   /* Focus Ring */
-  --ring-focus: 0 0 0 2px var(--bg-surface), 0 0 0 4px rgba(10, 102, 230, 0.42);
+  --ring-focus: 0 0 0 2px var(--bg-surface), 0 0 0 4px rgba(10, 102, 230, 0.45);
 
   /* Layout Dimensions */
   --titlebar-height: 38px;
   --titlebar-height-mac: 52px;
   --sidebar-width: 220px;
+  --sidebar-width-collapsed: 64px;
   --workspace-max-width: 960px;
 
   /* Radii */
@@ -74,6 +82,7 @@
 
   /* Motion */
   --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
   --duration-fast: 140ms;
   --duration-normal: 200ms;
 
@@ -86,59 +95,91 @@
 }
 
 :root[data-theme="dark"] {
-  /* Surfaces */
-  --bg-app: #141518;
-  --bg-sidebar: #181a1f;
-  --bg-surface: #1d1f25;
-  --bg-surface-subtle: #23262e;
-  --bg-surface-hover: #282c35;
-  --bg-surface-active: #303540;
-  --bg-control: #252932;
-  --bg-control-hover: #2f3440;
-  --bg-overlay: rgba(5, 7, 10, 0.62);
+  /* Surfaces: 深色模式下显著拉开 canvas(#111318) -> sidebar(#171921) -> card(#1e212a) -> elevated(#272b37) */
+  --bg-app: #111318;
+  --bg-header: #111318;
+  --bg-sidebar: #171921;
+  --bg-surface: #1e212a;
+  --bg-surface-elevated: #272b37;
+  --bg-surface-subtle: #232732;
+  --bg-surface-hover: #2c3140;
+  --bg-surface-active: #353b4d;
+  --bg-control: #272b36;
+  --bg-control-hover: #323746;
+  --bg-overlay: rgba(4, 6, 10, 0.68);
+  --bg-tooltip: #2c3140;
+  --text-tooltip: #f5f7fb;
+  --border-tooltip: rgba(255, 255, 255, 0.16);
 
   /* Ink / Typography */
-  --text-primary: #f1f3f7;
-  --text-secondary: #a1a8b6;
-  --text-tertiary: #6f7787;
+  --text-primary: #f2f4f8;
+  --text-secondary: #a5adbc;
+  --text-tertiary: #767f91;
   --text-inverse: #ffffff;
 
   /* Hairline Borders */
-  --border-subtle: rgba(255, 255, 255, 0.06);
-  --border-default: rgba(255, 255, 255, 0.1);
-  --border-strong: rgba(255, 255, 255, 0.17);
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-default: rgba(255, 255, 255, 0.13);
+  --border-strong: rgba(255, 255, 255, 0.22);
 
   /* Accent */
   --accent: #3b8bff;
   --accent-hover: #539aff;
   --accent-active: #2a78eb;
-  --accent-soft: rgba(59, 139, 255, 0.16);
-  --accent-border: rgba(59, 139, 255, 0.36);
+  --accent-soft: rgba(59, 139, 255, 0.17);
+  --accent-border: rgba(59, 139, 255, 0.4);
 
   /* Restrained Hardware Semantics */
   --success: #4ade80;
   --success-dot: #34d399;
-  --success-soft: rgba(52, 211, 153, 0.14);
-  --success-border: rgba(52, 211, 153, 0.28);
+  --success-soft: rgba(52, 211, 153, 0.15);
+  --success-border: rgba(52, 211, 153, 0.32);
 
   --warning: #fbbf24;
   --warning-dot: #f59e0b;
-  --warning-soft: rgba(251, 191, 36, 0.14);
-  --warning-border: rgba(251, 191, 36, 0.3);
+  --warning-soft: rgba(251, 191, 36, 0.15);
+  --warning-border: rgba(251, 191, 36, 0.34);
 
   --danger: #f87171;
   --danger-hover: #ef4444;
   --danger-dot: #f87171;
-  --danger-soft: rgba(248, 113, 113, 0.14);
-  --danger-border: rgba(248, 113, 113, 0.3);
+  --danger-soft: rgba(248, 113, 113, 0.15);
+  --danger-border: rgba(248, 113, 113, 0.34);
 
   /* Shadows & Elevation */
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
-  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.03);
-  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --shadow-pill: 0 1px 3px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --shadow-md: 0 10px 26px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-lg: 0 22px 52px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-pill: 0 1px 3px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --shadow-primary-btn: 0 1px 3px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.18);
 
   /* Focus Ring */
-  --ring-focus: 0 0 0 2px var(--bg-surface), 0 0 0 4px rgba(59, 139, 255, 0.52);
+  --ring-focus: 0 0 0 2px var(--bg-surface), 0 0 0 4px rgba(59, 139, 255, 0.56);
+}
+
+/* Windows 11 Mica 透明层级适配：仅在 data-platform="windows" 下启用透明根背景与通透侧边栏，
+ * 避免 CSS 实色遮挡 DWM Mica 材质；macOS / Linux 非 Mica 平台不受影响，维持实底杜绝透明残影。
+ */
+:root[data-platform="windows"],
+:root[data-platform="windows"][data-theme="light"] {
+  --bg-app: transparent;
+  --bg-header: rgba(245, 246, 250, 0.5);
+  --bg-sidebar: rgba(238, 240, 246, 0.56);
+  --bg-surface: rgba(255, 255, 255, 0.86);
+  --bg-surface-elevated: #ffffff;
+  --bg-surface-subtle: rgba(245, 246, 250, 0.74);
+  --bg-surface-hover: rgba(232, 235, 242, 0.78);
+  --bg-surface-active: rgba(220, 224, 234, 0.86);
+}
+
+:root[data-platform="windows"][data-theme="dark"] {
+  --bg-app: transparent;
+  --bg-header: rgba(18, 20, 26, 0.46);
+  --bg-sidebar: rgba(22, 24, 32, 0.56);
+  --bg-surface: rgba(30, 33, 42, 0.84);
+  --bg-surface-elevated: #272b37;
+  --bg-surface-subtle: rgba(36, 40, 52, 0.72);
+  --bg-surface-hover: rgba(45, 50, 65, 0.8);
+  --bg-surface-active: rgba(54, 60, 78, 0.88);
 }

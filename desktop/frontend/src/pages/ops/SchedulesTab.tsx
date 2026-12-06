@@ -1,5 +1,6 @@
 import { AlertTriangle, Clock, RefreshCw } from 'lucide-react';
 import { Badge, Button, Card, ConfirmModal } from '../../components/ui';
+import { usePageShortcuts } from '../../hooks/useAppShortcuts';
 import type { SchedulesStateResponse } from '../../types/api';
 import type { ScheduleFormState } from './schedules/formModel';
 import { ScheduleFormCard } from './schedules/ScheduleFormCard';
@@ -42,6 +43,10 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
   const patchForm = (patch: Partial<ScheduleFormState>) => {
     setForm((prev) => (prev ? { ...prev, ...patch } : prev));
   };
+
+  usePageShortcuts({
+    onSave: form && state.writable && !busy ? () => void handleSaveOneClick() : undefined,
+  });
 
   return (
     <div className="space-y-4">
@@ -142,6 +147,7 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
         }
         confirmLabel={t('common.delete', 'Delete')}
         cancelLabel={t('common.cancel', 'Cancel')}
+        closeLabel={t('common.close', 'Close')}
         danger
         loading={busy}
       />

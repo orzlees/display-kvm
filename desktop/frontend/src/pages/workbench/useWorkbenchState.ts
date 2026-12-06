@@ -7,6 +7,7 @@ import { copyToClipboard, extractErrorMessage, fallbackStartCommand } from '../c
 export function useWorkbenchState() {
   const {
     loading,
+    error,
     platform,
     daemon,
     workbench,
@@ -14,6 +15,7 @@ export function useWorkbenchState() {
     navigate,
     t,
     refresh,
+    reloadBootstrap,
     reconnect,
     startDaemon,
     startingDaemon,
@@ -179,6 +181,7 @@ export function useWorkbenchState() {
 
   return {
     loading,
+    error,
     daemon,
     workbench,
     view,
@@ -186,6 +189,7 @@ export function useWorkbenchState() {
     startCommands,
     navigate,
     t,
+    reloadBootstrap,
     startingDaemon,
     reconnecting,
     refreshing,

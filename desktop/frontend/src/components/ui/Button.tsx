@@ -21,13 +21,13 @@ const SIZE_CLASSES: Record<ButtonSize, string> = {
 
 const VARIANT_STYLES: Record<ButtonVariant, string> = {
   primary:
-    'bg-[var(--accent)] text-[var(--text-inverse)] border border-transparent shadow-[var(--shadow-xs)] hover:bg-[var(--accent-hover)] active:bg-[var(--accent-active)]',
+    'bg-[var(--accent)] text-[var(--text-inverse)] border border-transparent shadow-[var(--shadow-primary-btn)] hover:bg-[var(--accent-hover)] active:bg-[var(--accent-active)]',
   secondary:
     'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-default)] shadow-[var(--shadow-xs)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-strong)] active:bg-[var(--bg-surface-active)]',
   ghost:
     'bg-transparent text-[var(--text-secondary)] border border-transparent hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] active:bg-[var(--bg-surface-active)]',
   danger:
-    'bg-[var(--danger-soft)] text-[var(--danger)] border border-[var(--danger-border)] hover:bg-[var(--danger)] hover:text-[var(--text-inverse)] hover:border-transparent',
+    'bg-[var(--danger-soft)] text-[var(--danger)] border border-[var(--danger-border)] hover:bg-[var(--danger)] hover:text-[var(--text-inverse)] hover:border-transparent active:opacity-95',
 };
 
 export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(function Button(
@@ -56,8 +56,8 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(function 
       aria-busy={loading || undefined}
       className={[
         'inline-flex items-center justify-center font-medium select-none whitespace-nowrap',
-        'transition-colors duration-[var(--duration-fast)] ease-[var(--ease-standard)]',
-        'cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed',
+        'transition-[background-color,border-color,color,box-shadow,transform] duration-[var(--duration-fast)] ease-[var(--ease-standard)]',
+        'cursor-pointer active:not-disabled:scale-[0.985] disabled:opacity-50 disabled:cursor-not-allowed',
         SIZE_CLASSES[size],
         VARIANT_STYLES[variant],
         fullWidth ? 'w-full' : '',

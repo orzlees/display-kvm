@@ -78,6 +78,7 @@ export function GeneralSettingsCards({
                 id="settings-language-select"
                 options={languageOptions}
                 value={language}
+                placeholder={t('common.select_placeholder', 'Select…')}
                 onChange={onLanguageChange}
               />
             </div>
@@ -106,10 +107,12 @@ export function GeneralSettingsCards({
               </Badge>
             </span>
           }
-          description={t(
+          description={t('settings.daemon.short_hint', 'Start or stop the background service')}
+          tooltip={t(
             'settings.daemon.hint',
             '关闭后台将暂停切屏控制、全局快捷键与自动规则/日程（不影响开机自启配置；仅关闭桌面窗口或退出桌面程序不会停止后台）。',
           )}
+          tooltipLabel={t('common.more_info', 'More information')}
           action={
             <Switch
               id="settings-daemon-toggle"

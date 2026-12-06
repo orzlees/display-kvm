@@ -79,10 +79,11 @@ export function ScheduleFormCard({
             ? t('schedules.add', 'Add Schedule')
             : `${t('schedules.edit', 'Edit Schedule')}: ${form.id}`
         }
-        description={t(
+        tooltip={t(
           'schedules.start_hint',
           'Configure time, IANA timezone, and direct switch target.',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
         action={
           <Switch
             checked={form.enabled}
@@ -106,7 +107,7 @@ export function ScheduleFormCard({
               type="text"
               className="dk-input"
               disabled={!form.isNew}
-              placeholder="e.g. morning-work"
+              placeholder={t('schedules.id_placeholder', 'e.g. morning-work')}
               value={form.id}
               onChange={(ev) => onPatchForm({ id: ev.target.value })}
             />

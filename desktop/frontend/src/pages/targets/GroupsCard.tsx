@@ -43,10 +43,11 @@ export function GroupsCard({
             </Badge>
           </span>
         }
-        description={t(
+        tooltip={t(
           'targets.group_optional_guide',
           '有多块显示器需要一键同步切换时使用；单屏可忽略',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
         action={
           <div className="flex items-center gap-2">
             <input

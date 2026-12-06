@@ -13,14 +13,20 @@ export interface StepItem {
 export interface StepperProps {
   steps: StepItem[];
   onStepClick?: (stepId: string, index: number) => void;
+  ariaLabel?: string;
   className?: string;
 }
 
-export function Stepper({ steps, onStepClick, className = '' }: StepperProps) {
+export function Stepper({
+  steps,
+  onStepClick,
+  ariaLabel = 'Progress',
+  className = '',
+}: StepperProps) {
   return (
     <ol
       className={['flex items-start gap-2 w-full', className].filter(Boolean).join(' ')}
-      aria-label="Progress"
+      aria-label={ariaLabel}
     >
       {steps.map((step, idx) => {
         const isLast = idx === steps.length - 1;

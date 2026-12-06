@@ -49,11 +49,14 @@ function toDraftGroups(groups: Group[]): DraftGroup[] {
   }));
 }
 
-function schemeDisplayOptionLabel(scheme: InputScheme): string {
+function schemeDisplayOptionLabel(
+  scheme: InputScheme,
+  t: (k: string, paramsOrFb?: Record<string, string | number> | string, fb?: string) => string,
+): string {
   if (scheme.protocol === 'vcp' && (!scheme.vcp_code || scheme.vcp_code === 0x60)) {
-    return `${formatInputPortValue(scheme.value)} · ${scheme.id}`;
+    return `${formatInputPortValue(scheme.value, 'vcp', t)} · ${scheme.id}`;
   }
-  return formatSchemeLabel(scheme);
+  return formatSchemeLabel(scheme, t);
 }
 
 export function useTargetsState() {
@@ -62,6 +65,7 @@ export function useTargetsState() {
 
   const [state, setState] = useState<TargetsStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -95,13 +99,17 @@ export function useTargetsState() {
 
   const loadTargets = useCallback(
     async (signal?: AbortSignal) => {
+      setLoadError('');
       try {
         const next = await api.getTargets(signal);
         if (signal?.aborted || !mountedRef.current) return;
+        setLoadError('');
         applyServerState(next);
       } catch (err) {
         if (!signal?.aborted && mountedRef.current) {
-          toast({ title: extractErrorMessage(err), tone: 'danger' });
+          const msg = extractErrorMessage(err);
+          setLoadError(msg);
+          toast({ title: msg, tone: 'danger' });
         }
       } finally {
         if (!signal?.aborted && mountedRef.current) {
@@ -111,6 +119,11 @@ export function useTargetsState() {
     },
     [applyServerState, toast],
   );
+
+  const retryLoad = useCallback(async () => {
+    setLoading(true);
+    await loadTargets();
+  }, [loadTargets]);
 
   useEffect(() => {
     void daemon.connected;
@@ -181,7 +194,7 @@ export function useTargetsState() {
       existingIds.add(scheme.id);
       opts.push({
         value: scheme.id,
-        label: schemeDisplayOptionLabel(scheme),
+        label: schemeDisplayOptionLabel(scheme, t),
       });
     }
     for (const preset of BUILT_IN_PORT_PRESETS) {
@@ -440,6 +453,8 @@ export function useTargetsState() {
     startingDaemon,
     state,
     loading,
+    loadError,
+    retryLoad,
     saving,
     reloading,
     saveError,

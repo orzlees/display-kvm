@@ -91,6 +91,12 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
     window.localStorage.clear();
     window.history.replaceState({}, '', '/');
     document.documentElement.dataset.theme = 'light';
+    delete document.documentElement.dataset.platform;
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 1080,
+    });
   });
 
   afterEach(() => {
@@ -327,5 +333,221 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
         err.field === 'value' &&
         err.message === '输入值超出范围',
     );
+  });
+
+  it('sets data-platform="windows" for Mica transparency and isolates macOS/Linux solid surfaces', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        return jsonResponse(makeBootstrap({ platform: 'windows' }));
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { container } = render(<App />);
+    await waitFor(() => {
+      expect(document.documentElement.dataset.platform).toBe('windows');
+    });
+    expect(container.querySelector('[data-platform="windows"]')).toBeTruthy();
+
+    cleanup();
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        return jsonResponse(makeBootstrap({ platform: 'linux' }));
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const linuxRender = render(<App />);
+    await waitFor(() => {
+      expect(document.documentElement.dataset.platform).toBe('linux');
+    });
+    expect(linuxRender.container.querySelector('[data-platform="linux"]')).toBeTruthy();
+  });
+
+  it('supports manual sidebar collapse toggle and auto-collapses for 860px narrow windows with icon tooltips', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        return jsonResponse(makeBootstrap());
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { container } = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('sidebar-collapse-toggle')).toBeTruthy();
+    });
+
+    const aside = container.querySelector('aside');
+    const toggleBtn = screen.getByTestId('sidebar-collapse-toggle');
+    expect(aside?.getAttribute('data-collapsed')).toBe('false');
+
+    // 手动收起侧边栏并校验导航图标按钮通过键盘聚焦展示 Tooltip
+    fireEvent.click(toggleBtn);
+    expect(aside?.getAttribute('data-collapsed')).toBe('true');
+    const displaysNavBtn = screen.getByRole('button', { name: '显示器' });
+    fireEvent.focus(displaysNavBtn);
+    expect(screen.getByRole('tooltip').textContent).toContain('显示器');
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    // 手动展开恢复
+    fireEvent.click(toggleBtn);
+    expect(aside?.getAttribute('data-collapsed')).toBe('false');
+
+    // 窄窗 860px 自动收起，宽窗 1080px 自动恢复展开
+    act(() => {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: 860,
+      });
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(aside?.getAttribute('data-collapsed')).toBe('true');
+
+    act(() => {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: 1080,
+      });
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(aside?.getAttribute('data-collapsed')).toBe('false');
+  });
+
+  it('handles global shortcuts (Cmd/Ctrl+1..7, comma, R, S) and blocks them in inputs and hotkey recording', async () => {
+    let refreshCount = 0;
+    let saveTargetsCount = 0;
+    const boot = makeBootstrap();
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(boot);
+      if (url === '/api/v1/refresh' && method === 'POST') {
+        refreshCount += 1;
+        return jsonResponse(boot.workbench);
+      }
+      if (url === '/api/v1/workbench' && method === 'GET') {
+        return jsonResponse(boot.workbench);
+      }
+      if (url === '/api/v1/targets' && method === 'GET') {
+        return jsonResponse({
+          connected: true,
+          ready: true,
+          generation: 'g1',
+          revision: 1,
+          dirty: false,
+          can_reload: true,
+          displays: [{ id: 'd1', name: 'Main', identity: {} }],
+          input_schemes: [{ id: 'dp1', protocol: 'vcp', vcp_code: 0x60, value: 15 }],
+          groups: [],
+          targets: [{ id: 't1', name: 'Mac', inputs: [] }],
+          presence: { d1: { available: true, stale: false, reason: '' } },
+          preview: { active: false, unknown: false, pending: false },
+        });
+      }
+      if (url === '/api/v1/targets/save' && method === 'POST') {
+        saveTargetsCount += 1;
+        return jsonResponse({
+          connected: true,
+          ready: true,
+          generation: 'g2',
+          revision: 2,
+          dirty: false,
+          can_reload: true,
+          displays: [{ id: 'd1', name: 'Main', identity: {} }],
+          input_schemes: [{ id: 'dp1', protocol: 'vcp', vcp_code: 0x60, value: 15 }],
+          groups: [],
+          targets: [
+            { id: 't1', name: 'Mac', inputs: [] },
+            { id: 't2', name: 'PC', inputs: [] },
+          ],
+          presence: { d1: { available: true, stale: false, reason: '' } },
+          preview: { active: false, unknown: false, pending: false },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1, name: '工作台' })).toBeTruthy();
+    });
+
+    // Cmd+R 触发当前页刷新
+    fireEvent.keyDown(window, { key: 'r', metaKey: true });
+    await waitFor(() => {
+      expect(refreshCount).toBe(1);
+    });
+
+    // Cmd+, 跳转设置页
+    fireEvent.keyDown(window, { key: ',', metaKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1, name: '设置' })).toBeTruthy();
+    });
+
+    // Ctrl+3 跳转目标页
+    fireEvent.keyDown(window, { key: '3', ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByTestId('targets-matrix')).toBeTruthy();
+    });
+
+    // 输入框聚焦时严格屏蔽所有应用内快捷键（不切页、不误触）
+    const newTargetInput = screen.getByLabelText('新电脑名称');
+    newTargetInput.focus();
+    fireEvent.keyDown(newTargetInput, { key: '1', metaKey: true });
+    fireEvent.keyDown(newTargetInput, { key: ',', metaKey: true });
+    expect(screen.getByTestId('targets-matrix')).toBeTruthy();
+
+    // 添加草稿并失焦后，Cmd+S 触发目标页保存
+    fireEvent.change(newTargetInput, { target: { value: 'PC' } });
+    fireEvent.click(screen.getByRole('button', { name: '添加电脑目标' }));
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    fireEvent.keyDown(window, { key: 's', metaKey: true });
+    await waitFor(() => {
+      expect(saveTargetsCount).toBe(1);
+    });
+
+    // 热键录制态标记存在时严格屏蔽切页快捷键
+    const recordingMarker = document.createElement('div');
+    recordingMarker.dataset.hotkeyRecording = 'true';
+    document.body.appendChild(recordingMarker);
+    try {
+      fireEvent.keyDown(window, { key: '1', metaKey: true });
+      expect(screen.getByTestId('targets-matrix')).toBeTruthy();
+    } finally {
+      recordingMarker.remove();
+    }
+  });
+
+  it('shows ErrorState on bootstrap failure and recovers cleanly when clicking Retry', async () => {
+    let failFirst = true;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        if (failFirst) {
+          failFirst = false;
+          return jsonResponse({ error: 'Bootstrap service temporarily unavailable' }, 503);
+        }
+        return jsonResponse(makeBootstrap());
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('error-state')).toBeTruthy();
+    });
+    expect(screen.getByText('Bootstrap service temporarily unavailable')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '工作台' })).toBeTruthy();
+    });
   });
 });

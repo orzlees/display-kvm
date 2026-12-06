@@ -21,6 +21,28 @@ const SIZE_CLASSES: Record<NonNullable<ModalProps['size']>, string> = {
   lg: 'max-w-[680px]',
 };
 
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const nodes = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+  return nodes.filter((el) => {
+    if (el.hasAttribute('disabled') || el.getAttribute('aria-hidden') === 'true') {
+      return false;
+    }
+    if (el.closest('[hidden], [aria-hidden="true"]')) {
+      return false;
+    }
+    return true;
+  });
+}
+
 export function Modal({
   open,
   onClose,
@@ -39,26 +61,59 @@ export function Modal({
   useEffect(() => {
     if (!open) return;
     const prevFocused = document.activeElement as HTMLElement | null;
+    const dialog = dialogRef.current;
+
+    const focusables = dialog ? getFocusableElements(dialog) : [];
+    if (focusables.length > 0) {
+      focusables[0].focus();
+    } else {
+      dialog?.focus();
+    }
+
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         ev.stopPropagation();
         onClose();
+        return;
+      }
+      if (ev.key === 'Tab' && dialog) {
+        const currentFocusables = getFocusableElements(dialog);
+        if (currentFocusables.length === 0) {
+          ev.preventDefault();
+          dialog.focus();
+          return;
+        }
+        const first = currentFocusables[0];
+        const last = currentFocusables[currentFocusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+
+        if (ev.shiftKey) {
+          if (!active || active === first || active === dialog || !dialog.contains(active)) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !dialog.contains(active)) {
+          ev.preventDefault();
+          first.focus();
+        }
       }
     };
+
     document.addEventListener('keydown', onKeyDown);
-    dialogRef.current?.focus();
     return () => {
       document.removeEventListener('keydown', onKeyDown);
-      prevFocused?.focus?.();
+      if (prevFocused?.isConnected) {
+        prevFocused.focus?.();
+      }
     };
   }, [open, onClose]);
 
   if (!open) return null;
 
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: 点击遮罩空白处关闭弹窗，键盘交互由 Escape 监听处理
+    // biome-ignore lint/a11y/noStaticElementInteractions: 点击遮罩空白处关闭弹窗，键盘交互由 Escape 与 Focus Trap 监听处理
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--bg-overlay)] backdrop-blur-[2px]"
+      className="dk-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--bg-overlay)] backdrop-blur-[3px]"
       onMouseDown={(ev) => {
         if (closeOnBackdrop && ev.target === ev.currentTarget) {
           onClose();
@@ -73,8 +128,8 @@ export function Modal({
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
         className={[
-          'w-full rounded-[var(--radius-lg)] border border-[var(--border-default)]',
-          'bg-[var(--bg-surface)] shadow-[var(--shadow-lg)] overflow-hidden outline-none',
+          'dk-modal-panel w-full rounded-[var(--radius-lg)] border border-[var(--border-default)]',
+          'bg-[var(--bg-surface-elevated)] shadow-[var(--shadow-lg)] overflow-hidden outline-none',
           SIZE_CLASSES[size],
         ].join(' ')}
       >
@@ -126,6 +181,7 @@ export interface ConfirmModalProps {
   description?: React.ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
+  closeLabel?: string;
   danger?: boolean;
   loading?: boolean;
   children?: React.ReactNode;
@@ -139,6 +195,7 @@ export function ConfirmModal({
   description,
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
+  closeLabel,
   danger = false,
   loading = false,
   children,
@@ -149,6 +206,7 @@ export function ConfirmModal({
       onClose={loading ? () => {} : onClose}
       title={title}
       description={description}
+      closeLabel={closeLabel ?? cancelLabel}
       size="sm"
       closeOnBackdrop={!loading}
       footer={

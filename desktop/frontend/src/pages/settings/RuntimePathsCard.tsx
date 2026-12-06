@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight, Save, Wrench } from 'lucide-react';
-import { Button, Card, CardFooter } from '../../components/ui';
+import { Button, Card, CardFooter, Skeleton } from '../../components/ui';
 import type { RuntimeSettingsResponse } from '../../types/api';
 
 export interface RuntimePathsCardProps {
@@ -65,9 +65,17 @@ export function RuntimePathsCard({
       {open && (
         <div className="mt-4 pt-4 border-t border-[var(--border-subtle)] space-y-3.5">
           {loading ? (
-            <p className="text-[12.5px] text-[var(--text-secondary)]">
-              {t('common.loading', 'Loading…')}
-            </p>
+            <div
+              className="space-y-3"
+              role="status"
+              aria-busy="true"
+              aria-label={t('common.loading', 'Loading…')}
+            >
+              <Skeleton width="45%" height={14} />
+              <Skeleton width="100%" height={34} />
+              <Skeleton width="40%" height={14} />
+              <Skeleton width="100%" height={34} />
+            </div>
           ) : (
             <>
               <div>

@@ -98,14 +98,14 @@ export function ddcBadgeInfo(
 
 export function schemeReadableTitle(
   scheme: InputScheme,
-  t: (k: string, fb?: string) => string,
+  t: (k: string, paramsOrFb?: Record<string, string | number> | string, fb?: string) => string,
 ): string {
   if (scheme.protocol === 'lg_input_alt') {
-    return `${t('displays.scheme_lg_prefix', 'LG 专用')} · ${formatInputPortValue(scheme.value, 'lg_input_alt')}`;
+    return `${t('displays.scheme_lg_prefix', 'LG 专用')} · ${formatInputPortValue(scheme.value, 'lg_input_alt', t)}`;
   }
   const code = typeof scheme.vcp_code === 'number' && scheme.vcp_code > 0 ? scheme.vcp_code : 0x60;
   if (code === 0x60) {
-    return formatInputPortValue(scheme.value, 'vcp');
+    return formatInputPortValue(scheme.value, 'vcp', t);
   }
   return `VCP ${formatHexByte(code)} = ${scheme.value}`;
 }

@@ -2,6 +2,8 @@ package i18n
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -158,5 +160,91 @@ func TestI18nTextUsesLiteralSinglePassTokens(t *testing.T) {
 	}
 	if catalog.Text("missing.key", values) != "missing.key" || catalog.Text("", nil) != "" {
 		t.Fatal("缺失消息键必须保留可诊断标识")
+	}
+}
+
+func extractPlaceholderNames(text string) []string {
+	var names []string
+	seen := make(map[string]struct{})
+	rest := text
+	for len(rest) > 0 {
+		start := strings.IndexByte(rest, '{')
+		if start < 0 {
+			break
+		}
+		rest = rest[start+1:]
+		end := strings.IndexByte(rest, '}')
+		if end < 0 {
+			break
+		}
+		name := rest[:end]
+		if name != "" && !strings.ContainsAny(name, " \t\r\n{}") {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				names = append(names, name)
+			}
+		}
+		rest = rest[end+1:]
+	}
+	sort.Strings(names)
+	return names
+}
+
+func TestLocaleCatalogKeysAreSymmetricAndComplete(t *testing.T) {
+	zhMgr, err := New("zh-CN", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enMgr, err := New("en", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zh := zhMgr.Snapshot().Messages
+	en := enMgr.Snapshot().Messages
+
+	var missingInEn []string
+	for key, zhVal := range zh {
+		if strings.TrimSpace(zhVal) == "" {
+			t.Errorf("zh-CN 存在空词条: %s", key)
+		}
+		enVal, ok := en[key]
+		if !ok {
+			missingInEn = append(missingInEn, key)
+			continue
+		}
+		zhPlaceholders := extractPlaceholderNames(zhVal)
+		enPlaceholders := extractPlaceholderNames(enVal)
+		if strings.Join(zhPlaceholders, ",") != strings.Join(enPlaceholders, ",") {
+			t.Errorf("词条 %s 插值占位符不一致: zh-CN=%v en=%v", key, zhPlaceholders, enPlaceholders)
+		}
+	}
+
+	var missingInZh []string
+	for key, enVal := range en {
+		if strings.TrimSpace(enVal) == "" {
+			t.Errorf("en 存在空词条: %s", key)
+		}
+		if _, ok := zh[key]; !ok {
+			missingInZh = append(missingInZh, key)
+		}
+	}
+
+	sort.Strings(missingInEn)
+	sort.Strings(missingInZh)
+	if len(missingInEn) > 0 {
+		t.Errorf("en.json 缺失 %d 个键: %v", len(missingInEn), missingInEn)
+	}
+	if len(missingInZh) > 0 {
+		t.Errorf("zh-CN.json 缺失 %d 个键: %v", len(missingInZh), missingInZh)
+	}
+
+	// 校验前置预留的日志目录对话框双语键已补全
+	for _, requiredKey := range []string{
+		"host.dialog.open.log_dir.title",
+		"host.dialog.open.log_dir.message",
+	} {
+		if strings.TrimSpace(zh[requiredKey]) == "" || strings.TrimSpace(en[requiredKey]) == "" {
+			t.Errorf("必须补全双语键 %s: zh=%q en=%q", requiredKey, zh[requiredKey], en[requiredKey])
+		}
 	}
 }

@@ -1,6 +1,14 @@
 import { Cable, Monitor, Play, Power, Radar, RefreshCw, Sliders } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
-import { Button, ConfirmModal, EmptyState, SegmentedControl, SkeletonCard } from '../components/ui';
+import {
+  Button,
+  ConfirmModal,
+  EmptyState,
+  ErrorState,
+  PageSkeleton,
+  SegmentedControl,
+} from '../components/ui';
+import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { DisplayVcpPanel } from './core/DisplayVcpStrip';
 import { CandidateBindPanel } from './displays/CandidateBindPanel';
 import { DisplayDetailHeader } from './displays/DisplayDetailHeader';
@@ -24,6 +32,8 @@ export function DisplaysPage() {
     startingDaemon,
     state,
     loading,
+    loadError,
+    retryLoad,
     probing,
     scanning,
     bindingBackendId,
@@ -62,14 +72,24 @@ export function DisplaysPage() {
     handleConfirmDeleteScheme,
   } = useDisplaysState();
 
+  usePageShortcuts({
+    onRefresh: connected ? () => void handleReprobeAll() : () => void retryLoad(),
+    onSave:
+      connected && selectedDisplay && detailTab === 'ports'
+        ? () => void handleSaveScheme()
+        : undefined,
+  });
+
   return (
     <section data-page="displays" className="space-y-5">
       <PageHeader
         title={t('displays.title', 'Displays & Calibration')}
-        description={t(
+        description={t('displays.short_subtitle', 'Probe DDC status, ports, and picture')}
+        tooltip={t(
           'displays.subtitle',
           '查看每块显示器的 DDC 通信状态与当前输入口，一键纳管新屏幕、添加并测试端口，或调节单屏画质与音量。',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
         actions={
           connected ? (
             <div className="flex items-center gap-2">
@@ -101,10 +121,7 @@ export function DisplaysPage() {
       />
 
       {loading ? (
-        <div className="grid grid-cols-1 lg:grid-cols-[300px_minmax(0,1fr)] gap-4">
-          <SkeletonCard lines={4} />
-          <SkeletonCard lines={6} />
-        </div>
+        <PageSkeleton variant="split" label={t('common.loading_page', 'Loading page content…')} />
       ) : !connected ? (
         <EmptyState
           icon={<Power className="h-5 w-5" />}
@@ -128,6 +145,13 @@ export function DisplaysPage() {
               {t('workbench.reconnect', 'Reconnect')}
             </Button>
           }
+        />
+      ) : loadError && !state ? (
+        <ErrorState
+          title={t('common.error_load_failed', 'Failed to load data')}
+          description={loadError}
+          retryLabel={t('common.retry', 'Retry')}
+          onRetry={() => void retryLoad()}
         />
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-[300px_minmax(0,1fr)] gap-4 items-start">
@@ -271,6 +295,7 @@ export function DisplaysPage() {
         }
         confirmLabel={t('common.delete', 'Delete')}
         cancelLabel={t('common.cancel', 'Cancel')}
+        closeLabel={t('common.close', 'Close')}
         danger
         loading={deleteBusy}
       />

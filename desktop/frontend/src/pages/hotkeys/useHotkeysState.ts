@@ -46,6 +46,7 @@ export function useHotkeysState() {
   const { t, platform, hotkeys: liveStatuses, setHotkeys, toast } = useApp();
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string>('');
   const [saving, setSaving] = useState(false);
   const [data, setData] = useState<HotkeysResponse | null>(null);
   const [draft, setDraft] = useState<HotkeyBinding[]>([]);
@@ -60,6 +61,7 @@ export function useHotkeysState() {
 
   const loadHotkeys = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const resp = await api.getHotkeys();
       setData(resp);
@@ -67,7 +69,9 @@ export function useHotkeysState() {
       setHotkeys(resp.statuses ?? []);
       setDirty(false);
     } catch (err) {
-      toast({ title: err instanceof ApiError ? err.message : String(err), tone: 'danger' });
+      const msg = err instanceof ApiError ? err.message : String(err);
+      setLoadError(msg);
+      toast({ title: msg, tone: 'danger' });
     } finally {
       setLoading(false);
     }
@@ -296,6 +300,7 @@ export function useHotkeysState() {
   return {
     t,
     loading,
+    loadError,
     saving,
     data,
     draft,

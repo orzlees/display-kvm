@@ -142,7 +142,19 @@ export function mapInputValueBetweenProtocols(
   return null;
 }
 
-export function formatInputPortValue(value: number, protocol?: string): string {
+export type FormatTranslateFn = (
+  key: string,
+  valuesOrFallback?: Record<string, string | number> | string,
+  fallback?: string,
+) => string;
+
+export function formatInputPortValue(
+  value: number,
+  protocol?: string,
+  t?: FormatTranslateFn,
+): string {
+  const customLabel = () =>
+    t ? t('displays.input_value_label', { value }, `Input ${value}`) : `Input ${value}`;
   if (protocol === 'lg_input_alt') {
     switch (value) {
       case 144:
@@ -156,7 +168,7 @@ export function formatInputPortValue(value: number, protocol?: string): string {
       case 210:
         return 'USB-C / DP 3 (210)';
       default:
-        return `输入值 ${value}`;
+        return customLabel();
     }
   }
   switch (value) {
@@ -179,7 +191,7 @@ export function formatInputPortValue(value: number, protocol?: string): string {
     case 27:
       return 'USB-C (27)';
     default:
-      return `输入值 ${value}`;
+      return customLabel();
   }
 }
 
@@ -215,9 +227,10 @@ export function formatHexByte(code: number): string {
   return `0x${code.toString(16).toUpperCase().padStart(2, '0')}`;
 }
 
-export function formatSchemeLabel(scheme: InputScheme): string {
+export function formatSchemeLabel(scheme: InputScheme, t?: FormatTranslateFn): string {
   if (scheme.protocol === 'lg_input_alt') {
-    return `${scheme.id} · LG 专用 · ${formatInputPortValue(scheme.value, 'lg_input_alt')}`;
+    const lgPrefix = t ? t('displays.scheme_lg_prefix', 'LG Native') : 'LG Native';
+    return `${scheme.id} · ${lgPrefix} · ${formatInputPortValue(scheme.value, 'lg_input_alt', t)}`;
   }
   const code = typeof scheme.vcp_code === 'number' && scheme.vcp_code > 0 ? scheme.vcp_code : 0x60;
   return `${scheme.id} · VCP ${formatHexByte(code)} = ${scheme.value}`;

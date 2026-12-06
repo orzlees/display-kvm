@@ -24,6 +24,7 @@ export function useSettingsState() {
   } = useApp();
 
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
+  const [loadError, setLoadError] = useState<string>('');
   const [savingStartup, setSavingStartup] = useState<'service' | 'desktop' | null>(null);
   const [profileBusy, setProfileBusy] = useState(false);
 
@@ -37,13 +38,15 @@ export function useSettingsState() {
   const [udevadmPath, setUdevadmPath] = useState('');
 
   const loadSettings = useCallback(async () => {
+    setLoadError('');
     try {
       const resp = await api.getSettings();
       if (resp && typeof resp === 'object' && 'revision' in resp) {
         setSettings(resp);
       }
-    } catch {
-      // 保持页面基础外观与语言控制可用，避免阻塞最小设置交互
+    } catch (err) {
+      // 保持页面基础外观与语言控制可用，同时透出可一键重试的错误状态
+      setLoadError(err instanceof ApiError ? err.message : String(err));
     }
   }, []);
 
@@ -258,6 +261,8 @@ export function useSettingsState() {
     daemonTransitioning,
     t,
     settings,
+    loadError,
+    loadSettings,
     savingStartup,
     profileBusy,
     runtimeOpen,

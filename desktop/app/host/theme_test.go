@@ -88,6 +88,11 @@ func TestLaunchOptionsPlatformWindowDefaults(t *testing.T) {
 		t.Fatalf("Windows Mica 需开启 BackgroundTypeTranslucent 并同步深色底色：type=%v colour=%+v", winWin.BackgroundType, winWin.BackgroundColour)
 	}
 
+	_, winLightWin := launchOptionsForPlatform([]string{"DisplayKVM"}, func() {}, "windows", lightTheme)
+	if winLightWin.Windows.BackdropType != application.Mica || winLightWin.BackgroundType != application.BackgroundTypeTranslucent || winLightWin.BackgroundColour != LightSurfaceColour {
+		t.Fatalf("Windows 浅色模式同样必须保持 Mica + Translucent 并同步浅色底色：type=%v colour=%+v", winLightWin.BackgroundType, winLightWin.BackgroundColour)
+	}
+
 	_, linuxWin := launchOptionsForPlatform([]string{"DisplayKVM"}, func() {}, "linux", lightTheme)
 	if linuxWin.BackgroundType != application.BackgroundTypeSolid || linuxWin.BackgroundColour != LightSurfaceColour {
 		t.Fatalf("Linux 应使用实底色并匹配当前主题底色：type=%v colour=%+v", linuxWin.BackgroundType, linuxWin.BackgroundColour)

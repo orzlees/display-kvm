@@ -1,5 +1,4 @@
 import {
-  Activity,
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
@@ -14,8 +13,17 @@ import {
 import { useCallback, useEffect, useState } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
 import type { BadgeTone } from '../components/ui';
-import { Badge, Button, Card, CardHeader, EmptyState, SkeletonCard } from '../components/ui';
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  EmptyState,
+  ErrorState,
+  PageSkeleton,
+} from '../components/ui';
 import { useApp } from '../context/AppContext';
+import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { ApiError, api } from '../lib/api';
 import type {
   DiagnosticsHealth,
@@ -36,7 +44,7 @@ function healthBadgeTone(health: DiagnosticsHealth): BadgeTone {
   }
 }
 
-function platformStackLabel(platform: string): string {
+function platformStackLabel(platform: string, unknownLabel: string): string {
   switch (platform) {
     case 'darwin':
       return 'macOS · m1ddc / IOKit';
@@ -45,7 +53,7 @@ function platformStackLabel(platform: string): string {
     case 'linux':
       return 'Linux · ddcutil + i2c + udev + logind';
     default:
-      return platform || 'Unknown';
+      return platform || unknownLabel;
   }
 }
 
@@ -82,6 +90,7 @@ export function DiagnosticsPage() {
   } = useApp();
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string>('');
   const [state, setState] = useState<DiagnosticsStateResponse | null>(null);
   const [runningBackend, setRunningBackend] = useState(false);
   const [runningDisplayId, setRunningDisplayId] = useState<DisplayID | null>(null);
@@ -92,11 +101,14 @@ export function DiagnosticsPage() {
 
   const loadDiagnostics = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const resp = await api.getDiagnostics();
       setState(resp);
     } catch (err) {
-      toast({ title: err instanceof ApiError ? err.message : String(err), tone: 'danger' });
+      const msg = err instanceof ApiError ? err.message : String(err);
+      setLoadError(msg);
+      toast({ title: msg, tone: 'danger' });
     } finally {
       setLoading(false);
     }
@@ -210,14 +222,20 @@ export function DiagnosticsPage() {
     setExpandedDisplays((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  usePageShortcuts({
+    onRefresh: daemon.connected && !loading ? () => void loadDiagnostics() : undefined,
+  });
+
   return (
     <section data-page="diagnostics" className="space-y-5">
       <PageHeader
         title={t('diagnostics.title', 'Diagnostics')}
-        description={t(
+        description={t('diagnostics.short_subtitle', 'Inspect hardware health and export reports')}
+        tooltip={t(
           'diagnostics.subtitle',
           '遇到切屏失败、找不到显示器或事件未触发时，可在此排查硬件与后台状态并导出脱敏报告。',
         )}
+        tooltipLabel={t('common.more_info', 'More information')}
         actions={
           <>
             <Button
@@ -253,10 +271,7 @@ export function DiagnosticsPage() {
       />
 
       {appLoading || loading ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <SkeletonCard lines={4} />
-          <SkeletonCard lines={4} />
-        </div>
+        <PageSkeleton variant="grid" label={t('common.loading_page', 'Loading page content…')} />
       ) : !daemon.connected || state?.connected === false ? (
         <EmptyState
           icon={<WifiOff className="h-5 w-5" />}
@@ -282,14 +297,11 @@ export function DiagnosticsPage() {
           }
         />
       ) : !state ? (
-        <EmptyState
-          icon={<Activity className="h-5 w-5" />}
-          title={t('diagnostics.health.disconnected', 'Diagnostics unavailable')}
-          action={
-            <Button variant="primary" onClick={() => void loadDiagnostics()}>
-              {t('common.retry', 'Retry')}
-            </Button>
-          }
+        <ErrorState
+          title={t('common.error_load_failed', 'Failed to load data')}
+          description={loadError || t('diagnostics.health.disconnected', 'Diagnostics unavailable')}
+          retryLabel={t('common.retry', 'Retry')}
+          onRetry={() => void loadDiagnostics()}
         />
       ) : (
         <>
@@ -298,7 +310,10 @@ export function DiagnosticsPage() {
             <Card>
               <CardHeader
                 title={t('devices.backend', 'Backend Health')}
-                description={platformStackLabel(state.platform)}
+                description={platformStackLabel(
+                  state.platform,
+                  t('diagnostics.platform_unknown', 'Unknown'),
+                )}
                 action={
                   <Badge tone={healthBadgeTone(state.health)} dot>
                     {t(`diagnostics.health.${state.health}`, state.health)}
@@ -506,11 +521,11 @@ export function DiagnosticsPage() {
                               ) : (
                                 <AlertTriangle className="h-3 w-3" />
                               )}
-                              CanCalibrate:{' '}
+                              {t('diagnostics.can_calibrate', 'Calibratable')}:{' '}
                               {diag.CanCalibrate ? t('common.yes', 'Yes') : t('common.no', 'No')}
                             </Badge>
                             <Badge tone="neutral" size="sm">
-                              Confidence: {diag.InputConfidence}
+                              {t('diagnostics.confidence', 'Confidence')}: {diag.InputConfidence}
                             </Badge>
                             {diag.Capabilities?.protocols?.length > 0 && (
                               <Badge tone="accent" size="sm">
@@ -519,7 +534,7 @@ export function DiagnosticsPage() {
                             )}
                             {diag.Observation?.value !== undefined && (
                               <Badge tone="neutral" size="sm">
-                                Readback: {diag.Observation.value}
+                                {t('diagnostics.readback', 'Readback')}: {diag.Observation.value}
                               </Badge>
                             )}
                           </div>
@@ -531,16 +546,28 @@ export function DiagnosticsPage() {
                             diag.CapabilityIssue ||
                             diag.ObservationIssue) && (
                             <div className="space-y-1 text-[var(--danger)]">
-                              {diag.BackendIssue && <div>Backend: {diag.BackendIssue.message}</div>}
+                              {diag.BackendIssue && (
+                                <div>
+                                  {t('diagnostics.issue_backend', 'Backend')}:{' '}
+                                  {diag.BackendIssue.message}
+                                </div>
+                              )}
                               {diag.IdentityIssue && (
-                                <div>Identity: {diag.IdentityIssue.message}</div>
+                                <div>
+                                  {t('diagnostics.issue_identity', 'Identity')}:{' '}
+                                  {diag.IdentityIssue.message}
+                                </div>
                               )}
                               {diag.CapabilityIssue && (
-                                <div>Capability: {diag.CapabilityIssue.message}</div>
+                                <div>
+                                  {t('diagnostics.issue_capability', 'Capability')}:{' '}
+                                  {diag.CapabilityIssue.message}
+                                </div>
                               )}
                               {diag.ObservationIssue && (
                                 <div className="text-[var(--warning)]">
-                                  Readback: {diag.ObservationIssue.message}
+                                  {t('diagnostics.readback', 'Readback')}:{' '}
+                                  {diag.ObservationIssue.message}
                                 </div>
                               )}
                             </div>

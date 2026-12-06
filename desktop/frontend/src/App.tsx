@@ -1,5 +1,6 @@
 import { AppShell } from './components/layout/AppShell';
-import { AppProvider, useNavigation } from './context/AppContext';
+import { AppProvider, useDaemon, useNavigation } from './context/AppContext';
+import { useAppShortcuts } from './hooks/useAppShortcuts';
 import { AutomationPage } from './pages/AutomationPage';
 import { DiagnosticsPage } from './pages/DiagnosticsPage';
 import { DisplaysPage } from './pages/DisplaysPage';
@@ -10,7 +11,17 @@ import { WorkbenchPage } from './pages/WorkbenchPage';
 import type { PageId } from './types/api';
 
 function ActivePageView() {
-  const { activePage } = useNavigation();
+  const { activePage, navigate } = useNavigation();
+  const { daemon, refresh } = useDaemon();
+
+  useAppShortcuts({
+    navigate,
+    onFallbackRefresh: () => {
+      if (daemon.connected) {
+        void refresh().catch(() => {});
+      }
+    },
+  });
 
   switch (activePage) {
     case 'workbench':
