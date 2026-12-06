@@ -1,0 +1,391 @@
+import { AlertTriangle, CheckCircle2, Play, Plus, Trash2 } from 'lucide-react';
+import { Badge, Button, Card, CardHeader, SegmentedControl } from '../../components/ui';
+import type { DisplayItemView, InputProtocol, InputScheme, TargetID } from '../../types/api';
+import {
+  BUILT_IN_PORT_PRESETS,
+  formatHexByte,
+  LG_INPUT_PRESETS,
+  parseInputValue,
+  type QuickPortPreset,
+} from '../core/format';
+import { type ResolvedDisplayDiag, schemeReadableTitle, type TestInputFeedback } from './helpers';
+
+export interface DisplayPortsTabProps {
+  selectedDisplay: DisplayItemView;
+  inputSchemes: InputScheme[];
+  schemeTargetsMap: Map<string, string[]>;
+  targetNameMap: Map<TargetID, string>;
+  diag: ResolvedDisplayDiag;
+  platform: string;
+  testingKey: string | null;
+  testResult: TestInputFeedback | null;
+  deletingScheme: InputScheme | null;
+  savingScheme: boolean;
+  portName: string;
+  portProtocol: InputProtocol;
+  portValue: string;
+  portFormError: string;
+  onPortNameChange: (val: string) => void;
+  onPortValueChange: (val: string) => void;
+  onProtocolChange: (next: InputProtocol) => void;
+  onApplyPresetChip: (preset: QuickPortPreset) => void;
+  onSaveScheme: () => void;
+  onTestFormInput: () => void;
+  onTestSavedScheme: (scheme: InputScheme) => void;
+  onRequestDeleteScheme: (scheme: InputScheme) => void;
+  t: (k: string, paramsOrFb?: Record<string, string | number> | string, fb?: string) => string;
+}
+
+export function DisplayPortsTab({
+  selectedDisplay,
+  inputSchemes,
+  schemeTargetsMap,
+  targetNameMap,
+  diag,
+  platform,
+  testingKey,
+  testResult,
+  deletingScheme,
+  savingScheme,
+  portName,
+  portProtocol,
+  portValue,
+  portFormError,
+  onPortNameChange,
+  onPortValueChange,
+  onProtocolChange,
+  onApplyPresetChip,
+  onSaveScheme,
+  onTestFormInput,
+  onTestSavedScheme,
+  onRequestDeleteScheme,
+  t,
+}: DisplayPortsTabProps) {
+  return (
+    <div className="space-y-4" data-testid="display-ports-tab">
+      {/* 1. 已保存输入端口方案列表：一键测试切换 + 删除（带 ConfirmModal） */}
+      <Card padding="md" className="space-y-3">
+        <CardHeader
+          className="mb-0"
+          title={t('displays.saved_schemes_title', '已配置的输入端口')}
+          description={t(
+            'displays.saved_schemes_desc',
+            '点击「测试切换」可直接验证该输入口是否有效；随后到「目标与分组」中关联电脑即可一键切屏。',
+          )}
+        />
+
+        {inputSchemes.length === 0 ? (
+          <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] bg-[var(--bg-surface-subtle)] px-4 py-4 text-[12.5px] text-[var(--text-secondary)]">
+            {t(
+              'displays.schemes_empty',
+              '尚未添加任何输入端口方案，请在下方点击常用端口预设并一键保存。',
+            )}
+          </div>
+        ) : (
+          <div className="space-y-2" data-testid="saved-schemes-list">
+            {inputSchemes.map((scheme) => {
+              const usedBy = schemeTargetsMap.get(scheme.id) ?? [];
+              const isTesting = testingKey === scheme.id;
+              return (
+                <div
+                  key={scheme.id}
+                  data-scheme-row={scheme.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/70 px-3.5 py-2.5"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                        {schemeReadableTitle(scheme, t)}
+                      </span>
+                      <code className="text-[11px] font-mono text-[var(--text-tertiary)]">
+                        {scheme.id}
+                      </code>
+                      {usedBy.length > 0 && (
+                        <Badge tone="accent" size="sm">
+                          {usedBy.join('、')}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-tertiary)] font-mono">
+                      {scheme.protocol === 'lg_input_alt'
+                        ? `lg_input_alt (0x50 / 0xF4) · value=${scheme.value} (0x${scheme.value.toString(16).toUpperCase()})`
+                        : `VCP ${formatHexByte(scheme.vcp_code || 0x60)} · value=${scheme.value}`}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={isTesting}
+                      disabled={testingKey !== null}
+                      icon={<Play className="h-3.5 w-3.5" />}
+                      onClick={() => onTestSavedScheme(scheme)}
+                    >
+                      {t('displays.test_switch', '测试切换')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={deletingScheme !== null}
+                      aria-label={`${t('common.delete', 'Delete')} ${scheme.id}`}
+                      icon={<Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />}
+                      onClick={() => onRequestDeleteScheme(scheme)}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* 最近一次端口测试结果条 */}
+        {testResult && (
+          <div
+            data-testid="test-input-result"
+            className={[
+              'rounded-[var(--radius-md)] border px-3.5 py-2.5 text-[12.5px] flex flex-wrap items-start justify-between gap-2',
+              testResult.state === 'failed'
+                ? 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]'
+                : testResult.state === 'confirmed'
+                  ? 'border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]'
+                  : 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]',
+            ].join(' ')}
+          >
+            <div className="flex items-start gap-1.5 min-w-0 flex-1">
+              {testResult.state === 'confirmed' ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+              ) : testResult.state === 'failed' ? (
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+              ) : (
+                <Play className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+              )}
+              <div className="space-y-0.5 min-w-0">
+                <div>{testResult.message}</div>
+                {testResult.detail && (
+                  <div
+                    data-testid="test-input-detail"
+                    className="text-[11.5px] opacity-90 break-words"
+                  >
+                    {testResult.detail}
+                  </div>
+                )}
+              </div>
+            </div>
+            {testResult.current_input_label && (
+              <Badge tone="neutral" size="sm">
+                {testResult.current_input_label}
+              </Badge>
+            )}
+          </div>
+        )}
+      </Card>
+
+      {/* 2. 快捷添加输入端口表单（0 勾选框，0 提交弹窗） */}
+      <Card padding="md" className="space-y-4" data-testid="add-port-form">
+        <CardHeader
+          className="mb-0"
+          title={t('displays.add_port_title', '添加输入端口')}
+          description={t(
+            'displays.add_port_desc',
+            '点击下方常用接口一键填充参数，可先测试或直接保存生效。',
+          )}
+        />
+
+        {/* 协议选择与只读特性码 / 平台支持说明 */}
+        <div className="space-y-2.5 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[12px] font-medium text-[var(--text-secondary)]">
+              {t('displays.protocol', '输入协议')}
+            </div>
+            <SegmentedControl<InputProtocol>
+              ariaLabel={t('displays.protocol', '输入协议')}
+              value={portProtocol}
+              onChange={onProtocolChange}
+              options={[
+                { value: 'vcp', label: t('devices.protocol_vcp', '标准 DDC/CI') },
+                {
+                  value: 'lg_input_alt',
+                  label: t('devices.protocol_lg', 'LG 专用协议'),
+                },
+              ]}
+            />
+          </div>
+
+          <div
+            data-testid="protocol-guidance"
+            className="space-y-1.5 text-[12px] text-[var(--text-secondary)]"
+          >
+            {portProtocol === 'vcp' ? (
+              <p>
+                {t(
+                  'displays.protocol_vcp_readonly',
+                  '标准 DDC/CI 固定使用 VCP 0x60 切换输入源；若 LG 显示器切不动，可改试「LG 专用协议」。',
+                )}
+              </p>
+            ) : (
+              <>
+                <p>
+                  {t(
+                    'displays.protocol_lg_readonly',
+                    'LG 专用协议自动使用 0x50 / 0xF4（无需手动填写 VCP 码），仅在标准 VCP 0x60 切不动 LG 显示器时选用。',
+                  )}
+                </p>
+                <p className="text-[11.5px] text-[var(--text-tertiary)]">
+                  {t(
+                    'displays.lg_platform_support',
+                    '平台支持：Apple Silicon macOS 与 Windows（AMD / NVIDIA）支持；Linux 与 Intel Mac 不支持。',
+                  )}
+                </p>
+                {platform === 'linux' && (
+                  <p
+                    data-testid="lg-platform-warning"
+                    className="text-[11.5px] text-[var(--warning)] flex items-start gap-1.5"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      {t(
+                        'displays.lg_platform_linux_warn',
+                        '当前运行环境为 Linux，通常不支持 LG 专用协议（lg_input_alt）。',
+                      )}
+                    </span>
+                  </p>
+                )}
+                {diag.protocols.length > 0 && !diag.protocols.includes('lg_input_alt') && (
+                  <p
+                    data-testid="lg-display-unsupported-hint"
+                    className="text-[11.5px] text-[var(--warning)] flex items-start gap-1.5"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      {t(
+                        'displays.lg_display_unsupported_hint',
+                        { protocols: diag.protocols.join(', ') },
+                        `当前显示器探测到的协议列表未包含 lg_input_alt（已知协议：${diag.protocols.join(', ')}），当前环境或硬件可能不支持该协议，仍可保存或尝试测试。`,
+                      )}
+                    </span>
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* 按协议动态切换常用输入口预设 Chips */}
+        <div className="space-y-1.5">
+          <div className="text-[12px] font-medium text-[var(--text-secondary)]">
+            {portProtocol === 'lg_input_alt'
+              ? t('displays.presets_lg', 'LG 专用输入口预设（0x50 / 0xF4）')
+              : t('displays.presets', '常用输入口预设')}
+          </div>
+          <div className="flex flex-wrap gap-2" data-testid="port-presets-list">
+            {(portProtocol === 'lg_input_alt' ? LG_INPUT_PRESETS : BUILT_IN_PORT_PRESETS).map(
+              (preset) => {
+                const parsedCurrentValue = parseInputValue(portValue);
+                const isActive =
+                  portProtocol === preset.protocol && parsedCurrentValue === preset.value;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => onApplyPresetChip(preset)}
+                    className={[
+                      'px-3 py-1.5 rounded-[var(--radius-pill)] border text-[12px] font-medium transition-colors cursor-pointer',
+                      isActive
+                        ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)]'
+                        : 'bg-[var(--bg-surface)] border-[var(--border-default)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
+                    ].join(' ')}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              },
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label
+              htmlFor="port-name-input"
+              className="block mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]"
+            >
+              {t('displays.port_name', '端口备注名称（可选）')}
+            </label>
+            <input
+              id="port-name-input"
+              type="text"
+              className="dk-input"
+              placeholder={t(
+                'devices.port_name_placeholder',
+                '例如：DisplayPort 1 或 MacBook USB-C',
+              )}
+              value={portName}
+              onChange={(ev) => onPortNameChange(ev.target.value)}
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="port-value-input"
+              className="block mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]"
+            >
+              {t('displays.input_value', '输入值（十进制或 0x 十六进制）')}
+            </label>
+            <input
+              id="port-value-input"
+              type="text"
+              className="dk-input font-mono"
+              placeholder={portProtocol === 'lg_input_alt' ? '208' : '15'}
+              value={portValue}
+              onChange={(ev) => onPortValueChange(ev.target.value)}
+            />
+          </div>
+        </div>
+
+        {portFormError && (
+          <div
+            role="alert"
+            className="rounded-[var(--radius-sm)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[12px] text-[var(--danger)]"
+          >
+            {portFormError}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="primary"
+              size="sm"
+              loading={savingScheme}
+              disabled={testingKey !== null}
+              icon={<Plus className="h-3.5 w-3.5" />}
+              onClick={onSaveScheme}
+            >
+              {t('displays.add_and_save', '添加并保存')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={testingKey === 'form'}
+              disabled={savingScheme || testingKey !== null}
+              icon={<Play className="h-3.5 w-3.5" />}
+              onClick={onTestFormInput}
+            >
+              {t('displays.test_this_input', '测试此输入')}
+            </Button>
+          </div>
+          <span className="text-[12px] text-[var(--text-tertiary)]">
+            {t('displays.switch_back_hint', '切走画面后请使用显示器实体按键切回')}
+          </span>
+        </div>
+      </Card>
+
+      {selectedDisplay.mapped_targets.length > 0 && (
+        <div className="text-[12px] text-[var(--text-tertiary)] px-1">
+          {t('displays.mapped_targets_label', '已关联电脑目标：')}
+          {selectedDisplay.mapped_targets.map((tid) => targetNameMap.get(tid) || tid).join('、')}
+        </div>
+      )}
+    </div>
+  );
+}
