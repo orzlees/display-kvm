@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -177,12 +178,13 @@ func (h *failingHostBridge) StopDaemon(context.Context) (bool, error) { return t
 // 2. HostBridge.SetTheme 与 Backend.Read 错误不被静默吞掉，透出错误码并记录 slog.Warn；
 // 3. 令牌校验失败日志绝不泄露明文 srv.Token()。
 func TestSettingsLockFreeIOErrorPropagationAndTokenRedaction(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
 	logs := installMemoryLogger(t, slog.LevelDebug)
 
 	doc := settings.NewDocument()
 	backend := &blockingStartupBackend{
 		state: startup.State{
-			ConfigPath:    "/tmp/settings.json",
+			ConfigPath:    settingsPath,
 			ConfigKnown:   true,
 			ProfileExists: true,
 			Service:       startup.LoginState{Supported: true, Known: true, Enabled: false},
@@ -190,7 +192,7 @@ func TestSettingsLockFreeIOErrorPropagationAndTokenRedaction(t *testing.T) {
 			Version:       "v1",
 		},
 		doc:         doc,
-		docPath:     "/tmp/settings.json",
+		docPath:     settingsPath,
 		docRev:      "rev-1",
 		saveEntered: make(chan struct{}),
 		saveRelease: make(chan struct{}),
@@ -201,7 +203,7 @@ func TestSettingsLockFreeIOErrorPropagationAndTokenRedaction(t *testing.T) {
 	dialogs := &blockingDialogBridge{
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
-		path:    "/tmp/settings.json",
+		path:    settingsPath,
 	}
 	hostBridge := &failingHostBridge{}
 	svc := app.New(nil)
