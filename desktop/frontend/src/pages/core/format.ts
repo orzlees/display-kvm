@@ -262,12 +262,11 @@ export function extractDiagnostic(err: unknown): PresentationDiagnostic | undefi
 
 export function fallbackStartCommand(platform: string): string {
   switch (platform) {
-    case 'darwin':
-      return 'displaykvmd --config ~/Library/Application\\ Support/DisplayKVM/settings.json';
     case 'windows':
-      return 'displaykvmd.exe --config "%APPDATA%\\DisplayKVM\\settings.json"';
+      return 'displaykvmd.exe -settings "%USERPROFILE%\\.config\\displaykvm\\settings.json"';
     default:
-      return 'displaykvmd --config ~/.config/DisplayKVM/settings.json';
+      // macOS 与 Linux 统一默认配置路径与 -settings 绝对路径参数
+      return 'displaykvmd -settings "$HOME/.config/displaykvm/settings.json"';
   }
 }
 

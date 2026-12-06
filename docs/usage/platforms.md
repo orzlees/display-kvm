@@ -48,7 +48,7 @@
 
 ### 3. 登录自启（LaunchAgent）
 
-可在桌面「设置 → 后台与自启」分别切换「开机启动后台服务」与「开机启动桌面客户端」，或使用 CLI（后台离线时亦可执行）：
+可在桌面「设置 → 后台与自启 → 开机自启」分别切换**「后台服务（displaykvmd）」**与**「桌面客户端」**，或使用 CLI（后台离线时亦可执行）：
 
 ```sh
 CLI="/Applications/DisplayKvm.app/Contents/MacOS/displaykvm-cli"

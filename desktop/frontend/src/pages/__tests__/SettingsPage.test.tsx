@@ -827,6 +827,9 @@ describe('SettingsPage', () => {
     await waitFor(() => {
       expect(screen.getByLabelText('Display Control Tool Path')).toBeTruthy();
     });
+    const winToolInput = screen.getByLabelText('Display Control Tool Path') as HTMLInputElement;
+    expect(winToolInput.placeholder).not.toContain('ControlMyMonitor');
+    expect(winToolInput.placeholder).toContain('DXVA2');
     expect(screen.getByTestId('pick-runtime-tool_path')).toBeTruthy();
     expect(screen.queryByLabelText(/busctl Path/i)).toBeNull();
     expect(screen.queryByLabelText(/udevadm Path/i)).toBeNull();

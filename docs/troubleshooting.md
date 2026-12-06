@@ -20,7 +20,7 @@ DisplayKVM 不内嵌应用内实时日志查看器，所有运行日志直接落
 
 ```sh
 # macOS
-tail -n 120 -f "${TMPDIR}displaykvm/logs/displaykvmd.log"
+tail -n 120 -f "${TMPDIR%/}/displaykvm/logs/displaykvmd.log"
 
 # Linux
 tail -n 120 -f "${TMPDIR:-/tmp}/displaykvm/logs/displaykvmd.log"
@@ -47,7 +47,7 @@ displaykvm --json --log-level debug --log-dir /tmp/dk-trace diagnose --display D
 
 1. 打开桌面 **「设置 → 配置与改动历史」**。
 2. 点击卡片右上角**「一键撤销上一步（Undo Last Change）」**，立即将配置原子回退至上一次保存前的状态并热生效。
-3. 如需回到更早的版本，在下方历史快照列表中按来源标签与改动摘要找到目标条目，点击**「恢复」**即可。
+3. 如需回到更早的版本，在下方历史快照列表中按来源标签与改动摘要找到目标条目，点击**「回退到此版本」**即可。
 4. 每次回退前都会自动留存一条「回退前备份（`history_restore`）」，即使误回退也可再次撤销。
 5. 若手改 `settings.json` 导致后台无法启动，请先停止后台、备份原文件，运行只读校验定位出错字段：
 
@@ -60,7 +60,7 @@ displaykvm config check --file ~/.config/displaykvm/settings.json
 ## 三、导出脱敏诊断报告（原生「另存为」）
 
 1. 打开桌面 **「诊断中心」**（`Cmd/Ctrl + 6`）。
-2. 先运行「后台诊断」或对异常显示器运行「单屏诊断」。
+2. 先运行**「诊断后台与设备」**或对异常显示器运行**「诊断单屏」**。
 3. 点击**「导出脱敏报告」**，在操作系统原生「另存为」对话框中选择保存路径（默认建议 `displaykvm-diagnostics-<timestamp>.json`）。
 4. 反馈问题时附带该脱敏 JSON 与最小复现步骤，并明确区分设备枚举、发送回执、读回值与实际画面结果（参见 [兼容与实测证据](compatibility.md#三证据等级)）。
 

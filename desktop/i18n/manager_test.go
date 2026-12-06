@@ -238,10 +238,12 @@ func TestLocaleCatalogKeysAreSymmetricAndComplete(t *testing.T) {
 		t.Errorf("zh-CN.json 缺失 %d 个键: %v", len(missingInZh), missingInZh)
 	}
 
-	// 校验前置预留的日志目录对话框双语键已补全
+	// 校验前置预留的日志目录对话框及关键交互双语键已补全
 	for _, requiredKey := range []string{
 		"host.dialog.open.log_dir.title",
 		"host.dialog.open.log_dir.message",
+		"guard.unsaved.stay",
+		"settings.ui.tool_path_windows_hint",
 	} {
 		if strings.TrimSpace(zh[requiredKey]) == "" || strings.TrimSpace(en[requiredKey]) == "" {
 			t.Errorf("必须补全双语键 %s: zh=%q en=%q", requiredKey, zh[requiredKey], en[requiredKey])

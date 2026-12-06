@@ -192,12 +192,11 @@ func (s *Server) workbenchSnapshot() workbenchResponse {
 
 func platformStartCommands(goos string) []string {
 	switch goos {
-	case "darwin":
-		return []string{"displaykvmd --config ~/Library/Application\\ Support/DisplayKVM/settings.json"}
 	case "windows":
-		return []string{`displaykvmd.exe --config "%APPDATA%\DisplayKVM\settings.json"`}
+		return []string{`displaykvmd.exe -settings "%USERPROFILE%\.config\displaykvm\settings.json"`}
 	default:
-		return []string{"displaykvmd --config ~/.config/DisplayKVM/settings.json"}
+		// macOS 与 Linux 统一默认配置路径与 -settings 绝对路径参数
+		return []string{`displaykvmd -settings "$HOME/.config/displaykvm/settings.json"`}
 	}
 }
 

@@ -35,7 +35,7 @@ export function UnsavedDraftGuardModal() {
             disabled={savingBeforeLeave}
             onClick={cancelPendingGuard}
           >
-            {t('common.cancel', 'Cancel')}
+            {t('guard.unsaved.stay', 'Stay on Page')}
           </Button>
           <Button
             size="sm"

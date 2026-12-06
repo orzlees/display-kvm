@@ -286,11 +286,12 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
     fireEvent.change(nameInput, { target: { value: 'MacBook Pro M4' } });
     blurActiveElement();
 
-    // 1. 侧边栏点击切换触发弹窗 -> 取消留在原页且草稿完整
+    // 1. 侧边栏点击切换触发弹窗 -> 留在当前页且草稿完整
     fireEvent.click(navButton('workbench'));
     await waitFor(() => {
       expect(screen.getByTestId('unsaved-draft-guard-modal')).toBeTruthy();
     });
+    expect(screen.getByTestId('draft-guard-cancel').textContent).toBe('Stay on Page');
     fireEvent.click(screen.getByTestId('draft-guard-cancel'));
     await waitFor(() => {
       expect(screen.queryByTestId('unsaved-draft-guard-modal')).toBeNull();

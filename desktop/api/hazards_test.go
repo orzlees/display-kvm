@@ -716,3 +716,26 @@ func TestSharedCommitPipelineBeforeCommitAppHookAcrossAllFourDomains(t *testing.
 		t.Fatalf("BeforeCommitApp 失败后不得调用 ApplyCommit: before=%d after=%d", beforeApply, fc.applyCalls.Load())
 	}
 }
+
+func TestPlatformStartCommandsUseSettingsFlagAndUnifiedDefaultPath(t *testing.T) {
+	cases := []struct {
+		goos string
+		want string
+	}{
+		{"darwin", `displaykvmd -settings "$HOME/.config/displaykvm/settings.json"`},
+		{"linux", `displaykvmd -settings "$HOME/.config/displaykvm/settings.json"`},
+		{"windows", `displaykvmd.exe -settings "%USERPROFILE%\.config\displaykvm\settings.json"`},
+	}
+	for _, tc := range cases {
+		cmds := platformStartCommands(tc.goos)
+		if len(cmds) != 1 {
+			t.Fatalf("%s: expected 1 command, got %v", tc.goos, cmds)
+		}
+		if cmds[0] != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.goos, cmds[0], tc.want)
+		}
+		if strings.Contains(cmds[0], "--config") {
+			t.Fatalf("%s: command must not use invalid --config flag: %q", tc.goos, cmds[0])
+		}
+	}
+}

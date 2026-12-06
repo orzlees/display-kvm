@@ -135,6 +135,8 @@ displaykvm rules query --commit COMMIT_ID
 displaykvm event emit --name EVENT_NAME --attribute KEY=VALUE
 ```
 
+- `rules records` 支持可选 `--generation ID`；`rules preview` 支持 `--kind` 取值 `custom|usb_added|usb_removed|resume|session_started|timer`，以及可选 `--source`、`--usb-serial`、`--usb-path` 与 `--generation ID`；`rules prepare` 支持可选 `--generation ID`。
+
 ### 6. 定时日程管理（`schedules`）
 
 ```sh
@@ -146,6 +148,8 @@ displaykvm schedules prepare --file /absolute/schedules.json
 displaykvm schedules apply --generation GEN_ID --commit COMMIT_ID --confirm
 displaykvm schedules query --commit COMMIT_ID
 ```
+
+- `schedules list` 与 `schedules prepare` 均支持可选 `--generation ID`。
 
 ### 7. 完整配置文件管理（`config`）
 
@@ -165,6 +169,8 @@ displaykvm config set-tool --file /absolute/settings.json --tool /absolute/path/
 displaykvm config set-tool --file /absolute/settings.json --busctl /usr/bin/busctl --udevadm /usr/bin/udevadm
 displaykvm config set-tool --file /absolute/settings.json --tool ""
 ```
+
+- `config new` 亦支持可选 `--tool`、`--busctl`、`--udevadm` 写入运行时工具绝对路径覆盖。
 
 ### 8. 三平台登录自启管理（`startup`）
 
@@ -221,6 +227,8 @@ displaykvm calibrate trial begin --target TARGET_A --target TARGET_B --display D
 displaykvm calibrate trial step --generation GEN_ID --session SESSION_ID --confirm
 displaykvm calibrate trial stop --generation GEN_ID --session SESSION_ID
 ```
+
+- `calibrate trial begin` 支持 1–8 个重复 `--target`，以及可选 `--group ID`（与 `--display` 互斥）与 `--timeout-ms N`。
 
 ---
 

@@ -11,7 +11,7 @@
 | 1 | **安装与程序布局** | `DisplayKvm.app`（内置后台、CLI、`m1ddc`） | 便携三程序同目录 ZIP | 核心包 + GTK3 桌面包 | [三平台安装与权限](platforms.md) · [Windows 候选](windows-candidate.md) |
 | 2 | **系统权限与依赖** | macOS 13+、DDC/CI、直连线缆、0700/0600 | Win10 1803+、WebView2、DXVA2/ADL/NVAPI、私有 DACL | `i2c-dev`/`i2c` 组、GTK3/WebKit2GTK 4.1、`ddcutil>=2`、`systemd>=252` | [三平台安装与权限](platforms.md) |
 | 3 | **配置文件与路径** | `~/.config/displaykvm/settings.json` | `%USERPROFILE%\.config\displaykvm\settings.json` | `~/.config/displaykvm/settings.json` | [配置、日志与历史](logging-and-history.md) |
-| 4 | **日志管理与清理** | `$TMPDIR/displaykvm/logs`（纯文件、双端热生效） | `%TEMP%\displaykvm\logs`（纯文件、双端热生效） | `${TMPDIR:-/tmp}/displaykvm/logs`（纯文件、双端热生效） | [配置、日志与历史](logging-and-history.md) |
+| 4 | **日志管理与清理** | `${TMPDIR%/}/displaykvm/logs`（纯文件、双端热生效） | `%TEMP%\displaykvm\logs`（纯文件、双端热生效） | `${TMPDIR:-/tmp}/displaykvm/logs`（纯文件、双端热生效） | [配置、日志与历史](logging-and-history.md) |
 | 5 | **配置改动历史与后退** | `~/Library/Application Support/DisplayKVM/history/` | `%APPDATA%\DisplayKVM\history\` | `${XDG_CONFIG_HOME:-~/.config}/DisplayKVM/history/` | [配置、日志与历史](logging-and-history.md) |
 | 6 | **切屏与 5 秒预览** | `VCP 0x60` 支持预览；`lg_input_alt` 免绑直测无预览 | DXVA2 支持预览；AMD/NVIDIA LG 无预览 | `ddcutil >= 2` 标准 VCP 支持预览 | [五秒输入测试](input-preview.md) |
 | 7 | **屏组与目标映射** | 桌面「目标与分组」一键热重载 / CLI `switch` | 同左 | 同左 | 本文[第三节](#三切屏屏组与目标映射) |
@@ -76,7 +76,7 @@
 | **1. 常规** | **外观主题**（跟随系统 / 浅色 / 深色，即时同步原生窗口底色与 Windows 11 Mica）与**界面语言**（跟随系统 / 简体中文 / English，即时同步界面与托盘文案）。 |
 | **2. 日志** | 展示当前生效日志目录及活跃文件路径（`desktop.log`、`displaykvmd.log`；**纯本地文件，不提供应用内实时日志查看器**）。可配置级别（`debug` / `info` / `warn` / `error`，默认 `warn`）、单文件轮转上限（`1–500 MB`，默认 `10 MB`）、自定义目录（配原生文件夹选择）、自动清理（默认开启）与保留天数（默认 `7` 天）。提供「打开日志目录」「立即清理」「恢复默认」与「保存日志设置」（在线时双端热生效）。详见 [配置、滚动日志与改动回退指南](logging-and-history.md)。 |
 | **3. 后台与自启** | 上方为独立「后台服务运行状态」实时总开关；下方为后台服务与桌面客户端各自独立的「当前用户登录后自启」开关（macOS LaunchAgent / Windows HKCU Run / Linux XDG Autostart）。详见 [三平台安装与权限指南](platforms.md)。 |
-| **4. 配置与改动历史** | **统一配置文件**：跨平台原生文件对话框新建、打开、另存、重载完整 `settings.json`（覆盖已有文件时弹出二次确认）。<br>**改动历史与回退**：调整历史保留步数（`0–50`，默认 `10`；设为 `0` 禁用并清空）、点击**「一键撤销上一步」**，或从历史列表选择任意快照点击**「恢复」**原子回退并全链路热生效（回退前自动生成「回退前备份」）。 |
+| **4. 配置与改动历史** | **统一配置文件**：跨平台原生文件对话框新建、打开、另存、重载完整 `settings.json`（覆盖已有文件时弹出二次确认）。<br>**改动历史与回退**：调整历史保存步数（`0–50`，默认 `10`；设为 `0` 禁用并清空）、点击**「一键撤销上一步」**，或从历史列表选择任意快照点击**「回退到此版本」**原子回退并全链路热生效（回退前自动生成「回退前备份」）。 |
 | **5. 高级** | 默认折叠，按当前操作系统显示底层绝对路径覆盖项（`tool_path`，Linux 下额外展示 `busctl_path`、`udevadm_path`），附带原生浏览按钮；留空即恢复默认随包/平台解析。 |
 
 ---

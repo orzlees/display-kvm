@@ -70,8 +70,11 @@ export function LoggingSettingsCard({
 }: LoggingSettingsCardProps) {
   const levelOptions: SelectOption[] = [
     { value: 'debug', label: t('settings.logging.level.debug', 'Debug (Verbose)') },
-    { value: 'info', label: t('settings.logging.level.info', 'Info (Recommended)') },
-    { value: 'warn', label: t('settings.logging.level.warn', 'Warn (Warnings & Errors)') },
+    { value: 'info', label: t('settings.logging.level.info', 'Info (Standard)') },
+    {
+      value: 'warn',
+      label: t('settings.logging.level.warn', 'Warn (Default, Warnings & Errors)'),
+    },
     { value: 'error', label: t('settings.logging.level.error', 'Error (Errors Only)') },
   ];
 
@@ -192,7 +195,7 @@ export function LoggingSettingsCard({
                 <InfoTooltip
                   content={t(
                     'settings.logging.level_tooltip',
-                    'Debug records detailed hardware/IPC diagnostics; Info is recommended for daily use.',
+                    'Defaults to Warn; choose Info for routine details or Debug temporarily for hardware/IPC diagnostics.',
                   )}
                   label={t('common.more_info', 'More information')}
                 />
@@ -223,7 +226,7 @@ export function LoggingSettingsCard({
                 <InfoTooltip
                   content={t(
                     'settings.logging.max_size_tooltip',
-                    'Valid range: 1–500 MB. Log files rotate automatically into compressed archives once full.',
+                    'Valid range: 1–500 MB. Log files rotate automatically into timestamped archives once full.',
                   )}
                   label={t('common.more_info', 'More information')}
                 />

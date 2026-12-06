@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppProvider, useApp } from '../../context/AppContext';
 import { setToken, TOKEN_HEADER } from '../../lib/api';
 import type { BootstrapResponse, WorkbenchResponse } from '../../types/api';
+import { fallbackStartCommand } from '../core/format';
 import { WorkbenchPage } from '../WorkbenchPage';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -76,9 +77,7 @@ function makeConnectedWorkbench(overrides?: Partial<WorkbenchResponse>): Workben
       },
     ],
     unconfigured_count: 0,
-    start_commands: [
-      'displaykvmd --config ~/Library/Application\\ Support/DisplayKVM/settings.json',
-    ],
+    start_commands: ['displaykvmd -settings "$HOME/.config/displaykvm/settings.json"'],
     ...overrides,
   };
 }
@@ -172,10 +171,10 @@ describe('WorkbenchPage', () => {
       expect(screen.getByTestId('daemon-offline-card')).toBeTruthy();
     });
 
-    // 手动命令行启动默认折叠在 <details> 中，且保留复制能力
+    // 手动命令行启动默认折叠在 <details> 中，且保留复制能力（须使用真实 -settings 参数）
     const manualDetails = screen.getByTestId('manual-start-details') as HTMLDetailsElement;
     expect(manualDetails.open).toBe(false);
-    expect(screen.getByText(/displaykvmd --config/)).toBeTruthy();
+    expect(screen.getByText(/displaykvmd -settings/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
     await waitFor(() => {
@@ -341,5 +340,20 @@ describe('WorkbenchPage', () => {
       expect(screen.getByText('Picture Confirmed')).toBeTruthy();
     });
     expect(vcpUrls).toHaveLength(0);
+  });
+
+  it('fallbackStartCommand uses -settings and unified default path across darwin, linux, and windows without --config', () => {
+    const darwinCmd = fallbackStartCommand('darwin');
+    const linuxCmd = fallbackStartCommand('linux');
+    const windowsCmd = fallbackStartCommand('windows');
+
+    for (const cmd of [darwinCmd, linuxCmd]) {
+      expect(cmd).toContain('-settings');
+      expect(cmd).toContain('$HOME/.config/displaykvm/settings.json');
+      expect(cmd).not.toContain('--config');
+    }
+    expect(windowsCmd).toContain('displaykvmd.exe -settings');
+    expect(windowsCmd).toContain('%USERPROFILE%\\.config\\displaykvm\\settings.json');
+    expect(windowsCmd).not.toContain('--config');
   });
 });

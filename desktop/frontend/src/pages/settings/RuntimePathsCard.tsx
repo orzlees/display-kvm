@@ -40,12 +40,15 @@ export interface RuntimePathsCardProps {
   t: (k: string, fb?: string) => string;
 }
 
-function toolPathPlaceholder(platform: string): string {
+function toolPathPlaceholder(platform: string, t: (k: string, fb?: string) => string): string {
   switch (platform) {
     case 'linux':
       return '/usr/bin/ddcutil';
     case 'windows':
-      return 'C:\\Program Files\\ControlMyMonitor\\ControlMyMonitor.exe';
+      return t(
+        'settings.ui.tool_path_windows_hint',
+        'Windows uses native DXVA2 by default (leave empty)',
+      );
     default:
       return '/opt/homebrew/bin/m1ddc';
   }
@@ -165,7 +168,7 @@ export function RuntimePathsCard({
                   <InfoTooltip
                     content={t(
                       'settings.ui.tool_path_tooltip',
-                      'Leave empty for automatic detection, or select an absolute executable path.',
+                      'Leave empty to use bundled/platform defaults (PATH is not searched), or select an absolute executable path.',
                     )}
                     label={t('common.more_info', 'More information')}
                   />
@@ -175,7 +178,7 @@ export function RuntimePathsCard({
                     id="runtime-tool-path"
                     type="text"
                     className="dk-input font-mono text-[12px] flex-1 min-w-0"
-                    placeholder={toolPathPlaceholder(effectivePlatform)}
+                    placeholder={toolPathPlaceholder(effectivePlatform, t)}
                     value={toolPath}
                     disabled={anyBusy}
                     onChange={(ev) => onToolPathChange(ev.target.value)}
