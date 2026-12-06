@@ -13,7 +13,7 @@ import (
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
-// PublishConfiguration只在发布端点前执行一次。必须传入创建08队列的同一个固定
+// PublishConfiguration 只在发布端点前执行一次。必须传入创建 switcher 队列的同一个固定
 // 配置值，而不是重新读取原文件，否则编辑原文件的竞争窗口会让界面和队列分叉。
 // 该文件是本实例派生的只读发现材料，不是用户可编辑的配置保存入口。
 func (i *Instance) PublishConfiguration(cfg config.Config) error {

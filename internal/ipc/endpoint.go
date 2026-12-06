@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -40,12 +41,14 @@ func Acquire(configDirectory string) (*Instance, error) {
 		return nil, errors.Join(err, release())
 	}
 	if err := lockExclusive(lock); err != nil {
+		slog.Warn("获取后台独占实例锁失败", "directory", directory, "error", PublicError(err))
 		return nil, errors.Join(err, lock.Close(), release())
 	}
 	var random [32]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return nil, errors.Join(model.NewError(model.CodeInternal, "无法生成后台认证材料", err), lock.Close(), release())
 	}
+	slog.Debug("已获取后台独占实例锁", "directory", directory, "pid", os.Getpid())
 	// Windows目录句柄必须与实例锁共同存活，否则路径在检查后仍可能被替换；
 	// Unix租约为空操作，沿用已有目录权限与永久锁文件约定。
 	return &Instance{directory: directory, lock: lock, token: base64.RawURLEncoding.EncodeToString(random[:]), started: time.Now(), releaseRuntime: release}, nil
@@ -77,6 +80,7 @@ func (i *Instance) Publish(endpoint model.Endpoint) error {
 	}
 	i.address = endpoint.Address
 	i.published = info
+	slog.Debug("已发布后台私有IPC端点", "address", endpoint.Address, "pid", endpoint.PID)
 	return nil
 }
 
@@ -165,7 +169,9 @@ func (i *Instance) Close() error {
 	cleanup := errors.Join(i.cleanupError, removeOwned(filepath.Join(i.directory, "endpoint.json"), i.published), removeOwned(configurationPath(i.directory, i.token), i.configuration))
 	// 先回收本实例文件，再关永久锁句柄，最后解除目录链固定；顺序不能颠倒。
 	if err := errors.Join(cleanup, i.lock.Close(), i.releaseRuntime()); err != nil {
+		slog.Warn("回收后台私有IPC资源失败", "directory", i.directory, "error", err)
 		return model.NewError(model.CodeIO, "回收后台私有资源失败", err)
 	}
+	slog.Debug("已回收后台私有IPC资源", "directory", i.directory)
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"runtime"
 	"sort"
 	"sync"
@@ -272,6 +273,12 @@ func (s *Source) listen(ctx context.Context, state *runState, out chan<- model.E
 	state.baseline, state.ready = baseline, true
 	close(state.changed)
 	s.mu.Unlock()
+	slog.Debug("macOS事件来源已发布启动基线",
+		"source", s.Name(),
+		"usb_known", baseline.USBKnown,
+		"usb_devices", len(baseline.USBDevices),
+		"resume_available", resume,
+	)
 	changes := resumes
 	for {
 		for _, change := range changes {
@@ -282,6 +289,11 @@ func (s *Source) listen(ctx context.Context, state *runState, out chan<- model.E
 			if !publish {
 				continue
 			}
+			slog.Debug("macOS事件来源投递系统事件",
+				"source", s.Name(),
+				"event_id", event.ID,
+				"kind", event.Kind,
+			)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -289,6 +301,7 @@ func (s *Source) listen(ctx context.Context, state *runState, out chan<- model.E
 			default:
 				// 消费者阻塞时绝不能连带阻塞电源确认。有限缓冲耗尽后失败并注销，
 				// 让调用者明确重新订阅补扫，而不是静默丢失事实或无限占用内存。
+				slog.Warn("macOS事件交付队列已满，终止本轮订阅以避免丢事件", "source", s.Name(), "capacity", deliveryCapacity)
 				return model.NewError(model.CodeTransport, "macOS事件交付队列已满，需重新订阅并读取启动快照", nil)
 			}
 		}

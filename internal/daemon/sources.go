@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/ipc"
@@ -48,6 +49,7 @@ func (d *Daemon) rescan(ctx context.Context) (Baseline, error) {
 		}
 		value, err := scanRound(operation, source)
 		if err != nil {
+			slog.Warn("事件来源补扫失败", "source", source.Name(), "error", ipc.PublicError(err))
 			return Baseline{}, err
 		}
 		if value.ObservedAt.After(baseline.ObservedAt) {
@@ -65,6 +67,11 @@ func (d *Daemon) rescan(ctx context.Context) (Baseline, error) {
 			baseline.SessionPresent = &present
 		}
 	}
+	slog.Debug("事件来源补扫完成",
+		"sources", len(factories),
+		"usb_known", baseline.USBKnown,
+		"usb_devices", len(baseline.USBDevices),
+	)
 	return baseline, nil
 }
 
@@ -163,6 +170,7 @@ func nonCancellation(err error) error {
 }
 
 func (d *Daemon) sourceFailed(index int, err error) {
+	slog.Warn("事件来源进入降级不可用状态", "source_index", index, "error", ipc.PublicError(err))
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.sourceErrs[index] = err

@@ -4,7 +4,6 @@ package windows
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -18,31 +17,20 @@ import (
 )
 
 const (
-	wmDeviceChange     = 0x0219
-	wmPowerBroadcast   = 0x0218
-	wmSessionChange    = 0x02b1
-	wmQueryEndSession  = 0x0011
-	wmEndSession       = 0x0016
-	wmClose            = 0x0010
-	wmQuit             = 0x0012
-	wmWake             = 0x8001
-	dbtDeviceArrival   = 0x8000
-	dbtDeviceRemoved   = 0x8004
-	dbtDeviceInterface = 5
-	maxNativeBuffer    = 1 << 20
+	wmDeviceChange    = 0x0219
+	wmPowerBroadcast  = 0x0218
+	wmSessionChange   = 0x02b1
+	wmQueryEndSession = 0x0011
+	wmEndSession      = 0x0016
+	wmClose           = 0x0010
+	wmQuit            = 0x0012
+	wmWake            = 0x8001
+	dbtDeviceArrival  = 0x8000
+	dbtDeviceRemoved  = 0x8004
 )
 
-type winGUID struct {
-	Data1 uint32
-	Data2 uint16
-	Data3 uint16
-	Data4 [8]byte
-}
-
-var usbInterfaceGUID = winGUID{0xa5dcbf10, 0x6530, 0x11d2, [8]byte{0x90, 0x1f, 0x00, 0xc0, 0x4f, 0xb9, 0x51, 0xed}}
-
-// 系统DLL和唯一回调桩按进程复用；NewCallback分配的桩没有释放接口，
-// 因而不能每次Run重新创建。每轮窗口、通知和事件句柄则必须在原线程释放。
+// 系统 DLL 和唯一回调桩按进程复用；NewCallback 分配的桩没有释放接口，
+// 因而不能每次 Run 重新创建。每轮窗口、通知和事件句柄则必须在原线程释放。
 var (
 	user32   = syscall.NewLazyDLL("user32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
@@ -65,6 +53,7 @@ var (
 	pCreateEvent      = kernel32.NewProc("CreateEventW")
 	pSetEvent         = kernel32.NewProc("SetEvent")
 	pCloseHandle      = kernel32.NewProc("CloseHandle")
+	pRtlMoveMemory    = kernel32.NewProc("RtlMoveMemory")
 	pWTSRegister      = wtsapi32.NewProc("WTSRegisterSessionNotification")
 	pWTSUnregister    = wtsapi32.NewProc("WTSUnRegisterSessionNotification")
 	pWTSQuery         = wtsapi32.NewProc("WTSQuerySessionInformationW")
@@ -122,7 +111,7 @@ func (nativePlatform) probe(ctx context.Context) error {
 		return model.NewError(model.CodeCanceled, "Windows系统探测已取消", err)
 	}
 	for _, proc := range nativeProcedures() {
-		// Find返回缺失DLL/入口错误，不能使用MustLoadDLL或MustFindProc导致导入崩溃。
+		// Find 返回缺失 DLL/入口错误，不能使用 MustLoadDLL 或 MustFindProc 导致导入崩溃。
 		if err := proc.Find(); err != nil {
 			return winError("Windows系统API探测: "+proc.Name, err)
 		}
@@ -151,7 +140,7 @@ func nativeProcedures() []*syscall.LazyProc {
 	return []*syscall.LazyProc{
 		pRegisterClass, pUnregisterClass, pCreateWindow, pDestroyWindow, pDefWindowProc,
 		pPeekMessage, pTranslate, pDispatch, pWaitMessages, pPostMessage,
-		pRegisterDevice, pUnregisterDevice, pModuleHandle, pCreateEvent, pSetEvent, pCloseHandle,
+		pRegisterDevice, pUnregisterDevice, pModuleHandle, pCreateEvent, pSetEvent, pCloseHandle, pRtlMoveMemory,
 		pWTSRegister, pWTSUnregister, pWTSQuery, pWTSFree,
 		pGetClassDevices, pEnumInterfaces, pInterfaceDetail, pDeviceProperty, pDestroyDeviceList,
 	}
@@ -186,11 +175,13 @@ func (p nativePlatform) open(ctx context.Context) (subscription, error) {
 		return nil, err
 	}
 	s := &nativeSubscription{
-		notices: make(chan notification, notificationLimit), requests: make(chan scanRequest, 1),
-		done: make(chan struct{}), ready: make(chan error, 1),
+		notices:  make(chan notification, notificationLimit),
+		requests: make(chan scanRequest, 1),
+		done:     make(chan struct{}),
+		ready:    make(chan error, 1),
 	}
 	go s.loop(ctx)
-	// 初始化失败也由原线程完成回收后才发送ready。取消不能遗留仍在注册的后台线程；
+	// 初始化失败也由原线程完成回收后才发送 ready。取消不能遗留仍在注册的后台线程；
 	// 若取消发生在同步系统调用期间，等待该调用返回，再立即唤醒并等待本轮退出。
 	initErr := <-s.ready
 	if initErr != nil {
@@ -257,8 +248,8 @@ func (s *nativeSubscription) Snapshot(ctx context.Context) (Snapshot, error) {
 	case <-s.done:
 		return Snapshot{}, subscriptionError(s)
 	}
-	// 不把Go指针交给窗口消息；消息只负责唤醒，实际请求由有界Go通道持有。
-	// 持锁投递避免窗口销毁/句柄复用与PostMessage并发交错。
+	// 不把 Go 指针交给窗口消息；消息只负责唤醒，实际请求由有界 Go 通道持有。
+	// 持锁投递避免窗口销毁/句柄复用与 PostMessage 并发交错。
 	s.mu.Lock()
 	hwnd := s.window
 	var postErr error
@@ -290,7 +281,7 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 	defer func() {
 		s.stopping.Store(true)
 		// 注册、注销、销毁均在窗口所属线程进行；先注销通知，再销毁窗口，
-		// 且回调映射在DestroyWindow返回之后才移除，避免销毁中的回调悬空。
+		// 且回调映射在 DestroyWindow 返回之后才移除，避免销毁中的回调悬空。
 		if sessionRegistered {
 			if ok, _, err := pWTSUnregister.Call(hwnd); ok == 0 {
 				s.record(winError("WTSUnRegisterSessionNotification", err))
@@ -315,7 +306,7 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 				s.record(winError("UnregisterClassW", err))
 			}
 		}
-		// SetEvent与CloseHandle共用锁，不能在其他协程仍使用句柄时将其关闭。
+		// SetEvent 与 CloseHandle 共用锁，不能在其他协程仍使用句柄时将其关闭。
 		s.mu.Lock()
 		stopEvent := s.stopEvent
 		s.stopEvent = 0
@@ -368,8 +359,8 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 		return
 	}
 	classRegistered = true
-	// 隐藏顶层窗口没有WS_VISIBLE，不使用HWND_MESSAGE；消息专用窗口收不到
-	// 系统广播的WM_POWERBROADCAST，替换窗口类型会丢失恢复事件。
+	// 隐藏顶层窗口没有 WS_VISIBLE，不使用 HWND_MESSAGE；消息专用窗口收不到
+	// 系统广播的 WM_POWERBROADCAST，替换窗口类型会丢失恢复事件。
 	hwnd, _, callErr = pCreateWindow.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(className)), 0, 0, 0, 0, 0, 0, 0, instance, 0)
 	if hwnd == 0 {
 		s.record(winError("CreateWindowExW", callErr))
@@ -401,7 +392,7 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 		var message windowMessage
 		for !s.stopping.Load() {
 			ok, _, _ := pPeekMessage.Call(uintptr(unsafe.Pointer(&message)), 0, 0, 0, 1) // PM_REMOVE
-			if ok == 0 {                                                                 // PeekMessage的0表示队列为空，不是GetMessage的错误语义。
+			if ok == 0 {                                                                 // PeekMessage 的 0 表示队列为空，不是 GetMessage 的错误语义。
 				break
 			}
 			if message.Message == wmQuit {
@@ -420,8 +411,8 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 			request.reply <- scanResult{snapshot: snapshot, err: err}
 		default:
 		}
-		// 独立内核事件可在消费者阻塞或PostMessage失败时唤醒线程；1000ms
-		// 超时仅作SetEvent失败后的停止标记兜底，保留错误而非永久等待。
+		// 独立内核事件可在消费者阻塞或 PostMessage 失败时唤醒线程；1000ms
+		// 超时仅作 SetEvent 失败后的停止标记兜底，保留错误而非永久等待。
 		result, _, err := pWaitMessages.Call(1, uintptr(unsafe.Pointer(&stopEvent)), 1000, 0x04ff, 0x0004) // QS_ALLINPUT, MWMO_INPUTAVAILABLE
 		switch uint32(result) {
 		case 0:
@@ -447,152 +438,4 @@ func (s *nativeSubscription) scan(ctx context.Context) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	return Snapshot{ObservedAt: time.Now(), USBDevices: devices, USBKnown: true, SessionPresent: &present}, nil
-}
-
-func windowProcedure(hwnd, message, wParam, lParam uintptr) uintptr {
-	value, ok := windowStates.Load(hwnd)
-	if !ok {
-		result, _, _ := pDefWindowProc.Call(hwnd, message, wParam, lParam)
-		return result
-	}
-	s := value.(*nativeSubscription)
-	if s.stopping.Load() {
-		result, _, _ := pDefWindowProc.Call(hwnd, message, wParam, lParam)
-		return result
-	}
-	n := notification{observedAt: time.Now()}
-	switch message {
-	case wmDeviceChange:
-		if wParam != dbtDeviceArrival && wParam != dbtDeviceRemoved {
-			return 0
-		}
-		path, relevant, err := copyNotificationPath(lParam)
-		if err != nil {
-			s.fail(err)
-			return 0
-		}
-		if !relevant {
-			return 0
-		}
-		n.kind, n.path = noticeUSB, path
-	case wmPowerBroadcast:
-		if !isAutomaticResume(uint32(wParam)) {
-			return 1
-		}
-		n.kind = noticeResume
-	case wmSessionChange:
-		kind, relevant := classifySession(uint32(wParam), uint32(lParam), s.session)
-		if !relevant {
-			return 0
-		}
-		if kind == noticeLogoff {
-			s.fail(sessionEnded())
-			return 0
-		}
-		n.kind = kind
-	case wmQueryEndSession:
-		return 1
-	case wmEndSession:
-		if wParam != 0 {
-			s.fail(sessionEnded())
-		}
-		return 0
-	case wmClose:
-		s.fail(model.NewError(model.CodeBackendUnavailable, "Windows监听窗口被关闭", nil))
-		return 0
-	case wmWake:
-		return 0
-	default:
-		result, _, _ := pDefWindowProc.Call(hwnd, message, wParam, lParam)
-		return result
-	}
-	// 回调不得执行设备扫描、等待消费者或持有系统内存。路径已复制为Go字符串，
-	// 有界队列满时停止整轮监听并报错，不能静默丢掉登录或设备变化通知。
-	if err := enqueueNotification(s.notices, n); err != nil {
-		s.fail(err)
-	}
-	if message == wmPowerBroadcast || message == wmDeviceChange {
-		return 1
-	}
-	return 0
-}
-
-func copyNotificationPath(pointer uintptr) (string, bool, error) {
-	if pointer == 0 {
-		return "", false, model.NewError(model.CodeIO, "Windows设备通知缺少数据", nil)
-	}
-	header := (*deviceBroadcastHeader)(unsafe.Pointer(pointer))
-	if header.DeviceType != dbtDeviceInterface {
-		return "", false, nil
-	}
-	var layout deviceBroadcastInterface
-	offset := uint32(unsafe.Offsetof(layout.Name))
-	if header.Size < offset+2 || header.Size > maxNativeBuffer || (header.Size-offset)%2 != 0 {
-		return "", false, model.NewError(model.CodeIO, "Windows设备通知缓冲区大小无效", nil)
-	}
-	data := (*deviceBroadcastInterface)(unsafe.Pointer(pointer))
-	if data.Class != usbInterfaceGUID {
-		return "", false, nil
-	}
-	characters := unsafe.Slice((*uint16)(unsafe.Add(unsafe.Pointer(pointer), offset)), int((header.Size-offset)/2))
-	for i, char := range characters {
-		if char == 0 {
-			if i == 0 {
-				return "", false, model.NewError(model.CodeIO, "Windows USB设备通知路径为空", nil)
-			}
-			return syscall.UTF16ToString(characters[:i]), true, nil
-		}
-	}
-	return "", false, model.NewError(model.CodeIO, "Windows设备通知路径没有终止符", nil)
-}
-
-func queryWTS(session, field uint32) ([]byte, error) {
-	var buffer uintptr
-	var size uint32
-	ok, _, err := pWTSQuery.Call(0, uintptr(session), uintptr(field), uintptr(unsafe.Pointer(&buffer)), uintptr(unsafe.Pointer(&size)))
-	if buffer != 0 {
-		defer pWTSFree.Call(buffer)
-	}
-	if ok == 0 {
-		return nil, winError("WTSQuerySessionInformationW", err)
-	}
-	if buffer == 0 || size == 0 || size > maxNativeBuffer {
-		return nil, model.NewError(model.CodeIO, "Windows会话查询返回无效缓冲区", nil)
-	}
-	return append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(buffer)), int(size))...), nil
-}
-
-func currentSessionID() (uint32, error) {
-	data, err := queryWTS(0xffffffff, 4) // WTS_CURRENT_SESSION, WTSSessionId
-	if err != nil {
-		return 0, err
-	}
-	if len(data) != 4 {
-		return 0, model.NewError(model.CodeIO, "Windows会话ID长度无效", nil)
-	}
-	return binary.LittleEndian.Uint32(data), nil
-}
-
-func sessionPresent(session uint32) (bool, error) {
-	data, err := queryWTS(session, 5) // WTSUserName，仅用于确认是否登录，不输出用户名。
-	if err != nil {
-		return false, err
-	}
-	if len(data) < 2 || len(data)%2 != 0 || binary.LittleEndian.Uint16(data[len(data)-2:]) != 0 {
-		return false, model.NewError(model.CodeIO, "Windows会话用户名缓冲区格式无效", nil)
-	}
-	return binary.LittleEndian.Uint16(data) != 0, nil
-}
-
-func winError(operation string, cause error) error {
-	if cause == nil || errors.Is(cause, syscall.Errno(0)) {
-		cause = errors.New("系统调用失败但未提供扩展错误码")
-	}
-	code := model.CodeIO
-	if errors.Is(cause, syscall.Errno(5)) {
-		code = model.CodePermissionDenied
-	} else if errors.Is(cause, syscall.Errno(126)) || errors.Is(cause, syscall.Errno(127)) || errors.Is(cause, syscall.Errno(1702)) {
-		code = model.CodeBackendUnavailable
-	}
-	return model.NewError(code, operation+"失败", cause)
 }

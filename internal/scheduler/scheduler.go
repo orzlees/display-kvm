@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -149,7 +150,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	for i := range s.states {
 		s.states[i].rebase(now)
 	}
+	scheduleCount := len(s.states)
 	s.mu.Unlock()
+	slog.Info("定时调度器已启动", "schedules", scheduleCount)
 	defer func() {
 		s.mu.Lock()
 		s.running = false
@@ -158,6 +161,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		}
 		close(s.done)
 		s.mu.Unlock()
+		slog.Info("定时调度器已停止", "schedules", scheduleCount)
 	}()
 	life, cancel := context.WithCancel(ctx)
 	stopped := make(chan struct{})
@@ -253,9 +257,25 @@ func (s *Scheduler) loop(ctx context.Context, stopped <-chan struct{}) error {
 			if index >= 0 {
 				s.mu.Lock()
 				state := &s.states[index]
+				scheduleID := state.schedule.ID
+				timezone := state.schedule.Timezone
+				scheduledAt := state.next
 				state.consumed = dateOf(state.next.In(state.location))
 				state.rebase(s.clock.Now())
+				nextTrigger := state.next
 				s.mu.Unlock()
+				slog.Info("定时日程已触发并投递事件",
+					"schedule_id", scheduleID,
+					"event_id", event.ID,
+					"scheduled_at", scheduledAt.UTC().Format(time.RFC3339),
+					"timezone", timezone,
+				)
+				if !nextTrigger.IsZero() {
+					slog.Debug("定时日程已计算下次触发时间",
+						"schedule_id", scheduleID,
+						"next_trigger", nextTrigger.UTC().Format(time.RFC3339),
+					)
+				}
 			} else {
 				pending[0] = model.Event{}
 				pending = pending[1:]
@@ -306,6 +326,7 @@ func (s *Scheduler) applyCommand(request command) {
 	var err error
 	if request.resume {
 		s.rebaseAll()
+		slog.Info("调度器收到手动恢复信号，已重算全部日程基线", "schedules", len(s.states))
 	} else {
 		found := false
 		for i := range s.states {
@@ -317,6 +338,11 @@ func (s *Scheduler) applyCommand(request command) {
 			if state.schedule.Enabled != request.enabled {
 				state.schedule.Enabled = request.enabled
 				state.rebase(s.clock.Now())
+				slog.Info("定时日程启用状态已变更",
+					"schedule_id", state.schedule.ID,
+					"enabled", request.enabled,
+					"next_trigger", state.next.UTC().Format(time.RFC3339),
+				)
 			}
 			break
 		}
@@ -354,7 +380,13 @@ func (s *Scheduler) observeResume(event model.Event) {
 	s.resumeAt[event.Source] = event.ObservedAt
 	s.mu.Lock()
 	s.rebaseAll()
+	count := len(s.states)
 	s.mu.Unlock()
+	slog.Info("收到系统唤醒事件，已跳过过期定时日程并重算基线",
+		"source", event.Source,
+		"event_id", event.ID,
+		"schedules", count,
+	)
 }
 
 // 调用方持锁；恢复时刻取本地当前墙钟，不信任外部事件携带的过去/未来时间。

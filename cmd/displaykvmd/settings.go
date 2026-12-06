@@ -271,8 +271,15 @@ func (m *runtimeManager) cleanLogs(raw json.RawMessage) (model.ManagementLogging
 
 	cleanRes, err := logging.CleanDir(dir, managedLogFileBases, retentionDays)
 	if err != nil {
+		slog.Warn("手动清理历史日志归档失败", "dir", dir, "retention_days", retentionDays, "error", err)
 		return model.ManagementLoggingCleanResult{}, model.NewError(model.CodeIO, "清理历史日志归档失败", err)
 	}
+	slog.Info("手动清理历史日志归档完成",
+		"dir", dir,
+		"retention_days", retentionDays,
+		"removed_files", cleanRes.RemovedFiles,
+		"freed_bytes", cleanRes.FreedBytes,
+	)
 	return model.ManagementLoggingCleanResult{
 		Dir:          dir,
 		RemovedFiles: cleanRes.RemovedFiles,

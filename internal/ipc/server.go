@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"os"
 	"sync"
@@ -64,8 +65,8 @@ func ValidateListener(listener net.Listener, token string) error {
 	return endpoint.Validate()
 }
 
-// Serve接管listener及接收的连接。退出先停止接收并关闭连接，再等待处理器清理；
-// 不通过遗留业务协程来伪装及时返回，后端真正停止由后台拥有的08队列保证。
+// Serve 接管 listener 及接收的连接。退出先停止接收并关闭连接，再等待处理器清理；
+// 不通过遗留业务协程来伪装及时返回，后端真正停止由后台拥有的 switcher 队列保证。
 func Serve(ctx context.Context, listener net.Listener, token string, handler Handler) error {
 	if listener == nil || handler == nil {
 		return model.NewError(model.CodeInvalidRequest, "IPC监听器和处理器不能为空", nil)
@@ -74,6 +75,7 @@ func Serve(ctx context.Context, listener net.Listener, token string, handler Han
 	if err := ValidateListener(listener, token); err != nil {
 		return err
 	}
+	slog.Debug("IPC回环监听已启动", "address", listener.Addr().String())
 	life, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var mu sync.Mutex
@@ -96,11 +98,17 @@ func Serve(ctx context.Context, listener net.Listener, token string, handler Han
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			slog.Error("IPC监听Accept异常停止", "error", err)
 			return model.NewError(model.CodeTransport, "IPC监听已停止", err)
 		}
 		mu.Lock()
 		if life.Err() != nil || len(connections) >= 64 {
+			active := len(connections)
+			stopping := life.Err() != nil
 			mu.Unlock()
+			if !stopping {
+				slog.Warn("IPC并发连接达到上限，拒绝新连接", "active_connections", active, "limit", 64)
+			}
 			conn.Close()
 			continue
 		}
@@ -137,21 +145,41 @@ func ServeConn(ctx context.Context, conn net.Conn, token string, handler Handler
 	}
 	body, err := ReadFrame(conn)
 	if err != nil {
+		if ctx.Err() == nil {
+			slog.Debug("读取IPC请求帧失败", "error", PublicError(err))
+		}
 		return
 	}
 	var request model.Request
 	if err := model.DecodeJSON(body, &request); err != nil {
+		slog.Warn("解码IPC请求JSON失败", "bytes", len(body), "error", PublicError(err))
 		return
 	}
-	// 无可信关联字段的非法消息直接关闭；认证失败仍仅回显合法关联ID及操作名。
+	// 无可信关联字段的非法消息直接关闭；认证失败仍仅回显合法关联 ID 及操作名。
 	if !model.ValidID(string(request.ID)) || !model.ValidID(string(request.Operation)) {
+		slog.Warn("拒绝缺少合法关联ID或操作名的IPC请求")
 		return
 	}
+	startedAt := time.Now()
 	response := model.Response{Version: model.ProtocolVersion, ID: request.ID, Operation: request.Operation}
 	if len(token) != 43 || subtle.ConstantTimeCompare([]byte(request.Token), []byte(token)) != 1 {
+		// 严格禁止输出明文 token，仅记录凭据是否提供与长度以便排障（且避开脱敏键名子串）。
+		slog.Warn("IPC本地请求鉴权被拒绝",
+			"request_id", request.ID,
+			"operation", request.Operation,
+			"provided", request.Token != "",
+			"supplied_len", len(request.Token),
+		)
 		response.Error = model.NewError(model.CodeAuthenticationFailed, "本地请求认证失败", nil)
 	} else if err := request.Validate(); err != nil {
-		response.Error = PublicError(err)
+		pubErr := PublicError(err)
+		slog.Warn("IPC请求校验失败",
+			"request_id", request.ID,
+			"operation", request.Operation,
+			"code", pubErr.Code,
+			"error", pubErr,
+		)
+		response.Error = pubErr
 	} else {
 		budget := model.DefaultRequestTimeout
 		if request.Switch != nil {
@@ -179,8 +207,15 @@ func ServeConn(ctx context.Context, conn net.Conn, token string, handler Handler
 		finish()
 		// 受理后的取消和部分失败属于SwitchResult；这里不再以ctx.Err覆盖结果。
 		response.Version, response.ID, response.Operation = model.ProtocolVersion, request.ID, request.Operation
+		slog.Debug("IPC请求处理完成",
+			"request_id", request.ID,
+			"operation", request.Operation,
+			"duration_ms", time.Since(startedAt).Milliseconds(),
+			"has_error", response.Error != nil,
+		)
 	}
 	if err := response.Validate(); err != nil {
+		slog.Warn("IPC响应不符合协议契约", "request_id", request.ID, "operation", request.Operation, "error", PublicError(err))
 		if response.SwitchResult != nil {
 			// 已受理结果若违反契约，不能改写成“请求未执行”的外层拒绝。关闭连接让
 			// 客户端明确保留执行状态未知，并要求人工核对；也不发送非法逐屏证据。
@@ -191,6 +226,7 @@ func ServeConn(ctx context.Context, conn net.Conn, token string, handler Handler
 	}
 	body, err = json.Marshal(response)
 	if err != nil || len(body) > model.MaxMessageBytes {
+		slog.Warn("IPC响应编码失败或超过大小上限", "request_id", request.ID, "operation", request.Operation, "bytes", len(body))
 		if response.SwitchResult != nil {
 			// 帧契约有1MiB硬上限，超限时无法完整传输所有逐屏结果；禁止删减证据或用
 			// 外层错误覆盖受理结果。断连沿用客户端“可能已受理、绝不重发”的语义。
@@ -205,6 +241,9 @@ func ServeConn(ctx context.Context, conn net.Conn, token string, handler Handler
 		return
 	}
 	writeErr = WriteFrame(conn, body)
+	if writeErr != nil && ctx.Err() == nil {
+		slog.Warn("写入IPC响应帧失败", "request_id", request.ID, "operation", request.Operation, "error", PublicError(writeErr))
+	}
 }
 
 // TransportError保留本地取消及网络超时类别，不把断连解释为未受理或自动可重试。

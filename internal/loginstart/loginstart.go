@@ -4,6 +4,7 @@ package loginstart
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -115,17 +116,38 @@ func (m *Manager) Profile(ctx context.Context) (ServiceProfile, error) {
 }
 
 func (m *Manager) SaveProfile(ctx context.Context, profile ServiceProfile) (Result, error) {
-	return m.saveProfile(ctx, profile)
+	res, err := m.saveProfile(ctx, profile)
+	saved := res.Saved != nil && *res.Saved
+	if err != nil {
+		slog.Warn("保存开机自启服务档案失败", "config_path", profile.ConfigPath, "saved", saved, "error", err)
+	} else {
+		slog.Info("开机自启服务档案已更新", "config_path", profile.ConfigPath, "saved", saved)
+	}
+	return res, err
 }
 
 func (m *Manager) Status(ctx context.Context) (Status, error) { return m.status(ctx) }
 
 func (m *Manager) Enable(ctx context.Context, target Target, appPath string) (Result, error) {
-	return m.change(ctx, target, appPath, true)
+	res, err := m.change(ctx, target, appPath, true)
+	saved := res.Saved != nil && *res.Saved
+	if err != nil {
+		slog.Warn("启用开机自启失败", "target", target, "saved", saved, "error", err)
+	} else {
+		slog.Info("已启用开机自启", "target", target, "saved", saved)
+	}
+	return res, err
 }
 
 func (m *Manager) Disable(ctx context.Context, target Target) (Result, error) {
-	return m.change(ctx, target, "", false)
+	res, err := m.change(ctx, target, "", false)
+	saved := res.Saved != nil && *res.Saved
+	if err != nil {
+		slog.Warn("停用开机自启失败", "target", target, "saved", saved, "error", err)
+	} else {
+		slog.Info("已停用开机自启", "target", target, "saved", saved)
+	}
+	return res, err
 }
 
 func emptyStatus() Status {

@@ -2,6 +2,7 @@ package diagnostics
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -171,8 +172,15 @@ func (s *Service) SaveCalibration(ctx context.Context, calibration *Calibration,
 	evidence := copyEvidence(calibration.evidence)
 	calibration.mu.Unlock()
 	if err := persist(ctx, forWriter, evidence); err != nil {
+		slog.Warn("保存显示器人工校准失败", "display_id", evidence.DisplayID, "target_id", evidence.TargetID, "error", err)
 		return config.Config{}, model.NewError(model.CodeIO, "校准保存失败，旧队列已关闭，须核对实际配置后恢复；不会自动重试", err)
 	}
+	slog.Info("显示器人工校准已保存",
+		"display_id", evidence.DisplayID,
+		"target_id", evidence.TargetID,
+		"scheme_id", evidence.Scheme.ID,
+		"basis", evidence.Basis,
+	)
 	return updated, nil
 }
 

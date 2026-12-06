@@ -3,6 +3,7 @@ package controltools
 
 import (
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -94,9 +95,16 @@ func (r Resolver) Resolve(paths Paths) (Paths, error) {
 			name = "随包工具" + tool.name
 		}
 		if err := checkExecutable(*tool.path, name, tool.field); err != nil {
+			slog.Warn("控制工具路径核验失败", "goos", r.GOOS, "field", tool.field, "code", model.CodeOf(err), "error", err)
 			return Paths{}, err
 		}
 	}
+	slog.Debug("控制工具路径解析完成",
+		"goos", r.GOOS,
+		"tool_path", resolved.ToolPath,
+		"busctl_path", resolved.BusctlPath,
+		"udevadm_path", resolved.UdevadmPath,
+	)
 	return resolved, nil
 }
 

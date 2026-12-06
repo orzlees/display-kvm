@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -206,6 +207,12 @@ func (s *Source) Run(ctx context.Context, out chan<- model.Event) (retErr error)
 	r.baseline = cloneSnapshot(state)
 	close(r.ready)
 	s.mu.Unlock()
+	slog.Debug("Windows事件来源已发布启动基线",
+		"source", s.Name(),
+		"usb_known", state.USBKnown,
+		"usb_devices", len(state.USBDevices),
+		"session_known", state.SessionPresent != nil,
+	)
 	for _, n := range pending {
 		if err := s.apply(ctx, watch, out, &state, n); err != nil {
 			return err
@@ -330,6 +337,11 @@ func (s *Source) send(ctx context.Context, watch subscription, out chan<- model.
 	if err := event.Validate(); err != nil {
 		return err
 	}
+	slog.Debug("Windows事件来源投递系统事件",
+		"source", s.Name(),
+		"event_id", event.ID,
+		"kind", event.Kind,
+	)
 	// 通道归调用者所有，来源永不关闭；慢消费者不能阻止取消或系统监听退出。
 	select {
 	case out <- event:

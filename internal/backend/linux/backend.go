@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -87,16 +88,25 @@ func (b *Backend) availability(ctx context.Context) error {
 func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {
 	version, err := b.run(ctx, "确认工具版本", "--terse", "--version")
 	if err != nil {
+		slog.Warn("ddcutil查询版本失败", "backend", b.Name(), "code", model.CodeOf(err), "error", err)
 		return nil, err
 	}
 	if err := checkDDCUtilVersion(version.Stdout); err != nil {
+		slog.Warn("ddcutil版本不满足最低要求", "backend", b.Name(), "raw_version", strings.TrimSpace(version.Stdout), "error", err)
 		return nil, err
 	}
 	output, err := b.run(ctx, "枚举显示器", "detect", "--brief")
 	if err != nil {
+		slog.Warn("ddcutil枚举显示器失败", "backend", b.Name(), "code", model.CodeOf(err), "error", err)
 		return nil, err
 	}
-	return parseDisplays(output)
+	devices, err := parseDisplays(output)
+	if err != nil {
+		slog.Warn("解析ddcutil显示器枚举输出失败", "backend", b.Name(), "code", model.CodeOf(err), "error", err)
+		return nil, err
+	}
+	slog.Debug("ddcutil枚举显示器完成", "backend", b.Name(), "displays", len(devices))
+	return devices, nil
 }
 
 // Capabilities只描述本适配器在当前枚举对象上提供的标准VCP读写操作，
@@ -122,12 +132,14 @@ func (b *Backend) ReadInput(ctx context.Context, device model.Device, scheme mod
 	bus := strings.TrimPrefix(device.BackendID, "i2c-")
 	output, err := b.run(ctx, "读取输入", "--bus", bus, "getvcp", "--terse", "60")
 	if err != nil {
+		slog.Warn("ddcutil读取显示器输入失败", "backend", b.Name(), "device_id", device.BackendID, "code", model.CodeOf(err), "error", err)
 		return model.InputObservation{}, err
 	}
 	value, err := parseInput(output)
 	if err != nil {
 		return model.InputObservation{}, err
 	}
+	slog.Debug("ddcutil读取显示器输入完成", "backend", b.Name(), "device_id", device.BackendID, "value", value)
 	return model.InputObservation{Value: &value, ObservedAt: time.Now()}, nil
 }
 
@@ -147,6 +159,7 @@ func (b *Backend) SetInput(ctx context.Context, device model.Device, scheme mode
 	if err != nil {
 		// 终止或非零退出不能撤销已经送达的DDC，也不能证明未发送；不填成功回执，
 		// 由上层保留unknown语义，禁止本后端盲重试、换协议或回退到其他显示器。
+		slog.Warn("ddcutil发送输入切换失败", "backend", b.Name(), "device_id", device.BackendID, "value", scheme.Value, "code", model.CodeOf(err), "error", err)
 		return model.WriteReceipt{}, err
 	}
 	if strings.TrimSpace(output.Stdout) != "" {
@@ -155,6 +168,7 @@ func (b *Backend) SetInput(ctx context.Context, device model.Device, scheme mode
 	// 两版上游手册均未保证固定成功回执；只保留零退出且双流无诊断的保守提交条件，
 	// 非空输出不得猜测成功。真实回执仍需实机确认，不能从模拟执行器推出上游保证。
 	// --noverify禁止内置读回，后续确认须取得不早于此时间的独立观测，不能承诺画面成功。
+	slog.Info("ddcutil已提交显示器输入切换", "backend", b.Name(), "device_id", device.BackendID, "value", scheme.Value)
 	return model.WriteReceipt{SentAt: time.Now()}, nil
 }
 
@@ -173,6 +187,7 @@ func (b *Backend) GetVCP(ctx context.Context, device model.Device, code uint8) (
 	codeHex := fmt.Sprintf("%02X", code)
 	output, err := b.run(ctx, "读取VCP特性", "--bus", bus, "getvcp", "--terse", codeHex)
 	if err != nil {
+		slog.Warn("ddcutil读取VCP特性失败", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", "0x"+codeHex, "code", model.CodeOf(err), "error", err)
 		return model.VCPObservation{}, err
 	}
 	observation, err := parseVCP(output, code)
@@ -180,6 +195,7 @@ func (b *Backend) GetVCP(ctx context.Context, device model.Device, code uint8) (
 		return model.VCPObservation{}, err
 	}
 	observation.ObservedAt = time.Now()
+	slog.Debug("ddcutil读取VCP特性完成", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", "0x"+codeHex, "value", observation.Value, "has_max", observation.MaxValue != nil)
 	return observation, nil
 }
 
@@ -199,11 +215,13 @@ func (b *Backend) SetVCP(ctx context.Context, device model.Device, code uint8, v
 	val := strconv.FormatUint(uint64(value), 10)
 	output, err := b.run(ctx, "写入VCP特性", "--bus", bus, "setvcp", codeHex, val, "--noverify")
 	if err != nil {
+		slog.Warn("ddcutil写入VCP特性失败", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", "0x"+codeHex, "value", value, "code", model.CodeOf(err), "error", err)
 		return err
 	}
 	if strings.TrimSpace(output.Stdout) != "" {
 		return invalidOutput("写入VCP特性，无法确认提交", output, nil)
 	}
+	slog.Debug("ddcutil写入VCP特性完成", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", "0x"+codeHex, "value", value)
 	return nil
 }
 

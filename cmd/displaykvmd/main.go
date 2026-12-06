@@ -171,7 +171,7 @@ func run(ctx context.Context, opts options) (result error) {
 	case "linux":
 		selected = linuxbackend.New(opts.toolPath, nil)
 	case "windows":
-		// 当前Windows原生传输未接线；保留NewNative的不可用说明，不回退其他后端。
+		// Windows 使用系统原生 DXVA2 / ADL / NVAPI 适配；具体链路能力仍在实际调用时核验，不隐式回退其他后端。
 		selected = windowsbackend.NewNative()
 	default:
 		return model.NewError(model.CodeBackendUnavailable, "当前平台没有可用显示器后端", nil)

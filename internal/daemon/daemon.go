@@ -1,10 +1,11 @@
-// Package daemon统一拥有队列、事件来源、自动化与请求生命周期。它不访问后端，
-// 生产环境必须传入08的唯一Queue；配置重建须先等待本后台Run退出及旧队列Close。
+// Package daemon 统一拥有队列、事件来源、自动化与请求生命周期。它不访问后端，
+// 生产环境必须传入 switcher.Queue 的唯一实例；配置重建须先等待本后台 Run 退出及旧队列 Close。
 package daemon
 
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -189,6 +190,7 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 			case event := <-d.input:
 				if err := event.Validate(); err != nil {
 					// 非法来源事件不能静默进入规则，也不能默默丢弃后继续声称来源健康。
+					slog.Error("事件来源产生非法事件，后台即将停止", "source", event.Source, "kind", event.Kind, "error", ipc.PublicError(err))
 					failures <- model.NewError(model.CodeInvalidRequest, "事件来源产生非法事件，后台已停止", err)
 					cancel()
 					return
@@ -212,9 +214,11 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 				if err == nil {
 					err = model.NewError(model.CodeBackendUnavailable, "自动化意外停止", nil)
 				}
+				slog.Error("自动化运行协程意外退出，后台即将停止", "error", ipc.PublicError(err))
 				failures <- err
 				cancel()
 			} else if remaining := nonCancellation(err); remaining != nil {
+				slog.Warn("自动化退出清理阶段返回错误", "error", ipc.PublicError(remaining))
 				cleanupFailures <- remaining
 			}
 		}()
@@ -260,6 +264,11 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 	if d.ready != nil {
 		close(d.ready)
 	}
+	slog.Info("守护进程生命周期已就绪",
+		"serve_ipc", serveIPC,
+		"event_sources", len(factories),
+		"automations", len(automations),
+	)
 	if serveIPC {
 		serverDone := make(chan error, 1)
 		go func() { serverDone <- ipc.Serve(life, listener, token, d.handle) }()
@@ -275,8 +284,8 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 		cancel()
 		result = life.Err()
 	}
-	// Serve（若启用）已经关闭并等待全部连接处理器；来源及自动化都响应同一个取消context。
-	// rescan自身等待临时来源回收，08.Close最后等待所有后端工作，不遗留第二写入者。
+	// Serve（若启用）已经关闭并等待全部连接处理器；来源及自动化都响应同一个取消 context。
+	// rescan 自身等待临时来源回收，queue.Close 最后等待所有后端工作，不遗留第二写入者。
 	workers.Wait()
 	d.stopRuntime(cancel)
 	<-forwardDone
@@ -289,6 +298,7 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 	for err := range cleanupFailures {
 		cleanupError = errors.Join(cleanupError, err)
 	}
+	slog.Info("守护进程生命周期已停止", "serve_ipc", serveIPC, "has_cleanup_error", cleanupError != nil)
 	select {
 	case err := <-failures:
 		return errors.Join(err, cleanupError)
@@ -327,6 +337,9 @@ func (d *Daemon) Drain(ctx context.Context) error {
 	d.drain = nil
 	if err != nil {
 		d.draining = false
+		slog.Warn("守护进程排空在途响应失败", "error", ipc.PublicError(err))
+	} else {
+		slog.Debug("守护进程已完成在途响应排空")
 	}
 	d.mu.Unlock()
 	return err
@@ -359,6 +372,7 @@ func (d *Daemon) handle(ctx context.Context, request model.Request) model.Respon
 		case request.Operation == model.OperationManagement && request.Management != nil && request.Management.Action == model.ManagementTrialStop && d.responses > 0:
 		default:
 			d.mu.Unlock()
+			slog.Warn("后台正在排空，拒绝新请求", "request_id", request.ID, "operation", request.Operation)
 			response.Error = model.NewError(model.CodeBackendUnavailable, "后台正在排空已受理结果，未接受新操作", nil)
 			return response
 		}
@@ -371,6 +385,7 @@ func (d *Daemon) handle(ctx context.Context, request model.Request) model.Respon
 		}
 	}
 	d.mu.Unlock()
+	slog.Debug("守护进程开始处理请求", "request_id", request.ID, "operation", request.Operation)
 	var err error
 	switch request.Operation {
 	case model.OperationSwitch:
@@ -378,6 +393,7 @@ func (d *Daemon) handle(ctx context.Context, request model.Request) model.Respon
 		result, err = d.queue.Switch(ctx, *request.Switch)
 		if err == nil {
 			response.SwitchResult = &result
+			logSwitchResult(request.ID, request.Switch.TargetID, result)
 		}
 	case model.OperationEnumerate:
 		response.Devices, err = d.queue.Enumerate(ctx)
@@ -412,10 +428,47 @@ func (d *Daemon) handle(ctx context.Context, request model.Request) model.Respon
 		err = model.NewError(model.CodeUnsupportedOperation, "不支持的后台操作", nil)
 	}
 	if err != nil {
-		// 只有请求级拒绝进入外层Error；08已受理的逐屏失败始终保留在SwitchResult中。
-		return model.Response{Version: model.ProtocolVersion, ID: request.ID, Operation: request.Operation, Error: ipc.PublicError(err)}
+		// 只有请求级拒绝进入外层 Error；switcher 队列已受理的逐屏失败始终保留在 SwitchResult 中。
+		pubErr := ipc.PublicError(err)
+		slog.Warn("守护进程处理请求返回错误",
+			"request_id", request.ID,
+			"operation", request.Operation,
+			"code", pubErr.Code,
+			"error", pubErr,
+		)
+		return model.Response{Version: model.ProtocolVersion, ID: request.ID, Operation: request.Operation, Error: pubErr}
 	}
 	return response
+}
+
+func logSwitchResult(requestID model.RequestID, targetID model.TargetID, result model.SwitchResult) {
+	var confirmed, sent, failed, unknown int
+	for _, display := range result.Displays {
+		switch display.State {
+		case model.StateConfirmed:
+			confirmed++
+		case model.StateSent:
+			sent++
+		case model.StateFailed:
+			failed++
+		default:
+			unknown++
+		}
+	}
+	attrs := []any{
+		"request_id", requestID,
+		"target_id", targetID,
+		"displays", len(result.Displays),
+		"confirmed", confirmed,
+		"sent", sent,
+		"failed", failed,
+		"unknown", unknown,
+	}
+	if failed > 0 || unknown > 0 {
+		slog.Warn("切屏请求执行完成但存在失败或未知屏幕", attrs...)
+		return
+	}
+	slog.Info("切屏请求执行完成", attrs...)
 }
 
 func (d *Daemon) switchRequest(ctx context.Context, request model.SwitchRequest) (model.SwitchResult, error) {

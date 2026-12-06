@@ -5,6 +5,7 @@ package diagnostics
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -14,8 +15,8 @@ import (
 	"github.com/orzlee/displayKvm/internal/switcher"
 )
 
-// Service只借用08已有队列，不构造后端或第二个队列。cfg必须与该队列的构造
-// 快照一致；保存配置会关闭旧队列，调用方须用保存后的配置重建唯一队列及Service。
+// Service 只借用 switcher 已有队列，不构造后端或第二个队列。cfg 必须与该队列的构造
+// 快照一致；保存配置会关闭旧队列，调用方须用保存后的配置重建唯一队列及 Service。
 type Service struct {
 	queue   *switcher.Queue
 	cfg     config.Config
@@ -75,8 +76,14 @@ func (s *Service) InspectBackend(ctx context.Context) (BackendDiagnostic, error)
 		return BackendDiagnostic{}, explainError(err)
 	}
 	devices, err := s.queue.Enumerate(ctx)
+	issue := explainError(err)
+	if issue != nil {
+		slog.Warn("后端诊断枚举失败", "code", issue.Code, "error", issue)
+	} else {
+		slog.Debug("后端诊断枚举完成", "displays", len(devices))
+	}
 	return BackendDiagnostic{
-		Available: err == nil, Devices: devices, Issue: explainError(err),
+		Available: err == nil, Devices: devices, Issue: issue,
 		Note: "枚举成功只表示后端可响应，DDC/CI还受到权限、OSD设置、GPU、线缆和扩展坞影响，不能据此判断硬件损坏或画面成功。",
 	}, nil
 }
@@ -188,6 +195,13 @@ func (s *Service) inspect(ctx context.Context, id model.DisplayID, scheme *model
 	} else {
 		diagnostic.InputConfidence = BasisReadback
 	}
+	slog.Debug("显示器诊断完成",
+		"display_id", id,
+		"scheme_id", scheme.ID,
+		"can_calibrate", diagnostic.CanCalibrate,
+		"confidence", diagnostic.InputConfidence,
+		"has_observation_issue", diagnostic.ObservationIssue != nil,
+	)
 	return diagnostic, nil
 }
 
@@ -254,7 +268,7 @@ func explainError(err error) *model.Error {
 	return model.NewError(code, message, err)
 }
 
-// ExplainResult只解释08保留的逐屏事实，读回一致也不能证明目标主机已有画面。
+// ExplainResult 只解释 switcher 队列保留的逐屏事实，读回一致也不能证明目标主机已有画面。
 func ExplainResult(result model.DisplayResult) string {
 	switch result.State {
 	case model.StateAccepted:

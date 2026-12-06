@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -122,6 +123,7 @@ func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {
 
 	monitors, err := b.scan(ctx)
 	if err != nil {
+		slog.Warn("Windows后端枚举显示器失败", "backend", b.Name(), "generation", generation, "code", model.CodeOf(err), "error", err)
 		return nil, err
 	}
 	devices := make([]model.Device, 0, len(monitors.monitors))
@@ -135,14 +137,17 @@ func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {
 	}
 	// 只有完整枚举且全部清理成功后才发布新周期；释放失败不能变成半份成功设备列表。
 	if err = errors.Join(monitors.close(), operationError(ctx, "结束Windows显示器枚举", nil)); err != nil {
+		slog.Warn("Windows后端枚举后清理物理句柄失败", "backend", b.Name(), "generation", generation, "code", model.CodeOf(err), "error", err)
 		return nil, err
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.generation != generation {
+		b.mu.Unlock()
 		return nil, model.NewError(model.CodeNotFound, "Windows显示器枚举周期已失效", nil)
 	}
 	b.bindings = bindings
+	b.mu.Unlock()
+	slog.Debug("Windows后端枚举显示器完成", "backend", b.Name(), "generation", generation, "displays", len(devices))
 	return devices, nil
 }
 
@@ -194,10 +199,14 @@ func (b *Backend) ReadInput(ctx context.Context, device model.Device, scheme mod
 		}
 		current := uint16(value)
 		observation = model.InputObservation{Value: &current, ObservedAt: time.Now()}
+		slog.Debug("Windows后端读取显示器输入完成", "backend", b.Name(), "device_id", device.BackendID, "protocol", scheme.Protocol, "value", current)
 		// 同步读回已成功时，即使随后发现取消或释放失败，观测仍是有效历史事实。
 		// 保留该值和原时间并同时返回错误，由上层决定是否可用于本次确认。
 		return operationError(ctx, "完成VCP 0x60读回", nil)
 	})
+	if err != nil {
+		slog.Warn("Windows后端读取显示器输入失败", "backend", b.Name(), "device_id", device.BackendID, "protocol", scheme.Protocol, "code", model.CodeOf(err), "error", err)
+	}
 	return observation, err
 }
 
@@ -228,9 +237,11 @@ func (b *Backend) SetInput(ctx context.Context, device model.Device, scheme mode
 	if err != nil {
 		// 提交后取消、传输失败或释放失败都可能已经改变输入。失败回执不是发送证据，
 		// 也不能证明未发送；上层保留原错误并表达unknown，不能据此盲重试。
+		slog.Warn("Windows后端提交显示器输入切换失败", "backend", b.Name(), "device_id", device.BackendID, "protocol", scheme.Protocol, "value", scheme.Value, "code", model.CodeOf(err), "error", err)
 		return model.WriteReceipt{}, err
 	}
 	// 成功仅证明本次传输提交；独立ReadInput才提供观测，不能在这里声称画面成功。
+	slog.Info("Windows后端已提交显示器输入切换", "backend", b.Name(), "device_id", device.BackendID, "protocol", scheme.Protocol, "value", scheme.Value)
 	return model.WriteReceipt{SentAt: sentAt}, nil
 }
 
@@ -270,8 +281,12 @@ func (b *Backend) GetVCP(ctx context.Context, device model.Device, code uint8) (
 			obs.MaxValue = &maxVal
 		}
 		observation = obs
+		slog.Debug("Windows后端读取VCP特性完成", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", fmt.Sprintf("0x%02X", code), "value", obs.Value, "has_max", obs.MaxValue != nil)
 		return operationError(ctx, fmt.Sprintf("完成VCP 0x%02X读回", code), nil)
 	})
+	if err != nil {
+		slog.Warn("Windows后端读取VCP特性失败", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", fmt.Sprintf("0x%02X", code), "code", model.CodeOf(err), "error", err)
+	}
 	return observation, err
 }
 
@@ -281,10 +296,16 @@ func (b *Backend) SetVCP(ctx context.Context, device model.Device, code uint8, v
 	if code == 0 {
 		return model.NewError(model.CodeInvalidRequest, "VCP特性码必须为1至255", nil)
 	}
-	return b.withDevice(ctx, device, false, func(monitor PhysicalMonitor) error {
+	err := b.withDevice(ctx, device, false, func(monitor PhysicalMonitor) error {
 		callErr := b.transport.SetVCPFeature(ctx, monitor, code, uint32(value))
 		return operationError(ctx, fmt.Sprintf("写入VCP 0x%02X", code), callErr)
 	})
+	if err != nil {
+		slog.Warn("Windows后端写入VCP特性失败", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", fmt.Sprintf("0x%02X", code), "value", value, "code", model.CodeOf(err), "error", err)
+		return err
+	}
+	slog.Debug("Windows后端写入VCP特性完成", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", fmt.Sprintf("0x%02X", code), "value", value)
+	return nil
 }
 
 func (b *Backend) validateScheme(scheme model.InputScheme) error {
@@ -441,6 +462,7 @@ func (set *monitorSet) close() error {
 		if err := set.transport.DestroyPhysicalMonitor(monitor.physical); err != nil {
 			// 一次释放失败也继续清理其余物理句柄。保留每个失败的原始原因和阶段，
 			// 不重试销毁未知状态的句柄，也绝不对逻辑HMONITOR调用物理句柄释放接口。
+			slog.Warn("释放Windows物理显示器句柄失败", "logical_id", monitor.key.logicalID, "physical_id", monitor.key.physicalID, "error", err)
 			result = errors.Join(result, transportError("释放Windows物理显示器", err))
 		}
 	}

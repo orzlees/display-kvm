@@ -2,6 +2,7 @@ package diagnostics
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 
 	"github.com/orzlee/displayKvm/internal/identity"
@@ -34,8 +35,8 @@ type TrialProgress struct {
 	Warning string
 }
 
-// PlanTrial只验证已有目标、映射和当前完整身份快照，不发切换、不扩展输入码。
-// 后续真正执行时仍由08重新解析身份，不能把计划时枚举的设备引用跨周期缓存。
+// PlanTrial 只验证已有目标、映射和当前完整身份快照，不发切换、不扩展输入码。
+// 后续真正执行时仍由 switcher 队列重新解析身份，不能把计划时枚举的设备引用跨周期缓存。
 func (s *Service) PlanTrial(ctx context.Context, requests []model.SwitchRequest) (*Trial, error) {
 	if err := s.active(); err != nil {
 		return nil, err
@@ -129,9 +130,9 @@ func (t *Trial) Requests() []model.SwitchRequest {
 	return requests
 }
 
-// Step只执行下一步且不重试写入。任何非confirmed的逐屏结果都会停止计划，
+// Step 只执行下一步且不重试写入。任何非 confirmed 的逐屏结果都会停止计划，
 // 防止失联后继续切其他目标；需要后续操作时应先核对现状，再明确创建新计划。
-// 外层error表示08未接受该步骤；已入队的部分失败/取消均保留原SwitchResult。
+// 外层 error 表示 switcher 队列未接受该步骤；已入队的部分失败/取消均保留原 SwitchResult。
 func (t *Trial) Step(ctx context.Context, confirmed bool) (TrialProgress, error) {
 	t.mu.Lock()
 	if !confirmed || t.running || t.stopped || t.next >= len(t.requests) {
@@ -172,7 +173,13 @@ func (t *Trial) Step(ctx context.Context, confirmed bool) (TrialProgress, error)
 			t.stopped = true
 		}
 	}
-	return t.progressLocked(), err
+	progress := t.progressLocked()
+	if err != nil {
+		slog.Warn("人工试切步骤执行失败", "request_id", request.ID, "target_id", request.TargetID, "step", progress.Next, "total", progress.Total, "error", err)
+	} else {
+		slog.Info("人工试切步骤执行完成", "request_id", request.ID, "target_id", request.TargetID, "step", progress.Next, "total", progress.Total, "stopped", progress.Stopped)
+	}
+	return progress, err
 }
 
 // Stop只取消并阻止后续步骤，不清空历史、不把失败当成未发。停止时仍在途的
