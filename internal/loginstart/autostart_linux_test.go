@@ -54,7 +54,12 @@ func realLinuxPrograms(t *testing.T) map[string][]byte {
 				}
 			}
 		}
-		command := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", filepath.Join(root, "bin"), "./desktop", "./cmd/displaykvmd", "./cmd/displaykvm")
+		goBinary, err := exec.LookPath("go")
+		if err != nil {
+			linuxProgramFixtures.err = fmt.Errorf("未找到 go 可执行文件: %w", err)
+			return
+		}
+		command := exec.Command(goBinary, "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", filepath.Join(root, "bin"), "./desktop", "./cmd/displaykvmd", "./cmd/displaykvm")
 		command.Dir = root
 		overrides := map[string]string{
 			"GOWORK": "off", "GOTOOLCHAIN": "local", "GOPROXY": "off",

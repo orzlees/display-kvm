@@ -181,12 +181,12 @@ func (m *displaysModule) probeDisplay(
 	if diag.BackendIssue != nil {
 		snap.DDCStatus = classifyDDCStatus(diag.BackendIssue)
 		snap.DDCMessage = diag.BackendIssue.Message
-		return snap, &diagCopy, nil
+		return snap, &diagCopy, nil //nolint:nilerr // 诊断结果已记录至快照字段，按契约返回诊断快照而非调用失败
 	}
 	if diag.IdentityIssue != nil {
 		snap.DDCStatus = classifyDDCStatus(diag.IdentityIssue)
 		snap.DDCMessage = diag.IdentityIssue.Message
-		return snap, &diagCopy, nil
+		return snap, &diagCopy, nil //nolint:nilerr // 诊断结果已记录至快照字段，按契约返回诊断快照而非调用失败
 	}
 
 	if diag.Observation != nil && diag.Observation.Value != nil && *diag.Observation.Value > 0 {
@@ -201,7 +201,7 @@ func (m *displaysModule) probeDisplay(
 	if diag.ObservationIssue != nil {
 		snap.DDCStatus = classifyDDCStatus(diag.ObservationIssue)
 		snap.DDCMessage = diag.ObservationIssue.Message
-		return snap, &diagCopy, nil
+		return snap, &diagCopy, nil //nolint:nilerr // 诊断结果已记录至快照字段，按契约返回诊断快照而非调用失败
 	}
 
 	// DiagnoseDisplay 在 schemeID 为空时按契约不执行 ReadInput；主动通过标准 VCP 0x60 读回当前输入源。
@@ -212,12 +212,12 @@ func (m *displaysModule) probeDisplay(
 	if vcpErr != nil {
 		snap.DDCStatus = classifyDDCStatus(vcpErr)
 		snap.DDCMessage = vcpErr.Error()
-		return snap, &diagCopy, nil
+		return snap, &diagCopy, nil //nolint:nilerr // VCP 读回失败已记录至快照字段，按契约返回诊断快照而非调用失败
 	}
 	if vcpRes.Error != nil {
 		snap.DDCStatus = classifyDDCStatus(vcpRes.Error)
 		snap.DDCMessage = vcpRes.Error.Message
-		return snap, &diagCopy, nil
+		return snap, &diagCopy, nil //nolint:nilerr // VCP 读回错误已记录至快照字段，按契约返回诊断快照而非调用失败
 	}
 	if vcpRes.Observation != nil && vcpRes.Observation.Value > 0 {
 		val := vcpRes.Observation.Value

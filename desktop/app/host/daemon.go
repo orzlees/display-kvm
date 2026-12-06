@@ -138,10 +138,7 @@ func (l *DaemonLauncher) isUsableExecutable(path string) bool {
 		return false
 	}
 	// Windows 文件系统不提供 POSIX 执行位，仅在非 Windows 宿主且目标非 Windows 时校验 0o111。
-	if runtime.GOOS != "windows" && l.goos != "windows" && info.Mode().Perm()&0o111 == 0 {
-		return false
-	}
-	return true
+	return runtime.GOOS == "windows" || l.goos == "windows" || info.Mode().Perm()&0o111 != 0
 }
 
 // ResolveOrCreateSettingsPath 按优先级确定后台完整配置文件路径：

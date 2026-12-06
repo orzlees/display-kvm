@@ -203,7 +203,7 @@ func saveDialogOptionsForOS(catalog i18n.Catalog, suggestedPath, goos string) ap
 // 而 macOS/Linux 返回 ("", nil)。统一转换为 ("", nil)，使上层保持一致的 canceled=true 语义。
 func normalizeNativeSelection(goos, path string, err error) (string, error) {
 	if goos == "windows" && err != nil && err.Error() == "cancelled by user" {
-		return "", nil
+		return "", nil //nolint:nilerr // Windows 下 Wails 取消哨兵错误按契约归一化为 nil，与 macOS/Linux 保持一致
 	}
 	return path, err
 }

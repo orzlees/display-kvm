@@ -25,8 +25,17 @@ import {
 } from './helpers';
 
 export function useDisplaysState() {
-  const { daemon, platform, t, toast, reconnect, startDaemon, startingDaemon, setWorkbench } =
-    useApp();
+  const {
+    daemon,
+    loading: appLoading,
+    platform,
+    t,
+    toast,
+    reconnect,
+    startDaemon,
+    startingDaemon,
+    setWorkbench,
+  } = useApp();
 
   const [state, setState] = useState<DisplaysStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -117,7 +126,9 @@ export function useDisplaysState() {
           } catch {
             // 探测失败不阻塞页面主流程，状态仍保持可编辑
           } finally {
-            if (!signal?.aborted && mountedRef.current) {
+            // 仅要求组件仍处于挂载态即复位探测态；不能因 signal?.aborted 跳过，
+            // 否则 effect 重跑中止旧请求后 probing 会永久卡在 true。
+            if (mountedRef.current) {
               setProbing(false);
             }
           }
@@ -139,14 +150,19 @@ export function useDisplaysState() {
     await loadDisplaysAndAutoProbe();
   }, [loadDisplaysAndAutoProbe]);
 
+  // 等待应用 bootstrap 完成且后台在线后再拉取显示器状态，避免初始化阶段
+  // daemon.connected 从 false 变为 true 触发双次 GET /api/v1/displays 与自动探测竞态。
   useEffect(() => {
+    if (appLoading) return;
     if (!daemon.connected) {
       autoProbedRef.current = false;
+      setLoading(false);
+      return;
     }
     const controller = new AbortController();
     void loadDisplaysAndAutoProbe(controller.signal);
     return () => controller.abort();
-  }, [loadDisplaysAndAutoProbe, daemon.connected]);
+  }, [appLoading, daemon.connected, loadDisplaysAndAutoProbe]);
 
   const selectedDisplay: DisplayItemView | null = useMemo(() => {
     if (!state || selection?.type !== 'display') return null;

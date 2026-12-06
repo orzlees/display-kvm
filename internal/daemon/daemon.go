@@ -493,7 +493,7 @@ func (d *Daemon) stopRuntime(cancel context.CancelFunc) {
 	// Runtime可被消费者保留或在其工作协程调用。取消后通过同一注册锁建立屏障，
 	// 新调用已不能登记；随后等待全部已登记Switch/Rescan，避免与Wait并发新增计数。
 	d.mu.Lock()
-	d.mu.Unlock()
+	d.mu.Unlock() //nolint:staticcheck // SA2001: 锁屏障确保取消后无新增 active 登记
 	d.active.Wait()
 }
 

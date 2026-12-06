@@ -379,13 +379,13 @@ func (b *inputTestBackend) SetInput(_ context.Context, _ model.Device, scheme mo
 }
 
 func TestManagementInputTest(t *testing.T) {
-	m, cfg, rules, root, base := managementFixture(t)
+	m, cfg, _, root, base := managementFixture(t)
 	base.value = 15
 	// 清空目标与规则以验证无需绑定 Target 即可直测 lg_input_alt 与 vcp；
 	// 保留一条不引用任何目标的禁用日程以满足 managementStart 的 EngineAvailable 就绪等待。
 	cfg.Targets = []model.Target{}
 	cfg.Groups = []model.Group{}
-	rules = []automation.Rule{}
+	rules := []automation.Rule{}
 	idleSchedules := []scheduler.Schedule{{ID: "idle-no-target", Enabled: false, Time: "01:30", Timezone: "UTC"}}
 	m.schedules = idleSchedules
 	doc := m.settingsSnapshot.Document

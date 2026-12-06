@@ -131,7 +131,6 @@ func TestPreviewUnknownForwardStaysFailedAfterVerifiedRecovery(t *testing.T) {
 
 func TestPreviewVerifiedForwardRecoveryFailureStopsRemainingDisplays(t *testing.T) {
 	for _, mode := range []string{"third_value", "unreadable", "stale_read", "restore_write_error"} {
-		mode := mode
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			f := previewBackend()

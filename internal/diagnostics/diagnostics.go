@@ -139,12 +139,12 @@ func (s *Service) inspect(ctx context.Context, id model.DisplayID, scheme *model
 	}
 	if backend.Issue != nil {
 		diagnostic.BackendIssue = backend.Issue
-		return diagnostic, nil
+		return diagnostic, nil //nolint:nilerr // 诊断结果已记录至 diagnostic.BackendIssue，按契约返回快照而非调用失败
 	}
 	resolutions, err := identity.Resolve(s.cfg.Displays, backend.Devices)
 	if err != nil {
 		diagnostic.IdentityIssue = explainError(err)
-		return diagnostic, nil
+		return diagnostic, nil //nolint:nilerr // 诊断结果已记录至 diagnostic.IdentityIssue，按契约返回快照而非调用失败
 	}
 	for _, resolution := range resolutions {
 		if resolution.DisplayID != id {
@@ -153,7 +153,7 @@ func (s *Service) inspect(ctx context.Context, id model.DisplayID, scheme *model
 		diagnostic.Candidates = append([]model.Device(nil), resolution.Candidates...)
 		if resolution.Error != nil {
 			diagnostic.IdentityIssue = explainError(resolution.Error)
-			return diagnostic, nil
+			return diagnostic, nil //nolint:nilerr // 诊断结果已记录至 diagnostic.IdentityIssue，按契约返回快照而非调用失败
 		}
 		if resolution.Device == nil {
 			diagnostic.IdentityIssue = model.NewError(model.CodeNotFound, "当前没有可唯一解析的设备", nil)
@@ -169,7 +169,7 @@ func (s *Service) inspect(ctx context.Context, id model.DisplayID, scheme *model
 		if code := model.CodeOf(err); code == model.CodeIdentityAmbiguous || code == model.CodeNotFound {
 			diagnostic.CanCalibrate = false
 			diagnostic.IdentityIssue = explainError(err)
-			return diagnostic, nil
+			return diagnostic, nil //nolint:nilerr // 诊断结果已记录至 diagnostic.CapabilityIssue 与 diagnostic.IdentityIssue，按契约返回快照而非调用失败
 		}
 	} else if diagnostic.Capabilities.UnavailableReason != "" {
 		diagnostic.CapabilityIssue = model.NewError(model.CodeBackendUnavailable, "后端声明当前控制通路不可用，具体通路仍须检查", nil)

@@ -60,8 +60,17 @@ function schemeDisplayOptionLabel(
 }
 
 export function useTargetsState() {
-  const { daemon, navigate, t, toast, reconnect, startDaemon, startingDaemon, setWorkbench } =
-    useApp();
+  const {
+    daemon,
+    loading: appLoading,
+    navigate,
+    t,
+    toast,
+    reconnect,
+    startDaemon,
+    startingDaemon,
+    setWorkbench,
+  } = useApp();
 
   const [state, setState] = useState<TargetsStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -125,12 +134,18 @@ export function useTargetsState() {
     await loadTargets();
   }, [loadTargets]);
 
+  // 等待应用 bootstrap 完成且后台在线后再拉取目标配置，避免初始化阶段
+  // daemon.connected 从 false 变为 true 触发双次 GET /api/v1/targets 竞态覆盖用户新建草稿。
   useEffect(() => {
-    void daemon.connected;
+    if (appLoading) return;
+    if (!daemon.connected) {
+      setLoading(false);
+      return;
+    }
     const controller = new AbortController();
     void loadTargets(controller.signal);
     return () => controller.abort();
-  }, [loadTargets, daemon.connected]);
+  }, [appLoading, daemon.connected, loadTargets]);
 
   // 5 秒安全预览进行中时自动轮询后台状态直至终态
   const previewActive = Boolean(state?.preview.active || state?.preview.pending);

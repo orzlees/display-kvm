@@ -1466,7 +1466,7 @@ func writeZip(out io.Writer, payload string) error {
 			return err
 		}
 		header.Name, header.Method = name, zip.Deflate
-		header.SetModTime(time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC))
+		header.Modified = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
 		if info.IsDir() {
 			header.Name += "/"
 			header.SetMode(os.ModeDir | 0755)

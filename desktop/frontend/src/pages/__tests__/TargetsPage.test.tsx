@@ -108,12 +108,16 @@ describe('TargetsPage', () => {
   it('quick-adds a target, picks a built-in port preset passing auto_schemes, toggles group member, and saves in 1 click', async () => {
     let currentState = makeTargetsState();
     const savePayloads: unknown[] = [];
+    let targetsGetCount = 0;
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
-      if (url === '/api/v1/targets' && method === 'GET') return jsonResponse(currentState);
+      if (url === '/api/v1/targets' && method === 'GET') {
+        targetsGetCount += 1;
+        return jsonResponse(currentState);
+      }
       if (url === '/api/v1/targets/save' && method === 'POST') {
         const body = JSON.parse(String(init?.body)) as {
           generation?: string;
@@ -145,6 +149,9 @@ describe('TargetsPage', () => {
       expect(screen.getByTestId('targets-matrix')).toBeTruthy();
     });
 
+    // 初始化挂载期间仅发起 1 次 GET /api/v1/targets（等待 bootstrap 完成且后台在线）
+    expect(targetsGetCount).toBe(1);
+
     // 初始无未保存草稿条、零勾选框
     expect(screen.queryByTestId('draft-save-bar')).toBeNull();
     expect(screen.queryAllByRole('checkbox')).toHaveLength(0);
@@ -159,6 +166,7 @@ describe('TargetsPage', () => {
     await waitFor(() => {
       expect(screen.getByTestId('draft-save-bar')).toBeTruthy();
     });
+    expect(targetsGetCount).toBe(1);
 
     // 2. 为新电脑目标的 Right Monitor 选用内置快速预设 USB-C (27)
     const newRow = document.querySelector('[data-target-row="local-target-1"]') as HTMLElement;
@@ -352,5 +360,61 @@ describe('TargetsPage', () => {
       expect(screen.getByText('restored')).toBeTruthy();
       expect(screen.getByText(/Observed: 0/)).toBeTruthy();
     });
+  });
+
+  it('waits for bootstrap before fetching targets once so a newly added draft is not overwritten', async () => {
+    const baseState = makeTargetsState();
+    let targetsGetCount = 0;
+    let resolveBootstrap!: (res: Response) => void;
+    const bootstrapPromise = new Promise<Response>((resolve) => {
+      resolveBootstrap = resolve;
+    });
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return bootstrapPromise;
+      if (url === '/api/v1/targets' && method === 'GET') {
+        targetsGetCount += 1;
+        return Promise.resolve(jsonResponse(baseState));
+      }
+      return Promise.resolve(jsonResponse({}));
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="targets">
+        <TargetsPage />
+      </AppProvider>,
+    );
+
+    // bootstrap 尚未完成时不得提前请求 GET /api/v1/targets
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(targetsGetCount).toBe(0);
+
+    // bootstrap 完成并标记在线后，仅拉取 1 次目标配置
+    await act(async () => {
+      resolveBootstrap(jsonResponse(makeBootstrap()));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('targets-matrix')).toBeTruthy();
+    });
+    expect(targetsGetCount).toBe(1);
+
+    // 添加本地目标草稿后不会触发重复拉取覆盖草稿
+    const quickAdd = screen.getByTestId('quick-add-target');
+    fireEvent.change(within(quickAdd).getByLabelText('新电脑名称'), {
+      target: { value: 'Linux Workstation' },
+    });
+    fireEvent.click(within(quickAdd).getByRole('button', { name: '添加电脑目标' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('draft-save-bar')).toBeTruthy();
+      expect(document.querySelector('[data-target-row="local-target-1"]')).toBeTruthy();
+    });
+    expect(targetsGetCount).toBe(1);
   });
 });

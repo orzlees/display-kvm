@@ -700,4 +700,76 @@ describe('DisplaysPage', () => {
     });
     expect(maxConcurrent).toBe(1);
   });
+
+  it('waits for async bootstrap before fetching displays, fetches once, and resets probing after completion', async () => {
+    let resolveBootstrap: ((resp: Response) => void) | null = null;
+    let resolveProbe: ((resp: Response) => void) | null = null;
+    let displaysGetCount = 0;
+    const probeBodies: Array<{ force?: boolean }> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') {
+        return new Promise<Response>((resolve) => {
+          resolveBootstrap = resolve;
+        });
+      }
+      if (url === '/api/v1/displays' && method === 'GET') {
+        displaysGetCount += 1;
+        return jsonResponse(makeDisplaysState());
+      }
+      if (url === '/api/v1/displays/probe-all' && method === 'POST') {
+        probeBodies.push(JSON.parse(String(init?.body)));
+        return new Promise<Response>((resolve) => {
+          resolveProbe = resolve;
+        });
+      }
+      if (url === '/api/v1/workbench') return jsonResponse(makeBootstrap().workbench);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    // 异步 bootstrap 尚未返回前，绝不提前发起 GET /api/v1/displays 或自动探测
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(displaysGetCount).toBe(0);
+    expect(probeBodies).toHaveLength(0);
+
+    // 完成 bootstrap 后，仅发 1 次 GET /api/v1/displays 并进入自动探测态
+    await act(async () => {
+      resolveBootstrap?.(jsonResponse(makeBootstrap()));
+    });
+
+    await waitFor(() => {
+      expect(displaysGetCount).toBe(1);
+      expect(probeBodies).toEqual([{ force: false }]);
+      const reprobeBtn = screen.getAllByRole('button', {
+        name: '重新探测',
+      })[0] as HTMLButtonElement;
+      expect(reprobeBtn.getAttribute('aria-busy')).toBe('true');
+      expect(reprobeBtn.disabled).toBe(true);
+    });
+
+    // 自动探测返回后，probing 正常复位且不重复触发 GET /api/v1/displays
+    await act(async () => {
+      resolveProbe?.(jsonResponse(makeProbedState()));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC 正常');
+      const reprobeBtn = screen.getAllByRole('button', {
+        name: '重新探测',
+      })[0] as HTMLButtonElement;
+      expect(reprobeBtn.getAttribute('aria-busy')).toBeNull();
+      expect(reprobeBtn.disabled).toBe(false);
+    });
+    expect(displaysGetCount).toBe(1);
+  });
 });

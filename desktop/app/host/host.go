@@ -380,7 +380,6 @@ func (t nativeTrayIconTarget) SetDarkModeIcon(icon []byte) { t.tray.SetDarkModeI
 // populateNativeMenu 将分层托盘模型递归映射为 Wails 原生菜单及子菜单。
 func populateNativeMenu(menu *application.Menu, entries []tray.Entry, onActivate func(tray.Entry)) {
 	for _, entry := range entries {
-		entry := entry
 		switch entry.Kind {
 		case "separator":
 			menu.AddSeparator()

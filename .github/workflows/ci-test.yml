@@ -64,14 +64,14 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          architecture: ${{ matrix.arch }}
+          architecture: ${{ matrix.arch == 'amd64' && 'x64' || matrix.arch }}
           check-latest: false
           cache: true
           cache-dependency-path: |
             go.mod
             desktop/go.sum
       - name: 恢复桌面 Go 模块与编译缓存
-        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             desktop/.cache/gomod
@@ -113,14 +113,14 @@ jobs:
       - name: 运行 golangci-lint（根模块）
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: latest
+          version: v2.15.0
           args: ./cmd/... ./internal/... ./packaging/...
       - name: 运行 golangci-lint（desktop 模块 purego）
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: latest
+          version: v2.15.0
           working-directory: desktop
-          args: --config ../.golangci.yml --build-tags purego ./...
+          args: --config=../.golangci.yml --build-tags purego ./...
       - name: 交叉校验 Windows 全量 go vet（无 unsafeptr 绕过）
         shell: bash
         env:
@@ -138,7 +138,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'npm'

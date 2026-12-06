@@ -62,7 +62,12 @@ func realLoginPrograms(t *testing.T) map[string][]byte {
 				}
 			}
 		}
-		command := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", filepath.Join(root, "bin"), "./desktop", "./cmd/displaykvmd", "./cmd/displaykvm")
+		goBin, err := exec.LookPath("go")
+		if err != nil {
+			loginProgramFixtures.err = fmt.Errorf("未在 PATH 中找到 go 工具链: %w", err)
+			return
+		}
+		command := exec.Command(goBin, "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", filepath.Join(root, "bin"), "./desktop", "./cmd/displaykvmd", "./cmd/displaykvm")
 		command.Dir = root
 		// 样本没有第三方依赖；固定使用运行测试的本地工具链及现有缓存，
 		// 关闭工作区、代理与自动工具链下载，避免验证时读写真实工程或访问网络。

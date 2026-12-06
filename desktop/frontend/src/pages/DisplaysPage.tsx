@@ -90,8 +90,9 @@ export function DisplaysPage() {
           '查看每块显示器的 DDC 通信状态与当前输入口，一键纳管新屏幕、添加并测试端口，或调节单屏画质与音量。',
         )}
         tooltipLabel={t('common.more_info', 'More information')}
+        // 首屏加载未完成前不提前暴露操作按钮，避免与初始 GET /api/v1/displays 产生状态竞态
         actions={
-          connected ? (
+          connected && !loading ? (
             <div className="flex items-center gap-2">
               <Button
                 variant="secondary"

@@ -168,7 +168,7 @@ func (s *Service) StopDaemon(ctx context.Context) (bool, error) {
 				s.markDisconnectedLocked()
 			}
 			s.mu.Unlock()
-			return true, nil
+			return true, nil //nolint:nilerr // 外部后台不可达按幂等契约视为已停止并返回 alreadyStopped=true 与 nil
 		}
 		if probed == nil {
 			s.mu.Lock()
@@ -207,7 +207,7 @@ func (s *Service) StopDaemon(ctx context.Context) (bool, error) {
 	if err != nil {
 		if model.CodeOf(err) == model.CodeDaemonUnavailable {
 			s.markDisconnectedLocked()
-			return true, nil
+			return true, nil //nolint:nilerr // 后台已不可达按幂等契约视为已停止并返回 alreadyStopped=true 与 nil
 		}
 		if model.CodeOf(err) == model.CodeUnsupportedOperation {
 			wrapped := model.NewError(model.CodeUnsupportedOperation, "当前后台版本不支持客户端远程停止，请升级 displaykvmd 或手动停止后台进程", err)

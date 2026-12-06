@@ -177,7 +177,7 @@ func TestManagementDaemonDispatchAndCapabilityProjection(t *testing.T) {
 	}, func(caps []model.EventCapability) []model.EventCapability {
 		// 回调不能持Daemon内部锁调用，否则这里的状态读取会死锁。
 		service.mu.Lock()
-		service.mu.Unlock()
+		service.mu.Unlock() //nolint:staticcheck // SA2001: 验证回调未持 Daemon 内部锁
 		for i := range caps {
 			if caps[i].Kind == model.EventTimer {
 				caps[i].Available = true
