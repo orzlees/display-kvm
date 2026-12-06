@@ -1,252 +1,276 @@
-# displayKvm
+<div align="center">
 
-简体中文 | [English](README.en.md)
+# DisplayKVM
 
-**在多台电脑之间，切换显示器输入源。**
+**在多台电脑之间，安全可控地切换显示器输入源与 DDC/CI 参数**
 
-通过现代化桌面控制台、命令行和本机后台管理显示器输入与 DDC/CI 特性。每台电脑控制自己的显示器连接，无需网络远控服务。
+简体中文 · [English](README.en.md)
 
-[下载候选](#下载候选) · [快速开始](#快速开始) · [平台状态](#平台状态) · [使用指南](docs/usage/README.md) · [MIT 许可](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-2563eb?style=flat-square)](#平台状态)
+[![Go](https://img.shields.io/badge/Go-%3E%3D%201.26.10-00add8?style=flat-square&logo=go&logoColor=white)](#构建与包装)
+[![Desktop](https://img.shields.io/badge/Desktop-Wails%20v3.1.0%20%2B%20React%2019-0f172a?style=flat-square)](#桌面控制台与设置五分区)
+[![License](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
+[![Status](https://img.shields.io/badge/Release-Prerelease%20Candidate-d97706?style=flat-square)](#下载候选)
 
-> **预发布候选** · 历史 rc12 归档的构建、CI 与下载校验已通过；本轮新版桌面端、随包后台自动拉起、优雅启停与跨平台单测已落地，但新候选的完整发布归档、签名公证，以及 Windows / Linux 真机与 macOS 真实全局热键 / USB 事件仍待人工实机验收。
+[下载候选](#下载候选) · [核心亮点](#核心亮点) · [桌面控制台](#桌面控制台与设置五分区) · [平台状态](#平台状态) · [快速开始](#快速开始) · [CLI 速览](#3-cli-速览) · [完整文档](#完整文档地图)
 
-![连接示意：电脑 A 通过 DP、电脑 B 通过 HDMI 分别连接显示器 1 和 2，共四条视频连接。](docs/assets/readme/connection-overview.svg)
+</div>
 
-*连接示意，非应用截图：两台电脑分别接入同两块显示器。DP、HDMI 仅作举例，实际输入映射需按设备配置。*
+---
 
-## 能做什么
+> [!NOTE]
+> **预发布候选与验证边界**：历史 rc12 归档的构建、CI、Linux 双架构随包工具门禁与下载校验已通过；本轮新版桌面控制台、纯文件滚动日志与双端热生效、配置改动历史与一键撤销、全应用快捷键、防误丢保护及跨平台单元测试均已落地源码。**新版十一归档候选发布、正式分发签名/公证，以及 Windows / Linux 真机与 macOS 真实全局热键 / USB 事件 / 登录自启仍待人工实机验收。** 完整边界见 [兼容与实测证据](docs/compatibility.md)。
 
-- **开箱即用的桌面控制台与随包后台管理**：基于 **React 19 + Tailwind CSS v4 + Wails v3.1.0** 的单页桌面端，打开应用即可自动定位随包 `displaykvmd`、复用或初始化 `~/.config/displaykvm/settings.json` 并自动拉起后台；支持侧边栏状态胶囊、设置总开关与系统托盘三处优雅启停后台，配合分组托盘菜单、原生图标与深浅主题持久化。
-- **一键切屏与按需串行 DDC/CI 控制**：在「工作台」专注按屏组/单屏一键切屏、查看当前端口状态与确认画面；在「显示器与端口」按需严格串行读取并内存缓存亮度（`0x10`）、对比度（`0x12`）、音量（`0x62`）与静音（`0x8D`）（macOS `m1ddc` / Linux `ddcutil >= 2` / Windows DXVA2），避免并发 DDC 引起 LG OSD 跳动；支持标准 `VCP 0x60` 与 `LG 专用输入协议（lg_input_alt）`，且 `lg_input_alt` 无需先关联目标即可直接单屏测试。
-- **一键保存热重载与按需自动化**：同一份完整设置文档集中管理显示器、输入方案、屏组、目标、事件规则、定时任务、主题与全局热键；取消冗余勾选与两阶段提交弹窗（仅删除或覆盖外部文件保留确认），改为一键保存生效并由常驻后端单端口原子热重载；支持 `usb_present` / `usb_absent` 状态规则、定时直连切屏（`action`）与 timer 事件模式，规则引擎与定时日程在空配置时待机、保存首条后自动拉起。
-- **跨平台全局快捷键与诊断中心**：基于 Wails 原生全局快捷键能力提供聚焦录制与实时系统冲突状态反馈；内置独立诊断中心，支持后台/单屏诊断与一键导出脱敏 JSON 报告。
-- **桌面与对齐的 CLI 共用唯一后台**：`displaykvm` CLI 完整对齐后台能力，提供 `switch`、`preview`、`rules`、`schedules`、`vcp`、`status --probe`、`diagnose`、`calibrate`、`config` 与 `startup` 子命令。
+通过精炼原生桌面控制台、对齐的命令行客户端与本机后台进程管理显示器输入源及常用 DDC/CI 特性。**每台电脑仅控制自身直连的显示器通道，无需网络远控服务。**
 
-### 桌面端 7 大模块
+<p align="center">
+  <img src="docs/assets/readme/connection-overview.svg" alt="连接示意：电脑 A 通过 DP、电脑 B 通过 HDMI 分别连接显示器 1 和 2，共四条视频连接。" />
+</p>
 
-| 模块 | 核心能力 |
+<p align="center">
+  <em>连接示意（非应用截图）：两台电脑分别接入同两块显示器。DP、HDMI 仅作举例，实际输入映射需按设备校准配置。</em>
+</p>
+
+---
+
+## 核心亮点
+
+| 维度 | 核心能力 |
 | --- | --- |
-| **工作台** | 专注按屏组与单屏一键切屏、展示当前端口状态与逐屏证据及「我已看到画面」内联确认（无目标时展示两步新手引导）；后台离线时提供「一键启动后台服务」与重连，手动命令行折叠在高级区。工作台不再放置底部 VCP 控制条，画质与音量调节统一移至「显示器与端口」。 |
-| **显示器与端口** | 打开页面自动执行非强制探测并按屏驻留内存缓存（支持手动重新探测），一键纳管物理显示器；二级 Tab 拆分为 **Tab 1「输入端口与测试」**与 **Tab 2「画质与音量」**（按需严格串行读取与内存缓存，避免并发 DDC 导致 LG OSD 跳动）。支持标准 `VCP 0x60` 与 `LG 专用输入协议（lg_input_alt）`（自动走 `0x50 / 0xF4`，内置预设 `HDMI1=144 / HDMI2=145 / DP1=208 / DP2=209 / USB-C=210`，切换协议自动换算常见预设值），`lg_input_alt` 无需先关联目标即可直接单屏测试；写后读回未变化时提示改试 LG 协议。 |
-| **屏组与目标** | 取消冗余勾选框与两阶段提交弹窗（仅删除保留确认弹窗），改为一键保存生效并经单端口原子热重载立即生效；目标×显示器映射矩阵内置常用接口快速预设，保存时自动原子创建对应输入方案；提供已保存目标 5 秒安全预览（带倒计时与恢复反馈）。 |
-| **自动化** | 四标签统一管理：事件规则（瞬时事件与 `usb_present` / `usb_absent` 持续状态）、定时任务（直连切屏 `action` 或 timer 事件 + IANA 时区）、执行记录时间线与只读事件模拟器；同样支持一键保存生效，规则引擎与定时日程按需启动（空规则/空日程时待机，保存首条后热重载自动拉起）。 |
-| **全局快捷键** | 聚焦按键录制（录制期间自动暂挂已注册热键防误触），绑定目标主机与范围，实时展示系统注册状态（生效 / 冲突 / 平台受限 / 已停用）；关闭后台服务时会暂停全局快捷键触发。 |
-| **诊断中心** | 汇总后端健康状态与平台能力栈，触发后台全局与逐屏诊断、折叠查看结构化原始字段，并一键导出脱敏 JSON 诊断包；后台离线时可直接引导启动。 |
-| **设置** | 提供独立「后台服务运行状态」总开关（与开机自启相互独立，关闭会暂停切屏、全局快捷键与自动化）；支持深浅主题持久化（跟随系统 / 浅色 / 深色，同步原生窗口底色）、中英界面语言热切换、跨平台原生文件对话框（覆盖外部文件保留确认弹窗）、后台与桌面独立开机自启开关，以及默认折叠的高级运行时工具路径（`tool_path` / `busctl_path` / `udevadm_path`）。 |
+| **开箱即用的原生桌面端** | 基于 **React 19 + Tailwind CSS v4 + Wails v3.1.0**，支持深/浅/跟随系统主题持久化、中英界面热切换与 **Windows 11 Mica** 透明材质适配；打开桌面即自动定位同目录随包 `displaykvmd`、复用或初始化 `~/.config/displaykvm/settings.json` 并拉起后台；侧边栏状态胶囊、设置总开关与分组托盘菜单三处均可优雅启停后台。 |
+| **纯文件滚动日志与双端热生效** | 后台与桌面分别写入 `displaykvmd.log`、`desktop.log`，默认位于 `<TempDir>/displaykvm/logs`（默认 `warn`、`10 MB` 单文件轮转、保留 `7` 天按白名单自动清理，自动脱敏敏感令牌）；**坚持纯本地文件、不内嵌应用内实时日志查看器**，在设置页提供一键打开日志目录、立即清理与双端热生效；CLI 默认不写日志文件，排障时显式传 `--log-level` / `--log-dir` 临时记录 `displaykvm.log`。 |
+| **配置改动历史与一键撤销** | 完整配置文档统一保存业务、规则、日程、日志与桌面偏好，内置 `history_max_steps`（`0–50` 步，默认 `10` 步）；每次实质保存前自动留存私钥级历史快照，支持设置页**一键撤销上一步**或按历史列表原子回退并热生效（回退前自动生成回退前备份）；四大草稿编辑页均内置离开防误丢拦截。 |
+| **一键切屏、安全预览与串行 VCP** | 支持标准 MCCS `VCP 0x60` 与 `LG 专用输入协议（lg_input_alt）`（免绑目标直测，内置 HDMI/DP/USB-C 常用预设）；已保存目标支持后台托管的**五秒安全预览**；亮度（`0x10`）、对比度（`0x12`）、音量（`0x62`）、静音（`0x8D`）采用按需严格串行读写与内存缓存，避免并发 DDC 触发 LG OSD 跳动。 |
+| **按需自动化与全应用快捷键** | 支持瞬时事件、`usb_present` / `usb_absent` 状态规则、直连切屏定时任务（`action`）与 `timer` 事件模式（IANA 时区、错过固定 `skip`），空规则/空日程时自动待机；同时提供 Wails 原生跨平台**全局热键**录制（实时冲突反馈）与**应用内快捷键**（`Cmd/Ctrl+1..7`、`Cmd/Ctrl+,`、`Cmd/Ctrl+S`、`Cmd/Ctrl+R`）。 |
+| **原生另存为诊断与完整 CLI 对齐** | 诊断中心汇总后台健康与平台能力栈，支持后台/单屏诊断并通过系统原生**「另存为」**对话框一键导出脱敏 JSON 诊断包；`displaykvm` CLI 完整覆盖切屏、预览、VCP、规则、日程、配置校验、登录自启、校准与诊断，支持 `--json` 稳定输出信封。 |
 
-实际控制能力取决于显示器、DDC/CI、驱动和连接链路。当设备不支持读回或切走后 DDC 通道失联时，已拿到有效写回执的切换记为 `sent`（CLI `switch` 返回退出码 `0`），但**命令已发送或输入已读回，均不等于人工确认画面已切换。**
+> [!IMPORTANT]
+> 实际硬件控制能力取决于显示器、DDC/CI、驱动、权限和视频连接链路。当设备不支持读回或切走后 DDC 通道失联时，已拿到有效写回执的切换记为 `sent`（CLI `switch` 退出码 `0`）；**命令已发送或输入已读回，均不等于人工确认目标主机画面已出现。**
 
-## 下载候选
+---
 
-**[获取 v0.0.1-rc.20261109.1 →](https://github.com/orzlees/display-kvm/releases/tag/v0.0.1-rc.20261109.1)**
+## 桌面控制台与设置五分区
 
-按操作系统、CPU 架构和归档类型选择文件，再核对对应的 SHA-256 校验文件。历史 rc12 发布包含九份归档及对应校验文件，[该版本构建与发布流程](https://github.com/orzlees/display-kvm/actions/runs/42381983666)已通过；新版候选发布流水线已扩展为**十一份归档**（六份核心 + macOS arm64 桌面 + Windows amd64/arm64 桌面 + Linux amd64/arm64 GTK3 桌面），包含本轮桌面 UX 简化、后台自动拉起与优雅启停、Linux 桌面构建入口的新候选归档尚待在 CI 中生成并完成发布校验。
+### 7 大核心模块
 
-这些是预发布候选，不是正式安装包，也未提供受信任的分发签名；macOS 使用 ad-hoc 签名且未经公证。发布包尚未完成全平台实机验收：Windows / Linux 真机及 macOS 真实全局热键、USB 事件、登录自启与睡眠唤醒行为仍需在目标硬件上人工核验。
+| 快捷键 | 模块 | 核心能力 |
+| --- | --- | --- |
+| `Cmd/Ctrl + 1` | **工作台** | 专注按屏组与单屏一键切屏、展示当前端口状态与逐屏证据及「我已看到画面」内联确认；无目标时展示两步新手引导；后台离线时支持一键启动后台与重连。 |
+| `Cmd/Ctrl + 2` | **显示器** | 打开自动非强制探测并内存缓存（支持手动重新探测），一键纳管物理显示器；二级 Tab 拆分为 **「输入端口与测试」**（`VCP 0x60` / `lg_input_alt` 预设与免绑目标直测）与 **「画质与音量」**（按屏严格串行读写亮度/对比度/音量/静音）。 |
+| `Cmd/Ctrl + 3` | **目标与分组** | 屏组成员多选与目标×显示器映射矩阵（内置常用端口快选，保存时原子创建对应输入方案），支持已保存目标 5 秒安全预览、一键保存热重载与未保存草稿防误丢保护。 |
+| `Cmd/Ctrl + 4` | **自动化** | 四标签统一管理：**事件规则**（瞬时事件与 `usb_present`/`usb_absent`）、**定时任务**（直连 `action` 或 `timer` 事件 + IANA 时区）、**执行记录**时间线与只读**事件模拟器**；空配置待机，保存首条后自动拉起；支持草稿防误丢保护。 |
+| `Cmd/Ctrl + 5` | **快捷键** | 聚焦录制跨平台全局快捷键（录制期间自动暂挂已注册热键防误触），绑定目标主机与范围，实时展示系统状态（生效 / 冲突 / 平台受限 / 已停用）；支持草稿防误丢保护。 |
+| `Cmd/Ctrl + 6` | **诊断中心** | 展示后台健康度与三平台能力栈，按需执行后台或逐屏诊断、折叠查看原始字段，并通过操作系统原生「另存为」对话框一键导出脱敏 JSON 报告。 |
+| `Cmd/Ctrl + 7` / `,` | **设置** | 精炼为五大清晰分区（见下表），后台离线时同样可打开管理配置、日志、历史与自启；内置草稿防误丢保护。 |
+
+### 设置页五分区
+
+| 分区 | 涵盖内容与生效方式 |
+| --- | --- |
+| **1. 常规** | 外观主题（跟随系统 / 浅色 / 深色，同步原生窗口底色与 Windows 11 Mica 材质）与中英界面语言，**切换即刻生效**。 |
+| **2. 日志** | 展示当前生效目录与活跃文件路径（`desktop.log` / `displaykvmd.log`，无内置查看器），配置日志级别（`debug` / `info` / `warn` / `error`）、单文件上限（`1–500 MB`）、自定义目录（原生浏览）、自动清理与保留天数；提供「打开日志目录」「立即清理」「恢复默认」及保存后**双端热生效**。 |
+| **3. 后台与自启** | 独立的「后台服务运行状态」实时总开关（关闭暂停切屏、全局热键与自动化），以及后台服务、桌面客户端各自独立的当前用户登录后自启开关。 |
+| **4. 配置与改动历史** | 统一配置文件卡片（原生文件对话框新建 / 打开 / 另存 / 重载，覆盖外部文件二次确认）与改动历史卡片（配置 `0–50` 步保留数、**一键撤销上一步**、历史快照列表按条原子恢复）。 |
+| **5. 高级** | 默认折叠，按当前操作系统显隐底层工具绝对路径覆盖（`tool_path`，Linux 下额外含 `busctl_path` / `udevadm_path`），附带原生文件浏览按钮。 |
+
+> **应用内快捷键**：除 `Cmd/Ctrl + 1..7`（切页）与 `Cmd/Ctrl + ,`（直达设置）外，还支持 `Cmd/Ctrl + S`（保存当前页草稿）与 `Cmd/Ctrl + R`（刷新当前页）。焦点处于输入框、输入法组合、热键录制中或模态弹窗打开时自动屏蔽，杜绝误触。
+
+---
 
 ## 平台状态
 
-| 平台 | 当前实现与候选边界 |
-| --- | --- |
-| macOS Apple Silicon | arm64 桌面候选，随包使用固定版本 `m1ddc v1.3.1`（支持标准 `VCP 0x60`、`lg_input_alt` 及受支持的标准 VCP 读写）；打开桌面自动探测随包 `m1ddc` 并拉起后台；本地桌面构建与本机 `displaykvmd` CGO（保留 IOKit USB/唤醒事件）最低部署版本为 macOS 13。真实全局热键与 USB 事件仍待人工实机验收。 |
-| macOS Intel | 显示器控制后端尚不可用。 |
-| Windows amd64 / arm64 | 原生 DXVA2 标准 VCP 读写（含亮度/对比度/音量/静音）、AMD ADL 与实验性 NVIDIA NVAPI LG 路径（完整 EDID 校验上限 `4096B`，支持多扩展块 4K/HDR/DisplayID LG 屏）、跨平台原生文件对话框与桌面交叉编译候选；最低候选基线为 Windows 10 1803（build 17134）。尚未在 Windows 真机完成实机验收。 |
-| Linux amd64 / arm64 | 运行时放宽兼容 `ddcutil >= 2`（含通用 VCP 读写，`drm_connector_id` 可选）与 `systemd >= 252`（`busctl`/`udevadm`），已实现 `$XDG_CONFIG_HOME/autostart/` 登录自启；提供 Debian 12 / glibc 2.36 基线的 GTK3/WebKit2GTK 4.1 桌面构建与打包入口（`build/build-linux-desktop.sh`，含 `DisplayKvm.desktop` 与 `displaykvm.png`）。CI 构建与真实 Linux 硬件/桌面运行均待实机验收。 |
+| 平台 | 控制与系统能力 | 候选形态与基线 | 实机验证状态 |
+| --- | --- | --- | --- |
+| **macOS Apple Silicon** | 随包 `m1ddc v1.3.1`（`VCP 0x60`、`lg_input_alt`、白名单通用 VCP）；CGO IOKit USB/唤醒事件；Carbon 全局热键；LaunchAgent 登录自启 | `arm64` 桌面 `.app` 与核心归档；构建最低部署版本 macOS 13；ad-hoc 签名、未公证 | 部分路径在开发者本机验证；**真实全局热键、USB 热插拔、登录自启、休眠唤醒与多机型显示器链路仍待系统化人工实机验收** |
+| **macOS Intel** | 显示器控制后端不可用 | 仅候选源码，无可用显示控制后端 | **未支持 / 未验证** |
+| **Windows amd64 / arm64** | 原生 DXVA2 标准与通用 VCP；amd64 支持 AMD ADL 与实验性 NVIDIA NVAPI LG 路径（完整 EDID 上限 `4096B`）；WebView2 + Windows 11 Mica；HKCU Run 登录自启 | 桌面便携包（`displaykvm.exe` + `displaykvmd.exe` + `displaykvm-cli.exe`）与核心包；最低基线 Windows 10 1803（build 17134） | 通过代码实现、主机回归单测与双架构交叉编译；**尚未在 Windows 真机完成任何实机验收** |
+| **Linux amd64 / arm64** | 兼容 `ddcutil >= 2`（通用 VCP、`drm_connector_id` 可选）与 `systemd >= 252`（`busctl`/`udevadm`）；X11 / Wayland Portal 全局热键；XDG Autostart 登录自启 | 核心包（含 Debian 12 `ddcutil 3.0.2` / `systemd 258` 随包载荷）+ GTK3/WebKit2GTK 4.1 桌面包（Debian 12 / glibc 2.36 基线） | 通过代码实现、无头单测与 rc12 核心载荷门禁；**Linux GTK3 桌面包与真实 Linux 硬件/发行版运行均尚未实机验收** |
 
-**以上实现与单元测试通过不代表对应系统或硬件已完成实机验收。** 显示器需开启 DDC/CI，线缆、扩展坞、驱动和权限也须允许访问；本机切到非当前输入后能否继续控制，取决于实际链路。完整边界见[兼容说明](docs/compatibility.md)。
+**构建、单元测试或交叉编译通过不代表目标系统或硬件已完成实机验收。** 详情见 [兼容与实测证据](docs/compatibility.md) 与 [三平台安装与权限指南](docs/usage/platforms.md)。
 
 <details>
-<summary>平台技术细节与验证边界</summary>
+<summary>展开平台技术细节与协议边界</summary>
 
-**macOS：**Apple Silicon 按显示器 UUID 调用随包 `m1ddc v1.3.1` 的 `input` / `input-alt`（输入值使用十进制）及白名单内的通用 VCP 命令（`luminance` / `contrast` / `volume` / `mute` 等）。`lg_input_alt` 在实测 LG 屏上无可靠读回（与 Windows LG 一致，读回返回 `unsupported_operation`，不提供五秒输入预览；支持在「显示器与端口」免绑目标直接单屏测试，提交后记为 `sent`）。`m1ddc` 失败时会提取脱敏且截断的单行错误摘要（如 `DDC communication failure`）经 IPC 透传至 CLI 与桌面端，不泄露本机目录结构。若经扩展坞或 DisplayPort 分支芯片连接出现 `DDC communication failure`，可能是中转芯片拦截了 DDC/CI 通道，建议改用直连 USB-C→DP 或 USB-C→HDMI 线缆排查。全局快捷键通过 Wails 原生 Carbon 接口注册（免辅助功能权限）；托盘使用自适应深浅菜单栏的 Template 图标。macOS 真实全局热键、USB 外设热拔插及非当前输入的 DDC/CI 行为仍待人工实机验收。
-
-**Windows：**标准 VCP 输入切换与通用 VCP 读写均直接调用系统原生 DXVA2，无需另装显示器控制工具。AMD/LG 特殊输入路径仅限 amd64，使用已安装的 AMD ADL 驱动、源地址 `0x50` 和私有命令 `0xF4`，不能替换为标准 VCP `0x60`；实验性 NVIDIA LG 路径同样仅限 Windows amd64，需要已安装的 NVIDIA 驱动及 `System32` 中的 `nvapi64.dll`，并满足 GDI 名称、完整 EDID、单 GPU 与单 bit 输出目标唯一匹配。两条 LG 路径的完整 EDID 校验上限已扩展至 `4096B`（按扩展块数循环拉取并逐 128B 块校验），均无可靠读回且不提供五秒输入测试。桌面端支持原生文件对话框、Mica 材质与浅/深双版托盘 ICO。
-
-Windows 仍依赖相关本地文件系统能力；WebView2、安装、权限、原生文件对话框、全局热键、登录启动和真实显示器控制均**尚未在 Windows 真机验收**（当前仅通过代码实现、单元测试与交叉编译验证）。实际记录见[任务计划](docs/任务计划/【20261105-显示器切换工具开发】.md)。
-
-**Linux：**运行时后端与事件源已放宽校验至 `ddcutil >= 2` 与 `systemd >= 252`，登录自启通过 `$XDG_CONFIG_HOME/autostart/` 带归属标记的 `.desktop` 文件及 `$XDG_CONFIG_HOME/DisplayKVM/startup.json` 管理，原生文件对话框与全局热键（X11 / Wayland Portal）代码已接入。rc12 已生成 amd64/arm64 的 `ddcutil 3.0.2` 与 `systemd 258` 随包工具载荷并通过构建与许可门禁；宿主仍需 I2C 设备权限、相应驱动及 D-Bus/logind/udev 环境，工具不会自动安装服务或修改权限。**Linux 真实硬件、桌面宿主与发行版兼容性均尚未完成实机验收**（当前仅完成代码实现与无头单元测试）。
+- **macOS**：`m1ddc v1.3.1` 按显示器 UUID 调用 `input` / `input-alt`（十进制输入值）与白名单通用 VCP（`luminance`/`contrast`/`volume`/`mute` 等）。`lg_input_alt` 无可靠读回（读回返回 `unsupported_operation`，不提供五秒预览，支持免绑目标直测并记为 `sent`）。若经扩展坞或 DP 分支芯片（MST/Hub）出现 `DDC communication failure`，建议改用直连 USB-C→DP / HDMI 线缆排查。
+- **Windows**：标准 VCP 与通用 VCP 均走原生 DXVA2，无需额外控制工具。AMD ADL 与实验性 NVIDIA NVAPI LG 路径仅限 `amd64`，均需对应驱动及完整 EDID（上限 `4096B`）唯一匹配，无可靠读回、不提供五秒预览、失败不自动回退标准 VCP。本地文件系统须支持目录大小写规则查询与端点替换；安全校验拒绝宽松权限或重解析点且不自动修改现有权限。
+- **Linux**：运行时兼容 `ddcutil >= 2` 与 `systemd >= 252`。宿主仍需 `i2c-dev` 驱动与 I2C 设备读写权限（如 `i2c` 用户组）、D-Bus/logind/udev 环境，桌面端需系统 GTK 3 与 WebKit2GTK 4.1 运行库；程序不会自动安装系统服务或修改设备权限。
 
 </details>
+
+---
+
+## 下载候选
+
+**[获取最新预发布候选（v0.0.1-rc.20261109.1）→](https://github.com/orzlees/display-kvm/releases/tag/v0.0.1-rc.20261109.1)**
+
+按操作系统、CPU 架构与归档类型选择对应文件，并务必核对随附的 `SHA-256` 校验文件：
+
+- 历史 rc12 发布包含 9 份归档及校验文件（[构建与发布记录](https://github.com/orzlees/display-kvm/actions/runs/42381983666) 已通过）。
+- 新版发布流水线已扩展为 **11 份归档**（6 份核心包 + macOS arm64 桌面 + Windows amd64/arm64 桌面 + Linux amd64/arm64 GTK3 桌面）；包含本轮日志系统、配置改动回退与新版桌面 UI 的候选归档尚待在 CI 中生成并发布校验。
+- 所有候选包均无受信任商业签名（macOS 为 ad-hoc 签名且未经公证），仅供本地试用与人工验收。
+
+---
 
 ## 快速开始
 
-### 1. 直接打开桌面客户端（默认推荐）
+### 1. 直接打开桌面客户端（推荐）
 
-无需提前手动创建配置或从终端拉起后台。直接启动桌面客户端后，应用会按以下顺序自动完成初始化并拉起后台：
-
-1. 自动定位当前桌面可执行文件同目录（未找到时回退系统 `PATH`）的 `displaykvmd`（Windows 为 `displaykvmd.exe`）。
-2. 优先复用已保存服务档案中的配置文件，或复用已存在的三端统一默认路径 `~/.config/displaykvm/settings.json`；若尚不存在，则自动创建目录并写入合法的最小 `configuration` v3 配置（macOS 同时自动探测同目录 `m1ddc` 并写入 `runtime.tool_path`）。
-3. 自动以脱离方式拉起 `displaykvmd` 并建立连接。
+无需预先手写配置或手动拉起后台。启动桌面客户端后会自动：
+1. 定位同目录的 `displaykvmd`（Windows 为 `displaykvmd.exe`，缺失时回退 `PATH`）；
+2. 优先复用登录启动档案所指配置，否则复用或自动初始化三端统一默认配置 `~/.config/displaykvm/settings.json`（macOS 自动写入同目录 `m1ddc` 路径）；
+3. 以脱离方式拉起后台并建立本机加密令牌连接，同时写入纯文件滚动日志 `displaykvmd.log` 与 `desktop.log`。
 
 <details>
-<summary>macOS Apple Silicon 桌面候选</summary>
+<summary>macOS Apple Silicon 启动步骤</summary>
 
-将完整的 `DisplayKvm.app` 解压或移至常用位置后，直接双击打开（或通过终端启动）：
+将完整 `DisplayKvm.app` 移至 `/Applications/DisplayKvm.app`（或 `~/Applications/DisplayKvm.app`）后直接双击打开，或终端运行：
 
 ```sh
-open DisplayKvm.app
-# 或直接运行包内可执行文件：
-DisplayKvm.app/Contents/MacOS/displaykvm
+open /Applications/DisplayKvm.app
+# 包内 CLI 路径：
+/Applications/DisplayKvm.app/Contents/MacOS/displaykvm-cli --help
 ```
-
-应用会自动探测并拉起包内同目录的 `displaykvmd` 与 `m1ddc`。请保留完整应用包及其随包工具，CLI 位于 `DisplayKvm.app/Contents/MacOS/displaykvm-cli`。
 
 </details>
 
 <details>
-<summary>Windows 桌面候选</summary>
+<summary>Windows amd64 / arm64 启动步骤</summary>
 
-将 `displaykvm-desktop-<version>-windows-<arch>.zip` 解压到受支持的本地目录，保持 `displaykvm.exe`、`displaykvmd.exe` 与 `displaykvm-cli.exe` 在同一目录，直接双击或在 PowerShell 中启动桌面：
+将 `displaykvm-desktop-<version>-windows-<arch>.zip` 解压到受支持的本地目录，保持 `displaykvm.exe`、`displaykvmd.exe`、`displaykvm-cli.exe` 位于同一目录，双击或在 PowerShell 运行：
 
 ```powershell
 .\displaykvm.exe
+# 包内 CLI：
+.\displaykvm-cli.exe help
 ```
 
-应用会自动拉起同目录的 `displaykvmd.exe` 并初始化 `~/.config/displaykvm/settings.json`。命令行客户端为 `displaykvm-cli.exe`，三程序布局与前置条件见 [Windows 候选使用说明](docs/usage/windows-candidate.md)。
+完整前置条件与三程序布局见 [Windows 候选使用说明](docs/usage/windows-candidate.md)。
 
 </details>
 
 <details>
-<summary>Linux GTK3 桌面候选（amd64 / arm64）</summary>
+<summary>Linux amd64 / arm64 GTK3 启动步骤</summary>
 
-下载对应架构的 Linux GTK3 桌面归档（`displaykvm-desktop-<version>-linux-<arch>.tar.gz`，包含 `displaykvm`、`DisplayKvm.desktop` 与 `displaykvm.png`）与同架构 Linux 核心归档（提供 `displaykvmd` 及随包工具载荷）。在具备系统 GTK 3 与 WebKit2GTK 4.1 运行库及 I2C/D-Bus 权限的环境中，将 `displaykvmd` 放入与 `displaykvm` 相同的目录（或加入系统 `PATH`），直接启动桌面：
+将同架构 Linux GTK3 桌面归档中的 `displaykvm` 与 Linux 核心归档中的 `displaykvmd`（及随包工具目录）置于同一目录，在具备 GTK 3、WebKit2GTK 4.1 及 I2C/D-Bus 权限的环境下运行：
 
 ```sh
 ./displaykvm
 ```
 
-桌面客户端会自动定位同目录或 `PATH` 中的 `displaykvmd`，复用或初始化 `~/.config/displaykvm/settings.json` 并自动拉起后台。如需桌面菜单启动器，可将 `DisplayKvm.desktop` 与 `displaykvm.png` 放入用户 XDG 应用/图标目录（当前尚待真实 Linux 桌面宿主验收）。
+详细依赖与 `DisplayKvm.desktop` 安装见 [三平台安装与权限指南](docs/usage/platforms.md)。
 
 </details>
 
-### 2. 完成引导配置与后台启停管理
+### 2. 两步上手与日常管理
 
-- **两步初始化配置**：首次打开且尚未配置目标时，「工作台」会展示两步新手引导——先在「显示器与端口」自动探测并一键纳管物理显示器、测试输入端口（标准 `VCP 0x60` 或 `lg_input_alt`），再到「屏组与目标」用内置快速预设映射各电脑输入口并一键保存生效。
-- **后台服务 3 处启停入口**：
-  1. **侧边栏左下角状态胶囊**：后台在线时点击可一键停止，离线时点击可一键启动。
-  2. **设置页「后台服务运行状态」独立总开关**：与开机自启开关相互独立，可随时启停后台服务。
-  3. **系统托盘菜单**：后台在线时提供「停止后台服务」，离线时提供「启动后台服务」与「重新连接后台」。
-- **驻留与退出行为**：关闭后台服务会暂停切屏控制、全局快捷键与自动规则/日程（不影响开机自启配置）。仅关闭主窗口只会隐藏桌面至托盘；从托盘显式退出只结束桌面客户端，**不会停止后台服务**。
-- **开机自启与版本升级**：macOS、Windows 与 Linux 的登录启动均为**当前用户登录后**的安排（macOS LaunchAgent / Windows 登录项 / Linux XDG Autostart），后台与桌面需分别配置，不是登录前系统服务。**更新时需同时换用新版后台和桌面**：请先通过桌面/托盘停止旧后台并退出旧桌面，再启动新版程序。
+- **两步初始化**：进入「显示器」自动探测并一键纳管物理显示器、测试端口（`VCP 0x60` 或 `lg_input_alt`）→ 进入「目标与分组」用内置预设映射各主机端口并一键保存热重载。
+- **后台 3 处优雅启停**：侧边栏左下角状态胶囊、设置页「后台与自启 → 后台服务运行状态」总开关、系统托盘菜单。关闭主窗口仅隐藏到托盘，托盘退出仅关闭桌面端、**保持后台继续运行**。
+- **误改快速回退**：任何保存都会自动留下配置快照（默认保留 10 步），误改后到「设置 → 配置与改动历史」点击**「一键撤销上一步」**或恢复任意历史快照即可原子热生效。
+- **版本升级提醒**：升级时务必同时替换后台与桌面端——先在桌面或托盘停止旧后台并退出旧桌面，再启动新版本。
 
-源码及核心 CLI 名为 `displaykvm`（入口 `cmd/displaykvm`）；桌面候选中的 CLI 名为 `displaykvm-cli`。完整命令列表与归档组成见[使用指南](docs/usage/README.md)和[包装说明](packaging/README.md)。
+### 3. CLI 速览
 
-### 3. 高级与排障：手动配置与命令行启动
-
-<details>
-<summary>手动准备配置或显式通过命令行启动后台</summary>
-
-后台离线时也可打开桌面「设置」，通过原生文件对话框新建、打开或另存完整设置文件（`configuration` 版本为 3，向后兼容可选的 `desktop.theme`、`desktop.hotkeys` 与 `schedules[].action`；脱敏字段片段见[配置契约](docs/contracts.md#文章参数与绑定字段示例)）。
-
-如需指定非默认配置文件路径或进行终端排障，可使用完整设置文件的**绝对路径**手动启动后台（需与桌面客户端在同一用户及配置环境中运行；桌面工作台离线卡片的「手动命令行启动（高级）」折叠区亦提供快捷复制）：
+核心/源码 CLI 名为 `displaykvm`（桌面候选包内为 `displaykvm-cli` / `displaykvm-cli.exe`）。完整命令与三平台示例见 [CLI 完整参考](docs/usage/cli.md)。
 
 ```sh
-# macOS Apple Silicon
-DisplayKvm.app/Contents/MacOS/displaykvmd -settings '/absolute/settings.json'
+# 查看设备、运行状态与实时探测
+displaykvm list
+displaykvm --json status --probe
 
-# Linux
-./displaykvmd -settings '/absolute/settings.json'
+# 干跑验证后切屏，或发起后台托管 5 秒安全预览
+displaykvm switch --target TARGET_ID --group GROUP_ID --dry-run
+displaykvm switch --target TARGET_ID --group GROUP_ID
+displaykvm preview start --target TARGET_ID --group GROUP_ID
+
+# 通用 VCP 读写（支持 brightness / contrast / volume / mute 或 0x 十六进制码，显式允许 0）
+displaykvm vcp get --display DISPLAY_ID --code brightness
+displaykvm vcp set --display DISPLAY_ID --code volume --value 0
+
+# 离线配置校验与临时开启 CLI 文件日志排障（默认不生成 CLI 日志文件）
+displaykvm config check --file ~/.config/displaykvm/settings.json
+displaykvm --log-level debug --log-dir /tmp/dk-debug diagnose --display DISPLAY_ID
+```
+
+<details>
+<summary>进阶：手动准备配置并从终端显式启动后台</summary>
+
+如需指定自定义配置路径或终端排障，请传入完整设置文件的**绝对路径**（后台启动早期默认写 `<TempDir>/displaykvm/logs/displaykvmd.log`，加载配置后自动热切换至 `logging` 节配置）：
+
+```sh
+# macOS / Linux
+displaykvmd -settings '/absolute/path/to/settings.json'
 ```
 
 ```powershell
 # Windows (PowerShell)
-.\displaykvmd.exe -settings 'C:\Users\USERNAME\Documents\DisplayKvm\settings.json'
+.\displaykvmd.exe -settings 'C:\Users\USERNAME\.config\displaykvm\settings.json'
 ```
 
 </details>
 
+---
+
 ## 五秒输入测试
 
-保存目标后，在本机画面可见时可在「屏组与目标」点击预览已保存目标，或通过 CLI 执行 `displaykvm preview start`。后台按显示器逐屏读取测试前的真实输入、切到目标，并在五秒保持期后尝试恢复原输入。**从切换调用返回时起计时，目标验证读回耗时计入五秒；不是整个多屏测试共用五秒。**
+已保存目标支持在「目标与分组」或通过 `displaykvm preview start` 发起五秒安全预览：
 
-- 预读失败、缺少可靠读值或读取能力时不切换；原输入与目标相同则跳过。
-- 恢复前已读到原输入时无需再写；读到既非原输入、也非目标的第三个值时，不覆盖该输入。
-- 任一屏恢复失败、结果未知或出现冲突时，停止后续屏的测试。只有重新读回原输入，才显示恢复成功。
-- 计时和恢复由后台负责，页面关闭或重新加载不会取消；倒计时结束、请求超时或界面断线不能证明已经恢复。失联后只查询原测试会话（或运行 `displaykvm preview status`），不要重复发起测试。
+- 后台按显示器**逐屏**执行：先真实读取当前输入作为返回点 → 切换至目标输入 → 从切换返回起计时 5 秒（含验证读回耗时）→ 到期后尝试恢复原输入并再次读回确认。
+- 预读失败、无可靠读回能力或原输入已与目标相同时不盲目切换；恢复前若读到第三个未知输入值则报冲突且不覆盖；任一屏恢复失败/未知/冲突时停止后续屏。
+- 计时与恢复由后台托管，关闭页面不会取消；失联后请查询原会话（`displaykvm preview status`），不要重复发起。
+- macOS `lg_input_alt`、Windows AMD/NVIDIA LG 路径无可靠读回，不提供 5 秒自动回退预览。详情见 [五秒输入切换测试说明](docs/usage/input-preview.md)。
 
-若切走后 DDC/CI 控制通路断开，或后台被强杀、机器断电，自动恢复可能失败，需要通过显示器 OSD（屏幕菜单）手动切回。macOS `lg_input_alt`、Windows AMD/LG 及实验性 NVIDIA LG 路径均无可靠读回（返回 `unsupported_operation`），不提供五秒自动恢复预览，且失败不会自动回退标准 VCP（可在「显示器与端口」直接单屏测试，记为 `sent`）。使用前请阅读[五秒测试说明](docs/usage/input-preview.md)。
+---
 
 ## 构建与包装
 
 <details>
-<summary>展开源码开发、构建与打包步骤</summary>
+<summary>展开源码开发、三平台桌面构建与打包命令</summary>
 
-源码与构建入口要求 **Go `>= 1.26.10`** 工具链（可通过 `DISPLAYKVM_GO_VERSION` 显式锁定精确版本；历史 rc12 候选使用 Go 1.27.3 构建）。桌面是独立 Go 模块；生产构建（`-tags production`）依赖先由 Node.js / npm 通过 `desktop/build-frontend.sh` 生成 `desktop/uiassets/dist/` 静态前端产物（纯 Go 单测 `go -C desktop test ./...` 无需 Node.js）。macOS 桌面构建还需要 Xcode/Clang 和 CGO，脚本使用本机工具链（`GOTOOLCHAIN=local`）。
-
-以下 `go run` 示例用于源码开发。macOS 裸 `go run` 不会自动附带 `m1ddc`；程序不在 `.app` 内且未设置高级工具路径覆盖时，会报告缺少依赖。macOS 日常运行请优先使用完整 `.app` 与随包后台；源码高级路径覆盖见[完整使用说明](docs/usage/README.md)。
-
-创建并检查完整设置文件，按实际设备与校准结果填写配置：
+要求 **Go `>= 1.26.10`**（可用 `DISPLAYKVM_GO_VERSION` 锁定精确版本）。桌面端为独立 Go 模块；`-tags production` 生产构建需先使用 Node.js / npm 运行 `sh desktop/build-frontend.sh` 生成 `desktop/uiassets/dist/`（纯 Go 单测 `go -C desktop test ./...` 无需 Node.js）。macOS 桌面构建另需 Xcode/Clang 与 CGO（`GOTOOLCHAIN=local`）。
 
 ```sh
+# 1. 源码开发：生成、校验配置并启动后台与 CLI
 go run ./cmd/displaykvm config new --file '/absolute/settings.json'
 go run ./cmd/displaykvm config check --file '/absolute/settings.json'
-```
-
-使用完整设置文件的绝对路径启动后台：
-
-```sh
 go run ./cmd/displaykvmd -settings '/absolute/settings.json'
-```
-
-保持后台运行，在另一个终端使用 CLI：
-
-```sh
-go run ./cmd/displaykvm list
 go run ./cmd/displaykvm status --probe
-go run ./cmd/displaykvm vcp get --display DISPLAY_ID --code brightness
-go run ./cmd/displaykvm rules list
-go run ./cmd/displaykvm schedules list
-```
 
-macOS Apple Silicon 桌面可在本机构建后直接启动（将自动定位并拉起包内 `displaykvmd` 与 `m1ddc`；亦可先手动运行 `displaykvmd -settings '/absolute/settings.json'`）：
-
-```sh
+# 2. 构建并包装 macOS Apple Silicon 桌面候选
 sh desktop/build-frontend.sh
 sh desktop/build-macos.sh
-desktop/bin/DisplayKvm.app/Contents/MacOS/displaykvm
-```
+sh packaging/package.sh desktop --app desktop/bin/DisplayKvm.app --run-id local-desktop
 
-构建并包装核心候选（含 Linux 目标时需提供原生 `--linux-tools-run-id`；单构非 Linux 目标可省略）：
-
-```sh
+# 3. 构建并包装核心候选（Linux 目标另需原生 --linux-tools-run-id）
 sh build/build-core.sh --target darwin-arm64 --version 0.0.1-dev --run-id local-core
 sh packaging/package.sh core --run-id local-core
-```
 
-构建并包装 macOS 桌面候选：
-
-```sh
-sh desktop/build-frontend.sh
-sh desktop/build-macos.sh
-sh packaging/package.sh desktop \
-  --app desktop/bin/DisplayKvm.app \
-  --run-id local-desktop
-```
-
-在原生 Debian 12（amd64 / arm64）宿主构建并包装 Linux 桌面候选（需先安装 `build-essential`、`pkg-config`、`libgtk-3-dev`、`libwebkit2gtk-4.1-dev`、`libglib2.0-dev`、`libsoup-3.0-dev`、`libx11-dev` 并预取桌面模块缓存）：
-
-```sh
+# 4. 原生 Debian 12 (amd64/arm64) 构建并包装 Linux GTK3 桌面候选
 sh desktop/build-frontend.sh
 sh build/build-linux-desktop.sh --target linux-amd64 --version 0.0.1-dev --run-id local-linux-gui
-sh packaging/package.sh linux-desktop \
-  --app build/out/local-linux-gui/stage/displaykvm \
-  --run-id local-linux-desktop
+sh packaging/package.sh linux-desktop --app build/out/local-linux-gui/stage/displaykvm --run-id local-linux-desktop
 ```
 
-上面的命令不会在 macOS 或 Windows 上生成 Linux 随包工具载荷或原生 Linux GTK3 桌面二进制；Linux 构建需在对应架构的原生 Linux 宿主（或 Debian 12 CI 容器）执行。构建输出、缓存、原始验证记录和本地配置不纳入 Git。构建、单测或交叉编译通过仅证明软件可构建，不代表目标系统、CI Debian 12 构建或真实硬件已运行验证。详细前置条件、输出与参数见[构建说明](build/README.md)和[包装说明](packaging/README.md)。
+详细依赖与构建参数见 [构建说明](build/README.md) 与 [包装说明](packaging/README.md)。
 
 </details>
 
-## 文档与许可
+---
 
-- [文档索引](docs/README.md)
-- [完整使用说明](docs/usage/README.md)
-- [五秒测试说明](docs/usage/input-preview.md)
-- [故障排查](docs/troubleshooting.md)
-- [兼容与交付边界](docs/compatibility.md)
-- [构建说明](build/README.md)
-- [包装说明](packaging/README.md)
-- [贡献指南](CONTRIBUTING.md)
-- [项目许可](LICENSE)
+## 完整文档地图
 
-项目代码采用 [MIT License](LICENSE)。Go、Wails、React、m1ddc 等第三方组件保留各自许可证。分发时需保留第三方声明、许可证、源码材料、清单和校验文件；随包材料见 `packaging/` 和 `third_party/`，macOS 工具来源与许可见 `third_party/m1ddc/`。
+| 分类 | 文档 | 说明 |
+| --- | --- | --- |
+| **使用与操作** | [文档总索引](docs/README.md) | 全站文档入口与阅读路径 |
+| **使用与操作** | [桌面 UI 与功能总览](docs/usage/README.md) | 7 大模块、设置五分区、VCP、自动化、快捷键全覆盖 |
+| **使用与操作** | [三平台安装、权限与自启指南](docs/usage/platforms.md) | Windows / macOS / Linux 安装、I2C/DDC/驱动/依赖与自启详解 |
+| **使用与操作** | [配置、滚动日志与改动回退指南](docs/usage/logging-and-history.md) | `settings.json`、`logging` 节、纯文件清理、Undo 与防误丢 |
+| **使用与操作** | [CLI 完整命令参考](docs/usage/cli.md) | 全部子命令、退出码、JSON 信封与 `--log-level`/`--log-dir` |
+| **专题与安全** | [五秒输入切换测试](docs/usage/input-preview.md) | 安全预览状态机、恢复保证与链路限制 |
+| **专题与安全** | [Windows 候选程序说明](docs/usage/windows-candidate.md) | Windows 便携包布局、DXVA2/ADL/NVAPI、Mica 与验证边界 |
+| **排障与兼容** | [故障排查手册](docs/troubleshooting.md) | 日志定位、一键撤销恢复、原生诊断导出与常见错误速查 |
+| **排障与兼容** | [兼容与实测证据](docs/compatibility.md) | 平台能力矩阵、证据等级与诚实的未实机验收边界 |
+| **开发与工程** | [配置契约](docs/contracts.md) · [构建说明](build/README.md) · [包装说明](packaging/README.md) · [贡献指南](CONTRIBUTING.md) | 协议/字段契约、源码构建、候选打包与贡献规范 |
+
+## 许可
+
+本项目核心源码采用 [MIT License](LICENSE)。Go、Wails、React、`m1ddc` 及随包第三方工具保留各自许可证，分发时请随附 `packaging/` 与 `third_party/` 中的许可与来源清单。

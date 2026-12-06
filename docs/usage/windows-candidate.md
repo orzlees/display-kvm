@@ -1,49 +1,85 @@
-# DisplayKvm Windows 候选程序
+# DisplayKVM Windows 候选程序说明
 
-本候选集包含桌面界面、后台和命令行程序，amd64 与 arm64 分别提供，按 Windows 系统架构选择。候选包名为 `displaykvm-desktop-<version>-windows-<arch>.zip`；实际工件与下载状态见[发布记录](../releases.md)。
+本候选集包含桌面界面、后台守护进程和命令行程序，分别提供 `amd64` 与 `arm64` 架构归档。候选包名为 `displaykvm-desktop-<version>-windows-<arch>.zip`；实际工件与下载状态见 [发布记录](../releases.md)。
 
-## 运行条件
+> **真机验证声明**：Windows 候选目前已完成代码实现、主机侧行为回归单测与双架构交叉编译；**尚未在真实 Windows 硬件上完成运行、WebView2、Mica 材质、原生对话框、全局热键、登录自启及真实显示器切换的实机验收。**
 
-Windows 10 1803（OS build 17134）及以后。本地文件系统须支持配置锁使用的目录规则查询和后台端点替换；无法核验时程序会拒绝启动，不自动修改现有目录权限。桌面使用系统 WebView2 环境。
+---
 
-显示器需启用 DDC/CI，显示器、转接链路和驱动需支持输入源控制。程序使用 Windows 自带 DXVA2/User32 接口进行标准 VCP 切换与通用 VCP 读写（亮度/对比度/音量/静音），无需另装显示器控制工具；无法唯一匹配的显示器不会执行切换。
+## 一、运行条件与系统依赖
 
-当前候选已包含 NVIDIA LG 实验性私有输入通道（完整 EDID 校验上限与 AMD LG 路径均已放宽至 `4096B`，兼容多扩展块显示器）。该通道仅限 Windows amd64，需已安装 NVIDIA 驱动及 Windows 系统目录 `System32` 中的 `nvapi64.dll`，并能唯一匹配 GDI 名称、完整 EDID、单 GPU 和单 bit 输出目标。它尚未在 NVIDIA 硬件验证，不支持可靠读回或五秒预览，也不会在失败后自动回退标准 VCP。
+- **系统基线**：**Windows 10 1803（OS build 17134）** 及以后；在 Windows 11 上启用原生 **Mica** 透明材质背景（浅/深双主题自适应，WebView2 根层透明透出系统材质）。
+- **WebView2 Runtime**：桌面端依赖系统 Microsoft Edge WebView2（Windows 11 默认自带；Windows 10 缺失时需先从微软官方安装）。
+- **本地文件系统与 ACL**：本地文件系统须支持目录大小写规则查询与后台端点替换；私有 IPC 运行目录（`%APPDATA%\DisplayKVM\`）与配置改动历史目录（`%APPDATA%\DisplayKVM\history\`）要求当前用户私有 SID/DACL，拒绝宽松权限、重解析点或异常所有者，且程序**不会**自动修改已有目录权限。
+- **显示器控制驱动**：
+  - **标准 VCP（`0x60`）与通用 VCP（亮度/对比度/音量/静音）**：直接调用 Windows 原生 `user32` / `dxva2`，无需另装第三方显示控制工具。显示器须开启 DDC/CI，且设备路径、显示源/目标与物理显示器句柄须唯一匹配（克隆屏或多物理句柄会拒绝控制）。
+  - **AMD LG 特殊协议（`lg_input_alt`）**：仅限 `amd64`，需已安装 AMD 显卡驱动（ADL），完整 EDID 校验上限 `4096B`（支持多扩展块 4K/HDR/DisplayID LG 屏）。
+  - **实验性 NVIDIA LG 特殊协议（`lg_input_alt`）**：仅限 `amd64`，需已安装 NVIDIA 驱动且 `System32` 存在 `nvapi64.dll`，并能唯一匹配 GDI 名称、完整 EDID（上限 `4096B`）、单 GPU 和单 bit 输出目标。两条 LG 路径均无可靠读回、不支持五秒预览、失败不会自动回退标准 VCP，且尚未在真机验证。
 
-## 文件布局
+---
 
-`displaykvm.exe`：桌面界面；`displaykvmd.exe`：后台；`displaykvm-cli.exe`：命令行。三者位于同一目录，必须来自同一个版本、架构和源码构建。核心包中原有的 `displaykvm.exe` 是命令行，复制进入桌面候选时更名为 `displaykvm-cli.exe`；不要用核心包中的同名文件覆盖桌面界面。Windows 文件名大小写不敏感，不能以大小写区分桌面与命令行程序。
+## 二、文件布局与默认路径
 
-解压到同一受支持的本地目录，保留三程序及许可证、清单和校验文件。桌面通过同一用户配置环境中的端点连接后台。
+将压缩包解压到受支持的本地磁盘目录，保持三个同版本、同架构程序在同一目录，并保留随附许可证、清单与 `SHA256SUMS` 校验文件：
 
-## 启动与停止
+- `displaykvm.exe`：桌面控制台界面
+- `displaykvmd.exe`：本机后台守护进程
+- `displaykvm-cli.exe`：命令行客户端（核心包中原名 `displaykvm.exe` 为 CLI，打包进桌面候选时更名为 `displaykvm-cli.exe`；**切勿**用核心包的 `displaykvm.exe` 覆盖桌面程序）
 
-直接从资源管理器打开 `displaykvm.exe` 时，若未检测到正在运行的本机后台，桌面会自动拉起同目录的 `displaykvmd.exe`（优先读取已保存的登录启动配置路径；否则自动复用或初始化默认配置 `~/.config/displaykvm/settings.json`，在 Windows 上对应 `%USERPROFILE%\.config\displaykvm\settings.json`）。两者须在同一 Windows 用户下运行。
+### Windows 默认数据与日志路径
 
-关闭主窗口仅隐藏至系统托盘，从托盘退出桌面程序也不会停止后台。需要停止或重新启动后台时，可直接通过以下任一入口优雅操作：
+| 类型 | 默认路径 |
+| --- | --- |
+| **完整配置文件** | `%USERPROFILE%\.config\displaykvm\settings.json` |
+| **默认滚动日志目录** | `%TEMP%\displaykvm\logs`（含 `displaykvmd.log`、`desktop.log`） |
+| **配置改动历史目录** | `%APPDATA%\DisplayKVM\history\<hash>\` |
+| **私有 IPC 运行目录** | `%APPDATA%\DisplayKVM\` |
 
-- 桌面**侧边栏底部状态胶囊**的停止 / 一键启动按钮；
-- **设置页「后台服务运行状态」**开关；
-- **系统托盘**菜单中的「停止后台服务」/「启动后台服务」。
+---
 
-若当前连接的是外部手动启动的旧版后台（不支持 `shutdown` 管理 RPC），仍需在启动它的终端按 `Ctrl+C` 或在任务管理器结束进程。
+## 三、启动、停止、日志与排障
 
-### 手动启动
+### 1. 直接启动桌面（推荐）
 
-如需在调试或验证时显式指定自定义配置路径，可先准备一份完整的 `displaykvm-settings/v1` 设置文件（字段示例见[配置契约](../contracts.md#文章参数与绑定字段示例)），在解压目录打开 PowerShell 将示例替换为实际绝对路径：
+双击或在 PowerShell 运行 `.\displaykvm.exe`。若未检测到运行中后台，桌面会自动定位同目录 `displaykvmd.exe`，复用登录启动配置或自动初始化 `%USERPROFILE%\.config\displaykvm\settings.json`，并以脱离方式拉起后台（双方须在同一 Windows 用户会话下运行）。
+
+### 2. 优雅停止与驻留
+
+- 关闭主窗口仅隐藏至系统托盘；从托盘退出桌面程序**不会**停止后台。
+- 需要启停后台时，可通过以下任一入口优雅操作：
+  1. 桌面侧边栏左下角状态胶囊
+  2. 「设置 → 后台与自启 → 后台服务运行状态」开关
+  3. 系统托盘菜单「停止后台服务」/「启动后台服务」
+- 若系统中正在运行外部启动的旧版后台（不支持 `shutdown` RPC），请在原终端按 `Ctrl+C` 或在任务管理器结束旧进程后再启动新版。
+
+### 3. 手动启动与 CLI 排障
+
+如需在 PowerShell 中指定自定义配置路径手动启动后台或使用 CLI（含临时文件日志排障）：
 
 ```powershell
-.\displaykvmd.exe -settings 'C:\path\displaykvm-settings.json'
+# 手动启动后台（传入完整配置文件绝对路径）
+.\displaykvmd.exe -settings "$env:USERPROFILE\.config\displaykvm\settings.json"
+
+# 检查配置与实时状态
+.\displaykvm-cli.exe config check --file "$env:USERPROFILE\.config\displaykvm\settings.json"
+.\displaykvm-cli.exe --json status --probe
+
+# 仅本次命令开启 debug 临时日志文件（默认不创建 CLI 日志文件）
+.\displaykvm-cli.exe --log-level debug --log-dir "$env:TEMP\dk-trace" diagnose
+
+# 实时追踪后台与桌面日志
+Get-Content -Path "$env:TEMP\displaykvm\logs\displaykvmd.log" -Tail 100 -Wait
+Get-Content -Path "$env:TEMP\displaykvm\logs\desktop.log" -Tail 100 -Wait
 ```
 
-前台手动运行 `displaykvmd.exe` 时，再打开 `displaykvm.exe` 会直接连接该后台；需要停止前台终端中的后台时，除使用界面/托盘优雅停止外，也可在终端按 `Ctrl+C`。
+在桌面「诊断中心」点击**「导出脱敏报告」**会唤起 Windows 原生「另存为」对话框保存脱敏 JSON 诊断包；配置误改时可在「设置 → 配置与改动历史」点击**「一键撤销上一步」**立即回退。
 
-登录启动由用户在现有启动设置中分别启用后台和桌面。该功能在当前用户登录后生效，不是登录前系统服务；若仅启用桌面登录自启，桌面静默启动后未检测到运行中后台时也会尝试自动拉起同目录 `displaykvmd.exe`。
+### 4. 当前用户登录自启
 
-登录项使用当前用户的 HKCU Run，只管理本应用值。路径或文件身份不符合安全校验时会拒绝设置；请保留原始文件布局。Windows 原生登录行为、驱动、WebView2、睡眠唤醒与真实硬件仍需实机验收。
+在「设置 → 后台与自启」或通过 `.\displaykvm-cli.exe startup` 分别启用后台与桌面登录自启。登录项写入当前用户 `HKCU` Run，仅管理本应用条目且在当前用户登录后生效（不是登录前系统服务）；路径或文件身份不符合安全校验时会拒绝写入，请勿移动或拆散三程序目录。
 
-## 验证范围
+---
 
-本轮包含主机侧行为回归及 Windows 交叉编译。Windows 实机中的显示器控制、权限、互斥、端点替换、桌面与 WebView2 运行仍未验证。候选集供上述后续验证使用，不能据编译成功承诺所有显示器或链路可用。
+## 四、验证范围
 
-许可文件和 SHA256SUMS 校验清单随候选集提供。
+当前仅完成主机侧行为回归及 Windows 双架构交叉编译，**Windows 实机上的显示器控制、权限/ACL、互斥锁、端点替换、Mica、WebView2、全局热键与登录自启均未实机验收**。完整边界见 [兼容与实测证据](../compatibility.md)。

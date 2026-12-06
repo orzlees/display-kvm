@@ -1,57 +1,118 @@
-# 故障排查
+# 故障排查手册
 
-先保留可行动的终端错误，并删除端点令牌、个人路径、序列号等私有信息。不要公开私有运行目录的原始文件或完整外部工具输出。
+排查或反馈问题时，请优先使用**纯文件滚动日志**、**一键撤销历史回退**与**原生脱敏诊断报告导出**三套内建能力。对外提交问题单前，务必删除个人目录名、序列号、端点令牌或完整外部工具原始输出。
 
-| 现象 | 优先核查 |
-| --- | --- |
-| CLI/桌面连接失败 | 后台是否已启动（或桌面自动拉起失败）、客户端是否同一用户、端点是否为当前后台、运行目录属主和权限是否正确 |
-| 桌面自动拉起/停止后台失败 | 同目录是否存在可执行 `displaykvmd` / `displaykvmd.exe`、默认配置 `~/.config/displaykvm/settings.json` 是否可读写与有效、是否混跑旧版外部后台（不支持 `shutdown` RPC） |
-| 外部工具不可用 | 设置文档 `runtime.tool_path`（及 Linux 下 `busctl_path`/`udevadm_path`）是否为真实可执行文件绝对路径，平台与工具是否匹配；不会自动搜索 `PATH`（macOS 应用包自动定位同目录 `m1ddc`） |
-| 能枚举但无法切换/读回 | 显示器 OSD 是否开启 DDC/CI、工具返回错误（如 `DDC communication failure`）、总线权限、扩展坞/DP 分支芯片链路、LG 显示器是否需改用 `lg_input_alt` |
-| 输入显示 `unknown` | 当前没有足够的读回证据（`lg_input_alt` 等特殊路径无可靠读回）；发送回执不能替代读回或实际画面确认 |
-| 规则无动作或引擎提示未运行 | `rules` 与 `schedules` 是否全为空（按需待机属正常状态）、规则是否已保存生效、实际事件能力是否可用、事件名/属性是否匹配；`accepted` 只表示接收 |
-| 日程或配置不能保存 | 后台是否以可写单份设置文件 `-settings` 启动、是否混用旧版后台、文件及父目录是否可写、是否被写锁占用或运行代已变化 |
-| 日程未触发 | 启用状态、目标、`HH:MM`、明确 IANA 时区、`action` 直连或 `timer` 规则配置、后台真实下次触发，以及固定 `skip` 和恢复来源限制 |
+---
 
-macOS/Linux 私有运行目录应归当前用户所有，目录权限 0700、私有文件 0600。不要对整个配置树或系统设备执行递归放宽权限。Windows 当前的传输和私有 IPC 保护边界见[兼容表](compatibility.md)。
+## 一、利用双端日志文件与 CLI 临时日志定位问题
 
-## 桌面自动拉起或停止后台失败
+DisplayKVM 不内嵌应用内实时日志查看器，所有运行日志直接落盘为本地滚动文件（自动脱敏常见敏感令牌）。
 
-- **自动拉起失败**：桌面端离线启动时会依次检查已保存的登录启动配置路径或默认 `~/.config/displaykvm/settings.json`，并在同目录（macOS 应用包 `Contents/MacOS/`、Windows/Linux 解压目录）查找 `displaykvmd` / `displaykvmd.exe`（未找到时回退 `PATH`）。若拉起失败，先确认随包 `displaykvmd` 存在且具备可执行权限、完整设置文件可通过 `displaykvm config check` 校验；必要时在终端手动运行 `displaykvmd -settings ~/.config/displaykvm/settings.json`（Windows 替换对应绝对路径）观察具体退出原因。
-- **停止后台失败**：桌面侧边栏按钮、设置页「后台服务运行状态」开关与系统托盘「停止后台服务」均通过 `shutdown` 管理 RPC 优雅停止后台。若提示当前后台版本不支持远程停止，通常是因为系统中正在运行**旧版外部 `displaykvmd` 进程（不支持 `shutdown` RPC）**；请在对应终端按 `Ctrl+C` 或通过活动监视器/任务管理器结束旧进程后，再重新启动新版后台。若停止超时，等待数秒让后台清理端点并释放 `instance.lock` 后再试。
+### 1. 打开并查看双端日志
 
-## Apple Silicon Mac 报 `DDC communication failure`
+1. 在桌面端打开 **「设置 → 日志」**（快捷键 `Cmd/Ctrl + ,`），点击**「打开日志目录」**直接打开当前生效目录。
+2. 关键活跃日志文件：
+   - **`displaykvmd.log`**：后台守护进程日志（配置加载、DDC/CI 调用、切屏、5 秒预览、规则引擎、定时日程、IPC）。
+   - **`desktop.log`**：桌面端日志（后台自动拉起、页面接口、全局热键注册、原生对话框、主题/托盘）。
+3. 排查隐蔽问题时，在「设置 → 日志」将日志级别临时调为 **`debug`** 并保存（**双端热生效，无需重启**），复现问题后查看最新日志，排查完毕再改回 **`warn`** 或 **`info`**。
 
-- 先通过显示器物理 OSD 菜单确认已开启 **DDC/CI**。
-- 许多雷电/USB-C 扩展坞、KVM 切换器或内置 DP 分支芯片（MST/Hub）的转接器会拦截或丢弃 I2C/DDC 指令，导致 `m1ddc` 返回 `DDC communication failure`。建议改用**直连 USB-C → DisplayPort / HDMI 线缆**绕过扩展坞和分支芯片复测。
+默认日志目录终端快速追踪命令：
 
-## LG 显示器标准 `VCP 0x60` 切不动
+```sh
+# macOS
+tail -n 120 -f "${TMPDIR}displaykvm/logs/displaykvmd.log"
 
-- 部分 LG 显示器不响应标准 MCCS `VCP 0x60` 切换，或切换后写后读回值仍保持不变。
-- 请在桌面「显示器与校准 → 输入端口与测试」中将输入协议切换为 **`lg_input_alt`（LG 专用输入协议）**，使用内置预设（`144` HDMI 1、`145` HDMI 2、`208` DisplayPort 1、`209` DisplayPort 2、`210` USB-C / DP 3）直接点击测试（无需先绑定目标主机）。
-- `lg_input_alt` 路径无可靠输入读回且不支持 5 秒自动回退预览，测试前请确认可通过显示器物理 OSD 恢复可见输入。
+# Linux
+tail -n 120 -f "${TMPDIR:-/tmp}/displaykvm/logs/displaykvmd.log"
+```
 
-## 规则引擎提示未运行（空规则/空日程按需待机）
+```powershell
+# Windows (PowerShell)
+Get-Content -Path "$env:TEMP\displaykvm\logs\displaykvmd.log" -Tail 120 -Wait
+```
 
-- 当设置文档中 `rules` 与 `schedules` **均为空**时，后台采用按需待机策略，不会启动自动化规则引擎；此时自动化页提示引擎未运行且事件模拟器不可用属于正常现象，并非后台故障。
-- 只要在桌面「自动化中心」或通过 CLI 添加并保存任意一条规则或定时日程，后台会通过热重载自动启动规则引擎。
+### 2. CLI 临时排障日志（不污染 `--json` 输出）
 
-## 配置加载失败
+CLI 默认不写日志文件；排查某条具体命令时，可显式传入 `--log-level` 与 `--log-dir` 临时记录 `displaykvm.log`：
 
-先停止后台（可通过桌面设置页/侧边栏/托盘优雅停止，或终端 `Ctrl+C`）、保留设置文件备份，再做只读校验。DisplayKVM 已统一使用单份完整设置文档（`-settings`，默认 `~/.config/displaykvm/settings.json`，内含版本 3 `configuration` 与 `rules`、`schedules`、`runtime`、`desktop`），可直接整份离线校验：
+```sh
+displaykvm --json --log-level debug --log-dir /tmp/dk-trace diagnose --display DISPLAY_ID
+```
+
+---
+
+## 二、配置误改快速恢复（一键撤销与历史回退）
+
+如果在修改显示器映射、规则、日程、热键或日志配置后出现异常，**切勿手动删除整份 `settings.json`**：
+
+1. 打开桌面 **「设置 → 配置与改动历史」**。
+2. 点击卡片右上角**「一键撤销上一步（Undo Last Change）」**，立即将配置原子回退至上一次保存前的状态并热生效。
+3. 如需回到更早的版本，在下方历史快照列表中按来源标签与改动摘要找到目标条目，点击**「恢复」**即可。
+4. 每次回退前都会自动留存一条「回退前备份（`history_restore`）」，即使误回退也可再次撤销。
+5. 若手改 `settings.json` 导致后台无法启动，请先停止后台、备份原文件，运行只读校验定位出错字段：
 
 ```sh
 displaykvm config check --file ~/.config/displaykvm/settings.json
 ```
 
-源码开发时将 `displaykvm` 替换为 `go run ./cmd/displaykvm`，桌面候选包内使用 `displaykvm-cli`。请按校验或启动错误修复实际字段后重新启动，不要直接删除整份配置以掩盖错误。
+---
 
-## 保存结果或提交结果不明
+## 三、导出脱敏诊断报告（原生「另存为」）
 
-桌面端配置、规则与日程保存已封装为一键落盘并在后台常驻单端口原子热重载；CLI 场景仍提供两阶段 `prepare` / `apply` / `query` 提交。无论哪种方式，发生超时或断连时都应分别核对“已落盘”和“已生效”：原子替换后发生错误时文件可能已经保存，不能据错误提示直接推断未落盘。CLI 提交结果不明时按原提交 ID 执行 `query` 核查，不重复应用；等待取消也不会撤回已发送的物理动作。
+1. 打开桌面 **「诊断中心」**（`Cmd/Ctrl + 6`）。
+2. 先运行「后台诊断」或对异常显示器运行「单屏诊断」。
+3. 点击**「导出脱敏报告」**，在操作系统原生「另存为」对话框中选择保存路径（默认建议 `displaykvm-diagnostics-<timestamp>.json`）。
+4. 反馈问题时附带该脱敏 JSON 与最小复现步骤，并明确区分设备枚举、发送回执、读回值与实际画面结果（参见 [兼容与实测证据](compatibility.md#三证据等级)）。
 
-完整设置文件无法严格重读时后台会停止相关运行能力。请先停止后台、保留设置文件备份并按错误修复，再重新启动；不要把旧轮次或旧界面状态当作恢复成功。
+---
 
-## 切错输入与兼容反馈
+## 四、常见故障速查表
 
-用显示器物理菜单恢复可见输入，核对设备绑定、校准依据和目标，不盲目重复试切换或套用输入代码。报告问题时区分枚举、发送、读回与实际画面证据，附脱敏后的最小复现步骤和[兼容记录](compatibility.md)所需信息。
+| 现象 | 优先核查项 |
+| --- | --- |
+| **CLI / 桌面无法连接后台** | 后台是否已启动（查看侧边栏状态胶囊或 `displaykvmd.log`）、是否同一操作系统用户、私有 IPC 目录属主与权限（macOS/Linux `0700`/`0600`；Windows 私有 DACL） |
+| **桌面自动拉起或停止后台失败** | 同目录是否存在可执行 `displaykvmd` / `displaykvmd.exe`、`settings.json` 是否通过 `config check`、是否混跑旧版外部后台（不支持 `shutdown` RPC） |
+| **日志目录不可写或无法清理** | 自定义 `logging.dir` 是否为真实可写绝对路径（非符号链接目录）、尝试在「设置 → 日志」点击「恢复默认」回到 `<TempDir>/displaykvm/logs` |
+| **外部工具不可用** | `runtime.tool_path`（及 Linux `busctl_path`/`udevadm_path`）是否为真实可执行文件绝对路径且平台匹配；后台不搜索 `PATH`（macOS 应用包自动定位同目录 `m1ddc`） |
+| **Linux 无法探测/切换显示器** | 是否加载 `i2c-dev`、当前用户是否具备 `/dev/i2c-*` 权限（如 `i2c` 组并已重新登录）、`ddcutil detect` 是否正常、系统是否具备 GTK 3 与 WebKit2GTK 4.1（桌面端） |
+| **Windows 无法启动或无法控屏** | 系统是否 >= Windows 10 1803、是否安装 WebView2 Runtime、本地盘是否支持 ACL/端点替换、显示器是否非克隆且句柄唯一 |
+| **Apple Silicon 报 `DDC communication failure`** | 显示器 OSD 是否开启 DDC/CI、是否经过扩展坞或 DP 分支芯片（MST/Hub），改用直连 USB-C→DP / HDMI 线缆复测 |
+| **LG 显示器标准 `VCP 0x60` 切不动** | 在「显示器 → 输入端口与测试」切换为 **`lg_input_alt`**（内置 `144/145/208/209/210` 预设）免绑目标直测 |
+| **输入显示 `unknown`** | 缺少可靠读回证据（如 `lg_input_alt` 或切走后 DDC 失联）；`sent` 回执不代表已验证画面出现 |
+| **规则引擎提示未运行 / 无动作** | `rules` 与 `schedules` 全为空时按需待机属正常；确认已保存生效、事件能力可用、过滤字段匹配 |
+| **全局热键显示冲突或受限** | 组合键已被系统或其他应用占用（更换组合键），或 Linux Wayland 会话 Portal 受限；后台停止时全局热键暂停 |
+| **应用内快捷键无反应** | 当前焦点在输入框/下拉框/IME 组合态、正在录制全局热键或模态确认窗已打开时会自动屏蔽，点空白区后重试 |
+| **配置或日程不能保存** | 后台是否以可写 `-settings` 启动、父目录是否可写、是否被锁占用或运行代已变化 |
+
+---
+
+## 五、专项深度排障指引
+
+### 1. 桌面自动拉起或停止后台失败
+
+- **自动拉起失败**：桌面离线启动时依次查找登录启动配置或默认 `~/.config/displaykvm/settings.json`，并在同目录查找 `displaykvmd` / `displaykvmd.exe`（未找到时回退 `PATH`）。先查看 `desktop.log` 与 `displaykvmd.log`，确认 `displaykvmd` 存在且可执行、`settings.json` 通过 `displaykvm config check`；必要时在终端手动执行 `displaykvmd -settings /absolute/settings.json` 观察退出信息。
+- **停止后台失败**：若提示后台不支持远程停止，通常是因为系统中运行着**旧版外部 `displaykvmd`（不支持 `shutdown` RPC）**。请在对应终端按 `Ctrl+C` 或在活动监视器/任务管理器结束旧进程后重启新版；若停止超时，等待数秒待其释放 `instance.lock` 后重试。
+
+### 2. Apple Silicon Mac 报 `DDC communication failure`
+
+- 确认显示器物理 OSD 菜单已开启 **DDC/CI**。
+- 多数雷电/USB-C 扩展坞、KVM 切换器或带 DP MST/分支芯片的转接器会拦截 I2C/DDC 指令；请先用**直连 USB-C → DP / HDMI 线缆**绕过中转设备复测。
+
+### 3. LG 显示器标准 `VCP 0x60` 无效或读回不变
+
+- 部分 LG 显示器不响应 MCCS `VCP 0x60`。请在「显示器 → 输入端口与测试」改选 **`lg_input_alt`（LG 专用输入协议）**，使用内置预设（`144` HDMI 1、`145` HDMI 2、`208` DP 1、`209` DP 2、`210` USB-C / DP 3）直接点击单屏测试（无需先绑目标）。
+- `lg_input_alt` 无可靠读回且不支持 5 秒自动回退预览，测试前确保可通过显示器物理 OSD 手动切回。
+
+### 4. Linux I2C 权限与桌面运行库排查
+
+- 验证内核模块与普通用户权限：`lsmod | grep i2c_dev`、`ls -l /dev/i2c-*`、`ddcutil detect`。若提示 `Permission denied`，请将当前用户加入 `i2c` 组并重新登录（不要对 `/dev/i2c-*` 执行 `chmod 777`）。
+- 桌面端启动报缺少共享库时，请确认已安装系统 GTK 3 与 WebKit2GTK 4.1 运行库（Debian 12 为 `libgtk-3-0`、`libwebkit2gtk-4.1-0`、`libsoup-3.0-0`）。
+
+### 5. 规则引擎提示未运行（按需待机）
+
+- 当 `rules` 与 `schedules` 均为空时，后台按需待机不启动规则引擎，此时事件模拟器不可用属正常设计。保存任意一条规则或定时任务后，热重载会自动拉起规则引擎。
+
+### 6. 保存或 CLI 提交结果不明 / 切错输入
+
+- 无论桌面热重载保存还是 CLI 两阶段 `prepare` / `apply` / `query`，若遇超时或断连，切勿盲目重试有副作用操作：CLI 提交请按原 `--commit` 执行 `query` 核查“已落盘”与“已生效”，五秒预览失联请执行 `displaykvm preview status`。
+- 切错输入后请立即使用显示器物理 OSD 恢复可见画面，再核对设备绑定与校准值。
