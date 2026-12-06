@@ -6,13 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"sync"
 
 	"github.com/orzlee/displayKvm/desktop/app"
 	"github.com/orzlee/displayKvm/desktop/app/presentation"
-	coreclient "github.com/orzlee/displayKvm/internal/client"
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/model"
 )
@@ -20,6 +20,7 @@ import (
 type targetsModule struct {
 	mu                sync.Mutex
 	service           *app.Service
+	commits           *commitPipeline
 	draft             *config.Config
 	base              config.Config
 	generation        model.RuntimeGeneration
@@ -36,8 +37,8 @@ type targetsModule struct {
 	previewError      *presentation.Diagnostic
 }
 
-func newTargetsModule(service *app.Service) *targetsModule {
-	return &targetsModule{service: service}
+func newTargetsModule(service *app.Service, commits *commitPipeline) *targetsModule {
+	return &targetsModule{service: service, commits: commits}
 }
 
 func (s *Server) registerTargetRoutes() {
@@ -84,19 +85,19 @@ type targetPreviewView struct {
 }
 
 type targetsStateResponse struct {
-	Connected    bool                                     `json:"connected"`
-	Ready        bool                                     `json:"ready"`
-	Generation   model.RuntimeGeneration                  `json:"generation"`
-	Revision     uint64                                   `json:"revision"`
-	Dirty        bool                                     `json:"dirty"`
-	CanReload    bool                                     `json:"can_reload"`
-	Displays     []model.Display                          `json:"displays"`
-	InputSchemes []model.InputScheme                      `json:"input_schemes"`
-	Groups       []model.Group                            `json:"groups"`
-	Targets      []model.Target                           `json:"targets"`
-	Presence     map[model.DisplayID]targetPresenceView   `json:"presence"`
-	Commit       *targetCommitView                        `json:"commit,omitempty"`
-	Preview      targetPreviewView                        `json:"preview"`
+	Connected    bool                                   `json:"connected"`
+	Ready        bool                                   `json:"ready"`
+	Generation   model.RuntimeGeneration                `json:"generation"`
+	Revision     uint64                                 `json:"revision"`
+	Dirty        bool                                   `json:"dirty"`
+	CanReload    bool                                   `json:"can_reload"`
+	Displays     []model.Display                        `json:"displays"`
+	InputSchemes []model.InputScheme                    `json:"input_schemes"`
+	Groups       []model.Group                          `json:"groups"`
+	Targets      []model.Target                         `json:"targets"`
+	Presence     map[model.DisplayID]targetPresenceView `json:"presence"`
+	Commit       *targetCommitView                      `json:"commit,omitempty"`
+	Preview      targetPreviewView                      `json:"preview"`
 }
 
 func cloneFullConfig(cfg config.Config) (config.Config, error) {
@@ -224,21 +225,6 @@ func (m *targetsModule) viewLocked() targetsStateResponse {
 	return resp
 }
 
-func (m *targetsModule) previewViewLocked() targetPreviewView {
-	pv := targetPreviewView{
-		SessionID: m.previewID,
-		Unknown:   m.previewUnknown,
-		Pending:   m.previewPending,
-		Error:     m.previewError,
-	}
-	if m.preview != nil {
-		cloned := m.preview.Clone()
-		pv.Status = &cloned
-		pv.Active = cloned.State == "queued" || cloned.State == "running"
-	}
-	return pv
-}
-
 func (m *targetsModule) ensureDraftEditableLocked(expectedRevision *uint64) error {
 	if m.draft == nil {
 		return &apiError{status: http.StatusConflict, code: model.CodeDaemonUnavailable, message: "尚未读取后台配置，请先重新加载"}
@@ -265,7 +251,9 @@ func (s *Server) handleTargetsGet(w http.ResponseWriter, r *http.Request) {
 		staleClean := m.draft != nil && !m.dirtyLocked() && m.commit == nil &&
 			s.service.Snapshot().Generation != m.deviceGeneration
 		if m.draft == nil || appliedDone || staleClean {
-			_ = m.loadLocked(r.Context(), false)
+			if err := m.loadLocked(r.Context(), false); err != nil {
+				slog.Debug("刷新目标与屏组快照失败，返回已有视图", "error", err)
+			}
 		}
 	}
 	s.writeJSON(w, http.StatusOK, m.viewLocked())
@@ -538,587 +526,10 @@ func (s *Server) handleTargetsDiscard(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, m.viewLocked())
 }
 
-func (s *Server) handleTargetsPrepare(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Generation model.RuntimeGeneration `json:"generation"`
-		Revision   *uint64                 `json:"revision,omitempty"`
-	}
-	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	m := s.targets
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.ensureDraftEditableLocked(req.Revision); err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	if req.Generation != m.generation {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "expected_generation", message: "后台运行代已变更，草稿保留但不能直接提交，请刷新后再核对"})
-		return
-	}
-	if err := m.draft.Validate(); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	current, err := m.service.ManagementSnapshot(r.Context())
-	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	if current.Generation != m.generation {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "expected_generation", message: "后台配置在编辑期间已变更，草稿已保留"})
-		return
-	}
-	var encoded bytes.Buffer
-	if err := config.Encode(&encoded, *m.draft); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	commitID, err := coreclient.NewCommitID(m.generation)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	// 发送 Prepare 前先登记原 CommitID，防应答丢失时重复创建第二次提交。
-	m.commit = &model.CommitStatus{
-		ID:                 commitID,
-		Kind:               model.ManagementPrepareConfig,
-		Phase:              model.CommitUnknown,
-		PreparedGeneration: m.generation,
-	}
-	m.applySent = false
-	response, err := m.service.Management(r.Context(), model.ManagementRequest{
-		Action:             model.ManagementPrepareConfig,
-		ExpectedGeneration: m.generation,
-		CommitID:           commitID,
-		Data:               encoded.Bytes(),
-	})
-	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeOf(err), message: "预备提交结果未知，请查询原提交编号", cause: err})
-		return
-	}
-	if response.Commit == nil || response.Commit.ID != commitID || response.Commit.Kind != model.ManagementPrepareConfig ||
-		response.Generation != m.generation || response.Commit.PreparedGeneration != m.generation || response.Commit.Phase != model.CommitAccepted {
-		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回有效的 accepted 预备回执"})
-		return
-	}
-	commitCopy := *response.Commit
-	m.commit = &commitCopy
-	m.revision++
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
-}
-
-func (s *Server) handleTargetsCommitCancel(w http.ResponseWriter, r *http.Request) {
-	var empty struct{}
-	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &empty) {
-		return
-	}
-	m := s.targets
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.commit == nil {
-		s.writeJSON(w, http.StatusOK, m.viewLocked())
-		return
-	}
-	// 仅允许取消尚未发起 Apply 的 accepted 预备记录，并且 100% 保留当前草稿编辑内容不丢失。
-	if m.applySent || m.commit.Phase != model.CommitAccepted {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "当前提交已进入应用或未知状态，不能本地取消，请先查询结果"})
-		return
-	}
-	m.commit = nil
-	m.revision++
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
-}
-
-func (s *Server) handleTargetsApply(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Generation model.RuntimeGeneration `json:"generation"`
-		CommitID   model.RequestID         `json:"commit_id"`
-		Confirmed  bool                    `json:"confirmed"`
-	}
-	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	m := s.targets
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !req.Confirmed || m.commit == nil || m.applySent || m.commit.Phase != model.CommitAccepted ||
-		m.commit.ID != req.CommitID || m.commit.PreparedGeneration != m.generation || req.Generation != m.generation {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "当前没有可应用的有效预备提交，请核对提交编号与确认状态"})
-		return
-	}
-	commitID := m.commit.ID
-	m.applySent = true
-	m.commit = &model.CommitStatus{
-		ID:                 commitID,
-		Kind:               model.ManagementPrepareConfig,
-		Phase:              model.CommitUnknown,
-		PreparedGeneration: m.generation,
-	}
-	response, err := m.service.Management(r.Context(), model.ManagementRequest{
-		Action:             model.ManagementApplyCommit,
-		ExpectedGeneration: m.generation,
-		CommitID:           commitID,
-		Confirmed:          true,
-	})
-	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeOf(err), message: "应用结果未知，请查询原提交编号而非重试", cause: err})
-		return
-	}
-	if response.Commit == nil || response.Commit.ID != commitID || response.Commit.Kind != model.ManagementPrepareConfig {
-		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回匹配的提交回执"})
-		return
-	}
-	settled, synced := settleHotReloadCommit(r.Context(), m.service, commitID, response)
-	if settled.Commit != nil && settled.Commit.ID == commitID && settled.Commit.Kind == model.ManagementPrepareConfig {
-		response = settled
-	}
-	commitCopy := *response.Commit
-	m.commit = &commitCopy
-	if synced {
-		if newCfg, devGen, ok := m.service.ConfigSnapshot(); ok {
-			if clonedDraft, err := cloneFullConfig(newCfg); err == nil {
-				if clonedBase, err := cloneFullConfig(newCfg); err == nil {
-					m.draft = &clonedDraft
-					m.base = clonedBase
-				}
-			}
-			if newGen := m.service.ManagementGeneration(); newGen != "" {
-				m.generation = newGen
-			} else if commitCopy.EffectiveGeneration != "" {
-				m.generation = commitCopy.EffectiveGeneration
-			}
-			m.deviceGeneration = devGen
-		}
-	}
-	m.revision++
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
-}
-
-func (s *Server) handleTargetsCommitQuery(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		CommitID model.RequestID `json:"commit_id"`
-	}
-	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	m := s.targets
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.commit == nil || req.CommitID != m.commit.ID {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "commit_id", message: "只能查询本页面登记的原提交编号"})
-		return
-	}
-	if !m.service.Snapshot().Connected {
-		if err := m.service.Reconnect(r.Context()); err != nil {
-			s.writeError(w, http.StatusServiceUnavailable, err)
-			return
-		}
-	}
-	response, err := m.service.Management(r.Context(), model.ManagementRequest{
-		Action:   model.ManagementCommitStatus,
-		CommitID: m.commit.ID,
-	})
-	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	if response.Commit == nil || response.Commit.ID != m.commit.ID || response.Commit.Kind != model.ManagementPrepareConfig {
-		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回匹配的提交状态"})
-		return
-	}
-	commitCopy := *response.Commit
-	m.commit = &commitCopy
-	if commitCopy.Saved != nil && *commitCopy.Saved && commitCopy.Effective != nil && *commitCopy.Effective && m.draft != nil {
-		if cloned, err := cloneFullConfig(*m.draft); err == nil {
-			m.base = cloned
-		}
-	}
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
-}
-
-func (s *Server) handleTargetsPreviewStart(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		TargetID model.TargetID `json:"target_id"`
-	}
-	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	m := s.targets
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.service == nil {
-		s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeDaemonUnavailable, message: "共享后台服务不可用"})
-		return
-	}
-	// 上一次预览尚在运行或结果未知时只查询状态，绝不重复发起第二次切换预览。
-	if m.previewPending || m.previewUnknown || (m.preview != nil && (m.preview.State == "queued" || m.preview.State == "running")) {
-		m.queryPreviewLocked(r.Context())
-		s.writeJSON(w, http.StatusOK, m.viewLocked())
-		return
-	}
-	if !m.previewChecked {
-		m.queryPreviewLocked(r.Context())
-		if m.previewUnknown || (m.preview != nil && (m.preview.State == "queued" || m.preview.State == "running")) {
-			s.writeJSON(w, http.StatusOK, m.viewLocked())
-			return
-		}
-	}
-	if m.dirtyLocked() {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "5 秒安全预览仅支持已保存的目标，请先保存当前草稿"})
-		return
-	}
-	snapshot, err := m.service.ManagementSnapshot(r.Context())
-	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	cfg, err := config.Load(bytes.NewReader(snapshot.Configuration))
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	var displays []model.DisplayID
-	for _, target := range cfg.Targets {
-		if target.ID == req.TargetID {
-			for _, in := range target.Inputs {
-				displays = append(displays, in.DisplayID)
-			}
-			break
-		}
-	}
-	if len(displays) == 0 {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "target_id", message: "所选目标尚未保存或没有已映射的显示器"})
-		return
-	}
-	reqID, err := coreclient.NewCommitID(snapshot.Generation)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	data, err := json.Marshal(model.ManagementPreviewStartData{
-		Request: model.SwitchRequest{
-			ID:         reqID,
-			TargetID:   req.TargetID,
-			DisplayIDs: displays,
-		},
-	})
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	m.previewID, m.preview, m.previewError = "", nil, nil
-	m.previewGeneration, m.previewPending, m.previewUnknown = snapshot.Generation, true, true
-	response, err := m.service.Management(r.Context(), model.ManagementRequest{
-		Action:             model.ManagementPreviewStart,
-		ExpectedGeneration: snapshot.Generation,
-		Data:               data,
-	})
-	if err != nil {
-		m.previewError = presentation.DiagnosticFromError(err)
-		m.queryPreviewLocked(r.Context())
-		s.writeJSON(w, http.StatusOK, m.viewLocked())
-		return
-	}
-	if err := m.acceptPreviewLocked(response); err != nil {
-		m.previewError = presentation.DiagnosticFromError(err)
-		m.queryPreviewLocked(r.Context())
-	}
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
-}
-
-func (s *Server) handleTargetsPreviewStatus(w http.ResponseWriter, r *http.Request) {
-	m := s.targets
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if id := r.URL.Query().Get("session_id"); id != "" {
-		if !model.ValidID(id) {
-			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "session_id", message: "预览会话编号无效"})
-			return
-		}
-		if id != m.previewID {
-			m.previewID, m.preview, m.previewGeneration = id, nil, ""
-		}
-	}
-	m.queryPreviewLocked(r.Context())
-	s.writeJSON(w, http.StatusOK, m.previewViewLocked())
-}
-
-func (m *targetsModule) queryPreviewLocked(ctx context.Context) {
-	m.previewUnknown = true
-	if m.service == nil {
-		m.previewError = presentation.DiagnosticFromError(model.NewError(model.CodeDaemonUnavailable, "共享后台服务不可用", nil))
-		return
-	}
-	if !m.service.Snapshot().Connected {
-		if err := m.service.Reconnect(ctx); err != nil {
-			m.previewError = presentation.DiagnosticFromError(err)
-			return
-		}
-	}
-	if m.previewGeneration == "" {
-		snapshot, err := m.service.ManagementSnapshot(ctx)
-		if err != nil {
-			m.previewError = presentation.DiagnosticFromError(err)
-			return
-		}
-		m.previewGeneration = snapshot.Generation
-	}
-	response, err := m.service.Management(ctx, model.ManagementRequest{
-		Action:             model.ManagementPreviewStatus,
-		ExpectedGeneration: m.previewGeneration,
-		SessionID:          m.previewID,
-	})
-	if err != nil {
-		m.previewError = presentation.DiagnosticFromError(err)
-		return
-	}
-	if response.Session == nil && m.previewID == "" && !m.previewPending && response.Generation == m.previewGeneration {
-		m.preview, m.previewError = nil, nil
-		m.previewChecked, m.previewUnknown = true, false
-		return
-	}
-	if err := m.acceptPreviewLocked(response); err != nil {
-		m.previewError = presentation.DiagnosticFromError(err)
-	}
-}
-
-func (m *targetsModule) acceptPreviewLocked(response model.ManagementResponse) error {
-	if response.Session == nil || response.Session.Kind != "input_preview" ||
-		response.Session.Generation != m.previewGeneration || response.Generation != m.previewGeneration ||
-		!model.ValidID(response.Session.ID) || (m.previewID != "" && response.Session.ID != m.previewID) {
-		return model.NewError(model.CodeInvalidRequest, "后台预览会话回执无效", nil)
-	}
-	m.previewID = response.Session.ID
-	var status model.InputPreviewStatus
-	if err := json.Unmarshal(response.Data, &status); err != nil || !validInputPreviewStatus(status) {
-		return model.NewError(model.CodeInvalidRequest, "后台预览状态负载无效", err)
-	}
-	m.preview, m.previewError = &status, nil
-	m.previewPending, m.previewUnknown, m.previewChecked = false, false, true
-	return nil
-}
-
-func validInputPreviewStatus(s model.InputPreviewStatus) bool {
-	switch s.State {
-	case "queued", "running", "completed", "failed", "cancelled":
-	default:
-		return false
-	}
-	switch s.Phase {
-	case "queued", "pre_read", "switching", "holding", "restoring", "finished":
-	default:
-		return false
-	}
-	if !model.ValidID(string(s.TargetID)) {
-		return false
-	}
-	for _, row := range s.Displays {
-		if !model.ValidID(string(row.DisplayID)) {
-			return false
-		}
-		switch row.SwitchStatus {
-		case "pending", "skipped", "verified", "unknown", "failed":
-		default:
-			return false
-		}
-		switch row.RestoreStatus {
-		case "pending", "not_needed", "restored", "unknown", "failed", "conflict":
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 func randomTargetItemID(prefix string) (string, error) {
 	var raw [12]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
 	}
 	return prefix + "-" + hex.EncodeToString(raw[:]), nil
-}
-
-// handleTargetsSave 一键保存目标主机、屏组与按需自动补充的输入方案（auto_schemes）：
-// 内部在单次原子请求内执行 Validate -> PrepareConfig -> ApplyCommit -> settleHotReloadCommit -> HotReloadSync，
-// 保留显示器身份与校准依据不丢失，并返回刷新后的 TargetsView。
-func (s *Server) handleTargetsSave(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Generation  model.RuntimeGeneration `json:"generation,omitempty"`
-		Targets     []model.Target          `json:"targets"`
-		Groups      []model.Group           `json:"groups"`
-		AutoSchemes []model.InputScheme     `json:"auto_schemes,omitempty"`
-	}
-	if !s.decodeJSON(w, r, documentJSONMaxBytes, &req) {
-		return
-	}
-	m := s.targets
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.service == nil {
-		s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeDaemonUnavailable, message: "共享后台服务不可用"})
-		return
-	}
-	if m.unresolvedLocked() {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未确认结果的提交，请先查询原提交编号"})
-		return
-	}
-	snapshot, err := m.service.ManagementSnapshot(r.Context())
-	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	if req.Generation != "" && req.Generation != snapshot.Generation {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "generation", message: "后台运行代已变更，请刷新后再保存"})
-		return
-	}
-	baseCfg, err := config.Load(bytes.NewReader(snapshot.Configuration))
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	cfg, err := cloneFullConfig(baseCfg)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	for _, sc := range req.AutoSchemes {
-		if sc.Protocol == "" {
-			sc.Protocol = model.ProtocolVCP
-		}
-		if sc.Protocol == model.ProtocolVCP && sc.VCPCode == 0 {
-			sc.VCPCode = 0x60
-		}
-		if err := sc.Validate(); err != nil {
-			s.writeError(w, http.StatusBadRequest, err)
-			return
-		}
-		replaced := false
-		for i := range cfg.InputSchemes {
-			if cfg.InputSchemes[i].ID == sc.ID {
-				cfg.InputSchemes[i] = sc
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			cfg.InputSchemes = append(cfg.InputSchemes, sc)
-		}
-	}
-
-	targets := make([]model.Target, 0, len(req.Targets))
-	for _, t := range req.Targets {
-		if t.ID == "" {
-			id, idErr := randomTargetItemID("target")
-			if idErr != nil {
-				s.writeError(w, http.StatusInternalServerError, idErr)
-				return
-			}
-			t.ID = model.TargetID(id)
-		}
-		inputs := append([]model.TargetInput{}, t.Inputs...)
-		if inputs == nil {
-			inputs = []model.TargetInput{}
-		}
-		t.Inputs = inputs
-		targets = append(targets, t)
-	}
-	groups := make([]model.Group, 0, len(req.Groups))
-	for _, g := range req.Groups {
-		if g.ID == "" {
-			id, idErr := randomTargetItemID("group")
-			if idErr != nil {
-				s.writeError(w, http.StatusInternalServerError, idErr)
-				return
-			}
-			g.ID = model.GroupID(id)
-		}
-		ids := append([]model.DisplayID{}, g.DisplayIDs...)
-		if ids == nil {
-			ids = []model.DisplayID{}
-		}
-		g.DisplayIDs = ids
-		groups = append(groups, g)
-	}
-	cfg.Targets = targets
-	cfg.Groups = groups
-
-	if err := cfg.Validate(); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	var encoded bytes.Buffer
-	if err := config.Encode(&encoded, cfg); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	commitID, err := coreclient.NewCommitID(snapshot.Generation)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	prepResp, err := m.service.Management(r.Context(), model.ManagementRequest{
-		Action:             model.ManagementPrepareConfig,
-		ExpectedGeneration: snapshot.Generation,
-		CommitID:           commitID,
-		Confirmed:          true,
-		Data:               encoded.Bytes(),
-	})
-	if err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	if prepResp.Commit == nil || prepResp.Commit.ID != commitID || prepResp.Commit.Phase != model.CommitAccepted {
-		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回有效的预备提交回执"})
-		return
-	}
-	applyResp, err := m.service.Management(r.Context(), model.ManagementRequest{
-		Action:             model.ManagementApplyCommit,
-		ExpectedGeneration: snapshot.Generation,
-		CommitID:           commitID,
-		Confirmed:          true,
-	})
-	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	if applyResp.Commit == nil || applyResp.Commit.ID != commitID {
-		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回匹配的应用提交回执"})
-		return
-	}
-	settled, synced := settleHotReloadCommit(r.Context(), m.service, commitID, applyResp)
-	if settled.Commit != nil && settled.Commit.ID == commitID {
-		applyResp = settled
-	}
-	if applyResp.Commit != nil && applyResp.Commit.Phase == model.CommitFailed {
-		if applyResp.Commit.Error != nil {
-			s.writeError(w, 0, applyResp.Commit.Error)
-		} else {
-			s.writeError(w, http.StatusInternalServerError, &apiError{status: http.StatusInternalServerError, code: model.CodeIO, message: "保存目标与屏组配置失败"})
-		}
-		return
-	}
-	if synced {
-		if newCfg, devGen, ok := m.service.ConfigSnapshot(); ok {
-			if clonedDraft, cErr := cloneFullConfig(newCfg); cErr == nil {
-				if clonedBase, bErr := cloneFullConfig(newCfg); bErr == nil {
-					m.draft = &clonedDraft
-					m.base = clonedBase
-				}
-			}
-			if newGen := m.service.ManagementGeneration(); newGen != "" {
-				m.generation = newGen
-			} else if applyResp.Commit != nil && applyResp.Commit.EffectiveGeneration != "" {
-				m.generation = applyResp.Commit.EffectiveGeneration
-			}
-			m.deviceGeneration = devGen
-		}
-	} else {
-		_ = m.loadLocked(r.Context(), false)
-	}
-	m.commit = nil
-	m.applySent = false
-	m.revision++
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
 }

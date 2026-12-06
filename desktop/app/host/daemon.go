@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -228,17 +230,22 @@ func (l *DaemonLauncher) Start(ctx context.Context, service DaemonReconnector) e
 		return model.NewError(model.CodeCanceled, "启动后台前请求已取消", err)
 	}
 	if err := service.Reconnect(ctx); err == nil {
+		slog.Debug("后台服务已在线，跳过按需拉起")
 		return nil
 	}
 	binaryPath, err := l.FindDaemonBinary()
 	if err != nil {
+		slog.Warn("定位随包 displaykvmd 后台程序失败", "error", err)
 		return err
 	}
 	settingsPath, err := l.ResolveOrCreateSettingsPath(ctx, binaryPath)
 	if err != nil {
+		slog.Warn("准备后台完整配置文件路径失败", "binary", binaryPath, "error", err)
 		return err
 	}
+	slog.Info("按需拉起随包 displaykvmd 后台进程", "binary", binaryPath, "settings_path", settingsPath)
 	if err := l.spawn(binaryPath, settingsPath); err != nil {
+		slog.Warn("启动随包 displaykvmd 后台进程失败", "binary", binaryPath, "settings_path", settingsPath, "error", err)
 		return model.NewError(model.CodeBackendUnavailable, "启动 displaykvmd 后台进程失败", err)
 	}
 
@@ -263,10 +270,12 @@ func (l *DaemonLauncher) Start(ctx context.Context, service DaemonReconnector) e
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			slog.Debug("等待后台就绪已取消", "attempts", attempt, "error", ctx.Err())
 			return model.NewError(model.CodeCanceled, "等待后台就绪已取消", ctx.Err())
 		case <-timer.C:
 		}
 		if err := service.Reconnect(ctx); err == nil {
+			slog.Info("随包 displaykvmd 后台已就绪并连接", "binary", binaryPath, "attempts", attempt)
 			return nil
 		} else {
 			lastErr = err
@@ -278,6 +287,7 @@ func (l *DaemonLauncher) Start(ctx context.Context, service DaemonReconnector) e
 	if lastErr == nil {
 		lastErr = errors.New("reconnect timed out")
 	}
+	slog.Warn("已拉起 displaykvmd 后台但等待连接超时", "binary", binaryPath, "attempts", attempt, "error", lastErr)
 	return model.NewError(model.CodeDaemonUnavailable, "已拉起 displaykvmd 后台但等待连接超时，请稍后重试或检查诊断", lastErr)
 }
 
@@ -306,9 +316,11 @@ func (l *DaemonLauncher) Stop(ctx context.Context, service DaemonStopper) (bool,
 	}
 	alreadyStopped, err := service.StopDaemon(ctx)
 	if err != nil {
+		slog.Warn("发送后台优雅停止指令失败", "error", err)
 		return false, err
 	}
 	if alreadyStopped {
+		slog.Debug("后台服务已处于停止状态")
 		return true, nil
 	}
 
@@ -317,6 +329,7 @@ func (l *DaemonLauncher) Stop(ctx context.Context, service DaemonStopper) (bool,
 		probe = defaultIsDaemonGone
 	}
 	if probe() {
+		slog.Info("后台服务已停止并完成退场", "attempts", 0)
 		return false, l.settleStopLock(ctx)
 	}
 
@@ -340,16 +353,19 @@ func (l *DaemonLauncher) Stop(ctx context.Context, service DaemonStopper) (bool,
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			slog.Debug("等待后台停止已取消", "attempts", attempt, "error", ctx.Err())
 			return false, model.NewError(model.CodeCanceled, "等待后台停止已取消", ctx.Err())
 		case <-timer.C:
 		}
 		if probe() {
+			slog.Info("后台服务已确认退出并释放实例锁", "attempts", attempt)
 			return false, l.settleStopLock(ctx)
 		}
 		if !time.Now().Before(deadline) {
 			break
 		}
 	}
+	slog.Warn("等待后台进程退出释放锁超时", "attempts", attempt)
 	return false, model.NewError(model.CodeTimeout, "已发送停止指令，但等待后台进程退出释放锁超时，请稍后重试", context.DeadlineExceeded)
 }
 
@@ -387,18 +403,89 @@ func defaultIsDaemonGone() bool {
 	return model.CodeOf(err) == model.CodeDaemonUnavailable
 }
 
+const daemonStderrMaxBytes = 8 * 1024
+
+// boundedStderrBuffer 是并发安全的受限字节缓冲，用于捕获脱离后台子进程的 stderr 诊断输出。
+// 写入超出上限后仍返回 len(p), nil，确保 os/exec 管道排空协程持续读取，避免写爆管道反压阻塞子进程。
+type boundedStderrBuffer struct {
+	mu        sync.Mutex
+	limit     int
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func newBoundedStderrBuffer(limit int) *boundedStderrBuffer {
+	if limit <= 0 {
+		limit = daemonStderrMaxBytes
+	}
+	return &boundedStderrBuffer{limit: limit}
+}
+
+func (b *boundedStderrBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	remaining := b.limit - b.buf.Len()
+	if remaining > 0 {
+		if len(p) <= remaining {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:remaining])
+			b.truncated = true
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *boundedStderrBuffer) Snapshot() (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(b.buf.String()), b.truncated
+}
+
 func spawnDetachedDaemon(binary, settingsPath string) error {
 	cmd := exec.Command(binary, "-settings", settingsPath)
+	return startDetachedDaemonCommand(cmd, binary, daemonStderrMaxBytes, nil)
+}
+
+func startDetachedDaemonCommand(cmd *exec.Cmd, binary string, stderrLimit int, onWaitDone func(pid int, waitErr error, stderr string, truncated bool)) error {
+	stderrBuf := newBoundedStderrBuffer(stderrLimit)
 	cmd.Stdin = nil
 	cmd.Stdout = nil
-	cmd.Stderr = nil
+	cmd.Stderr = stderrBuf
 	configureDetachedDaemon(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	// 异步回收子进程状态以防后台异常早退残留僵尸进程；桌面退出时由操作系统接管后台进程。
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	// 异步回收子进程并记录退出错误与受限 stderr 缓冲；桌面退出时不等待该协程，
+	// 保持脱离运行的后台进程不阻塞桌面退出。
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
+		stderrText, truncated := stderrBuf.Snapshot()
+		if waitErr != nil {
+			slog.Warn("随包 displaykvmd 后台进程异常退出",
+				"pid", pid,
+				"binary", binary,
+				"error", waitErr,
+				"stderr", stderrText,
+				"stderr_truncated", truncated,
+			)
+		} else {
+			slog.Info("随包 displaykvmd 后台进程已正常退出",
+				"pid", pid,
+				"binary", binary,
+				"stderr", stderrText,
+				"stderr_truncated", truncated,
+			)
+		}
+		if onWaitDone != nil {
+			onWaitDone(pid, waitErr, stderrText, truncated)
+		}
 	}()
 	return nil
 }

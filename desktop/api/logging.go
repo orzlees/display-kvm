@@ -135,10 +135,15 @@ func fromModelLoggingConfig(cfg model.ManagementLoggingConfig) settings.LoggingS
 func (s *Server) localLoggingSnapshot(ctx context.Context) (cfg settings.LoggingSettings, revision uint64, configPath string, persisted bool, fileUnknown bool) {
 	m := s.settingsMod
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.backend != nil && !m.loaded && m.pendingPath == "" && m.fileUnknown == "" {
-		_ = m.readLocked(ctx, true)
+	needRead := m.backend != nil && !m.loaded && m.pendingPath == "" && m.fileUnknown == ""
+	m.mu.Unlock()
+	if needRead {
+		if err := m.refreshFromBackend(ctx, true, false); err != nil {
+			slog.Warn("读取本地日志策略快照前初始化设置失败", "error", err)
+		}
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.document.Logging.Effective(), m.revision, m.path, !m.unsavedDocument && m.path != "", m.fileUnknown != ""
 }
 
@@ -262,10 +267,10 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 	}
 
 	m := s.settingsMod
-	m.mu.Lock()
-	if m.backend != nil && !m.loaded {
-		_ = m.readLocked(r.Context(), true)
+	if err := m.ensureLoaded(r.Context()); err != nil {
+		slog.Warn("更新日志配置前初始化设置失败", "error", err)
 	}
+	m.mu.Lock()
 	if expectedRevision != nil && *expectedRevision != m.revision {
 		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{
@@ -288,7 +293,9 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 
 	connected := s.daemonConnected()
 	if connected {
-		// 释放 settingsMod 锁后再发起网络 IPC，避免持锁执行外部通信阻塞其他设置接口。
+		backend := m.backend
+		cfgPath := m.path
+		// 释放 settingsMod 锁后再发起网络 IPC 与磁盘只读重读，避免持锁执行外部通信或 IO。
 		m.mu.Unlock()
 
 		daemonState, err := s.service.UpdateLogging(r.Context(), toModelLoggingConfig(candidate))
@@ -297,20 +304,25 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 			return
 		}
 
-		// 后台落盘已成功，无论桌面端日志热切换成败都先无锁只读刷新本地快照与 Revision，
+		var refreshed *settings.Snapshot
+		if backend != nil && cfgPath != "" {
+			if snapshot, readErr := backend.ReadDocument(r.Context(), cfgPath); readErr == nil {
+				refreshed = &snapshot
+			} else {
+				slog.Warn("后台日志落盘后只读刷新本地配置快照失败", "path", cfgPath, "error", readErr)
+			}
+		}
+
+		// 后台落盘已成功，无论桌面端日志热切换成败都先更新本地快照与 Revision，
 		// 避免后续桌面偏好写入仍携带旧 documentRevision 触发假版本冲突。
 		m.mu.Lock()
-		if m.backend != nil && m.path != "" {
-			if snapshot, readErr := m.backend.ReadDocument(r.Context(), m.path); readErr == nil {
-				m.acceptDocumentLocked(snapshot)
-			} else {
-				m.document.Logging = candidate
-			}
+		if refreshed != nil {
+			m.acceptDocumentLocked(*refreshed)
 		} else {
 			m.document.Logging = candidate
 		}
 		m.revision++
-		rev, cfgPath, fileUnknown := m.revision, m.path, m.fileUnknown != ""
+		rev, latestPath, fileUnknown := m.revision, m.path, m.fileUnknown != ""
 		m.mu.Unlock()
 
 		desktopSynced := false
@@ -328,15 +340,20 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 		}
 
 		s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
-			candidate, rev, cfgPath, true, fileUnknown, true, &daemonState, true, desktopSynced,
+			candidate, rev, latestPath, true, fileUnknown, true, &daemonState, true, desktopSynced,
 		))
 		return
 	}
 
-	// 离线模式：保持在 m.mu 下执行本地原子写与状态同步，防止并发写破坏 m.documentRevision。
-	defer m.mu.Unlock()
+	// 离线模式：仅在锁内快照文档与版本，随后释放 mu 在锁外执行日志目录热切换与磁盘原子保存。
 	candidateDoc := m.document
 	candidateDoc.Logging = candidate
+	backend := m.backend
+	needPersist := backend != nil && !m.unsavedDocument && m.path != ""
+	savePath := m.path
+	docRev := m.documentRevision
+	m.mu.Unlock()
+
 	if err := candidateDoc.Validate(); err != nil {
 		s.writeError(w, http.StatusBadRequest, err)
 		return
@@ -362,14 +379,18 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 	}
 
 	persisted := false
-	if m.backend != nil && !m.unsavedDocument && m.path != "" {
-		res, err := m.backend.SaveDocument(r.Context(), m.path, candidateDoc, m.documentRevision)
+	if needPersist {
+		res, err := backend.SaveDocument(r.Context(), savePath, candidateDoc, docRev)
 		if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
 			if desktopSynced {
-				_ = s.logging.Reconfigure(prevDesktopCfg)
+				if rollbackErr := s.logging.Reconfigure(prevDesktopCfg); rollbackErr != nil {
+					slog.Warn("日志配置写入结果未知后回滚桌面日志策略失败", "error", rollbackErr)
+				}
 			}
-			m.fileUnknown = m.path
+			m.mu.Lock()
+			m.fileUnknown = savePath
 			m.revision++
+			m.mu.Unlock()
 			s.writeError(w, http.StatusServiceUnavailable, &apiError{
 				status:  http.StatusServiceUnavailable,
 				code:    model.CodeIO,
@@ -380,7 +401,9 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 		}
 		if err != nil || !*res.Saved {
 			if desktopSynced {
-				_ = s.logging.Reconfigure(prevDesktopCfg)
+				if rollbackErr := s.logging.Reconfigure(prevDesktopCfg); rollbackErr != nil {
+					slog.Warn("日志配置落盘失败后回滚桌面日志策略失败", "error", rollbackErr)
+				}
 			}
 			s.writeError(w, http.StatusConflict, &apiError{
 				status:  http.StatusConflict,
@@ -390,14 +413,25 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 			})
 			return
 		}
+		m.mu.Lock()
 		m.acceptDocumentLocked(*res.Snapshot)
+		m.revision++
+		rev, latestPath, fileUnknown := m.revision, m.path, m.fileUnknown != ""
+		m.mu.Unlock()
 		persisted = true
-	} else {
-		m.document = candidateDoc
+		s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
+			candidate, rev, latestPath, persisted, fileUnknown, false, nil, false, desktopSynced,
+		))
+		return
 	}
+
+	m.mu.Lock()
+	m.document = candidateDoc
 	m.revision++
+	rev, latestPath, fileUnknown := m.revision, m.path, m.fileUnknown != ""
+	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
-		candidate, m.revision, m.path, persisted, m.fileUnknown != "", false, nil, false, desktopSynced,
+		candidate, rev, latestPath, persisted, fileUnknown, false, nil, false, desktopSynced,
 	))
 }
 

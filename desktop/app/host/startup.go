@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -323,9 +324,11 @@ func (b *StartupBridge) OpenDirectory(ctx context.Context, dir string) error {
 	cleaned = filepath.Clean(cleaned)
 	info, err := os.Lstat(cleaned)
 	if err != nil {
+		slog.Warn("打开系统目录前读取目标状态失败", "dir", cleaned, "error", err)
 		return fmt.Errorf("无法访问目录 %q：%w", cleaned, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		slog.Warn("拒绝打开非普通目录目标", "dir", cleaned)
 		return fmt.Errorf("目标路径 %q 不是普通目录", cleaned)
 	}
 	b.mu.Lock()
@@ -334,7 +337,12 @@ func (b *StartupBridge) OpenDirectory(ctx context.Context, dir string) error {
 	if opener == nil {
 		opener = openDirectoryInFileManager
 	}
-	return opener(ctx, cleaned)
+	if err := opener(ctx, cleaned); err != nil {
+		slog.Warn("调用系统文件管理器打开目录失败", "dir", cleaned, "error", err)
+		return err
+	}
+	slog.Debug("已请求系统文件管理器打开目录", "dir", cleaned)
+	return nil
 }
 
 func openDirectoryCommandForOS(goos, dir string) (string, []string, error) {
@@ -370,7 +378,9 @@ func openDirectoryInFileManager(ctx context.Context, dir string) error {
 		return fmt.Errorf("启动系统文件管理器失败：%w", err)
 	}
 	go func() {
-		_ = cmd.Wait()
+		if waitErr := cmd.Wait(); waitErr != nil {
+			slog.Debug("系统文件管理器进程退出返回非零状态", "command", bin, "dir", dir, "error", waitErr)
+		}
 	}()
 	return nil
 }
@@ -382,6 +392,17 @@ const (
 	dialogKindSaveFile
 	dialogKindPickDirectory
 )
+
+func (k dialogKind) String() string {
+	switch k {
+	case dialogKindSaveFile:
+		return "save_file"
+	case dialogKindPickDirectory:
+		return "pick_directory"
+	default:
+		return "pick_file"
+	}
+}
 
 // 打开、保存与目录选择共用宿主上下文与占用状态。请求取消不会关闭原生窗口，因此
 // 必须由同一个等待流程管理占用，避免跨类型重试时叠加对话框。
@@ -415,6 +436,7 @@ func (b *StartupBridge) selectFile(ctx context.Context, argument string, kind di
 	b.selecting = true
 	b.mu.Unlock()
 
+	slog.Debug("打开原生文件或目录选择对话框", "kind", kind.String())
 	type selection struct {
 		path string
 		err  error
@@ -438,21 +460,31 @@ func (b *StartupBridge) selectFile(ctx context.Context, argument string, kind di
 	}()
 	select {
 	case <-ctx.Done():
+		slog.Debug("原生对话框等待随请求上下文取消", "kind", kind.String(), "error", ctx.Err())
 		return "", false, b.dialogError("host.dialog.error.canceled", nil, ctx.Err())
 	case <-appCtx.Done():
+		slog.Debug("原生对话框等待随宿主退出中止", "kind", kind.String(), "error", appCtx.Err())
 		return "", false, b.dialogError("host.dialog.error.exited", map[string]string{"reason": appCtx.Err().Error()}, appCtx.Err())
 	case selected := <-result:
 		if err := ctx.Err(); err != nil {
+			slog.Debug("原生对话框返回时请求上下文已取消", "kind", kind.String(), "error", err)
 			return "", false, b.dialogError("host.dialog.error.canceled", nil, err)
 		}
 		if err := appCtx.Err(); err != nil {
+			slog.Debug("原生对话框返回时宿主已退出", "kind", kind.String(), "error", err)
 			return "", false, b.dialogError("host.dialog.error.exited", map[string]string{"reason": err.Error()}, err)
 		}
 		var localized *dialogError
-		if selected.err != nil && !errors.As(selected.err, &localized) {
-			return selected.path, false, b.dialogError("host.dialog.error.native", map[string]string{"reason": selected.err.Error()}, selected.err)
+		if selected.err != nil {
+			slog.Warn("原生选择对话框执行失败", "kind", kind.String(), "error", selected.err)
+			if !errors.As(selected.err, &localized) {
+				return selected.path, false, b.dialogError("host.dialog.error.native", map[string]string{"reason": selected.err.Error()}, selected.err)
+			}
+			return selected.path, false, selected.err
 		}
-		return selected.path, selected.err == nil && selected.path == "", selected.err
+		canceled := selected.path == ""
+		slog.Debug("原生选择对话框已关闭", "kind", kind.String(), "canceled", canceled)
+		return selected.path, canceled, nil
 	}
 }
 

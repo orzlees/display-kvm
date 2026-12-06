@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -376,5 +380,201 @@ func TestDaemonLauncherStopPollsAndSerializesWithStart(t *testing.T) {
 		if model.CodeOf(err) != model.CodeTimeout {
 			t.Fatalf("后台持续不退出时应返回 CodeTimeout，得到: %v", err)
 		}
+	})
+}
+
+// TestDaemonHelperProcess 是跨平台子进程测试辅助入口，仅在 GO_WANT_HELPER_PROCESS=1 时执行。
+func TestDaemonHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	switch os.Getenv("DAEMON_HELPER_MODE") {
+	case "exit_err":
+		fmt.Fprintln(os.Stderr, "daemon startup boom: lock busy")
+		os.Exit(2)
+	case "flood_stderr":
+		// 输出远超受限缓冲上限的 stderr，验证父进程持续排空管道且严格截断。
+		chunk := strings.Repeat("E", 1024) + "\n"
+		for range 32 {
+			_, _ = os.Stderr.WriteString(chunk)
+		}
+		os.Exit(3)
+	case "exit_ok":
+		os.Exit(0)
+	default:
+		os.Exit(0)
+	}
+}
+
+type daemonTestLogRecord struct {
+	level slog.Level
+	msg   string
+	attrs map[string]any
+}
+
+type daemonTestLogHandler struct {
+	mu      sync.Mutex
+	min     slog.Level
+	records []daemonTestLogRecord
+}
+
+func (h *daemonTestLogHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= h.min
+}
+
+func (h *daemonTestLogHandler) Handle(_ context.Context, rec slog.Record) error {
+	attrs := make(map[string]any)
+	rec.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	h.records = append(h.records, daemonTestLogRecord{
+		level: rec.Level,
+		msg:   rec.Message,
+		attrs: attrs,
+	})
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *daemonTestLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *daemonTestLogHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *daemonTestLogHandler) snapshot() []daemonTestLogRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]daemonTestLogRecord, len(h.records))
+	copy(out, h.records)
+	return out
+}
+
+// TestSpawnDetachedDaemonCapturesWaitErrorAndBoundedStderr 回归验证隐患 5：
+// 1. 后台脱离进程启动后立即返回不阻塞；
+// 2. 异步捕获 cmd.Wait() 错误与 stderr 写入 slog.Warn；
+// 3. 超长 stderr 严格截断在缓冲上限内（stderr_truncated=true）且绝不阻塞子进程退出。
+func TestSpawnDetachedDaemonCapturesWaitErrorAndBoundedStderr(t *testing.T) {
+	t.Run("捕获非零退出错误与stderr并记Warn", func(t *testing.T) {
+		logs := &daemonTestLogHandler{min: slog.LevelDebug}
+		prev := slog.Default()
+		slog.SetDefault(slog.New(logs))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		done := make(chan struct{})
+		var gotErr error
+		var gotStderr string
+		var gotTruncated bool
+
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonHelperProcess$")
+		cmd.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1", "DAEMON_HELPER_MODE=exit_err")
+
+		start := time.Now()
+		if err := startDetachedDaemonCommand(cmd, "fake-displaykvmd", daemonStderrMaxBytes, func(_ int, waitErr error, stderr string, truncated bool) {
+			gotErr = waitErr
+			gotStderr = stderr
+			gotTruncated = truncated
+			close(done)
+		}); err != nil {
+			t.Fatalf("startDetachedDaemonCommand 启动失败: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("脱离后台启动不应阻塞调用方: elapsed=%v", elapsed)
+		}
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("等待子进程回收超时")
+		}
+		if gotErr == nil {
+			t.Fatal("非零退出子进程必须捕获 cmd.Wait() 错误")
+		}
+		if !strings.Contains(gotStderr, "daemon startup boom: lock busy") || gotTruncated {
+			t.Fatalf("stderr 捕获异常: stderr=%q truncated=%v", gotStderr, gotTruncated)
+		}
+
+		sawWarn := false
+		for _, r := range logs.snapshot() {
+			if r.level == slog.LevelWarn && strings.Contains(r.msg, "后台进程异常退出") {
+				if strings.Contains(fmt.Sprint(r.attrs["stderr"]), "daemon startup boom") &&
+					r.attrs["stderr_truncated"] == false &&
+					r.attrs["binary"] == "fake-displaykvmd" &&
+					r.attrs["error"] != nil {
+					sawWarn = true
+				}
+			}
+		}
+		if !sawWarn {
+			t.Fatalf("未捕获包含 stderr 与 error 的 Warn 日志: %+v", logs.snapshot())
+		}
+	})
+
+	t.Run("超长stderr严格截断且不阻塞子进程", func(t *testing.T) {
+		logs := &daemonTestLogHandler{min: slog.LevelWarn}
+		prev := slog.Default()
+		slog.SetDefault(slog.New(logs))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		const limit = 256
+		done := make(chan struct{})
+		var gotErr error
+		var gotStderr string
+		var gotTruncated bool
+
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonHelperProcess$")
+		cmd.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1", "DAEMON_HELPER_MODE=flood_stderr")
+
+		if err := startDetachedDaemonCommand(cmd, "fake-displaykvmd", limit, func(_ int, waitErr error, stderr string, truncated bool) {
+			gotErr = waitErr
+			gotStderr = stderr
+			gotTruncated = truncated
+			close(done)
+		}); err != nil {
+			t.Fatalf("启动超长 stderr 子进程失败: %v", err)
+		}
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("超长 stderr 子进程退出超时（可能发生管道写阻塞）")
+		}
+		if gotErr == nil {
+			t.Fatal("期望捕获非零退出错误")
+		}
+		if !gotTruncated || len(gotStderr) > limit {
+			t.Fatalf("超长 stderr 必须截断至 %d 字节内并标记 truncated=true: len=%d truncated=%v", limit, len(gotStderr), gotTruncated)
+		}
+
+		sawTruncatedWarn := false
+		for _, r := range logs.snapshot() {
+			if r.level == slog.LevelWarn && r.attrs["stderr_truncated"] == true {
+				sawTruncatedWarn = true
+			}
+		}
+		if !sawTruncatedWarn {
+			t.Fatalf("未在 Warn 日志中记录 stderr_truncated=true: %+v", logs.snapshot())
+		}
+	})
+
+	t.Run("spawnDetachedDaemon入口直测非阻塞与异步捕获", func(t *testing.T) {
+		logs := &daemonTestLogHandler{min: slog.LevelWarn}
+		prev := slog.Default()
+		slog.SetDefault(slog.New(logs))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		// 测试二进制不识别 -settings 参数，会在全平台迅速写 stderr 并以非零码退出。
+		if err := spawnDetachedDaemon(os.Args[0], filepath.Join(t.TempDir(), "settings.json")); err != nil {
+			t.Fatalf("spawnDetachedDaemon 启动失败: %v", err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, r := range logs.snapshot() {
+				if r.level == slog.LevelWarn && strings.Contains(r.msg, "后台进程异常退出") && strings.TrimSpace(fmt.Sprint(r.attrs["stderr"])) != "" {
+					return
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("spawnDetachedDaemon 未异步记录异常退出与 stderr 日志: %+v", logs.snapshot())
 	})
 }

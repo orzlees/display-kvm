@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"log"
+	"log/slog"
 	"reflect"
 	"sync"
 
@@ -490,7 +490,7 @@ func (s *Service) runSwitch(client Client, expected config.Config, request model
 		result, err = client.Switch(ctx, request)
 	}
 	if err != nil {
-		log.Printf("取得桌面切换结果失败（请求 %s）：%v", request.ID, err)
+		slog.Warn("取得桌面切换结果失败", "request_id", request.ID, "error", err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

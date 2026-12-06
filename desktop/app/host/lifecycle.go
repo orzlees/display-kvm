@@ -1,6 +1,7 @@
 package host
 
 import (
+	"log/slog"
 	"runtime"
 	"sync/atomic"
 
@@ -34,11 +35,13 @@ func (l *windowLifecycle) closeWindow(event *application.WindowEvent) {
 	// 普通关闭保留唯一窗口及托盘；必须在同步钩子内取消，异步监听无法阻止
 	// Wails销毁窗口。显式退出已先设置quitting，不能再被这里改成隐藏。
 	event.Cancel()
+	slog.Debug("拦截主窗口关闭并隐藏至托盘驻留")
 	l.hideWindow()
 }
 
 func (l *windowLifecycle) restore() {
 	if !l.quitting.Load() {
+		slog.Debug("恢复显示桌面主窗口")
 		l.showWindow()
 	}
 }
@@ -49,6 +52,7 @@ func (l *windowLifecycle) openStartupSettings() {
 	}
 	// 启动设置沿用同一窗口和恢复入口；只在明确菜单操作时导航，不能让
 	// 登录启动或普通恢复自动跳转，也不能在退出后响应迟到的菜单回调。
+	slog.Debug("通过宿主打开桌面设置视图", "route", "/startup/")
 	l.navigateWindow("/startup/")
 	l.restore()
 }
@@ -56,6 +60,7 @@ func (l *windowLifecycle) openStartupSettings() {
 func (l *windowLifecycle) quit() {
 	if l.quitting.CompareAndSwap(false, true) {
 		// 只退出桌面宿主；后台进程独立运行，不能在窗口或托盘退出路径停止后台。
+		slog.Info("收到显式退出请求，开始退出桌面宿主")
 		l.quitApp()
 	}
 }

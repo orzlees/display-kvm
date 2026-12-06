@@ -2,6 +2,7 @@ package host
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 
@@ -133,6 +134,7 @@ func (m *ThemeManager) SetTheme(theme string) error {
 	if emit != nil {
 		emit(state)
 	}
+	slog.Debug("已更新桌面主题偏好", "preference", state.Preference, "effective", state.Effective)
 	return nil
 }
 
@@ -154,6 +156,7 @@ func (m *ThemeManager) SyncSystemTheme(systemDark bool, force bool) ThemeState {
 		if emit != nil {
 			emit(state)
 		}
+		slog.Debug("已同步系统深浅主题状态", "system_dark", systemDark, "effective", state.Effective, "force", force)
 	}
 	return state
 }

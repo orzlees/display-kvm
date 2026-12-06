@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,7 +152,17 @@ func (b *backend) Read(ctx context.Context) (State, error) {
 		return state, fmt.Errorf("无法确认设置版本：%w", err)
 	}
 	state.Version = fmt.Sprintf("%x", sha256.Sum256(encoded))
-	return state, errors.Join(statusErr, profileErr)
+	joinedErr := errors.Join(statusErr, profileErr)
+	if joinedErr != nil {
+		slog.Warn("读取本地开机自启与配置档案存在错误", "status_error", statusErr, "profile_error", profileErr)
+	} else {
+		slog.Debug("已读取本地开机自启与配置档案",
+			"profile_exists", state.ProfileExists,
+			"service_enabled", state.Service.Enabled,
+			"desktop_enabled", state.Desktop.Enabled,
+		)
+	}
+	return state, joinedErr
 }
 
 func loginState(item loginstart.ItemStatus) LoginState {
@@ -168,6 +179,10 @@ func (b *backend) Save(ctx context.Context, request SaveRequest) (SaveResult, er
 	// 这是第一步写入前的乐观检查，用于拒绝已知过期页面。核心各操作分别加锁，
 	// 检查之后CLI仍可能操作，不能把多步保存描述成跨进程原子事务。
 	if request.Expected.Version != "" && current.Version != request.Expected.Version {
+		slog.Warn("拒绝保存版本过期的本地设置变更",
+			"expected_version", request.Expected.Version,
+			"current_version", current.Version,
+		)
 		result.Problems = []Problem{{Message: "settings.error.external_change"}}
 		return result, nil
 	}
@@ -185,6 +200,17 @@ func (b *backend) Save(ctx context.Context, request SaveRequest) (SaveResult, er
 			profile := loginstart.ServiceProfile{Version: 2, ConfigPath: *request.ConfigPath}
 			saved, saveErr := b.manager.SaveProfile(ctx, profile)
 			result.Configuration = outcome(saved, saveErr)
+			if result.Configuration.Unknown || !result.Configuration.Succeeded {
+				slog.Warn("保存登录启动配置档案未确认成功",
+					"path", *request.ConfigPath,
+					"unknown", result.Configuration.Unknown,
+					"error", saveErr,
+				)
+			} else {
+				slog.Info("已更新登录启动配置档案", "path", *request.ConfigPath)
+			}
+		} else {
+			slog.Warn("保存登录启动配置档案前校验未通过", "problems", len(result.Problems))
 		}
 		profileReady = result.Configuration.Succeeded && !result.Configuration.Unknown
 		if !profileReady && result.Configuration.Message == "" {
@@ -209,10 +235,17 @@ func (b *backend) Save(ctx context.Context, request SaveRequest) (SaveResult, er
 			if readErr != nil {
 				item.result.Diagnostic = presentation.DiagnosticFromError(readErr)
 			}
+			slog.Warn("跳过状态未知或不支持的开机自启项变更",
+				"target", item.target,
+				"desired", *item.desired,
+				"supported", item.state.Supported,
+				"known", item.state.Known,
+			)
 			continue
 		}
 		if item.target == loginstart.Service && *item.desired && !profileReady {
 			item.result.Message = "settings.error.service_blocked"
+			slog.Warn("启用后台开机自启被阻断：尚未就绪有效配置档案", "target", item.target)
 			continue
 		}
 		var saved loginstart.Result
@@ -224,6 +257,19 @@ func (b *backend) Save(ctx context.Context, request SaveRequest) (SaveResult, er
 			saved, saveErr = b.manager.Disable(ctx, item.target)
 		}
 		*item.result = outcome(saved, saveErr)
+		if item.result.Unknown || !item.result.Succeeded {
+			slog.Warn("变更开机自启状态未确认成功",
+				"target", item.target,
+				"desired", *item.desired,
+				"unknown", item.result.Unknown,
+				"error", saveErr,
+			)
+		} else {
+			slog.Info("已更新开机自启状态",
+				"target", item.target,
+				"enabled", *item.desired,
+			)
+		}
 	}
 	return result, nil
 }
@@ -244,12 +290,17 @@ func (b *backend) SaveDocument(ctx context.Context, path string, document settin
 	}
 	writer, err := b.files.OpenWriter(ctx, path)
 	if err != nil {
+		slog.Warn("打开本地完整配置文档写入锁失败", "path", path, "error", err)
 		return settings.SaveResult{Saved: boolValue(false)}, err
 	}
 	// 离线页面只在一次文档写入期间持锁；后台持锁时由共享存储拒绝覆盖。
 	// Save负责Revision比较及原子保存，页面不复制持久化或竞争判断逻辑。
 	defer func() { err = errors.Join(err, writer.Close()) }()
-	return writer.Save(ctx, document, revision)
+	result, err = writer.Save(ctx, document, revision)
+	if err != nil {
+		slog.Warn("写入本地完整配置文档失败", "path", path, "error", err)
+	}
+	return result, err
 }
 
 func outcome(result loginstart.Result, err error) Outcome {

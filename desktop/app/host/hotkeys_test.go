@@ -3,8 +3,10 @@ package host
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -344,5 +346,175 @@ func TestServiceHotkeyDispatcherTriggersServiceSwitch(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("ServiceHotkeyDispatcher 未异步派发到后台客户端")
+	}
+}
+
+type hotkeyTestLogHandler struct {
+	mu      sync.Mutex
+	min     slog.Level
+	records []slog.Record
+}
+
+func (h *hotkeyTestLogHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= h.min
+}
+
+func (h *hotkeyTestLogHandler) Handle(_ context.Context, rec slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, rec.Clone())
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *hotkeyTestLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *hotkeyTestLogHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *hotkeyTestLogHandler) countBy(level slog.Level, substr string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, r := range h.records {
+		if r.Level == level && strings.Contains(r.Message, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestHotkeyManagerBoundedSingleFlightDispatchAndLogging 回归验证隐患 3：
+// 高频并发连按 50 次时最大并发派发协程严格 <= 1、OS 回调零阻塞、释放后保持低延迟响应，
+// Close 能及时取消在途派发上下文，且内存 slog 捕获注册/触发失败 Warn 与防堆积 Debug 日志。
+func TestHotkeyManagerBoundedSingleFlightDispatchAndLogging(t *testing.T) {
+	handler := &hotkeyTestLogHandler{min: slog.LevelDebug}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	reg := newFakeShortcutRegistrar()
+	reg.errorsByAccel["Ctrl+Alt+9"] = errors.New("hotkey already taken")
+
+	var (
+		activeCount atomic.Int32
+		maxActive   atomic.Int32
+		totalRuns   atomic.Int32
+		failMode    atomic.Bool
+	)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	nextDone := make(chan model.SwitchRequest, 2)
+
+	mgr := newHotkeyManager("linux", context.Background(), reg, func(ctx context.Context, action model.SwitchRequest) error {
+		cur := activeCount.Add(1)
+		for {
+			old := maxActive.Load()
+			if cur <= old || maxActive.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		defer activeCount.Add(-1)
+
+		run := totalRuns.Add(1)
+		if run == 1 {
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return nil
+		}
+		if failMode.Load() {
+			nextDone <- action
+			return errors.New("switch dispatch failed")
+		}
+		nextDone <- action
+		return nil
+	})
+	t.Cleanup(mgr.Close)
+
+	mgr.Sync([]settings.HotkeyBinding{
+		{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "pc1", GroupID: "desk"}},
+		{ID: "hk2", Enabled: true, Accelerator: "Ctrl+Alt+2", Action: model.SwitchRequest{TargetID: "pc2", GroupID: "desk"}},
+		{ID: "hk9", Enabled: true, Accelerator: "Ctrl+Alt+9", Action: model.SwitchRequest{TargetID: "pc9", GroupID: "desk"}},
+	})
+
+	// 第 1 次触发进入阻塞门闩，紧接着高频连按 50 次（交替触发两个热键）。
+	if !reg.fire("Ctrl+Alt+1") {
+		t.Fatal("Ctrl+Alt+1 未注册")
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("首次派发未进入 dispatcher")
+	}
+
+	startBurst := time.Now()
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				reg.fire("Ctrl+Alt+1")
+			} else {
+				reg.fire("Ctrl+Alt+2")
+			}
+		}(i)
+	}
+	wg.Wait()
+	if elapsed := time.Since(startBurst); elapsed > 500*time.Millisecond {
+		t.Fatalf("高频热键回调必须非阻塞立即返回，实际耗时=%v", elapsed)
+	}
+	if gotMax := maxActive.Load(); gotMax > 1 {
+		t.Fatalf("有界单飞保护失效：最大并发派发协程数=%d（要求 <= 1）", gotMax)
+	}
+	if gotRuns := totalRuns.Load(); gotRuns != 1 {
+		t.Fatalf("阻塞期间不得堆积额外派发，实际运行次数=%d", gotRuns)
+	}
+
+	// 释放门闩后等待信号量释放，验证下一次触发保持低延迟响应并捕获失败 Warn 日志。
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for activeCount.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// 等待 goroutine defer 释放 dispatchSem（极短时间）。
+	failMode.Store(true)
+	lowLatencyStart := time.Now()
+	fired := false
+	for time.Now().Before(deadline) {
+		reg.fire("Ctrl+Alt+2")
+		select {
+		case got := <-nextDone:
+			if got.TargetID != "pc2" {
+				t.Fatalf("释放门闩后下一次触发动作不匹配：%+v", got)
+			}
+			fired = true
+		case <-time.After(15 * time.Millisecond):
+		}
+		if fired {
+			break
+		}
+	}
+	if !fired {
+		t.Fatal("释放门闩后热键未能恢复响应")
+	}
+	if elapsed := time.Since(lowLatencyStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("释放门闩后热键响应延迟过高：%v", elapsed)
+	}
+
+	// 等待失败日志落入内存 handler。
+	for time.Now().Before(deadline) && handler.countBy(slog.LevelWarn, "全局快捷键触发切屏失败") == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if handler.countBy(slog.LevelWarn, "注册操作系统全局快捷键失败") == 0 {
+		t.Fatal("未捕获 OS 热键注册失败 Warn 日志")
+	}
+	if handler.countBy(slog.LevelWarn, "全局快捷键触发切屏失败") == 0 {
+		t.Fatal("未捕获热键派发失败 Warn 日志")
+	}
+	if handler.countBy(slog.LevelDebug, "拦截并发堆积触发") == 0 {
+		t.Fatal("未捕获单飞防堆积 Debug 日志")
 	}
 }

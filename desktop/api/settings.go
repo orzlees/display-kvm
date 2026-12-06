@@ -3,9 +3,8 @@ package api
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -17,6 +16,9 @@ import (
 	"github.com/orzlee/displayKvm/internal/settings"
 )
 
+// settingsModule 管理桌面端本地设置、开机自启与完整配置文档的内存视图。
+// 锁边界约束：mu 仅保护内存状态快照与原子提交，严禁在持有 mu 期间执行任何磁盘 IO、
+// 外部系统命令（launchctl/systemctl/注册表）、原生对话框或宿主事件广播，防止慢 IO 阻塞并发读接口。
 type settingsModule struct {
 	mu                sync.Mutex
 	server            *Server
@@ -113,98 +115,75 @@ type runtimeSettingsResponse struct {
 	Runtime           settings.RuntimeSettings `json:"runtime"`
 }
 
-func (m *settingsModule) currentTheme(ctx context.Context) string {
+func (m *settingsModule) ensureLoaded(ctx context.Context) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.loaded && m.backend != nil {
-		_ = m.readLocked(ctx, true)
+	needLoad := !m.loaded && m.backend != nil
+	m.mu.Unlock()
+	if !needLoad {
+		return nil
 	}
-	if m.documentAvailable && m.document.Desktop.Theme != "" {
-		return m.document.Desktop.Theme
-	}
-	return "system"
+	return m.refreshFromBackend(ctx, true, false)
 }
 
-func (m *settingsModule) hotkeysSnapshot(ctx context.Context) ([]settings.HotkeyBinding, config.Config, bool) {
+// refreshFromBackend 严格在锁外执行 startup.Backend.Read 与 ReadDocument，
+// 仅在前后短时持锁读取快照与合并内存状态；若并发写已推进 revision，则不以陈旧读取覆盖最新文档。
+func (m *settingsModule) refreshFromBackend(ctx context.Context, replace bool, updateBase bool) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.loaded && m.backend != nil {
-		_ = m.readLocked(ctx, true)
-	}
-	bindings := append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...)
-	return bindings, m.document.Configuration, !m.unsavedDocument && m.path != ""
-}
-
-// saveHotkeys 仅更新 Desktop.Hotkeys 字段并保留 Language、Theme、Runtime 及其他配置分区不动。
-func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.HotkeyBinding, liveCfg *config.Config) ([]settings.HotkeyBinding, config.Config, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.loaded && m.backend != nil {
-		_ = m.readLocked(ctx, true)
-	}
-	if m.fileUnknown != "" {
-		return nil, config.Config{}, false, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "配置文件写入结果未知，请先重新读取配置后再保存快捷键"}
-	}
-	candidate := m.document
-	candidate.Desktop.Hotkeys = append([]settings.HotkeyBinding{}, bindings...)
-	// 若尚未落盘独立配置文件且后台已连接，先用当前后台配置核验热键目标与作用域，避免引用失效目标。
-	if m.unsavedDocument && liveCfg != nil && len(candidate.Configuration.Targets) == 0 {
-		checkDoc := candidate
-		checkDoc.Configuration = *liveCfg
-		if err := checkDoc.Validate(); err != nil {
-			return nil, config.Config{}, false, err
-		}
-	} else {
-		if err := candidate.Validate(); err != nil {
-			return nil, config.Config{}, false, err
-		}
-	}
-	if m.backend != nil && !m.unsavedDocument && m.path != "" {
-		res, err := m.backend.SaveDocument(ctx, m.path, candidate, m.documentRevision)
-		if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
-			m.fileUnknown = m.path
-			return nil, candidate.Configuration, false, &apiError{status: http.StatusServiceUnavailable, code: model.CodeIO, message: "快捷键文件保存结果未知，请重新读取文件核对", cause: err}
-		}
-		if err != nil || !*res.Saved {
-			return nil, candidate.Configuration, false, &apiError{status: http.StatusConflict, code: model.CodeOf(err), message: "保存快捷键至配置文件失败", cause: err}
-		}
-		m.acceptDocumentLocked(*res.Snapshot)
-		m.revision++
-		return append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...), m.document.Configuration, true, nil
-	}
-	m.document = candidate
-	m.revision++
-	return append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...), m.document.Configuration, false, nil
-}
-
-func (m *settingsModule) readLocked(ctx context.Context, replace bool) error {
-	if m.backend == nil {
+	backend := m.backend
+	fileUnknown := m.fileUnknown
+	startRev := m.revision
+	if backend == nil {
 		m.readError = "settings.error.backend"
 		m.readDiagnostic = nil
 		m.state.ConfigKnown = false
+		m.mu.Unlock()
 		return &apiError{status: http.StatusServiceUnavailable, code: model.CodeBackendUnavailable, message: "本地设置存储后端不可用"}
 	}
-	state, err := m.backend.Read(ctx)
+	m.mu.Unlock()
+
+	state, err := backend.Read(ctx)
+	var (
+		docSnapshot *settings.Snapshot
+		docReadErr  error
+	)
+	if replace && state.ConfigKnown && state.ConfigPath != "" && fileUnknown == "" {
+		snap, readErr := backend.ReadDocument(ctx, state.ConfigPath)
+		if readErr == nil {
+			docSnapshot = &snap
+		} else {
+			docReadErr = readErr
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	m.state, m.readError, m.readDiagnostic = state, "", nil
 	m.loaded = true
 	if err != nil {
 		m.readError = err.Error()
 		m.readDiagnostic = presentation.DiagnosticFromError(err)
+		slog.Warn("读取开机自启与配置档案状态失败", "error", err)
 	} else if !state.ConfigKnown {
 		m.readError = state.ConfigError
 		if m.readError == "" {
 			m.readError = "无法读取启动配置档案"
 		}
 		err = errors.New(m.readError)
+		slog.Warn("启动配置档案状态不可知", "reason", m.readError)
 	}
-	if replace {
+	if updateBase {
+		m.base = state
+	}
+	if replace && m.revision == startRev {
 		m.base = state
 		if state.ConfigKnown && state.ConfigPath != "" && m.fileUnknown == "" {
-			if snapshot, readErr := m.backend.ReadDocument(ctx, state.ConfigPath); readErr == nil {
-				m.acceptDocumentLocked(snapshot)
-			} else {
+			if docSnapshot != nil {
+				m.acceptDocumentLocked(*docSnapshot)
+			} else if docReadErr != nil {
 				m.documentAvailable = false
-				m.documentError = readErr.Error()
+				m.documentError = docReadErr.Error()
+				slog.Warn("读取关联完整配置文档失败", "path", state.ConfigPath, "error", docReadErr)
 			}
 		} else if state.ConfigKnown && state.ConfigPath == "" && m.fileUnknown == "" {
 			doc := settings.NewDocument()
@@ -216,6 +195,87 @@ func (m *settingsModule) readLocked(ctx context.Context, replace bool) error {
 		m.revision++
 	}
 	return err
+}
+
+func (m *settingsModule) currentTheme(ctx context.Context) string {
+	if err := m.ensureLoaded(ctx); err != nil {
+		slog.Warn("加载持久化主题偏好失败，沿用默认主题", "error", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.documentAvailable && m.document.Desktop.Theme != "" {
+		return m.document.Desktop.Theme
+	}
+	return "system"
+}
+
+func (m *settingsModule) hotkeysSnapshot(ctx context.Context) ([]settings.HotkeyBinding, config.Config, bool) {
+	if err := m.ensureLoaded(ctx); err != nil {
+		slog.Warn("读取全局快捷键配置快照失败，使用内存视图", "error", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	bindings := append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...)
+	return bindings, m.document.Configuration, !m.unsavedDocument && m.path != ""
+}
+
+// saveHotkeys 仅更新 Desktop.Hotkeys 字段并保留 Language、Theme、Runtime 及其他配置分区不动。
+// 磁盘保存操作在锁外执行，避免持锁阻塞并发读取。
+func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.HotkeyBinding, liveCfg *config.Config) ([]settings.HotkeyBinding, config.Config, bool, error) {
+	if err := m.ensureLoaded(ctx); err != nil {
+		slog.Warn("保存快捷键前初始化设置状态失败，按当前内存文档继续校验", "error", err)
+	}
+
+	m.mu.Lock()
+	if m.fileUnknown != "" {
+		m.mu.Unlock()
+		return nil, config.Config{}, false, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "配置文件写入结果未知，请先重新读取配置后再保存快捷键"}
+	}
+	candidate := m.document
+	candidate.Desktop.Hotkeys = append([]settings.HotkeyBinding{}, bindings...)
+	unsaved := m.unsavedDocument
+	backend := m.backend
+	savePath := m.path
+	docRev := m.documentRevision
+	m.mu.Unlock()
+
+	// 若尚未落盘独立配置文件且后台已连接，先用当前后台配置核验热键目标与作用域，避免引用失效目标。
+	if unsaved && liveCfg != nil && len(candidate.Configuration.Targets) == 0 {
+		checkDoc := candidate
+		checkDoc.Configuration = *liveCfg
+		if err := checkDoc.Validate(); err != nil {
+			return nil, config.Config{}, false, err
+		}
+	} else {
+		if err := candidate.Validate(); err != nil {
+			return nil, config.Config{}, false, err
+		}
+	}
+
+	if backend != nil && !unsaved && savePath != "" {
+		res, err := backend.SaveDocument(ctx, savePath, candidate, docRev)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
+			m.fileUnknown = savePath
+			slog.Warn("保存快捷键至配置文件结果未知", "path", savePath, "error", err)
+			return nil, candidate.Configuration, false, &apiError{status: http.StatusServiceUnavailable, code: model.CodeIO, message: "快捷键文件保存结果未知，请重新读取文件核对", cause: err}
+		}
+		if err != nil || !*res.Saved {
+			slog.Warn("保存快捷键至配置文件失败", "path", savePath, "error", err)
+			return nil, candidate.Configuration, false, &apiError{status: http.StatusConflict, code: model.CodeOf(err), message: "保存快捷键至配置文件失败", cause: err}
+		}
+		m.acceptDocumentLocked(*res.Snapshot)
+		m.revision++
+		slog.Info("已保存全局快捷键至配置文件", "path", savePath, "count", len(m.document.Desktop.Hotkeys))
+		return append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...), m.document.Configuration, true, nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.document = candidate
+	m.revision++
+	return append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...), m.document.Configuration, false, nil
 }
 
 func (m *settingsModule) acceptDocumentLocked(snapshot settings.Snapshot) {
@@ -288,11 +348,20 @@ func (m *settingsModule) runtimeViewLocked() runtimeSettingsResponse {
 func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 	m := s.settingsMod
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.backend != nil && m.pendingPath == "" && m.fileUnknown == "" {
-		_ = m.readLocked(r.Context(), !m.loaded)
+	needRead := m.backend != nil && m.pendingPath == "" && m.fileUnknown == ""
+	replace := !m.loaded
+	m.mu.Unlock()
+
+	if needRead {
+		if err := m.refreshFromBackend(r.Context(), replace, false); err != nil {
+			slog.Warn("获取设置页面状态时读取后端失败", "error", err)
+		}
 	}
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
+
+	m.mu.Lock()
+	resp := m.viewLocked()
+	m.mu.Unlock()
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
@@ -307,17 +376,18 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := s.settingsMod
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.backend != nil && !m.loaded {
-		_ = m.readLocked(r.Context(), true)
+	if err := m.ensureLoaded(r.Context()); err != nil {
+		slog.Warn("保存设置前初始化加载失败，继续基于当前状态校验", "error", err)
 	}
+
+	m.mu.Lock()
 	if req.Revision != nil && *req.Revision != m.revision {
+		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "revision", message: "设置页面版本已过期，请刷新后重试"})
 		return
 	}
 	if m.uncertain {
+		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "上次自启保存结果未知，请先重新读取状态"})
 		return
 	}
@@ -325,6 +395,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		switch *req.Language {
 		case "system", "zh-CN", "en":
 		default:
+			m.mu.Unlock()
 			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidConfig, field: "language", message: "桌面语言只接受 system、zh-CN 或 en"})
 			return
 		}
@@ -333,6 +404,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		switch *req.Theme {
 		case "system", "light", "dark":
 		default:
+			m.mu.Unlock()
 			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidConfig, field: "theme", message: "桌面主题只接受 system、light 或 dark"})
 			return
 		}
@@ -350,9 +422,16 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		docChanged = true
 	}
 
+	backend := m.backend
+	fileUnknown := m.fileUnknown
+	needDocSave := docChanged && backend != nil && !m.unsavedDocument && m.path != ""
+	savePath := m.path
+	docRev := m.documentRevision
+	m.mu.Unlock()
+
 	var fileOutcome *startup.Outcome
 	if docChanged {
-		if m.fileUnknown != "" {
+		if fileUnknown != "" {
 			s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "配置文件上次写入结果未知，请先重新读取"})
 			return
 		}
@@ -360,11 +439,12 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		if m.backend != nil && !m.unsavedDocument && m.path != "" {
-			res, err := m.backend.SaveDocument(r.Context(), m.path, candidate, m.documentRevision)
+		if needDocSave {
+			res, err := backend.SaveDocument(r.Context(), savePath, candidate, docRev)
 			outcome := startup.Outcome{Attempted: true}
+			m.mu.Lock()
 			if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
-				m.fileUnknown = m.path
+				m.fileUnknown = savePath
 				outcome.Unknown = true
 				if err != nil {
 					outcome.Message = err.Error()
@@ -372,6 +452,8 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 				}
 				m.revision++
 				resp := m.viewLocked()
+				m.mu.Unlock()
+				slog.Warn("保存桌面偏好至配置文件结果未知", "path", savePath, "error", err)
 				resp.FileResult = &outcome
 				s.writeJSON(w, http.StatusConflict, resp)
 				return
@@ -383,6 +465,8 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 				}
 				m.revision++
 				resp := m.viewLocked()
+				m.mu.Unlock()
+				slog.Warn("保存桌面偏好至配置文件失败", "path", savePath, "error", err)
 				resp.FileResult = &outcome
 				s.writeJSON(w, http.StatusConflict, resp)
 				return
@@ -390,32 +474,50 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 			outcome.Succeeded = true
 			fileOutcome = &outcome
 			m.acceptDocumentLocked(*res.Snapshot)
+			m.mu.Unlock()
 		} else {
+			m.mu.Lock()
 			m.document = candidate
+			m.mu.Unlock()
 		}
 	}
 
-	applyDesktopPreferences := func() {
+	applyDesktopPreferences := func(appliedLang, appliedTheme string) error {
+		var errs []error
 		if req.Language != nil {
-			_ = s.language.SetPreference(m.document.Desktop.Language)
+			if err := s.language.SetPreference(appliedLang); err != nil {
+				slog.Warn("应用桌面语言偏好失败", "language", appliedLang, "error", err)
+				errs = append(errs, err)
+			}
 		}
 		if req.Theme != nil {
-			theme := m.document.Desktop.Theme
+			theme := appliedTheme
 			if theme == "" {
 				theme = "system"
 			}
 			if s.service != nil {
-				_ = s.service.SetAppearance(theme)
+				if err := s.service.SetAppearance(theme); err != nil {
+					slog.Warn("同步桌面外观主题至共享服务失败", "theme", theme, "error", err)
+					errs = append(errs, err)
+				}
 			}
 			if s.host != nil {
-				_ = s.host.SetTheme(theme)
+				if err := s.host.SetTheme(theme); err != nil {
+					slog.Warn("同步桌面外观主题至原生宿主失败", "theme", theme, "error", err)
+					errs = append(errs, err)
+				}
 			}
 			s.Broadcast("desktop:theme", map[string]string{"theme": theme})
 		}
+		return errors.Join(errs...)
 	}
 
+	m.mu.Lock()
+	appliedLang := m.document.Desktop.Language
+	appliedTheme := m.document.Desktop.Theme
 	// 若后端读取失败导致无可编辑启动状态，阻止以空白请求覆盖系统启动项。
 	if m.backend != nil && (req.ServiceEnabled != nil || req.DesktopEnabled != nil) && !m.canEditAnyLocked() {
+		m.mu.Unlock()
 		s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeBackendUnavailable, message: "启动设置尚未成功读取，禁止写入"})
 		return
 	}
@@ -437,9 +539,20 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	}
 	needBackendSave := m.backend != nil && (saveReq.ConfigPath != nil || saveReq.ServiceEnabled != nil || saveReq.DesktopEnabled != nil)
 	if !needBackendSave {
-		applyDesktopPreferences()
 		m.revision++
 		resp := m.viewLocked()
+		m.mu.Unlock()
+
+		if prefErr := applyDesktopPreferences(appliedLang, appliedTheme); prefErr != nil {
+			s.writeError(w, http.StatusInternalServerError, &apiError{
+				status:  http.StatusInternalServerError,
+				code:    model.CodeInternal,
+				message: "应用桌面外观或语言偏好失败",
+				cause:   prefErr,
+			})
+			return
+		}
+		slog.Info("已更新桌面偏好设置", "language", appliedLang, "theme", appliedTheme, "persisted", fileOutcome != nil && fileOutcome.Succeeded)
 		resp.FileResult = fileOutcome
 		s.writeJSON(w, http.StatusOK, resp)
 		return
@@ -448,30 +561,62 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// 仅开启服务或切换启动配置文件时才要求文档已落盘；禁用自启项不受坏文件阻断。
 	if saveReq.ConfigPath != nil || (saveReq.ServiceEnabled != nil && *saveReq.ServiceEnabled) {
 		if !m.state.ConfigKnown || m.fileUnknown != "" || (m.unsavedDocument && !m.base.ProfileExists) {
+			m.mu.Unlock()
 			s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "开启后台登录自启前必须先保存有效的配置文件"})
 			return
 		}
 	}
-	saveRes, err := m.backend.Save(r.Context(), saveReq)
-	m.uncertain = err != nil || saveRes.Configuration.Unknown || saveRes.Service.Unknown || saveRes.Desktop.Unknown
+	m.mu.Unlock()
+
+	// 在锁外执行开机自启系统命令与档案写入，避免阻塞并发读请求。
+	saveRes, err := backend.Save(r.Context(), saveReq)
+	uncertain := err != nil || saveRes.Configuration.Unknown || saveRes.Service.Unknown || saveRes.Desktop.Unknown
+
+	var prefErr error
 	// 文档已落盘且（未切换配置文件选择，或配置文件选择已确认）时应用语言与主题；
 	// 独立开机自启项失败不得回滚已确认文档中的语言/主题偏好。
 	if saveReq.ConfigPath == nil || (err == nil && saveRes.Configuration.Succeeded) {
-		applyDesktopPreferences()
+		prefErr = applyDesktopPreferences(appliedLang, appliedTheme)
+		if prefErr != nil {
+			saveRes.Problems = append(saveRes.Problems, startup.Problem{
+				Message:    prefErr.Error(),
+				Diagnostic: presentation.DiagnosticFromError(prefErr),
+			})
+		}
 	}
-	_ = m.readLocked(r.Context(), false)
-	if m.loaded {
-		m.base = m.state
-	}
-	m.revision++
 
-	failed := err != nil || len(saveRes.Problems) > 0
+	if refreshErr := m.refreshFromBackend(r.Context(), false, true); refreshErr != nil {
+		slog.Warn("保存开机自启设置后刷新系统状态失败", "error", refreshErr)
+	}
+
+	m.mu.Lock()
+	m.uncertain = uncertain
+	m.revision++
+	resp := m.viewLocked()
+	m.mu.Unlock()
+
+	failed := err != nil || prefErr != nil || len(saveRes.Problems) > 0
 	for _, o := range []startup.Outcome{saveRes.Configuration, saveRes.Service, saveRes.Desktop} {
 		if o.Attempted && (!o.Succeeded || o.Unknown) {
 			failed = true
 		}
 	}
-	resp := m.viewLocked()
+	if failed {
+		slog.Warn("开机自启与设置保存未完全成功",
+			"uncertain", uncertain,
+			"service_attempted", saveRes.Service.Attempted,
+			"service_ok", saveRes.Service.Succeeded,
+			"desktop_attempted", saveRes.Desktop.Attempted,
+			"desktop_ok", saveRes.Desktop.Succeeded,
+			"error", err,
+		)
+	} else {
+		slog.Info("已保存开机自启与桌面设置",
+			"service_attempted", saveRes.Service.Attempted,
+			"desktop_attempted", saveRes.Desktop.Attempted,
+			"config_changed", saveReq.ConfigPath != nil,
+		)
+	}
 	resp.Result = &saveRes
 	resp.FileResult = fileOutcome
 	status := http.StatusOK
@@ -483,12 +628,13 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSettingsRuntimeGet(w http.ResponseWriter, r *http.Request) {
 	m := s.settingsMod
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.backend != nil && !m.loaded {
-		_ = m.readLocked(r.Context(), true)
+	if err := m.ensureLoaded(r.Context()); err != nil {
+		slog.Warn("读取运行时设置前初始化状态失败", "error", err)
 	}
-	s.writeJSON(w, http.StatusOK, m.runtimeViewLocked())
+	m.mu.Lock()
+	resp := m.runtimeViewLocked()
+	m.mu.Unlock()
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSettingsRuntimePut(w http.ResponseWriter, r *http.Request) {
@@ -503,16 +649,18 @@ func (s *Server) handleSettingsRuntimePut(w http.ResponseWriter, r *http.Request
 		return
 	}
 	m := s.settingsMod
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.backend != nil && !m.loaded {
-		_ = m.readLocked(r.Context(), true)
+	if err := m.ensureLoaded(r.Context()); err != nil {
+		slog.Warn("保存运行时工具路径前初始化状态失败", "error", err)
 	}
+
+	m.mu.Lock()
 	if req.Revision != nil && *req.Revision != m.revision {
+		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "revision", message: "运行时设置版本已过期，请刷新后重试"})
 		return
 	}
 	if m.fileUnknown != "" {
+		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "配置文件上次写入结果未知，请先重新读取"})
 		return
 	}
@@ -526,301 +674,46 @@ func (s *Server) handleSettingsRuntimePut(w http.ResponseWriter, r *http.Request
 	if req.UdevadmPath != nil {
 		candidate.Runtime.UdevadmPath = strings.TrimSpace(*req.UdevadmPath)
 	}
+	backend := m.backend
+	needSave := backend != nil && !m.unsavedDocument && m.path != ""
+	savePath := m.path
+	docRev := m.documentRevision
+	m.mu.Unlock()
+
 	if err := candidate.Validate(); err != nil {
 		s.writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if m.backend != nil && !m.unsavedDocument && m.path != "" {
-		res, err := m.backend.SaveDocument(r.Context(), m.path, candidate, m.documentRevision)
+	if needSave {
+		res, err := backend.SaveDocument(r.Context(), savePath, candidate, docRev)
+		m.mu.Lock()
 		if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
-			m.fileUnknown = m.path
+			m.fileUnknown = savePath
 			m.revision++
+			m.mu.Unlock()
+			slog.Warn("写入运行时工具路径结果未知", "path", savePath, "error", err)
 			s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeIO, message: "运行时路径写入结果未知，请重新读取文件核对", cause: err})
 			return
 		}
 		if err != nil || !*res.Saved {
+			m.mu.Unlock()
+			slog.Warn("写入运行时工具路径失败", "path", savePath, "error", err)
 			s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeOf(err), message: "保存运行时工具路径失败", cause: err})
 			return
 		}
 		m.acceptDocumentLocked(*res.Snapshot)
-	} else {
-		m.document = candidate
-	}
-	m.revision++
-	s.writeJSON(w, http.StatusOK, m.runtimeViewLocked())
-}
-
-func (s *Server) handleSettingsProfileNew(w http.ResponseWriter, r *http.Request) {
-	s.handleSettingsProfileSave(w, r, true)
-}
-
-func (s *Server) handleSettingsProfileSaveAs(w http.ResponseWriter, r *http.Request) {
-	s.handleSettingsProfileSave(w, r, false)
-}
-
-func (s *Server) handleSettingsProfileSave(w http.ResponseWriter, r *http.Request, replacingDraft bool) {
-	var req struct {
-		Path string `json:"path,omitempty"`
-	}
-	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	m := s.settingsMod
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.backend == nil {
-		s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeBackendUnavailable, message: "本地设置存储后端不可用"})
-		return
-	}
-	if !m.loaded {
-		_ = m.readLocked(r.Context(), true)
-	}
-	if m.fileUnknown != "" {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "上次文件写入结果未知，请先重新读取文件"})
-		return
-	}
-	candidate := m.document
-	if replacingDraft {
-		candidate = settings.NewDocument()
-	} else if !m.documentAvailable {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidConfig, message: "当前配置文档不可用，无法另存"})
-		return
-	}
-	if err := candidate.Validate(); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	targetPath := req.Path
-	if m.dialogs != nil && targetPath == "" {
-		defaultSuggestion := suggestedSettingsPath()
-		suggestion := m.path
-		if suggestion == "" || m.unsavedDocument || replacingDraft {
-			suggestion = defaultSuggestion
-		}
-		if suggestion != "" && suggestion == defaultSuggestion {
-			// 仅当建议路径为默认 ~/.config/displaykvm/settings.json 时预先创建目录，
-			// 避免 macOS NSSavePanel / Windows cfd 因目录不存在而忽略初始目录。
-			_ = os.MkdirAll(filepath.Dir(suggestion), 0o700)
-		}
-		chosen, canceled, err := m.dialogs.SaveFile(r.Context(), suggestion)
-		if err != nil {
-			s.writeError(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		if canceled {
-			resp := m.viewLocked()
-			resp.Canceled = true
-			s.writeJSON(w, http.StatusOK, resp)
-			return
-		}
-		targetPath = chosen
-	}
-	if err := validateAbsoluteSettingsPath(targetPath); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	existing, err := m.backend.ReadDocument(r.Context(), targetPath)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		outcome, writeErr := m.writeDocumentLocked(r.Context(), targetPath, "", candidate)
 		m.revision++
-		resp := m.viewLocked()
-		resp.FileResult = &outcome
-		if writeErr != nil {
-			s.writeError(w, http.StatusConflict, writeErr)
-			return
-		}
+		resp := m.runtimeViewLocked()
+		m.mu.Unlock()
+		slog.Info("已更新并持久化运行时工具路径", "path", savePath)
 		s.writeJSON(w, http.StatusOK, resp)
-	case err != nil:
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeOf(err), message: "无法检查目标配置文件状态", cause: err})
-	default:
-		// 目标文件已存在时不静默覆盖：保存当前目标 Revision 供后续显式 confirm-overwrite 在持锁边界复核。
-		m.pendingPath = targetPath
-		m.pendingRevision = existing.Revision
-		docCopy := candidate
-		m.pendingDocument = &docCopy
-		m.revision++
-		resp := m.viewLocked()
-		resp.OverwriteRequired = true
-		s.writeJSON(w, http.StatusOK, resp)
+		return
 	}
-}
 
-func (s *Server) handleSettingsProfileOpen(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Path string `json:"path,omitempty"`
-	}
-	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	m := s.settingsMod
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.backend == nil {
-		s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeBackendUnavailable, message: "本地设置存储后端不可用"})
-		return
-	}
-	if !m.loaded {
-		_ = m.readLocked(r.Context(), true)
-	}
-	if m.fileUnknown != "" {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "上次文件写入结果未知，请先重新读取文件"})
-		return
-	}
-	targetPath := req.Path
-	if m.dialogs != nil && targetPath == "" {
-		chosen, canceled, err := m.dialogs.PickFile(r.Context(), "config")
-		if err != nil {
-			s.writeError(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		if canceled {
-			resp := m.viewLocked()
-			resp.Canceled = true
-			s.writeJSON(w, http.StatusOK, resp)
-			return
-		}
-		targetPath = chosen
-	}
-	if err := validateAbsoluteSettingsPath(targetPath); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	snapshot, err := m.backend.ReadDocument(r.Context(), targetPath)
-	if err != nil {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeOf(err), message: "无法加载所选配置文件", cause: err})
-		return
-	}
-	m.acceptDocumentLocked(snapshot)
-	s.syncDesktopLoggingOffline(snapshot.Document.Logging)
+	m.document = candidate
 	m.revision++
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
-}
-
-func (s *Server) handleSettingsProfileConfirmOverwrite(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Confirmed bool `json:"confirmed"`
-	}
-	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	if !req.Confirmed {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "confirmed", message: "覆盖已有配置文件需要 confirmed=true"})
-		return
-	}
-	m := s.settingsMod
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.pendingPath == "" || m.pendingDocument == nil {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "当前没有待确认覆盖的目标文件"})
-		return
-	}
-	path, rev, doc := m.pendingPath, m.pendingRevision, *m.pendingDocument
-	outcome, writeErr := m.writeDocumentLocked(r.Context(), path, rev, doc)
-	m.revision++
-	resp := m.viewLocked()
-	resp.FileResult = &outcome
-	if writeErr != nil {
-		s.writeError(w, http.StatusConflict, writeErr)
-		return
-	}
+	resp := m.runtimeViewLocked()
+	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleSettingsProfileCancelOverwrite(w http.ResponseWriter, r *http.Request) {
-	var empty struct{}
-	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &empty) {
-		return
-	}
-	m := s.settingsMod
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.pendingPath = ""
-	m.pendingRevision = ""
-	m.pendingDocument = nil
-	m.revision++
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
-}
-
-func (s *Server) handleSettingsProfileReload(w http.ResponseWriter, r *http.Request) {
-	var empty struct{}
-	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &empty) {
-		return
-	}
-	m := s.settingsMod
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.backend == nil {
-		s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeBackendUnavailable, message: "本地设置存储后端不可用"})
-		return
-	}
-	if m.fileUnknown != "" {
-		snapshot, err := m.backend.ReadDocument(r.Context(), m.fileUnknown)
-		if errors.Is(err, os.ErrNotExist) {
-			m.fileUnknown = ""
-		} else if err != nil {
-			s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeOf(err), message: "无法核对原目标配置文件", cause: err})
-			return
-		} else {
-			m.acceptDocumentLocked(snapshot)
-			m.fileUnknown = ""
-		}
-	}
-	err := m.readLocked(r.Context(), true)
-	if m.documentAvailable {
-		s.syncDesktopLoggingOffline(m.document.Logging)
-	}
-	m.uncertain = false
-	m.pendingPath, m.pendingRevision, m.pendingDocument = "", "", nil
-	m.revision++
-	if err != nil && !m.canEditAnyLocked() {
-		s.writeError(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
-}
-
-func (m *settingsModule) writeDocumentLocked(ctx context.Context, path string, rev settings.Revision, doc settings.Document) (startup.Outcome, error) {
-	m.pendingPath, m.pendingRevision, m.pendingDocument = "", "", nil
-	res, err := m.backend.SaveDocument(ctx, path, doc, rev)
-	outcome := startup.Outcome{Attempted: true}
-	if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
-		m.fileUnknown = path
-		outcome.Unknown = true
-		if err != nil {
-			outcome.Message = err.Error()
-			outcome.Diagnostic = presentation.DiagnosticFromError(err)
-		}
-		return outcome, &apiError{status: http.StatusServiceUnavailable, code: model.CodeIO, message: "文件写入结果未知，请重新读取核对后再操作", cause: err}
-	}
-	if !*res.Saved || err != nil {
-		if err != nil {
-			outcome.Message = err.Error()
-			outcome.Diagnostic = presentation.DiagnosticFromError(err)
-		}
-		return outcome, &apiError{status: http.StatusConflict, code: model.CodeOf(err), message: "配置文件未能保存（可能被外部修改或后台持有写锁）", cause: err}
-	}
-	outcome.Succeeded = true
-	m.acceptDocumentLocked(*res.Snapshot)
-	return outcome, nil
-}
-
-func suggestedSettingsPath() string {
-	// 三端（macOS / Linux / Windows）统一默认配置目录为 ~/.config/displaykvm/settings.json，
-	// 仅在无法解析用户主目录时回退到系统配置目录；内部 IPC/锁/登录自启目录仍保持 os.UserConfigDir()。
-	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
-		return filepath.Join(homeDir, ".config", "displaykvm", "settings.json")
-	}
-	dir, err := os.UserConfigDir()
-	if err != nil || dir == "" {
-		return ""
-	}
-	return filepath.Join(dir, "displaykvm", "settings.json")
-}
-
-func validateAbsoluteSettingsPath(path string) error {
-	if path == "" || !filepath.IsAbs(path) || strings.ContainsAny(path, "\x00\r\n") {
-		return &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "path", message: "配置文件路径必须为有效的绝对路径"}
-	}
-	return nil
 }

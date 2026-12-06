@@ -4,6 +4,7 @@ package tray
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/orzlee/displayKvm/desktop/app"
 	"github.com/orzlee/displayKvm/desktop/i18n"
@@ -314,7 +315,13 @@ func (c *Controller) Entries() []Entry {
 	return entries
 }
 
-func (c *Controller) Activate(ctx context.Context, entry Entry) error {
+func (c *Controller) Activate(ctx context.Context, entry Entry) (err error) {
+	slog.Debug("派发系统托盘动作", "kind", entry.Kind)
+	defer func() {
+		if err != nil {
+			slog.Warn("系统托盘动作执行失败", "kind", entry.Kind, "error", err)
+		}
+	}()
 	switch entry.Kind {
 	case "startup":
 		if c.startup == nil {
@@ -328,6 +335,7 @@ func (c *Controller) Activate(ctx context.Context, entry Entry) error {
 		}
 		return nil
 	case "quit":
+		slog.Info("通过系统托盘触发退出桌面客户端")
 		if c.quit != nil {
 			c.quit()
 		}

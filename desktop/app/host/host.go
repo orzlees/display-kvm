@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"runtime"
@@ -63,6 +63,7 @@ type Page struct {
 
 // RuntimeOptions 描述新版原生宿主的完整装配参数；保留 Run(...) 兼容既有入口。
 type RuntimeOptions struct {
+	Context              context.Context
 	Assets               fs.FS
 	RootHandler          func(*app.Service) http.Handler
 	Bridge               *StartupBridge
@@ -104,7 +105,9 @@ func RunWithOptions(opts RuntimeOptions) error {
 
 	service := app.NewWithLanguage(func() (app.Client, error) { return coreclient.Connect("") }, language)
 	defer service.Close()
-	_ = service.SetAppearance(theme.Theme())
+	if err := service.SetAppearance(theme.Theme()); err != nil {
+		slog.Warn("初始化同步桌面主题外观至服务失败", "theme", theme.Theme(), "error", err)
+	}
 	if bridge != nil {
 		bridge.SetLanguage(language)
 	}
@@ -134,7 +137,11 @@ func RunWithOptions(opts RuntimeOptions) error {
 		rootHandler = mux
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	parentCtx := opts.Context
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 	lifecycle := &windowLifecycle{}
 	show := func() {
@@ -190,6 +197,7 @@ func RunWithOptions(opts RuntimeOptions) error {
 	})
 
 	native.OnShutdown(func() {
+		slog.Info("桌面宿主开始执行关闭清理")
 		hotkeys.Close()
 		if opts.OnShutdown != nil {
 			opts.OnShutdown()
@@ -249,7 +257,7 @@ func RunWithOptions(opts RuntimeOptions) error {
 		// 连接读取不能阻塞原生菜单回调；界面动作和后台等待都归同一GUI生命周期。
 		go func() {
 			if err := actions.Activate(ctx, entry); err != nil {
-				log.Printf("执行托盘操作失败：%v", err)
+				slog.Warn("执行托盘操作失败", "kind", entry.Kind, "error", err)
 				show()
 			}
 		}()
@@ -300,13 +308,20 @@ func RunWithOptions(opts RuntimeOptions) error {
 	}
 	applyLanguage := func(catalog i18n.Catalog) {
 		if err := languageUI.apply(catalog); err != nil {
-			log.Printf("更新桌面语言通知失败：%v", err)
+			slog.Warn("更新桌面语言通知失败", "locale", catalog.Locale, "error", err)
+			return
 		}
+		slog.Debug("已同步桌面宿主界面语言", "locale", catalog.Locale)
 	}
 	// v3.1.0没有托盘可用性回执。创建菜单不代表系统实际显示了图标，因此不
 	// AttachWindow；手动启动保留Dock与主窗口，登录启动保留reopen和单实例
 	// 恢复作为备份。菜单栏真实可见性仍须人工观察，不能据此取消关闭驻留。
 	native.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		slog.Info("桌面宿主应用启动就绪",
+			"platform", runtime.GOOS,
+			"initial_hotkeys", len(opts.InitialHotkeys),
+			"theme", theme.Theme(),
+		)
 		if bridge != nil {
 			bridge.bindNative(ctx, native, window)
 		}
@@ -331,18 +346,24 @@ func RunWithOptions(opts RuntimeOptions) error {
 			}
 		}, applyLanguage)
 		go func() {
-			if err := service.Reconnect(ctx); err != nil {
-				log.Printf("首次连接桌面后台失败：%v", err)
+			// 首次连接附加有界超时，避免后台 IPC 异常悬挂导致启动探测协程永久阻塞。
+			reconnCtx, cancelReconn := context.WithTimeout(ctx, 5*time.Second)
+			err := service.Reconnect(reconnCtx)
+			cancelReconn()
+			if err != nil {
+				slog.Warn("首次连接桌面后台失败", "error", err)
 				if opts.DaemonLauncher != nil && ctx.Err() == nil {
 					startCtx, cancelStart := context.WithTimeout(ctx, 8*time.Second)
 					defer cancelStart()
 					if startErr := opts.DaemonLauncher.Start(startCtx, service); startErr != nil {
-						log.Printf("自动拉起随包 displaykvmd 后台失败（保持离线可用）：%v", startErr)
+						slog.Warn("自动拉起随包 displaykvmd 后台失败，保持离线可用", "error", startErr)
 					} else {
-						log.Printf("已自动拉起并连接随包 displaykvmd 后台")
+						slog.Info("已自动拉起并连接随包 displaykvmd 后台")
 					}
 				}
+				return
 			}
+			slog.Info("首次连接桌面后台成功")
 		}()
 	})
 	return native.Run()

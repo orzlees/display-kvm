@@ -2,6 +2,9 @@ package tray_test
 
 import (
 	"context"
+	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 
@@ -270,4 +273,73 @@ func TestTrayDaemonStartStopMenuEntriesAndActions(t *testing.T) {
 			t.Fatal("未注入 stopDaemon 时不应静默成功")
 		}
 	})
+}
+
+type trayLogHandler struct {
+	mu      sync.Mutex
+	min     slog.Level
+	records []slog.Record
+}
+
+func (h *trayLogHandler) Enabled(_ context.Context, level slog.Level) bool { return level >= h.min }
+func (h *trayLogHandler) Handle(_ context.Context, rec slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, rec.Clone())
+	h.mu.Unlock()
+	return nil
+}
+func (h *trayLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *trayLogHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *trayLogHandler) snapshot() []slog.Record {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]slog.Record, len(h.records))
+	copy(out, h.records)
+	return out
+}
+
+// TestTrayActivateStructuredLoggingLevels 验证托盘动作日志分级：
+// 默认 warn 级别下常规 show/refresh/quit 零噪音；失败路径输出结构化 slog.Warn。
+func TestTrayActivateStructuredLoggingLevels(t *testing.T) {
+	handler := &trayLogHandler{min: slog.LevelWarn}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	svc, _ := connectedService(t, false)
+	ctrl := tray.NewWithLanguage(svc, func() {}, func() {}, svc.Language())
+	ctrl.SetDaemonActions(func(context.Context) error {
+		return errors.New("start daemon failed")
+	}, nil)
+
+	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "show"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "refresh"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "quit"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(handler.snapshot()); got != 0 {
+		t.Fatalf("默认 warn 级别下常规托盘动作不应产生日志噪音，实际=%d", got)
+	}
+
+	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "start_daemon"}); err == nil {
+		t.Fatal("start_daemon 失败应返回错误")
+	}
+	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "unknown_kind"}); err == nil {
+		t.Fatal("未知托盘动作应返回错误")
+	}
+
+	recs := handler.snapshot()
+	if len(recs) != 2 {
+		t.Fatalf("期望 2 条托盘失败 Warn 日志，实际=%d", len(recs))
+	}
+	for _, r := range recs {
+		if r.Level != slog.LevelWarn || !strings.Contains(r.Message, "系统托盘动作执行失败") {
+			t.Fatalf("托盘失败日志级别或消息不符: level=%v msg=%q", r.Level, r.Message)
+		}
+	}
 }
