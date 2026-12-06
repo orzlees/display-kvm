@@ -18,14 +18,11 @@ import (
 
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/model"
+	"github.com/orzlee/displayKvm/internal/winsec"
 )
 
 func TestWindowsPrivateSecurityDescriptors(t *testing.T) {
-	api, err := windowsAPI()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sid, err := windowsCurrentSID(api)
+	sid, err := windowsCurrentSID()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,18 +47,12 @@ func TestWindowsPrivateSecurityDescriptors(t *testing.T) {
 		{"ancestor-foreign-owner", "O:WDD:P(A;;FR;;;WD)", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			text, err := syscall.UTF16PtrFromString(tc.sddl)
+			descriptor, release, err := winsec.SecurityDescriptorFromSDDL(tc.sddl)
 			if err != nil {
 				t.Fatal(err)
 			}
-			var descriptor uintptr
-			ok, _, callErr := api.convertDescriptor.Call(uintptr(unsafe.Pointer(text)), 1, uintptr(unsafe.Pointer(&descriptor)), 0)
-			if ok == 0 {
-				t.Fatal(callErr)
-			}
-			checkErr := windowsCheckDescriptor(api, descriptor, sid, tc.private)
-			_, freeErr := syscall.LocalFree(syscall.Handle(descriptor))
-			if freeErr != nil {
+			checkErr := windowsCheckDescriptor(descriptor, sid, tc.private)
+			if freeErr := release(); freeErr != nil {
 				t.Fatal(freeErr)
 			}
 			if (checkErr == nil) != tc.allowed {
@@ -80,11 +71,7 @@ func TestWindowsPrivateRuntimeRejectsUnsafeExistingDirectory(t *testing.T) {
 	if err := release(); err != nil {
 		t.Fatal(err)
 	}
-	api, err := windowsAPI()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sid, err := windowsCurrentSID(api)
+	sid, err := windowsCurrentSID()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +90,7 @@ func TestWindowsPrivateRuntimeRejectsUnsafeExistingDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkErr := windowsCheckSecurity(api, handle, sid, true)
+	checkErr := windowsCheckSecurity(handle, sid, true)
 	if err := syscall.CloseHandle(handle); err != nil {
 		t.Fatal(err)
 	}
@@ -117,11 +104,7 @@ func TestWindowsPrivateRuntimeRejectsWritableAncestor(t *testing.T) {
 	if err := os.Mkdir(base, 0700); err != nil {
 		t.Fatal(err)
 	}
-	api, err := windowsAPI()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sid, err := windowsCurrentSID(api)
+	sid, err := windowsCurrentSID()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,11 +200,7 @@ func TestWindowsPrivateFilesRejectDACLAndMultipleLinks(t *testing.T) {
 			if err := instance.Publish(endpoint); err != nil {
 				t.Fatal(err)
 			}
-			api, err := windowsAPI()
-			if err != nil {
-				t.Fatal(err)
-			}
-			sid, err := windowsCurrentSID(api)
+			sid, err := windowsCurrentSID()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -500,21 +479,12 @@ func TestWindowsIPCLockChild(t *testing.T) {
 
 func windowsTestSetDACL(t *testing.T, path, sddl string) {
 	t.Helper()
-	api, err := windowsAPI()
+	descriptor, release, err := winsec.SecurityDescriptorFromSDDL(sddl)
 	if err != nil {
 		t.Fatal(err)
-	}
-	text, err := syscall.UTF16PtrFromString(sddl)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var descriptor uintptr
-	ok, _, callErr := api.convertDescriptor.Call(uintptr(unsafe.Pointer(text)), 1, uintptr(unsafe.Pointer(&descriptor)), 0)
-	if ok == 0 {
-		t.Fatal(callErr)
 	}
 	defer func() {
-		if _, err := syscall.LocalFree(syscall.Handle(descriptor)); err != nil {
+		if err := release(); err != nil {
 			t.Errorf("释放测试描述符失败: %v", err)
 		}
 	}()
@@ -522,12 +492,21 @@ func windowsTestSetDACL(t *testing.T, path, sddl string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 测试只在t.TempDir内改变自有夹具DACL，不调用命令行权限工具。
-	setSecurity, err := api.advapi.FindProc("SetFileSecurityW")
+	// 测试只在 t.TempDir 内改变自有夹具 DACL，不调用命令行权限工具。
+	advapi, err := winsec.LoadSystemDLL("advapi32.dll")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, _, callErr = setSecurity.Call(uintptr(unsafe.Pointer(name)), 0x80000004, descriptor)
+	defer func() {
+		if err := advapi.Release(); err != nil {
+			t.Errorf("释放测试advapi32句柄失败: %v", err)
+		}
+	}()
+	setSecurity, err := advapi.FindProc("SetFileSecurityW")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, _, callErr := setSecurity.Call(uintptr(unsafe.Pointer(name)), 0x80000004, uintptr(descriptor))
 	if ok == 0 {
 		t.Fatal(callErr)
 	}

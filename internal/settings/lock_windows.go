@@ -17,17 +17,18 @@ import (
 	"unsafe"
 
 	"github.com/orzlee/displayKvm/internal/model"
+	"github.com/orzlee/displayKvm/internal/winsec"
 )
 
 const (
-	windowsSettingsReadControl = 0x00020000
-	windowsSettingsAttributes  = 0x00000080
+	windowsSettingsReadControl = winsec.ReadControl
+	windowsSettingsAttributes  = winsec.ReadAttributes
 	windowsSettingsList        = 0x00000001
 	windowsSettingsReparse     = 0x00000400
 	windowsSettingsLockError   = syscall.Errno(33) // ERROR_LOCK_VIOLATION
 )
 
-// 这里只缓存系统API入口，不保存写者、文件锁或目录句柄；跨进程互斥由内核承担。
+// 这里只缓存配置锁专用的系统 API 入口，不保存写者、文件锁或目录句柄；跨进程互斥由内核承担。
 var windowsSettingsAPI struct {
 	once  sync.Once
 	procs map[string]*syscall.LazyProc
@@ -36,34 +37,20 @@ var windowsSettingsAPI struct {
 
 func windowsSettingsProc(name string) (*syscall.LazyProc, error) {
 	windowsSettingsAPI.once.Do(func() {
-		// kernel32属于Windows KnownDLL，且已由Go运行时载入；仅用它取得系统目录。
-		// 后续DLL全部按该绝对目录加载，不能搜索工作目录或依赖可修改的环境变量。
-		bootstrap := syscall.NewLazyDLL("kernel32.dll").NewProc("GetSystemDirectoryW")
-		if err := bootstrap.Find(); err != nil {
-			windowsSettingsAPI.err = err
+		// 统一经 winsec 从真实系统目录加载 kernel32，仅缓存路径规范化与大小写核验专用 API。
+		kernel, err := winsec.NewSystemLazyDLL("kernel32.dll")
+		if err != nil {
+			windowsSettingsAPI.err = windowsSettingsFailure("定位系统目录加载kernel32.dll", err)
 			return
 		}
-		buffer := make([]uint16, 32768)
-		n, _, callErr := bootstrap.Call(uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)))
-		if n == 0 || n >= uintptr(len(buffer)) {
-			windowsSettingsAPI.err = windowsSettingsFailure("GetSystemDirectoryW", callErr)
-			return
-		}
-		directory := syscall.UTF16ToString(buffer[:n])
-		windowsSettingsAPI.procs = make(map[string]*syscall.LazyProc)
-		for library, names := range map[string][]string{
-			"kernel32.dll": {"LockFileEx", "GetFinalPathNameByHandleW", "GetFileInformationByHandleEx", "GetLongPathNameW", "LCMapStringEx", "GetDriveTypeW"},
-			"advapi32.dll": {"GetSecurityInfo", "ConvertStringSecurityDescriptorToSecurityDescriptorW", "GetAce", "IsValidSid"},
-		} {
-			dll := syscall.NewLazyDLL(filepath.Join(directory, library))
-			for _, entry := range names {
-				proc := dll.NewProc(entry)
-				if err := proc.Find(); err != nil {
-					windowsSettingsAPI.err = fmt.Errorf("载入Windows配置锁API %s: %w", entry, err)
-					return
-				}
-				windowsSettingsAPI.procs[entry] = proc
+		windowsSettingsAPI.procs = make(map[string]*syscall.LazyProc, 3)
+		for _, entry := range []string{"GetFileInformationByHandleEx", "GetLongPathNameW", "LCMapStringEx"} {
+			proc := kernel.NewProc(entry)
+			if err := proc.Find(); err != nil {
+				windowsSettingsAPI.err = fmt.Errorf("载入Windows配置锁API %s: %w", entry, err)
+				return
 			}
+			windowsSettingsAPI.procs[entry] = proc
 		}
 	})
 	if windowsSettingsAPI.err != nil {
@@ -99,17 +86,12 @@ func windowsSettingsBool(name string, args ...uintptr) error {
 	return nil
 }
 
-func windowsSettingsSID() (sid string, result error) {
-	token, err := syscall.OpenCurrentProcessToken()
+func windowsSettingsSID() (string, error) {
+	sid, err := winsec.CurrentUserSID()
 	if err != nil {
-		return "", windowsSettingsFailure("OpenCurrentProcessToken", err)
+		return "", windowsSettingsFailure("CurrentUserSID", err)
 	}
-	defer func() { result = errors.Join(result, token.Close()) }()
-	user, err := token.GetTokenUser()
-	if err != nil {
-		return "", windowsSettingsFailure("GetTokenUser", err)
-	}
-	return user.User.Sid.String()
+	return sid, nil
 }
 
 // Windows的FileInfo不含硬链接数；这里只做元数据预检，不能用Unix UID或权限位
@@ -158,20 +140,11 @@ func openManaged(path string) (*os.File, error) {
 }
 
 func windowsSettingsSecurity(sddl string) (*syscall.SecurityAttributes, func() error, error) {
-	text, err := syscall.UTF16PtrFromString(sddl)
+	attributes, release, err := winsec.SecurityAttributesFromSDDL(sddl)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, windowsSettingsFailure("ConvertStringSecurityDescriptorToSecurityDescriptorW", err)
 	}
-	var descriptor uintptr
-	if err := windowsSettingsBool("ConvertStringSecurityDescriptorToSecurityDescriptorW", uintptr(unsafe.Pointer(text)), 1, uintptr(unsafe.Pointer(&descriptor)), 0); err != nil {
-		return nil, nil, err
-	}
-	attributes := &syscall.SecurityAttributes{SecurityDescriptor: descriptor}
-	attributes.Length = uint32(unsafe.Sizeof(*attributes))
-	return attributes, func() error {
-		_, err := syscall.LocalFree(syscall.Handle(descriptor))
-		return err
-	}, nil
+	return attributes, release, nil
 }
 
 func windowsCreateDirectoryWithSecurity(path string, attributes *syscall.SecurityAttributes) error {
@@ -182,18 +155,10 @@ func windowsCreateDirectoryWithSecurity(path string, attributes *syscall.Securit
 	return syscall.CreateDirectory(name, attributes)
 }
 
-func createWindowsSettingsDirectory(path, sid string) (result error) {
+func createWindowsSettingsDirectory(path, sid string) error {
 	// 新对象从创建时即使用受保护DACL，仅当前SID可访问；不先创建再修权限，
 	// 也不修改已有目录ACL。Environment.UID在Windows没有可用于授权的Unix语义。
-	attributes, release, err := windowsSettingsSecurity("O:" + sid + "D:P(A;OICI;FA;;;" + sid + ")")
-	if err != nil {
-		return err
-	}
-	defer func() { result = errors.Join(result, release()) }()
-	err = windowsCreateDirectoryWithSecurity(path, attributes)
-	if errors.Is(err, syscall.ERROR_ALREADY_EXISTS) {
-		return nil
-	}
+	_, err := winsec.CreatePrivateDirectory(path, sid)
 	return err
 }
 
@@ -211,122 +176,49 @@ func openWindowsSettingsDirectory(path string) (*os.File, error) {
 	return os.NewFile(uintptr(handle), path), nil
 }
 
-func windowsSettingsTrustedSID(sid, current string) bool {
-	// 只认可明确的本机管理主体；不因所有者字符串看似系统账号就一律信任。
-	return sid == current || sid == "S-1-5-18" || sid == "S-1-5-32-544" || sid == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
-}
-
-func windowsSettingsOwnerAllowed(owner, current string, private, configDirectory bool) bool {
+func windowsSettingsOwnerPolicy(private, configDirectory bool) winsec.OwnerPolicy {
 	// 私有锁对象必须属于当前用户；ConfigDir是可由提升令牌创建的既有基目录，
 	// 默认owner可能为SYSTEM或Administrators，接受这两个固定主体仍须完整核验DACL和路径。
 	// ConfigDir不复用更高祖先的完整集合，以免连带允许TrustedInstaller或任意令牌默认owner。
 	if private {
-		return owner == current
+		return winsec.OwnerCurrentOnly
 	}
 	if configDirectory {
-		return owner == current || owner == "S-1-5-18" || owner == "S-1-5-32-544"
+		return winsec.OwnerCurrentOrAdmin
 	}
-	return windowsSettingsTrustedSID(owner, current)
+	return winsec.OwnerTrustedSystem
 }
 
-func checkWindowsSettingsACL(file *os.File, sid string, private, configDirectory bool) (result error) {
-	proc, err := windowsSettingsProc("GetSecurityInfo")
-	if err != nil {
-		return err
+func windowsSettingsOwnerAllowed(owner, current string, private, configDirectory bool) bool {
+	return winsec.OwnerAllowed(owner, current, windowsSettingsOwnerPolicy(private, configDirectory))
+}
+
+func checkWindowsSettingsACL(file *os.File, sid string, private, configDirectory bool) error {
+	policy := winsec.DACLPolicy{
+		CurrentSID:           sid,
+		Owner:                windowsSettingsOwnerPolicy(private, configDirectory),
+		PrivateOnly:          private,
+		AllowAddSubdirectory: true,
 	}
-	var owner *syscall.SID
-	var acl, descriptor unsafe.Pointer
-	status, _, _ := proc.Call(file.Fd(), 1, 0x1|0x4, uintptr(unsafe.Pointer(&owner)), 0, uintptr(unsafe.Pointer(&acl)), 0, uintptr(unsafe.Pointer(&descriptor)))
-	if status != 0 {
-		return windowsSettingsFailure("GetSecurityInfo", syscall.Errno(status))
-	}
-	defer func() {
-		_, err := syscall.LocalFree(syscall.Handle(uintptr(descriptor)))
-		result = errors.Join(result, err)
-	}()
-	if owner == nil || acl == nil || descriptor == nil {
-		return model.NewError(model.CodePermissionDenied, "配置锁路径缺少可核验的所有者或DACL", nil)
-	}
-	if err := windowsSettingsBool("IsValidSid", uintptr(unsafe.Pointer(owner))); err != nil {
-		return err
-	}
-	ownerSID, err := owner.String()
-	if err != nil {
-		return err
-	}
-	if !windowsSettingsOwnerAllowed(ownerSID, sid, private, configDirectory) {
-		return fmt.Errorf("%w\nowner=%s\ncurrentSID=%s", model.NewError(model.CodePermissionDenied, "配置锁路径所有者不安全", nil), ownerSID, sid)
-	}
-	// ACL头固定8字节，ACE由系统GetAce返回并受AclSize约束；不接受无法解释的
-	// 对象/回调ACE，避免漏掉非普通主体的授权。拒绝ACE只会收紧访问，可保留。
-	header := (*struct {
-		Revision uint8
-		Reserved uint8
-		Size     uint16
-		Count    uint16
-		Padding  uint16
-	})(acl)
-	if header.Size < 8 || header.Revision != 2 && header.Revision != 4 {
-		return model.NewError(model.CodePermissionDenied, "配置锁DACL格式无法安全核验", nil)
-	}
-	getAce, err := windowsSettingsProc("GetAce")
-	if err != nil {
-		return err
-	}
-	for index := uint16(0); index < header.Count; index++ {
-		var entry unsafe.Pointer
-		ok, _, callErr := getAce.Call(uintptr(acl), uintptr(index), uintptr(unsafe.Pointer(&entry)))
-		if ok == 0 {
-			return windowsSettingsFailure("GetAce", callErr)
-		}
-		start, limit := uintptr(acl)+8, uintptr(acl)+uintptr(header.Size)
-		if entry == nil || uintptr(entry) < start || uintptr(entry)+8 > limit {
-			return model.NewError(model.CodePermissionDenied, "配置锁ACE越界", nil)
-		}
-		ace := (*struct {
-			Type  uint8
-			Flags uint8
-			Size  uint16
-			Mask  uint32
-		})(entry)
-		if ace.Size < 8 || uintptr(entry)+uintptr(ace.Size) > limit {
-			return model.NewError(model.CodePermissionDenied, "配置锁ACE长度无效", nil)
-		}
-		if ace.Flags&0x08 != 0 || ace.Type == 1 { // INHERIT_ONLY_ACE / ACCESS_DENIED_ACE
-			continue
-		}
-		if ace.Type != 0 || ace.Size < 16 { // ACCESS_ALLOWED_ACE，SID至少8字节
-			// 此处仅已核验ACE头边界；未知授权类型不能按普通ACE布局读取主体SID。
-			return fmt.Errorf("%w\nACE type=%d flags=0x%02x mask=0x%08x", model.NewError(model.CodePermissionDenied, "配置锁DACL包含不支持的授权类型", nil), ace.Type, ace.Flags, ace.Mask)
-		}
-		principal := (*syscall.SID)(unsafe.Add(entry, 8))
-		sidHeader := (*[8]byte)(unsafe.Pointer(principal))
-		if sidHeader[0] != 1 || sidHeader[1] > 15 || 8+4*int(sidHeader[1]) > int(ace.Size)-8 {
-			return model.NewError(model.CodePermissionDenied, "配置锁ACE的SID边界无效", nil)
-		}
-		if err := windowsSettingsBool("IsValidSid", uintptr(unsafe.Pointer(principal))); err != nil {
-			return err
-		}
-		if principal.Len() > int(ace.Size)-8 {
-			return model.NewError(model.CodePermissionDenied, "配置锁ACE的SID长度无效", nil)
-		}
-		principalSID, err := principal.String()
-		if err != nil {
-			return err
-		}
-		if principalSID == sid || !private && windowsSettingsTrustedSID(principalSID, sid) {
-			continue
-		}
-		// 展开generic写/全权及所有可改写当前对象、ACL、所有者或删除子项的权限。
-		// 祖先单独FILE_ADD_SUBDIRECTORY(0x4)不允许替换已有子项或修改reparse，
-		// 因而可保留；新选中的子目录仍须逐个核验所有者和ACL，不能信任继承。
-		const unsafeAncestor = uint32(0x10000000 | 0x40000000 | 0x000d0000 | 0x2 | 0x10 | 0x40 | 0x100)
-		if private && ace.Mask != 0 || !private && ace.Mask&unsafeAncestor != 0 {
-			return fmt.Errorf("%w\nACE type=%d flags=0x%02x mask=0x%08x\nprincipalSID=%s", model.NewError(model.CodePermissionDenied, "配置锁路径允许非可信主体访问或改写", nil), ace.Type, ace.Flags, ace.Mask, principalSID)
-		}
-	}
+	err := winsec.CheckHandleSecurity(syscall.Handle(file.Fd()), policy)
 	runtime.KeepAlive(file)
-	return nil
+	if err == nil {
+		return nil
+	}
+	var violation *winsec.ViolationError
+	if errors.As(err, &violation) {
+		if violation.OwnerSID != "" {
+			return fmt.Errorf("%w\nowner=%s\ncurrentSID=%s", model.NewError(model.CodePermissionDenied, "配置锁路径所有者不安全", err), violation.OwnerSID, violation.CurrentSID)
+		}
+		if violation.HasACE && violation.PrincipalSID != "" {
+			return fmt.Errorf("%w\nACE type=%d flags=0x%02x mask=0x%08x\nprincipalSID=%s", model.NewError(model.CodePermissionDenied, "配置锁路径允许非可信主体访问或改写", err), violation.ACEType, violation.ACEFlags, violation.ACEMask, violation.PrincipalSID)
+		}
+		if violation.HasACE {
+			return fmt.Errorf("%w\nACE type=%d flags=0x%02x mask=0x%08x", model.NewError(model.CodePermissionDenied, "配置锁DACL包含不支持的授权类型", err), violation.ACEType, violation.ACEFlags, violation.ACEMask)
+		}
+		return model.NewError(model.CodePermissionDenied, violation.Reason, err)
+	}
+	return windowsSettingsFailure("CheckHandleSecurity", err)
 }
 
 func closeWindowsSettingsDirectories(files []*os.File) error {
@@ -398,16 +290,11 @@ func checkWindowsSettingsLocalPath(path string) error {
 	if !filepath.IsAbs(path) || len(volume) != 2 || volume[1] != ':' || strings.HasPrefix(path, `\\`) {
 		return model.NewError(model.CodeUnsupportedOperation, "配置写锁仅支持本地盘绝对路径，不支持UNC或设备路径", nil)
 	}
-	root, err := syscall.UTF16PtrFromString(volume + `\`)
+	typeOfDrive, err := winsec.DriveType(volume + `\`)
 	if err != nil {
 		return err
 	}
-	proc, err := windowsSettingsProc("GetDriveTypeW")
-	if err != nil {
-		return err
-	}
-	typeOfDrive, _, _ := proc.Call(uintptr(unsafe.Pointer(root)))
-	if typeOfDrive != 3 { // DRIVE_FIXED；排除映射网络盘及不可核验的卷。
+	if typeOfDrive != winsec.DriveFixed { // DRIVE_FIXED；排除映射网络盘及不可核验的卷。
 		return model.NewError(model.CodeUnsupportedOperation, "配置写锁要求可核验ACL的本地固定磁盘", nil)
 	}
 	return nil
@@ -451,17 +338,12 @@ func windowsSettingsTargetKey(target string) (key string, result error) {
 	if _, err := windowsSettingsHandleInfo(parent, true); err != nil {
 		return "", err
 	}
-	proc, err := windowsSettingsProc("GetFinalPathNameByHandleW")
-	if err != nil {
-		return "", err
-	}
-	buffer := make([]uint16, 32768)
 	// VOLUME_NAME_GUID固定卷名，避免同一卷的盘符别名生成不同的路径锁。
-	n, _, callErr := proc.Call(parent.Fd(), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)), 1)
-	if n == 0 || n >= uintptr(len(buffer)) {
-		return "", windowsSettingsFailure("GetFinalPathNameByHandleW", callErr)
+	canonicalParent, err := winsec.FinalVolumePathByHandle(syscall.Handle(parent.Fd()))
+	runtime.KeepAlive(parent)
+	if err != nil {
+		return "", windowsSettingsFailure("GetFinalPathNameByHandleW", err)
 	}
-	canonicalParent := syscall.UTF16ToString(buffer[:n])
 	if !strings.HasPrefix(canonicalParent, `\\?\Volume{`) || !strings.Contains(canonicalParent, `}\`) {
 		return "", model.NewError(model.CodeUnsupportedOperation, "无法取得配置父目录的本地规范路径", nil)
 	}
@@ -518,11 +400,12 @@ func windowsSettingsTargetKey(target string) (key string, result error) {
 	if err != nil {
 		return "", err
 	}
-	proc, err = windowsSettingsProc("GetLongPathNameW")
+	proc, err := windowsSettingsProc("GetLongPathNameW")
 	if err != nil {
 		return "", err
 	}
-	n, _, callErr = proc.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)))
+	buffer := make([]uint16, 32768)
+	n, _, callErr := proc.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)))
 	if n == 0 {
 		if !errors.Is(callErr, syscall.ERROR_FILE_NOT_FOUND) {
 			return "", windowsSettingsFailure("GetLongPathNameW", callErr)
@@ -551,13 +434,13 @@ func windowsSettingsTargetKey(target string) (key string, result error) {
 }
 
 func lockWindowsSettingsFile(file *os.File) error {
-	var overlapped syscall.Overlapped // offset=0，锁定一字节；文件可仍为空。
-	err := windowsSettingsBool("LockFileEx", file.Fd(), 0x2|0x1, 0, 1, 0, uintptr(unsafe.Pointer(&overlapped)))
+	err := winsec.TryLockFileExclusive(syscall.Handle(file.Fd()))
+	runtime.KeepAlive(file)
 	if errors.Is(err, windowsSettingsLockError) {
 		return model.NewError(model.CodeInvalidRequest, "配置正被另一写者占用，不能保存", err)
 	}
 	if err != nil {
-		return model.NewError(model.CodeIO, "取得Windows配置文件锁失败", err)
+		return model.NewError(model.CodeIO, "取得Windows配置文件锁失败", windowsSettingsFailure("LockFileEx", err))
 	}
 	return nil
 }
@@ -587,9 +470,9 @@ func acquireSettingsLock(ctx context.Context, env Environment, target string) (f
 			file = nil
 		}
 	}()
-	attributes, release, err := windowsSettingsSecurity("O:" + sid + "D:P(A;;FA;;;" + sid + ")")
+	attributes, release, err := winsec.PrivateSecurityAttributes(sid, false)
 	if err != nil {
-		return nil, err
+		return nil, windowsSettingsFailure("PrivateSecurityAttributes", err)
 	}
 	defer func() { result = errors.Join(result, release()) }()
 	name, err := syscall.UTF16PtrFromString(path)

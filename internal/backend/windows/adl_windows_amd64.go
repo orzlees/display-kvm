@@ -4,13 +4,13 @@ package windows
 
 import (
 	"errors"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
 
 	"github.com/orzlee/displayKvm/internal/model"
+	"github.com/orzlee/displayKvm/internal/winsec"
 )
 
 type adlHeap struct {
@@ -39,7 +39,11 @@ func adlAllocate(size uintptr) uintptr {
 
 func windowsADLHeap() (*adlHeap, error) {
 	adlHeapOnce.Do(func() {
-		kernel := syscall.NewLazyDLL("kernel32.dll")
+		kernel, err := winsec.NewSystemLazyDLL("kernel32.dll")
+		if err != nil {
+			adlHeapErr = nativeError("定位系统目录加载kernel32.dll", err)
+			return
+		}
 		getHeap, alloc, free := kernel.NewProc("GetProcessHeap"), kernel.NewProc("HeapAlloc"), kernel.NewProc("HeapFree")
 		for _, proc := range []*syscall.LazyProc{getHeap, alloc, free} {
 			if err := proc.Find(); err != nil {
@@ -70,12 +74,8 @@ func openPlatformADL() (result adlSession, err error) {
 	if err := requireADLArchitecture(runtime.GOARCH); err != nil {
 		return nil, err
 	}
-	directory, err := windowsSystemDirectory()
-	if err != nil {
-		return nil, err
-	}
-	// 仅从真实系统目录加载用户已安装的AMD驱动；不搜索当前目录/PATH，不下载或分发SDK/DLL。
-	dll, err := syscall.LoadDLL(filepath.Join(directory, "atiadlxx.dll"))
+	// 仅经 winsec 从真实系统目录绝对路径加载用户已安装的 AMD 驱动；不搜索当前目录/PATH，不下载或分发 SDK/DLL。
+	dll, err := winsec.LoadSystemDLL("atiadlxx.dll")
 	if err != nil {
 		return nil, model.NewError(model.CodeUnsupportedOperation, "已安装的AMD atiadlxx.dll不可用："+err.Error(), err)
 	}
@@ -134,21 +134,22 @@ func (s *windowsADLSession) adapters() ([]adlAdapterInfo, error) {
 	return buffer, adlStatus("ADL_Adapter_AdapterInfo_Get", status)
 }
 
-func (s *windowsADLSession) free(pointer uintptr) error {
-	if pointer == 0 {
+func (s *windowsADLSession) free(pointer unsafe.Pointer) error {
+	if pointer == nil {
 		return nil
 	}
-	ok, _, callErr := s.heap.free.Call(s.heap.heap, 0, pointer)
+	ok, _, callErr := s.heap.free.Call(s.heap.heap, 0, uintptr(pointer))
 	return nativeBOOLResult("HeapFree(ADL输出数组)", ok, callErr)
 }
 
 func (s *windowsADLSession) displays(adapter int32) (result []adlDisplayInfo, err error) {
 	var count int32
-	// 传入的输出指针必须先清零。即使ADL返回错误，也先登记其非空分配再清理；
-	// 数组复制到Go后立即释放，保证所有路径都是数组free→Control_Destroy→FreeLibrary。
-	var pointer uintptr
+	// 传入的输出指针必须先清零，且以 unsafe.Pointer 直接承接驱动在进程原生堆分配的地址，
+	// 避免 uintptr 回转 unsafe.Pointer 触发 go vet unsafeptr 违规。
+	// 即使 ADL 返回错误，也先登记非空分配并确保所有路径按 数组free→Control_Destroy→FreeLibrary 顺序释放。
+	var pointer unsafe.Pointer
 	status, _, _ := s.displayInfo.Call(uintptr(adapter), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&pointer)), 0)
-	return copyADLDisplays(count, unsafe.Pointer(pointer), adlStatus("ADL_Display_DisplayInfo_Get", status), func(address unsafe.Pointer) error { return s.free(uintptr(address)) })
+	return copyADLDisplays(count, pointer, adlStatus("ADL_Display_DisplayInfo_Get", status), s.free)
 }
 
 func (s *windowsADLSession) edid(adapter, display int32) ([]byte, error) {

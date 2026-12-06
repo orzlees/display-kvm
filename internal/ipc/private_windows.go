@@ -16,31 +16,18 @@ import (
 	"unsafe"
 
 	"github.com/orzlee/displayKvm/internal/model"
+	"github.com/orzlee/displayKvm/internal/winsec"
 )
 
 const (
-	windowsReadControl    = uint32(0x00020000)
-	windowsReadAttributes = uint32(0x00000080)
-	windowsDelete         = uint32(0x00010000)
-	windowsFileAllAccess  = uint32(0x001f01ff)
-	windowsInheritOnly    = byte(0x08)
-	// TrustedInstaller的服务SID固定，不从目录当前owner或环境变量推导信任主体。
-	windowsTrustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+	windowsReadControl    = winsec.ReadControl
+	windowsReadAttributes = winsec.ReadAttributes
+	windowsDelete         = winsec.Delete
 )
 
 type windowsIPCAPI struct {
-	kernel, advapi    *syscall.DLL
-	convertDescriptor *syscall.Proc
-	getSecurityInfo   *syscall.Proc
-	getOwner          *syscall.Proc
-	getDACL           *syscall.Proc
-	validDescriptor   *syscall.Proc
-	validACL          *syscall.Proc
-	validSID          *syscall.Proc
-	getDriveType      *syscall.Proc
-	getFinalPath      *syscall.Proc
-	lockFile          *syscall.Proc
-	setFileInfo       *syscall.Proc
+	kernel      *syscall.DLL
+	setFileInfo *syscall.Proc
 }
 
 var windowsIPCProcedures struct {
@@ -51,57 +38,18 @@ var windowsIPCProcedures struct {
 
 func windowsAPI() (*windowsIPCAPI, error) {
 	windowsIPCProcedures.once.Do(func() {
-		// kernel32是Windows启动时已经装载的KnownDLL；仅用它取得系统目录，
-		// 随后的DLL均用系统目录的绝对路径装载，不搜索应用目录或PATH。
-		bootstrap := syscall.NewLazyDLL("kernel32.dll").NewProc("GetSystemDirectoryW")
-		if err := bootstrap.Find(); err != nil {
-			windowsIPCProcedures.err = err
-			return
-		}
-		buffer := make([]uint16, 32768)
-		length, _, callErr := bootstrap.Call(uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)))
-		if length == 0 || length >= uintptr(len(buffer)) {
-			windowsIPCProcedures.err = windowsError("取得可信系统目录失败", callErr)
-			return
-		}
-		directory := syscall.UTF16ToString(buffer[:length])
-		kernel, err := syscall.LoadDLL(filepath.Join(directory, "kernel32.dll"))
+		// 统一经 winsec 从可信系统目录加载 kernel32，仅缓存 IPC 专用的句柄原子替换/清理入口。
+		kernel, err := winsec.LoadSystemDLL("kernel32.dll")
 		if err != nil {
 			windowsIPCProcedures.err = err
 			return
 		}
-		advapi, err := syscall.LoadDLL(filepath.Join(directory, "advapi32.dll"))
+		setFileInfo, err := kernel.FindProc("SetFileInformationByHandle")
 		if err != nil {
 			windowsIPCProcedures.err = errors.Join(err, kernel.Release())
 			return
 		}
-		api := &windowsIPCAPI{kernel: kernel, advapi: advapi}
-		for _, item := range []struct {
-			dll    *syscall.DLL
-			name   string
-			target **syscall.Proc
-		}{
-			{advapi, "ConvertStringSecurityDescriptorToSecurityDescriptorW", &api.convertDescriptor},
-			{advapi, "GetSecurityInfo", &api.getSecurityInfo},
-			{advapi, "GetSecurityDescriptorOwner", &api.getOwner},
-			{advapi, "GetSecurityDescriptorDacl", &api.getDACL},
-			{advapi, "IsValidSecurityDescriptor", &api.validDescriptor},
-			{advapi, "IsValidAcl", &api.validACL},
-			{advapi, "IsValidSid", &api.validSID},
-			{kernel, "GetDriveTypeW", &api.getDriveType},
-			{kernel, "GetFinalPathNameByHandleW", &api.getFinalPath},
-			{kernel, "LockFileEx", &api.lockFile},
-			{kernel, "SetFileInformationByHandle", &api.setFileInfo},
-		} {
-			proc, err := item.dll.FindProc(item.name)
-			if err != nil {
-				windowsIPCProcedures.err = errors.Join(err, advapi.Release(), kernel.Release())
-				return
-			}
-			*item.target = proc
-		}
-		// 这里只缓存进程生命周期内的系统API地址，不缓存任何路径校验结果。
-		windowsIPCProcedures.api = api
+		windowsIPCProcedures.api = &windowsIPCAPI{kernel: kernel, setFileInfo: setFileInfo}
 	})
 	return windowsIPCProcedures.api, windowsIPCProcedures.err
 }
@@ -111,196 +59,54 @@ func windowsError(stage string, err error) error {
 		err = syscall.EINVAL
 	}
 	code := model.CodeIO
-	if errors.Is(err, syscall.ERROR_ACCESS_DENIED) || errors.Is(err, syscall.Errno(1314)) || errors.Is(err, syscall.Errno(1307)) || errors.Is(err, syscall.Errno(1336)) || errors.Is(err, syscall.Errno(1338)) {
+	if errors.Is(err, winsec.ErrSecurityViolation) || errors.Is(err, syscall.ERROR_ACCESS_DENIED) || errors.Is(err, syscall.Errno(1314)) || errors.Is(err, syscall.Errno(1307)) || errors.Is(err, syscall.Errno(1336)) || errors.Is(err, syscall.Errno(1338)) {
 		code = model.CodePermissionDenied
 	}
 	return model.NewError(code, stage, err)
 }
 
-func windowsCurrentSID(api *windowsIPCAPI) (sid string, result error) {
-	token, err := syscall.OpenCurrentProcessToken()
-	if err != nil {
-		return "", windowsError("读取当前进程访问令牌失败", err)
-	}
-	defer func() { result = errors.Join(result, token.Close()) }()
-	user, err := token.GetTokenUser()
+func windowsCurrentSID() (string, error) {
+	sid, err := winsec.CurrentUserSID()
 	if err != nil {
 		return "", windowsError("读取当前进程用户SID失败", err)
-	}
-	valid, _, _ := api.validSID.Call(uintptr(unsafe.Pointer(user.User.Sid)))
-	if valid == 0 {
-		return "", model.NewError(model.CodePermissionDenied, "当前进程用户SID无效", nil)
-	}
-	// TokenUser缓冲区及令牌都有独立生命周期，先复制SID再关闭令牌，
-	// 不依赖username、环境变量或Windows无意义的Unix uid结果。
-	copySID, err := user.User.Sid.Copy()
-	runtime.KeepAlive(user)
-	if err != nil {
-		return "", windowsError("复制当前用户SID失败", err)
-	}
-	sid, err = copySID.String()
-	if err != nil {
-		return "", windowsError("编码当前用户SID失败", err)
 	}
 	return sid, nil
 }
 
-func windowsDescriptor(api *windowsIPCAPI, sid string, directory bool) (uintptr, error) {
-	flags := ""
-	if directory {
-		flags = "OICI"
-	}
-	// 显式指定owner及受保护DACL，创建之初仅本SID拥有完全控制。
-	// 管理员提升令牌的默认owner可能是Administrators，不能依赖默认安全描述符。
-	text, err := syscall.UTF16PtrFromString("O:" + sid + "D:P(A;" + flags + ";FA;;;" + sid + ")")
-	if err != nil {
-		return 0, windowsError("编码私有安全描述符失败", err)
-	}
-	var descriptor uintptr
-	ok, _, callErr := api.convertDescriptor.Call(uintptr(unsafe.Pointer(text)), 1, uintptr(unsafe.Pointer(&descriptor)), 0)
-	if ok == 0 {
-		var freeErr error
-		if descriptor != 0 {
-			_, freeErr = syscall.LocalFree(syscall.Handle(descriptor))
+func windowsIPCDACLPolicy(sid string, private bool) winsec.DACLPolicy {
+	if private {
+		return winsec.DACLPolicy{
+			CurrentSID:            sid,
+			Owner:                 winsec.OwnerCurrentOnly,
+			StrictPrivate:         true,
+			AllowAddSubdirectory:  true,
+			RejectUnknownMaskBits: true,
 		}
-		return 0, errors.Join(windowsError("创建私有安全描述符失败", callErr), freeErr)
 	}
-	if descriptor == 0 {
-		return 0, model.NewError(model.CodePermissionDenied, "创建接口未返回私有安全描述符", nil)
+	return winsec.DACLPolicy{
+		CurrentSID:            sid,
+		Owner:                 winsec.OwnerTrustedSystem,
+		AllowAddSubdirectory:  true,
+		RejectUnknownMaskBits: true,
 	}
-	return descriptor, nil
 }
 
-func windowsCheckSecurity(api *windowsIPCAPI, handle syscall.Handle, sid string, private bool) (result error) {
-	var descriptor uintptr
-	// GetSecurityInfo返回DWORD状态而非BOOL，不能用线程的LastError判断成功。
-	status, _, _ := api.getSecurityInfo.Call(uintptr(handle), 1, 0x5, 0, 0, 0, 0, uintptr(unsafe.Pointer(&descriptor)))
-	if descriptor != 0 {
-		defer func() {
-			_, err := syscall.LocalFree(syscall.Handle(descriptor))
-			result = errors.Join(result, err)
-		}()
+func windowsCheckSecurity(handle syscall.Handle, sid string, private bool) error {
+	if err := winsec.CheckHandleSecurity(handle, windowsIPCDACLPolicy(sid, private)); err != nil {
+		if errors.Is(err, winsec.ErrSecurityViolation) {
+			return model.NewError(model.CodePermissionDenied, err.Error(), err)
+		}
+		return windowsError("查询句柄所有者及DACL失败", err)
 	}
-	if status != 0 {
-		return windowsError("查询句柄所有者及DACL失败", syscall.Errno(status))
-	}
-	return windowsCheckDescriptor(api, descriptor, sid, private)
+	return nil
 }
 
-func windowsCheckDescriptor(api *windowsIPCAPI, descriptor uintptr, sid string, private bool) error {
-	if descriptor == 0 {
-		return model.NewError(model.CodePermissionDenied, "对象安全描述符不可核验", nil)
-	}
-	valid, _, _ := api.validDescriptor.Call(descriptor)
-	if valid == 0 {
-		return model.NewError(model.CodePermissionDenied, "对象安全描述符不可核验", nil)
-	}
-	var owner *syscall.SID
-	var defaulted, present uint32
-	ok, _, callErr := api.getOwner.Call(descriptor, uintptr(unsafe.Pointer(&owner)), uintptr(unsafe.Pointer(&defaulted)))
-	if ok == 0 {
-		return windowsError("读取对象所有者失败", callErr)
-	}
-	if owner == nil {
-		return model.NewError(model.CodePermissionDenied, "对象所有者SID无效", nil)
-	}
-	valid, _, _ = api.validSID.Call(uintptr(unsafe.Pointer(owner)))
-	if valid == 0 {
-		return model.NewError(model.CodePermissionDenied, "对象所有者SID无效", nil)
-	}
-	ownerSID, err := owner.String()
-	if err != nil {
-		return windowsError("读取对象所有者SID失败", err)
-	}
-	trusted := func(candidate string) bool {
-		return candidate == sid || candidate == "S-1-5-18" || candidate == "S-1-5-32-544" || candidate == windowsTrustedInstaller
-	}
-	if (private && ownerSID != sid) || (!private && !trusted(ownerSID)) {
-		return model.NewError(model.CodePermissionDenied, "对象所有者不符合私有目录策略", nil)
-	}
-	var dacl uintptr
-	ok, _, callErr = api.getDACL.Call(descriptor, uintptr(unsafe.Pointer(&present)), uintptr(unsafe.Pointer(&dacl)), uintptr(unsafe.Pointer(&defaulted)))
-	if ok == 0 {
-		return windowsError("读取对象DACL失败", callErr)
-	}
-	// 缺失DACL与null DACL都代表不受限制，绝不能当成没有其他授权。
-	if present == 0 || dacl == 0 {
-		return model.NewError(model.CodePermissionDenied, "对象缺少受限DACL", nil)
-	}
-	valid, _, _ = api.validACL.Call(dacl)
-	if valid == 0 {
-		return model.NewError(model.CodePermissionDenied, "对象DACL结构无效", nil)
-	}
-	// IsValidAcl核验原生分配范围后，再按ACL/ACE长度检查每一步，
-	// SID指针仅在描述符释放前使用，不能留下指向LocalFree后内存的引用。
-	header := unsafe.Slice((*byte)(unsafe.Pointer(dacl)), 8)
-	size := int(binary.LittleEndian.Uint16(header[2:4]))
-	count := int(binary.LittleEndian.Uint16(header[4:6]))
-	if size < 8 || (private && count != 1) {
-		return model.NewError(model.CodePermissionDenied, "私有对象必须仅有当前用户的完整授权", nil)
-	}
-	acl := unsafe.Slice((*byte)(unsafe.Pointer(dacl)), size)
-	offset := 8
-	for index := 0; index < count; index++ {
-		if offset > len(acl)-4 {
-			return model.NewError(model.CodePermissionDenied, "DACL条目越界", nil)
+func windowsCheckDescriptor(descriptor unsafe.Pointer, sid string, private bool) error {
+	if err := winsec.CheckSecurityDescriptor(descriptor, windowsIPCDACLPolicy(sid, private)); err != nil {
+		if errors.Is(err, winsec.ErrSecurityViolation) {
+			return model.NewError(model.CodePermissionDenied, err.Error(), err)
 		}
-		aceSize := int(binary.LittleEndian.Uint16(acl[offset+2 : offset+4]))
-		if aceSize < 4 || aceSize%4 != 0 || aceSize > len(acl)-offset {
-			return model.NewError(model.CodePermissionDenied, "DACL条目长度无效", nil)
-		}
-		ace := acl[offset : offset+aceSize]
-		offset += aceSize
-		if !private && ace[1]&windowsInheritOnly != 0 {
-			// 例如卷根的CREATOR OWNER完全控制只继承给子项，不授予当前目录权限。
-			continue
-		}
-		if len(ace) < 16 || ace[0] > 1 || ace[1]&^byte(0x1f) != 0 || 8+8+4*int(ace[9]) != len(ace) {
-			return model.NewError(model.CodePermissionDenied, "DACL包含无法证明安全的条目类型", nil)
-		}
-		entrySID := (*syscall.SID)(unsafe.Pointer(&ace[8]))
-		valid, _, _ := api.validSID.Call(uintptr(unsafe.Pointer(entrySID)))
-		if valid == 0 {
-			return model.NewError(model.CodePermissionDenied, "DACL条目SID无效", nil)
-		}
-		entry, err := entrySID.String()
-		if err != nil {
-			return windowsError("读取DACL条目SID失败", err)
-		}
-		mask := binary.LittleEndian.Uint32(ace[4:8])
-		// 文件与目录使用同一组generic映射；不展开会把GW/GA误当无危险的高位。
-		if mask&syscall.GENERIC_ALL != 0 {
-			mask |= windowsFileAllAccess
-		}
-		if mask&syscall.GENERIC_READ != 0 {
-			mask |= 0x00120089
-		}
-		if mask&syscall.GENERIC_WRITE != 0 {
-			mask |= 0x00120116
-		}
-		if mask&syscall.GENERIC_EXECUTE != 0 {
-			mask |= 0x001200a0
-		}
-		mask &^= syscall.GENERIC_ALL | syscall.GENERIC_READ | syscall.GENERIC_WRITE | syscall.GENERIC_EXECUTE
-		if mask&^windowsFileAllAccess != 0 {
-			return model.NewError(model.CodePermissionDenied, "DACL包含无法解释的文件授权位", nil)
-		}
-		if private {
-			if ace[0] != 0 || ace[1]&windowsInheritOnly != 0 || entry != sid || mask != windowsFileAllAccess {
-				return model.NewError(model.CodePermissionDenied, "私有对象DACL必须仅授权当前用户完全控制", nil)
-			}
-			continue
-		}
-		// 祖先可由固定可信系统主体管理；与Unix一致，不隔离同SID恶意进程或
-		// 可绕过权限的管理员。普通主体的读取/遍历、单纯创建子目录不影响
-		// 已固定的选中子项；删除子项、修改DACL/owner及重解析相关写入必须拒绝。
-		// 新出现的子目录仍逐句柄核验，不能因祖先允许创建子目录而直接信任它。
-		// FILE_ADD_SUBDIRECTORY(0x4)本身不足以设置或删除当前目录重解析点；
-		// MS-FSA要求该操作至少持有FILE_WRITE_DATA(0x2)或FILE_WRITE_ATTRIBUTES(0x100)。
-		const dangerous = windowsDelete | 0x00040000 | 0x00080000 | 0x40 | 0x2 | 0x10 | 0x100
-		if ace[0] == 0 && !trusted(entry) && mask&dangerous != 0 {
-			return model.NewError(model.CodePermissionDenied, "祖先目录允许不可信主体更改选中路径", nil)
-		}
+		return windowsError("核验安全描述符失败", err)
 	}
 	return nil
 }
@@ -327,20 +133,15 @@ func privateRuntime(configDirectory string, create bool) (directory string, rele
 		components = append(components, component)
 	}
 	components = append(components, "DisplayKVM", "runtime")
-	api, err := windowsAPI()
-	if err != nil {
-		return "", nil, windowsError("载入Windows私有IPC接口失败", err)
-	}
-	sid, err := windowsCurrentSID(api)
+	sid, err := windowsCurrentSID()
 	if err != nil {
 		return "", nil, err
 	}
-	rootName, err := syscall.UTF16PtrFromString(root)
+	driveType, err := winsec.DriveType(root)
 	if err != nil {
-		return "", nil, windowsError("编码本地卷根失败", err)
+		return "", nil, windowsError("查询本地卷类型失败", err)
 	}
-	driveType, _, _ := api.getDriveType.Call(uintptr(unsafe.Pointer(rootName)))
-	if driveType != 2 && driveType != 3 {
+	if driveType != winsec.DriveRemovable && driveType != winsec.DriveFixed {
 		return "", nil, model.NewError(model.CodePermissionDenied, "后台运行目录必须位于本地磁盘卷", nil)
 	}
 	var handles []syscall.Handle
@@ -377,7 +178,7 @@ func privateRuntime(configDirectory string, create bool) (directory string, rele
 		handle, err := syscall.CreateFile(name, access, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE, nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT|syscall.FILE_FLAG_BACKUP_SEMANTICS, 0)
 		created := false
 		if create && index > 0 && (errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) || errors.Is(err, syscall.ERROR_PATH_NOT_FOUND)) {
-			created, err = windowsCreateDirectory(api, path, sid)
+			created, err = windowsCreateDirectory(path, sid)
 			if err == nil {
 				handle, err = syscall.CreateFile(name, access, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE, nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT|syscall.FILE_FLAG_BACKUP_SEMANTICS, 0)
 			}
@@ -400,53 +201,31 @@ func privateRuntime(configDirectory string, create bool) (directory string, rele
 		if index == 0 {
 			// SUBST等DOS别名可能隐藏尚未固定的祖先；根句柄的最终路径必须
 			// 真正落在卷根，而非某个卷内子目录，否则明确拒绝该路径。
-			buffer := make([]uint16, 32768)
-			length, _, callErr := api.getFinalPath.Call(uintptr(handle), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)), 1)
-			if length == 0 || length >= uintptr(len(buffer)) {
-				return "", nil, windowsError("核验本地卷根句柄失败", callErr)
+			final, finalErr := winsec.FinalVolumePathByHandle(handle)
+			if finalErr != nil {
+				return "", nil, windowsError("核验本地卷根句柄失败", finalErr)
 			}
-			final := syscall.UTF16ToString(buffer[:length])
 			if !strings.HasPrefix(final, `\\?\Volume{`) || strings.Index(final, `}\`) != len(final)-2 {
 				return "", nil, model.NewError(model.CodePermissionDenied, "驱动器路径未直接指向可核验卷根", nil)
 			}
 		}
-		if err := windowsCheckSecurity(api, handle, sid, created || index >= len(components)-2); err != nil {
+		if err := windowsCheckSecurity(handle, sid, created || index >= len(components)-2); err != nil {
 			return "", nil, err
 		}
 	}
 	return path, releaseHandles, nil
 }
 
-func windowsCreateDirectory(api *windowsIPCAPI, path, sid string) (created bool, result error) {
-	descriptor, err := windowsDescriptor(api, sid, true)
+func windowsCreateDirectory(path, sid string) (bool, error) {
+	created, err := winsec.CreatePrivateDirectory(path, sid)
 	if err != nil {
-		return false, err
-	}
-	defer func() {
-		_, err := syscall.LocalFree(syscall.Handle(descriptor))
-		result = errors.Join(result, err)
-	}()
-	attributes := syscall.SecurityAttributes{Length: uint32(unsafe.Sizeof(syscall.SecurityAttributes{})), SecurityDescriptor: descriptor}
-	name, err := syscall.UTF16PtrFromString(path)
-	if err != nil {
-		return false, windowsError("编码新目录路径失败", err)
-	}
-	if err := syscall.CreateDirectory(name, &attributes); err != nil {
-		if errors.Is(err, syscall.ERROR_ALREADY_EXISTS) {
-			// 与其他创建者并发时只重新打开核验，绝不修复已存在对象的ACL。
-			return false, nil
-		}
 		return false, windowsError("创建私有运行目录失败", err)
 	}
-	return true, nil
+	return created, nil
 }
 
 func windowsOpenPrivate(path string, access, sharing, creation uint32, create bool) (*os.File, error) {
-	api, err := windowsAPI()
-	if err != nil {
-		return nil, windowsError("载入私有文件接口失败", err)
-	}
-	sid, err := windowsCurrentSID(api)
+	sid, err := windowsCurrentSID()
 	if err != nil {
 		return nil, err
 	}
@@ -455,18 +234,17 @@ func windowsOpenPrivate(path string, access, sharing, creation uint32, create bo
 		return nil, windowsError("编码私有文件路径失败", err)
 	}
 	var attributes *syscall.SecurityAttributes
-	var descriptor uintptr
+	var release func() error
 	if create {
-		descriptor, err = windowsDescriptor(api, sid, false)
+		attributes, release, err = winsec.PrivateSecurityAttributes(sid, false)
 		if err != nil {
-			return nil, err
+			return nil, windowsError("创建私有安全描述符失败", err)
 		}
-		attributes = &syscall.SecurityAttributes{Length: uint32(unsafe.Sizeof(syscall.SecurityAttributes{})), SecurityDescriptor: descriptor}
 	}
 	handle, openErr := syscall.CreateFile(name, access, sharing, attributes, creation, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	var freeErr error
-	if descriptor != 0 {
-		_, freeErr = syscall.LocalFree(syscall.Handle(descriptor))
+	if release != nil {
+		freeErr = release()
 	}
 	if openErr != nil {
 		return nil, errors.Join(windowsError("安全打开私有文件失败", openErr), freeErr)
@@ -485,7 +263,7 @@ func windowsOpenPrivate(path string, access, sharing, creation uint32, create bo
 	if kind != syscall.FILE_TYPE_DISK || information.FileAttributes&(syscall.FILE_ATTRIBUTE_DIRECTORY|syscall.FILE_ATTRIBUTE_REPARSE_POINT) != 0 || information.NumberOfLinks != 1 {
 		return nil, errors.Join(model.NewError(model.CodePermissionDenied, "私有文件必须为无重解析点的单链接磁盘普通文件", nil), syscall.CloseHandle(handle))
 	}
-	if err := windowsCheckSecurity(api, handle, sid, true); err != nil {
+	if err := windowsCheckSecurity(handle, sid, true); err != nil {
 		return nil, errors.Join(err, syscall.CloseHandle(handle))
 	}
 	return os.NewFile(uintptr(handle), path), nil
@@ -503,18 +281,13 @@ func openPrivate(path string, create bool) (*os.File, error) {
 }
 
 func lockExclusive(file *os.File) error {
-	api, err := windowsAPI()
-	if err != nil {
-		return windowsError("载入单实例锁接口失败", err)
-	}
-	var overlapped syscall.Overlapped
-	ok, _, callErr := api.lockFile.Call(file.Fd(), 3, 0, 1, 0, uintptr(unsafe.Pointer(&overlapped)))
+	err := winsec.TryLockFileExclusive(syscall.Handle(file.Fd()))
 	runtime.KeepAlive(file)
-	if ok == 0 {
-		if errors.Is(callErr, syscall.ERROR_ACCESS_DENIED) || errors.Is(callErr, syscall.Errno(1314)) {
-			return windowsError("权限不足，无法取得后台单实例锁", callErr)
+	if err != nil {
+		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) || errors.Is(err, syscall.Errno(1314)) {
+			return windowsError("权限不足，无法取得后台单实例锁", err)
 		}
-		return model.NewError(model.CodeDaemonUnavailable, "DisplayKVM后台已运行或单实例锁不可用", callErr)
+		return model.NewError(model.CodeDaemonUnavailable, "DisplayKVM后台已运行或单实例锁不可用", err)
 	}
 	return nil
 }

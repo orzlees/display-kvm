@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"github.com/orzlee/displayKvm/internal/model"
+	"github.com/orzlee/displayKvm/internal/winsec"
 )
 
 func windowsLockFixture(t *testing.T) (*Store, string) {
@@ -101,30 +102,7 @@ func TestWindowsSettingsExistingConfigDirectoryDefaultOwnerKeepsLockLifecycle(t 
 	}
 	readOwner := func(file *os.File) string {
 		t.Helper()
-		proc, err := windowsSettingsProc("GetSecurityInfo")
-		if err != nil {
-			t.Fatal(err)
-		}
-		var owner *syscall.SID
-		var descriptor unsafe.Pointer
-		status, _, _ := proc.Call(file.Fd(), 1, 0x1, uintptr(unsafe.Pointer(&owner)), 0, 0, 0, uintptr(unsafe.Pointer(&descriptor)))
-		if descriptor != nil {
-			defer func() {
-				if _, err := syscall.LocalFree(syscall.Handle(uintptr(descriptor))); err != nil {
-					t.Error(err)
-				}
-			}()
-		}
-		if status != 0 {
-			t.Fatal(windowsSettingsFailure("GetSecurityInfo(测试所有者)", syscall.Errno(status)))
-		}
-		if owner == nil || descriptor == nil {
-			t.Fatal("临时对象未返回可核验的所有者")
-		}
-		if err := windowsSettingsBool("IsValidSid", uintptr(unsafe.Pointer(owner))); err != nil {
-			t.Fatal(err)
-		}
-		actual, err := owner.String()
+		actual, err := winsec.HandleOwnerSID(syscall.Handle(file.Fd()))
 		if err != nil {
 			t.Fatal(err)
 		}

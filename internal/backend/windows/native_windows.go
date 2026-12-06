@@ -4,12 +4,12 @@ package windows
 
 import (
 	"errors"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
-	"unicode/utf16"
 	"unsafe"
+
+	"github.com/orzlee/displayKvm/internal/winsec"
 )
 
 const qdcOnlyActivePaths = 2
@@ -102,13 +102,16 @@ type winProcedures struct {
 	destroy      *syscall.LazyProc
 }
 
-// 仅系统绑定和无捕获回调按进程缓存；每次枚举的句柄和上下文不进入全局业务状态。
+// 仅系统绑定和无捕获回调按进程缓存；每次枚举的句柄和上下文仅在同步调用期间暂存并随 defer 清理，不进入全局业务状态。
 var (
 	winProceduresOnce sync.Once
 	winBindings       *winProcedures
 	winBindingsErr    error
 	winCallbackOnce   sync.Once
 	winCallback       uintptr
+	winEnumMu         sync.Mutex
+	winEnumNext       uintptr
+	winEnumStates     = make(map[uintptr]*winMonitorEnumeration)
 )
 
 type windowsNativeAPI struct{}
@@ -123,14 +126,15 @@ func windowsProcedures() (*winProcedures, error) {
 }
 
 func loadWindowsProcedures() (*winProcedures, error) {
-	// kernel32是Windows已加载的KnownDLL且也是Go自身使用的系统DLL。先从它取得真实
-	// 系统目录，再用绝对路径加载user32/dxva2，避免按工作目录或PATH搜索同名DLL。
-	directory, err := windowsSystemDirectory()
+	// 统一经 winsec 从真实系统目录绝对路径加载 user32/dxva2，避免按工作目录或 PATH 搜索同名 DLL。
+	user32, err := winsec.NewSystemLazyDLL("user32.dll")
 	if err != nil {
-		return nil, err
+		return nil, nativeError("定位系统目录加载user32.dll", err)
 	}
-	user32 := syscall.NewLazyDLL(filepath.Join(directory, "user32.dll"))
-	dxva2 := syscall.NewLazyDLL(filepath.Join(directory, "dxva2.dll"))
+	dxva2, err := winsec.NewSystemLazyDLL("dxva2.dll")
+	if err != nil {
+		return nil, nativeError("定位系统目录加载dxva2.dll", err)
+	}
 	p := &winProcedures{
 		enumMonitors: user32.NewProc("EnumDisplayMonitors"),
 		monitorInfo:  user32.NewProc("GetMonitorInfoW"),
@@ -249,8 +253,29 @@ type winMonitorEnumeration struct {
 	err      error
 }
 
+func registerWinMonitorEnumeration(state *winMonitorEnumeration) uintptr {
+	winEnumMu.Lock()
+	defer winEnumMu.Unlock()
+	for {
+		winEnumNext++
+		if winEnumNext == 0 {
+			winEnumNext = 1
+		}
+		if _, exists := winEnumStates[winEnumNext]; !exists {
+			winEnumStates[winEnumNext] = state
+			return winEnumNext
+		}
+	}
+}
+
 func winMonitorCallback(monitor, _, _, data uintptr) uintptr {
-	state := (*winMonitorEnumeration)(unsafe.Pointer(data))
+	// 通过纯整数令牌查找本次枚举的 Go 状态，避免将 Go 指针经 uintptr 往返强转为 unsafe.Pointer。
+	winEnumMu.Lock()
+	state := winEnumStates[data]
+	winEnumMu.Unlock()
+	if state == nil {
+		return 0
+	}
 	if len(state.monitors) >= maxNativeDisplayItems {
 		state.err = nativeInvalid("EnumDisplayMonitors超过安全数量上限")
 		return 0
@@ -264,15 +289,17 @@ func (windowsNativeAPI) enumDisplayMonitors() ([]uintptr, error) {
 	if err != nil {
 		return nil, err
 	}
-	// NewCallback的永久桩数量有限，只创建一次无捕获回调。LPARAM指向本次调用独有的
-	// 已固定Go对象；EnumDisplayMonitors同步返回后才解除固定，回调不会持有跨调用状态。
+	// NewCallback 的永久桩数量有限，只创建一次无捕获回调。LPARAM 传递纯整数令牌，
+	// 仅在 EnumDisplayMonitors 同步调用期间有效并在返回后立即注销，不留跨调用状态。
 	winCallbackOnce.Do(func() { winCallback = syscall.NewCallback(winMonitorCallback) })
 	state := &winMonitorEnumeration{}
-	var pin runtime.Pinner
-	pin.Pin(state)
-	defer pin.Unpin()
-	ok, _, callErr := p.enumMonitors.Call(0, 0, winCallback, uintptr(unsafe.Pointer(state)))
-	runtime.KeepAlive(state)
+	token := registerWinMonitorEnumeration(state)
+	defer func() {
+		winEnumMu.Lock()
+		delete(winEnumStates, token)
+		winEnumMu.Unlock()
+	}()
+	ok, _, callErr := p.enumMonitors.Call(0, 0, winCallback, token)
 	if state.err != nil {
 		return state.monitors, state.err
 	}
@@ -385,26 +412,9 @@ func (windowsNativeAPI) destroyPhysicalMonitor(handle uintptr) error {
 }
 
 func winUTF16String(data []uint16) (string, error) {
-	end := -1
-	for i, value := range data {
-		if value == 0 {
-			end = i
-			break
-		}
+	value, err := winsec.DecodeUTF16(data)
+	if err != nil {
+		return "", nativeInvalid(err.Error())
 	}
-	if end < 0 {
-		return "", nativeInvalid("Windows UTF-16字段缺少终止符")
-	}
-	for offset := 0; offset < end; offset++ {
-		value := data[offset]
-		if value >= 0xd800 && value <= 0xdbff {
-			if offset+1 >= end || data[offset+1] < 0xdc00 || data[offset+1] > 0xdfff {
-				return "", nativeInvalid("Windows UTF-16字段含损坏的代理对")
-			}
-			offset++
-		} else if value >= 0xdc00 && value <= 0xdfff {
-			return "", nativeInvalid("Windows UTF-16字段含孤立的低代理项")
-		}
-	}
-	return string(utf16.Decode(data[:end])), nil
+	return value, nil
 }

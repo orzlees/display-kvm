@@ -4,37 +4,13 @@ package windows
 
 import (
 	"errors"
-	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
-	"unicode/utf16"
 	"unsafe"
-)
 
-// 标准DDC、SetupAPI和ADL复用同一安全DLL定位方式；只从系统目录加载已安装组件。
-func windowsSystemDirectory() (string, error) {
-	kernel := syscall.NewLazyDLL("kernel32.dll")
-	proc := kernel.NewProc("GetSystemDirectoryW")
-	if err := proc.Find(); err != nil {
-		return "", nativeError("查找GetSystemDirectoryW", err)
-	}
-	buffer := make([]uint16, 32768)
-	length, _, callErr := proc.Call(uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)))
-	runtime.KeepAlive(buffer)
-	if length == 0 {
-		return "", nativeBOOLResult("GetSystemDirectoryW", 0, callErr)
-	}
-	if length >= uintptr(len(buffer)) || buffer[length] != 0 {
-		return "", nativeInvalid("GetSystemDirectoryW返回不可信的目录长度")
-	}
-	directory, err := winUTF16String(buffer[:length+1])
-	if err != nil || !filepath.IsAbs(directory) || strings.Contains(directory, "\x00") || len(utf16.Encode([]rune(directory))) != int(length) {
-		return "", errors.Join(nativeInvalid("Windows系统目录无效"), err)
-	}
-	return directory, nil
-}
+	"github.com/orzlee/displayKvm/internal/winsec"
+)
 
 type winMonitorGUID struct {
 	Data1        uint32
@@ -72,12 +48,16 @@ var (
 
 func windowsEDIDProcedures() (*winEDIDProcedures, error) {
 	winEDIDOnce.Do(func() {
-		directory, err := windowsSystemDirectory()
+		setup, err := winsec.NewSystemLazyDLL("setupapi.dll")
 		if err != nil {
-			winEDIDErr = err
+			winEDIDErr = nativeError("定位系统目录加载setupapi.dll", err)
 			return
 		}
-		setup, registry := syscall.NewLazyDLL(filepath.Join(directory, "setupapi.dll")), syscall.NewLazyDLL(filepath.Join(directory, "advapi32.dll"))
+		registry, err := winsec.NewSystemLazyDLL("advapi32.dll")
+		if err != nil {
+			winEDIDErr = nativeError("定位系统目录加载advapi32.dll", err)
+			return
+		}
 		p := &winEDIDProcedures{
 			getClass: setup.NewProc("SetupDiGetClassDevsW"), enumInterface: setup.NewProc("SetupDiEnumDeviceInterfaces"),
 			interfaceDetail: setup.NewProc("SetupDiGetDeviceInterfaceDetailW"), openKey: setup.NewProc("SetupDiOpenDevRegKey"),

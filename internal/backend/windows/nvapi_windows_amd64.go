@@ -5,7 +5,6 @@ package windows
 import (
 	"bytes"
 	"errors"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/orzlee/displayKvm/internal/model"
+	"github.com/orzlee/displayKvm/internal/winsec"
 )
 
 // 双向数组长度断言让Win64交叉编译直接核对真实Go布局；任一字段偏移
@@ -52,11 +52,11 @@ type nvapiDisplayDevice struct {
 }
 
 func (windowsNativeAPI) displayVendor(gdi string) (uint32, error) {
-	directory, err := windowsSystemDirectory()
+	user32, err := winsec.NewSystemLazyDLL("user32.dll")
 	if err != nil {
-		return 0, err
+		return 0, nativeError("定位系统目录加载user32.dll", err)
 	}
-	proc := syscall.NewLazyDLL(filepath.Join(directory, "user32.dll")).NewProc("EnumDisplayDevicesW")
+	proc := user32.NewProc("EnumDisplayDevicesW")
 	if err := proc.Find(); err != nil {
 		return 0, nativeError("查找EnumDisplayDevicesW", err)
 	}
@@ -120,13 +120,9 @@ func openPlatformNVAPI() (result nvapiSession, err error) {
 	if err := validateNVAPIABI(); err != nil {
 		return nil, err
 	}
-	directory, err := windowsSystemDirectory()
-	if err != nil {
-		return nil, err
-	}
-	// 与既有ADL相同，只按真实系统目录绝对路径加载用户已安装的驱动。
-	// 不搜索当前目录/PATH，不附带SDK/DLL，也不尝试其他架构的nvapi.dll。
-	dll, err := syscall.LoadDLL(filepath.Join(directory, "nvapi64.dll"))
+	// 与既有 ADL 相同，仅经 winsec 按真实系统目录绝对路径加载用户已安装的驱动；
+	// 不搜索当前目录/PATH，不附带 SDK/DLL，也不尝试其他架构的 nvapi.dll。
+	dll, err := winsec.LoadSystemDLL("nvapi64.dll")
 	if err != nil {
 		return nil, model.NewError(model.CodeUnsupportedOperation, "已安装的NVIDIA nvapi64.dll不可用："+err.Error(), err)
 	}
@@ -248,9 +244,8 @@ func (s *windowsNVAPISession) edid(gpu uintptr, output uint32) ([]byte, error) {
 		} else if page.Size != size || page.ID != id {
 			return nil, model.NewError(model.CodeUnreachable, "NVAPI EDID在分页读取期间已变化", nil)
 		}
-		// offset以字节计，每页256字节；必须检查跨页edidId和总长度一致。
-		// Windows/ADL现有身份链仅接受最多256字节，更多有效页仍会在共享
-		// validatedLGEDID处保守拒绝，不能截取基础块冒充完整EDID匹配。
+		// offset 以字节计，每页 256 字节；必须检查跨页 edidId 与总长度一致，
+		// 禁止截取基础块冒充完整 EDID 匹配，完整字节随后统一交由 validatedLGEDID（上限 4096B）核验。
 		count := size - offset
 		if count > uint32(len(page.Data)) {
 			count = uint32(len(page.Data))
