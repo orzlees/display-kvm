@@ -14,9 +14,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/backend"
+	"github.com/orzlee/displayKvm/internal/backend/cmdrun"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -47,10 +49,18 @@ func checkDDCUtilVersion(raw string) error {
 	return nil
 }
 
+type versionCacheEntry struct {
+	path    string
+	modTime time.Time
+	size    int64
+}
+
 type Backend struct {
-	toolPath string
-	runner   CommandRunner
-	goos     string
+	toolPath     string
+	runner       CommandRunner
+	goos         string
+	versionMu    sync.Mutex
+	versionCache *versionCacheEntry
 }
 
 var (
@@ -85,24 +95,52 @@ func (b *Backend) availability(ctx context.Context) error {
 	return nil
 }
 
-func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {
-	version, err := b.run(ctx, "确认工具版本", "--terse", "--version")
+func (b *Backend) ensureDDCUtilVersion(ctx context.Context) error {
+	if err := b.availability(ctx); err != nil {
+		return err
+	}
+	// 仅在工具路径对应常规文件且 os.Stat 成功时启用缓存；测试夹具路径 stat 失败时自然回退执行 --version。
+	var cacheKey *versionCacheEntry
+	if info, err := os.Stat(b.toolPath); err == nil && info.Mode().IsRegular() {
+		key := versionCacheEntry{path: b.toolPath, modTime: info.ModTime(), size: info.Size()}
+		b.versionMu.Lock()
+		cached := b.versionCache
+		b.versionMu.Unlock()
+		if cached != nil && cached.path == key.path && cached.modTime.Equal(key.modTime) && cached.size == key.size {
+			return nil
+		}
+		cacheKey = &key
+	}
+	version, err := b.run(ctx, true, "确认工具版本", "--terse", "--version")
 	if err != nil {
-		slog.Warn("ddcutil查询版本失败", "backend", b.Name(), "code", model.CodeOf(err), "error", err)
-		return nil, err
+		slog.Warn("ddcutil查询版本失败", "backend", b.Name(), "code", model.CodeOf(err), "error", err, "cause", diagCause(err))
+		return err
 	}
 	if err := checkDDCUtilVersion(version.Stdout); err != nil {
-		slog.Warn("ddcutil版本不满足最低要求", "backend", b.Name(), "raw_version", strings.TrimSpace(version.Stdout), "error", err)
+		slog.Warn("ddcutil版本不满足最低要求", "backend", b.Name(), "raw_version", cmdrun.TruncateDiag(strings.TrimSpace(version.Stdout), cmdrun.MaxDiagBytes), "error", err, "cause", diagCause(err))
+		return err
+	}
+	// 仅在版本解析与最低版本校验通过后写入缓存，避免瞬态异常输出被误缓存。
+	if cacheKey != nil {
+		b.versionMu.Lock()
+		b.versionCache = cacheKey
+		b.versionMu.Unlock()
+	}
+	return nil
+}
+
+func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {
+	if err := b.ensureDDCUtilVersion(ctx); err != nil {
 		return nil, err
 	}
-	output, err := b.run(ctx, "枚举显示器", "detect", "--brief")
+	output, err := b.run(ctx, true, "枚举显示器", "detect", "--brief")
 	if err != nil {
-		slog.Warn("ddcutil枚举显示器失败", "backend", b.Name(), "code", model.CodeOf(err), "error", err)
+		slog.Warn("ddcutil枚举显示器失败", "backend", b.Name(), "code", model.CodeOf(err), "error", err, "cause", diagCause(err))
 		return nil, err
 	}
 	devices, err := parseDisplays(output)
 	if err != nil {
-		slog.Warn("解析ddcutil显示器枚举输出失败", "backend", b.Name(), "code", model.CodeOf(err), "error", err)
+		slog.Warn("解析ddcutil显示器枚举输出失败", "backend", b.Name(), "code", model.CodeOf(err), "error", err, "cause", diagCause(err))
 		return nil, err
 	}
 	slog.Debug("ddcutil枚举显示器完成", "backend", b.Name(), "displays", len(devices))
@@ -129,10 +167,13 @@ func (b *Backend) ReadInput(ctx context.Context, device model.Device, scheme mod
 	if err := b.validateDevice(ctx, device); err != nil {
 		return model.InputObservation{}, err
 	}
-	bus := strings.TrimPrefix(device.BackendID, "i2c-")
-	output, err := b.run(ctx, "读取输入", "--bus", bus, "getvcp", "--terse", "60")
+	bus, err := busFromBackendID(device.BackendID)
 	if err != nil {
-		slog.Warn("ddcutil读取显示器输入失败", "backend", b.Name(), "device_id", device.BackendID, "code", model.CodeOf(err), "error", err)
+		return model.InputObservation{}, err
+	}
+	output, err := b.run(ctx, true, "读取输入", "--bus", bus, "getvcp", "--terse", "60")
+	if err != nil {
+		slog.Warn("ddcutil读取显示器输入失败", "backend", b.Name(), "device_id", device.BackendID, "code", model.CodeOf(err), "error", err, "cause", diagCause(err))
 		return model.InputObservation{}, err
 	}
 	value, err := parseInput(output)
@@ -151,15 +192,18 @@ func (b *Backend) SetInput(ctx context.Context, device model.Device, scheme mode
 		return model.WriteReceipt{}, model.NewError(model.CodeUnsupportedProtocol, "ddcutil后端未实现该输入协议", nil)
 	}
 	if err := b.validateDevice(ctx, device); err != nil {
+		return model.WriteReceipt{}, withoutRetry(err)
+	}
+	bus, err := busFromBackendID(device.BackendID)
+	if err != nil {
 		return model.WriteReceipt{}, err
 	}
-	bus := strings.TrimPrefix(device.BackendID, "i2c-")
 	value := strconv.FormatUint(uint64(scheme.Value), 10)
-	output, err := b.run(ctx, "发送输入切换", "--bus", bus, "setvcp", "60", value, "--noverify")
+	output, err := b.run(ctx, false, "发送输入切换", "--bus", bus, "setvcp", "60", value, "--noverify")
 	if err != nil {
 		// 终止或非零退出不能撤销已经送达的DDC，也不能证明未发送；不填成功回执，
 		// 由上层保留unknown语义，禁止本后端盲重试、换协议或回退到其他显示器。
-		slog.Warn("ddcutil发送输入切换失败", "backend", b.Name(), "device_id", device.BackendID, "value", scheme.Value, "code", model.CodeOf(err), "error", err)
+		slog.Warn("ddcutil发送输入切换失败", "backend", b.Name(), "device_id", device.BackendID, "value", scheme.Value, "code", model.CodeOf(err), "error", err, "cause", diagCause(err))
 		return model.WriteReceipt{}, err
 	}
 	if strings.TrimSpace(output.Stdout) != "" {
@@ -183,11 +227,14 @@ func (b *Backend) GetVCP(ctx context.Context, device model.Device, code uint8) (
 	if err := b.validateDevice(ctx, device); err != nil {
 		return model.VCPObservation{}, err
 	}
-	bus := strings.TrimPrefix(device.BackendID, "i2c-")
-	codeHex := fmt.Sprintf("%02X", code)
-	output, err := b.run(ctx, "读取VCP特性", "--bus", bus, "getvcp", "--terse", codeHex)
+	bus, err := busFromBackendID(device.BackendID)
 	if err != nil {
-		slog.Warn("ddcutil读取VCP特性失败", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", "0x"+codeHex, "code", model.CodeOf(err), "error", err)
+		return model.VCPObservation{}, err
+	}
+	codeHex := fmt.Sprintf("%02X", code)
+	output, err := b.run(ctx, true, "读取VCP特性", "--bus", bus, "getvcp", "--terse", codeHex)
+	if err != nil {
+		slog.Warn("ddcutil读取VCP特性失败", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", "0x"+codeHex, "code", model.CodeOf(err), "error", err, "cause", diagCause(err))
 		return model.VCPObservation{}, err
 	}
 	observation, err := parseVCP(output, code)
@@ -208,14 +255,17 @@ func (b *Backend) SetVCP(ctx context.Context, device model.Device, code uint8, v
 		return model.NewError(model.CodeInvalidRequest, "VCP特性码必须为1至255", nil)
 	}
 	if err := b.validateDevice(ctx, device); err != nil {
+		return withoutRetry(err)
+	}
+	bus, err := busFromBackendID(device.BackendID)
+	if err != nil {
 		return err
 	}
-	bus := strings.TrimPrefix(device.BackendID, "i2c-")
 	codeHex := fmt.Sprintf("%02X", code)
 	val := strconv.FormatUint(uint64(value), 10)
-	output, err := b.run(ctx, "写入VCP特性", "--bus", bus, "setvcp", codeHex, val, "--noverify")
+	output, err := b.run(ctx, false, "写入VCP特性", "--bus", bus, "setvcp", codeHex, val, "--noverify")
 	if err != nil {
-		slog.Warn("ddcutil写入VCP特性失败", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", "0x"+codeHex, "value", value, "code", model.CodeOf(err), "error", err)
+		slog.Warn("ddcutil写入VCP特性失败", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", "0x"+codeHex, "value", value, "code", model.CodeOf(err), "error", err, "cause", diagCause(err))
 		return err
 	}
 	if strings.TrimSpace(output.Stdout) != "" {
@@ -243,11 +293,48 @@ func (b *Backend) validateDevice(ctx context.Context, device model.Device) error
 }
 
 var (
-	permissionDiagnostic  = regexp.MustCompile(`(?m)^Device /dev/i2c-[0-9]+ is not readable and writable\.  Error = .*\b(EACCES|EPERM|Permission denied|Operation not permitted)\b.*$`)
+	backendBusNumber      = regexp.MustCompile(`^(0|[1-9][0-9]{0,2})$`)
+	permissionDiagnostic  = regexp.MustCompile(`(?m)(?:^Device /dev/i2c-[0-9]+ is not readable and writable\.\s+Error\s*=.*|/dev/i2c-[0-9]+.*)\b(EACCES|EPERM|Permission denied|Operation not permitted)\b.*$`)
 	unreachableDiagnostic = regexp.MustCompile(`(?m)^(No monitor detected on bus /dev/i2c-[0-9]+|Bus /dev/i2c-[0-9]+ (not found|does not exist\.)|Device /dev/i2c-[0-9]+ does not exist\. Error = .+|Display not found|No displays implementing DDC/CI found)$`)
 )
 
-func (b *Backend) run(ctx context.Context, stage string, args ...string) (CommandOutput, error) {
+func busFromBackendID(backendID string) (string, error) {
+	raw, ok := strings.CutPrefix(backendID, "i2c-")
+	if !ok || !backendBusNumber.MatchString(raw) {
+		return "", model.NewError(model.CodeInvalidRequest, "ddcutil设备总线标识无效", fmt.Errorf("backend_id=%q", backendID))
+	}
+	bus, err := strconv.ParseUint(raw, 10, 8)
+	if err != nil {
+		return "", model.NewError(model.CodeInvalidRequest, "ddcutil设备总线号超出范围", fmt.Errorf("backend_id=%q: %w", backendID, err))
+	}
+	return strconv.FormatUint(bus, 10), nil
+}
+
+// withoutRetry 克隆 *model.Error 并强制清除 Retryable，保留 Field 与 cause 链，
+// 防止写前 validateDevice 透传只读 Enumerate 的 Retryable=true 标记。
+func withoutRetry(err error) error {
+	if err == nil {
+		return nil
+	}
+	var classified *model.Error
+	if !errors.As(err, &classified) || classified == nil || !classified.Retryable {
+		return err
+	}
+	cloned := model.NewError(classified.Code, classified.Message, classified.Unwrap())
+	cloned.Field = classified.Field
+	cloned.Retryable = false
+	return cloned
+}
+
+func diagCause(err error) string {
+	cause := errors.Unwrap(err)
+	if cause == nil {
+		return ""
+	}
+	return cmdrun.TruncateDiag(cause.Error(), cmdrun.MaxDiagBytes)
+}
+
+func (b *Backend) run(ctx context.Context, readonly bool, stage string, args ...string) (CommandOutput, error) {
 	if err := b.availability(ctx); err != nil {
 		return CommandOutput{}, err
 	}
@@ -258,7 +345,11 @@ func (b *Backend) run(ctx context.Context, stage string, args ...string) (Comman
 	output, err := b.runner.Run(ctx, b.toolPath, argv...)
 	if ctx.Err() != nil {
 		err = errors.Join(ctx.Err(), err)
-		return output, model.NewError(model.CodeCanceled, "ddcutil"+stage+"已取消或超时；提交结果可能不确定", err)
+		msg := "ddcutil" + stage + "已取消或超时"
+		if !readonly {
+			msg += "；提交结果可能不确定"
+		}
+		return output, model.NewError(model.CodeCanceled, msg, err)
 	}
 	// 真实执行器在捕获时限量；注入执行器仍需在解析前遵守相同的共享边界。
 	if len(output.Stdout) > MaxCommandOutputBytes || len(output.Stderr) > MaxCommandOutputBytes-len(output.Stdout) {
@@ -299,7 +390,20 @@ func (b *Backend) run(ctx context.Context, stage string, args ...string) (Comman
 		return output, nil
 	}
 	// ERR及非结构化输出不能区分不支持与通信故障；保留根因而不推测硬件能力。
-	// 原始输出可能包含路径或序列号，只放在不序列化的cause中，且不做自动重试。
-	cause := fmt.Errorf("ddcutil%s；stdout=%q；stderr=%q: %w", stage, output.Stdout, output.Stderr, err)
-	return output, model.NewError(code, "ddcutil"+stage+"失败；命令错误不能证明输入切换未发送", cause)
+	// 仅对双流文本截断至4096B，严禁重建err破坏%w错误链；原始输出仅放在不序列化的cause中。
+	truncStdout := cmdrun.TruncateDiag(output.Stdout, cmdrun.MaxDiagBytes)
+	truncStderr := cmdrun.TruncateDiag(output.Stderr, cmdrun.MaxDiagBytes)
+	cause := fmt.Errorf("ddcutil%s；stdout=%q；stderr=%q: %w", stage, truncStdout, truncStderr, err)
+	summary := cmdrun.SummarizeCommandError(output.Stdout, output.Stderr, b.toolPath, "ddcutil", cmdrun.LinuxSummaryOptions)
+	msg := "ddcutil" + stage + "失败"
+	if summary != "" {
+		msg += "（" + summary + "）"
+	}
+	if !readonly {
+		msg += "；命令错误不能证明输入切换未发送"
+	}
+	classified := model.NewError(code, msg, cause)
+	// Retryable 仅限只读操作的真实瞬时 CodeTransport 失败；写阶段强制保持 false。
+	classified.Retryable = readonly && classified.Code == model.CodeTransport
+	return output, classified
 }

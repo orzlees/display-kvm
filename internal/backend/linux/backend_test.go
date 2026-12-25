@@ -393,3 +393,239 @@ func TestVCPControllerReadWriteAndZeroValue(t *testing.T) {
 		t.Fatalf("0特性码写入应被拒绝：%v", err)
 	}
 }
+
+func TestBackendSetVCPRejectsNonEmptyStdout(t *testing.T) {
+	runner := &fakeRunner{run: func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+		switch {
+		case containsArg(args, "--version"):
+			return CommandOutput{Stdout: "2.2.7\n"}, nil
+		case containsArg(args, "detect"):
+			return CommandOutput{Stdout: displayFixture}, nil
+		case containsArg(args, "setvcp"):
+			return CommandOutput{Stdout: "unexpected stdout\n"}, nil
+		default:
+			return CommandOutput{}, errors.New("unexpected command")
+		}
+	}}
+	err := newTestBackend(t, runner).SetVCP(context.Background(), fixtureDevice(), model.VCPBrightness, 50)
+	if model.CodeOf(err) != model.CodeTransport || len(runner.calls) != 3 {
+		t.Fatalf("SetVCP非空stdout必须失败且禁止重试：err=%v calls=%d", err, len(runner.calls))
+	}
+	var classified *model.Error
+	if !errors.As(err, &classified) || classified.Retryable {
+		t.Fatalf("SetVCP非空stdout不得标记Retryable：%+v", classified)
+	}
+}
+
+func TestBackendVersionCacheUsesRegularFileMetadataAndSkipsInvalid(t *testing.T) {
+	toolPath := filepath.Join(t.TempDir(), "ddcutil")
+	if err := os.WriteFile(toolPath, []byte("v1"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	versionValue := "2.2.7\n"
+	var versionErr error
+	versionCalls := 0
+	runner := &fakeRunner{run: func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+		if containsArg(args, "--version") {
+			versionCalls++
+			return CommandOutput{Stdout: versionValue}, versionErr
+		}
+		return CommandOutput{Stdout: displayFixture}, nil
+	}}
+	b := New(toolPath, runner)
+	b.goos = "linux"
+
+	// 瞬态失败或非法版本输出不得写入缓存。
+	versionErr = errors.New("transient version failure")
+	if _, err := b.Enumerate(context.Background()); err == nil || versionCalls != 1 {
+		t.Fatalf("版本查询失败应返回错误：err=%v calls=%d", err, versionCalls)
+	}
+	versionErr = nil
+	versionValue = "1.4.0\n"
+	if _, err := b.Enumerate(context.Background()); model.CodeOf(err) != model.CodeUnsupportedVersion || versionCalls != 2 {
+		t.Fatalf("非法版本不得写入缓存：err=%v calls=%d", err, versionCalls)
+	}
+
+	// 校验通过后写入缓存，后续未变更常规文件直接命中。
+	versionValue = "2.2.7\n"
+	if _, err := b.Enumerate(context.Background()); err != nil || versionCalls != 3 {
+		t.Fatalf("首次合法版本应调用--version并成功：err=%v calls=%d", err, versionCalls)
+	}
+	if _, err := b.Enumerate(context.Background()); err != nil || versionCalls != 3 {
+		t.Fatalf("未变更常规文件应命中版本缓存：err=%v calls=%d", err, versionCalls)
+	}
+
+	// 文件内容尺寸变更使缓存失效。
+	if err := os.WriteFile(toolPath, []byte("v2-longer"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Enumerate(context.Background()); err != nil || versionCalls != 4 {
+		t.Fatalf("文件尺寸变更应使版本缓存失效：err=%v calls=%d", err, versionCalls)
+	}
+
+	// 仅 ModTime 变更同样使缓存失效。
+	future := time.Now().Add(2 * time.Minute)
+	if err := os.Chtimes(toolPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Enumerate(context.Background()); err != nil || versionCalls != 5 {
+		t.Fatalf("文件ModTime变更应使版本缓存失效：err=%v calls=%d", err, versionCalls)
+	}
+
+	// 非常规文件（目录）不得命中缓存。
+	dirPath := t.TempDir()
+	bDir := New(dirPath, runner)
+	bDir.goos = "linux"
+	if _, err := bDir.Enumerate(context.Background()); err != nil || versionCalls != 6 {
+		t.Fatalf("目录路径第一次应执行--version：err=%v calls=%d", err, versionCalls)
+	}
+	if _, err := bDir.Enumerate(context.Background()); err != nil || versionCalls != 7 {
+		t.Fatalf("目录路径第二次不得命中缓存：err=%v calls=%d", err, versionCalls)
+	}
+}
+
+func TestBackendPermissionDiagnosticsVariants(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+	}{
+		{"single_space", "Device /dev/i2c-7 is not readable and writable. Error = EACCES(13): Permission denied\n"},
+		{"no_space_around_eq", "Device /dev/i2c-7 is not readable and writable. Error=EPERM\n"},
+		{"multi_space", "Device /dev/i2c-7 is not readable and writable.   Error  =  Permission denied\n"},
+		{"bus_open_permission_denied", "Error opening /dev/i2c-7: Permission denied\n"},
+		{"bus_open_operation_not_permitted", "Error opening /dev/i2c-12: Operation not permitted\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{run: func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+				if containsArg(args, "--version") {
+					return CommandOutput{Stdout: "2.2.7\n"}, nil
+				}
+				return CommandOutput{Stderr: tc.stderr}, &exec.ExitError{}
+			}}
+			_, err := newTestBackend(t, runner).Enumerate(context.Background())
+			if model.CodeOf(err) != model.CodePermissionDenied {
+				t.Fatalf("权限诊断未识别：%q => %v", tc.stderr, err)
+			}
+			var classified *model.Error
+			if !errors.As(err, &classified) || classified.Retryable {
+				t.Fatalf("权限错误不得标记Retryable：%+v", classified)
+			}
+		})
+	}
+}
+
+func TestBackendRetryableAndReadWriteMessageSemantics(t *testing.T) {
+	sentinel := errors.New("transient i2c error")
+	detectFailRunner := func() *fakeRunner {
+		return &fakeRunner{run: func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			if containsArg(args, "--version") {
+				return CommandOutput{Stdout: "2.2.7\n"}, nil
+			}
+			if containsArg(args, "detect") {
+				return CommandOutput{Stderr: "unexpected bus glitch\n"}, sentinel
+			}
+			return CommandOutput{}, errors.New("should not reach hardware command")
+		}}
+	}
+
+	// 只读操作在 detect --brief 瞬时传输失败时：Retryable==true，不含写不确定提示，保留错误链。
+	checkReadErr := func(name string, err error) {
+		t.Helper()
+		var classified *model.Error
+		if !errors.As(err, &classified) || classified.Code != model.CodeTransport || !classified.Retryable {
+			t.Fatalf("%s 瞬时传输失败应置 Retryable=true：%+v", name, err)
+		}
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("%s 必须保留原始错误链：%v", name, err)
+		}
+		if strings.Contains(classified.Message, "提交结果可能不确定") || strings.Contains(classified.Message, "命令错误不能证明输入切换未发送") {
+			t.Fatalf("%s 只读错误不得含写不确定提示：%q", name, classified.Message)
+		}
+	}
+	_, err := newTestBackend(t, detectFailRunner()).Enumerate(context.Background())
+	checkReadErr("Enumerate", err)
+	_, err = newTestBackend(t, detectFailRunner()).ReadInput(context.Background(), fixtureDevice(), fixtureScheme())
+	checkReadErr("ReadInput", err)
+	_, err = newTestBackend(t, detectFailRunner()).GetVCP(context.Background(), fixtureDevice(), model.VCPBrightness)
+	checkReadErr("GetVCP", err)
+
+	// 写操作在写前 validateDevice -> detect --brief 失败时：强制 Retryable==false，且保留错误链。
+	checkWriteErr := func(name string, err error) {
+		t.Helper()
+		var classified *model.Error
+		if !errors.As(err, &classified) || classified.Code != model.CodeTransport || classified.Retryable {
+			t.Fatalf("%s 写阶段错误（含写前校验）必须强制 Retryable=false：%+v", name, err)
+		}
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("%s 必须保留原始错误链：%v", name, err)
+		}
+	}
+	_, err = newTestBackend(t, detectFailRunner()).SetInput(context.Background(), fixtureDevice(), fixtureScheme())
+	checkWriteErr("SetInput(validateDevice)", err)
+	err = newTestBackend(t, detectFailRunner()).SetVCP(context.Background(), fixtureDevice(), model.VCPBrightness, 10)
+	checkWriteErr("SetVCP(validateDevice)", err)
+
+	// setvcp 写阶段自身失败：Retryable==false 且含写不确定提示。
+	setFailRunner := func() *fakeRunner {
+		return &fakeRunner{run: func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			if containsArg(args, "--version") {
+				return CommandOutput{Stdout: "2.2.7\n"}, nil
+			}
+			if containsArg(args, "detect") {
+				return CommandOutput{Stdout: displayFixture}, nil
+			}
+			return CommandOutput{Stderr: "write bus failure\n"}, sentinel
+		}}
+	}
+	_, err = newTestBackend(t, setFailRunner()).SetInput(context.Background(), fixtureDevice(), fixtureScheme())
+	var classified *model.Error
+	if !errors.As(err, &classified) || classified.Retryable || !strings.Contains(classified.Message, "命令错误不能证明输入切换未发送") {
+		t.Fatalf("SetInput失败须Retryable=false且含提交不确定提示：%+v", classified)
+	}
+	err = newTestBackend(t, setFailRunner()).SetVCP(context.Background(), fixtureDevice(), model.VCPBrightness, 10)
+	if !errors.As(err, &classified) || classified.Retryable || !strings.Contains(classified.Message, "命令错误不能证明输入切换未发送") {
+		t.Fatalf("SetVCP失败须Retryable=false且含提交不确定提示：%+v", classified)
+	}
+
+	// ctx.Err() 取消分支：只读不含“提交结果可能不确定”，写阶段包含。
+	readCtx, readCancel := context.WithCancel(context.Background())
+	readCancelRunner := &fakeRunner{run: func(context.Context, string, ...string) (CommandOutput, error) {
+		readCancel()
+		return CommandOutput{}, nil
+	}}
+	_, err = newTestBackend(t, readCancelRunner).Enumerate(readCtx)
+	if !errors.As(err, &classified) || classified.Code != model.CodeCanceled || classified.Retryable || strings.Contains(classified.Message, "提交结果可能不确定") {
+		t.Fatalf("只读取消不应含写不确定提示且不可重试：%+v", classified)
+	}
+
+	writeCtx, writeCancel := context.WithCancel(context.Background())
+	writeCancelRunner := &fakeRunner{run: func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+		if containsArg(args, "--version") {
+			return CommandOutput{Stdout: "2.2.7\n"}, nil
+		}
+		if containsArg(args, "detect") {
+			return CommandOutput{Stdout: displayFixture}, nil
+		}
+		writeCancel()
+		return CommandOutput{}, nil
+	}}
+	_, err = newTestBackend(t, writeCancelRunner).SetInput(writeCtx, fixtureDevice(), fixtureScheme())
+	if !errors.As(err, &classified) || classified.Code != model.CodeCanceled || classified.Retryable || !strings.Contains(classified.Message, "提交结果可能不确定") {
+		t.Fatalf("写取消应含提交不确定提示且不可重试：%+v", classified)
+	}
+}
+
+func TestBusFromBackendID(t *testing.T) {
+	for id, want := range map[string]string{"i2c-0": "0", "i2c-7": "7", "i2c-255": "255"} {
+		got, err := busFromBackendID(id)
+		if err != nil || got != want {
+			t.Fatalf("合法总线ID解析失败：%q => %q err=%v want=%q", id, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "7", "bus-7", "i2c-", "i2c-07", "i2c-256", "i2c--1", "i2c-7;rm -rf /", "i2c-abc"} {
+		if _, err := busFromBackendID(bad); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("非法总线ID应被拒绝：%q => %v", bad, err)
+		}
+	}
+}

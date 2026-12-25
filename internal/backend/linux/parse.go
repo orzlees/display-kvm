@@ -3,11 +3,13 @@ package linux
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/orzlee/displayKvm/internal/backend/cmdrun"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -18,6 +20,7 @@ var (
 	connectorName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	connectorID   = regexp.MustCompile(`^-?[0-9]+$`)
 	inputValue    = regexp.MustCompile(`^x([0-9a-fA-F]{1,4})$`)
+	cncByteValue  = regexp.MustCompile(`^x([0-9a-fA-F]{1,2})$`)
 )
 
 type displayBlock struct {
@@ -67,9 +70,14 @@ func parseDisplays(output CommandOutput) ([]model.Device, error) {
 		if block.bus == "" || !block.monitorSeen {
 			return invalidOutput("枚举显示器，设备字段缺失", output, nil)
 		}
+		// 部分显示器型号段为空；在块结束时统一回退总线名，兼容 Monitor 早于 I2C bus 的字段顺序。
+		name := block.name
+		if name == "" {
+			name = strings.TrimPrefix(block.bus, "/dev/")
+		}
 		devices = append(devices, model.Device{
 			BackendID: strings.TrimPrefix(block.bus, "/dev/"),
-			Name:      block.name,
+			Name:      name,
 			Identity: model.IdentityHints{
 				Manufacturer: block.mfg,
 				Serial:       block.serial,
@@ -128,7 +136,7 @@ func parseDisplays(output CommandOutput) ([]model.Device, error) {
 			block.bus = "/dev/i2c-" + strconv.FormatUint(bus, 10)
 		case "Monitor":
 			parts := strings.SplitN(value, ":", 3)
-			if block.monitorSeen || len(parts) != 3 || !manufacturer.MatchString(parts[0]) || strings.TrimSpace(parts[1]) == "" {
+			if block.monitorSeen || len(parts) != 3 || !manufacturer.MatchString(parts[0]) {
 				return nil, invalidOutput("枚举显示器，身份字段无效或重复", output, nil)
 			}
 			block.monitorSeen = true
@@ -182,8 +190,9 @@ func parseInput(output CommandOutput) (uint16, error) {
 }
 
 // parseVCP解析ddcutil getvcp --terse的通用单行输出：
-// 连续特性为"VCP <HEX> C <cur> <max>"，简单非连续特性为"VCP <HEX> SNC x<hex>"。
-// 与输入切换不同，亮度/音量/静音均合法取0值，因此两类格式均允许value==0。
+// 连续特性为"VCP <HEX> C <cur> <max>"，简单非连续特性为"VCP <HEX> SNC x<hex>"，
+// 复杂非连续特性为"VCP <HEX> CNC x<mh> x<ml> x<sh> x<sl>"。
+// 与输入切换不同，亮度/音量/静音均合法取0值，因此各格式均允许value==0。
 func parseVCP(output CommandOutput, code uint8) (model.VCPObservation, error) {
 	text := strings.TrimSpace(output.Stdout)
 	if strings.ContainsAny(text, "\r\n") {
@@ -210,7 +219,12 @@ func parseVCP(output CommandOutput, code uint8) (model.VCPObservation, error) {
 		if !okCur || !okMax {
 			return model.VCPObservation{}, invalidOutput("读取VCP特性，连续数值格式无效", output, nil)
 		}
-		return model.VCPObservation{Code: code, Value: current, MaxValue: &maximum}, nil
+		var maxValue *uint16
+		if maximum > 0 {
+			maxCopy := maximum
+			maxValue = &maxCopy
+		}
+		return model.VCPObservation{Code: code, Value: current, MaxValue: maxValue}, nil
 	case "SNC":
 		if len(fields) != 4 {
 			return model.VCPObservation{}, invalidOutput("读取VCP特性，非连续特性字段数无效", output, nil)
@@ -224,6 +238,25 @@ func parseVCP(output CommandOutput, code uint8) (model.VCPObservation, error) {
 			return model.VCPObservation{}, invalidOutput("读取VCP特性，非连续数值超出范围", output, err)
 		}
 		return model.VCPObservation{Code: code, Value: uint16(value)}, nil
+	case "CNC":
+		if len(fields) != 7 {
+			return model.VCPObservation{}, invalidOutput("读取VCP特性，复杂非连续特性字段数无效", output, nil)
+		}
+		var rawBytes [4]uint8
+		for i := range rawBytes {
+			parts := cncByteValue.FindStringSubmatch(fields[3+i])
+			if parts == nil {
+				return model.VCPObservation{}, invalidOutput("读取VCP特性，复杂非连续数值格式无效", output, nil)
+			}
+			v, err := strconv.ParseUint(parts[1], 16, 8)
+			if err != nil {
+				return model.VCPObservation{}, invalidOutput("读取VCP特性，复杂非连续数值超出单字节范围", output, err)
+			}
+			rawBytes[i] = uint8(v)
+		}
+		// CNC 4 字节为 (mh, ml, sh, sl)，mh/ml 可能为 xff xff 或厂商位域，不能当作十进制上限，强制保持 MaxValue=nil。
+		value := uint16(rawBytes[2])<<8 | uint16(rawBytes[3])
+		return model.VCPObservation{Code: code, Value: value, MaxValue: nil}, nil
 	default:
 		return model.VCPObservation{}, invalidOutput("读取VCP特性，缺少有效VCP观测", output, nil)
 	}
@@ -249,6 +282,12 @@ func invalidOutput(stage string, output CommandOutput, cause error) error {
 	if cause == nil {
 		cause = errors.New("命令输出不符合已核对的ddcutil 2.2.7格式")
 	}
+	// 仅对双流文本按4096B截断，严禁重建cause以免破坏%w错误链。
+	truncStdout := cmdrun.TruncateDiag(output.Stdout, cmdrun.MaxDiagBytes)
+	truncStderr := cmdrun.TruncateDiag(output.Stderr, cmdrun.MaxDiagBytes)
+	wrapped := fmt.Errorf("stdout=%q stderr=%q: %w", truncStdout, truncStderr, cause)
 	// 路径、序列号及外部程序原始输出只保留在不序列化的根因中，避免进入公共响应。
-	return model.NewError(model.CodeTransport, "ddcutil"+stage+"输出无效，不能据此确认操作结果", fmt.Errorf("stdout=%q stderr=%q: %w", output.Stdout, output.Stderr, cause))
+	err := model.NewError(model.CodeTransport, "ddcutil"+stage+"输出无效，不能据此确认操作结果", wrapped)
+	slog.Warn("ddcutil输出解析无效", "backend", "linux", "stage", stage, "code", model.CodeOf(err), "error", err, "cause", cmdrun.TruncateDiag(wrapped.Error(), cmdrun.MaxDiagBytes))
+	return err
 }

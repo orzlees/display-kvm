@@ -1,9 +1,11 @@
 package linux
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/orzlee/displayKvm/internal/backend/cmdrun"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -146,9 +148,89 @@ func TestParseVCPContinuousAndSimpleNonContinuous(t *testing.T) {
 		{model.VCPMute, "VCP 8D SNC 01\n"},
 		{model.VCPMute, "VCP 8D SNC x10000\n"},
 		{model.VCPBrightness, "VCP 10 C 50 100\nVCP 10 C 60 100\n"},
+		{model.VCPBrightness, "VCP 10 CNC x00 x00 x00\n"},
+		{model.VCPBrightness, "VCP 10 CNC x00 x00 x00 x01 x02\n"},
+		{model.VCPBrightness, "VCP 10 CNC 00 x00 x00 x01\n"},
+		{model.VCPBrightness, "VCP 10 CNC xzz x00 x00 x01\n"},
+		{model.VCPBrightness, "VCP 10 CNC x100 x00 x00 x01\n"},
+		{model.VCPBrightness, "VCP 10 CNC x00 x100 x00 x01\n"},
+		{model.VCPBrightness, "VCP 10 CNC x00 x00 x100 x01\n"},
+		{model.VCPBrightness, "VCP 10 CNC x00 x00 x00 x100\n"},
 	} {
 		if _, err := parseVCP(CommandOutput{Stdout: tc.text}, tc.code); model.CodeOf(err) != model.CodeTransport {
 			t.Fatalf("异常VCP输出应被拒绝：code=0x%02X text=%q err=%v", tc.code, tc.text, err)
 		}
+	}
+}
+
+func TestParseDisplaysEmptyModelFallbackAndFieldOrder(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+	}{
+		{"empty_model_bus_first", "Display 1\n   I2C bus: /dev/i2c-7\n   Monitor: DEL::SERIAL7\n"},
+		{"empty_model_monitor_first", "Display 1\n   Monitor: DEL::SERIAL7\n   I2C bus: /dev/i2c-7\n"},
+		{"whitespace_model_monitor_first", "Display 1\n   Monitor: DEL:   :SERIAL7\n   I2C bus: /dev/i2c-7\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			devices, err := parseDisplays(CommandOutput{Stdout: tt.text})
+			if err != nil || len(devices) != 1 {
+				t.Fatalf("空型号应回退总线名：devices=%+v err=%v", devices, err)
+			}
+			if devices[0].Name != "i2c-7" || devices[0].BackendID != "i2c-7" || devices[0].Identity.Manufacturer != "DEL" || devices[0].Identity.Serial != "SERIAL7" {
+				t.Fatalf("回退字段不符：%+v", devices[0])
+			}
+		})
+	}
+	// 仍须拒绝非法厂商码与缺失三段冒号分隔。
+	for _, bad := range []string{
+		"Display 1\n   I2C bus: /dev/i2c-7\n   Monitor: del::SERIAL7\n",
+		"Display 1\n   I2C bus: /dev/i2c-7\n   Monitor: DEL:\n",
+	} {
+		if _, err := parseDisplays(CommandOutput{Stdout: bad}); model.CodeOf(err) != model.CodeTransport {
+			t.Fatalf("非法Monitor字段仍应被拒绝：%q err=%v", bad, err)
+		}
+	}
+}
+
+func TestParseVCPContinuousZeroMaxAndCNC(t *testing.T) {
+	for _, text := range []string{"VCP 10 C 0 0\n", "VCP 10 C 5 0\n"} {
+		obs, err := parseVCP(CommandOutput{Stdout: text}, model.VCPBrightness)
+		if err != nil || obs.MaxValue != nil {
+			t.Fatalf("C格式maximum==0应返回MaxValue==nil：%q => %+v err=%v", text, obs, err)
+		}
+	}
+	cncCases := []struct {
+		text string
+		want uint16
+	}{
+		{"VCP 10 CNC xff xff x00 x32\n", 0x0032},
+		{"VCP 10 CNC x01 x02 x0a x0b\n", 0x0a0b},
+		{"VCP 10 CNC x0 x1 x2 xf\n", 0x020f},
+		{"VCP 10 CNC xff xff x00 x00\n", 0x0000},
+	}
+	for _, tc := range cncCases {
+		obs, err := parseVCP(CommandOutput{Stdout: tc.text}, model.VCPBrightness)
+		if err != nil || obs.Value != tc.want || obs.MaxValue != nil {
+			t.Fatalf("CNC解析失败：%q => %+v err=%v want=%#x max=nil", tc.text, obs, err, tc.want)
+		}
+	}
+}
+
+func TestInvalidOutputTruncatesStreamsAndPreservesCauseChain(t *testing.T) {
+	sentinel := errors.New("底层解析哨兵")
+	bigOut := strings.Repeat("a", cmdrun.MaxDiagBytes*2)
+	bigErr := strings.Repeat("b", cmdrun.MaxDiagBytes*2)
+	err := invalidOutput("测试阶段", CommandOutput{Stdout: bigOut, Stderr: bigErr}, sentinel)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("必须保留%%w原始错误链：%v", err)
+	}
+	cause := errors.Unwrap(err)
+	if cause == nil || len(cause.Error()) >= len(bigOut)+len(bigErr) {
+		t.Fatalf("双流诊断输出应已截断：len=%d", len(cause.Error()))
+	}
+	if !strings.Contains(cause.Error(), "[已截断]") {
+		t.Fatalf("截断后应含截断标记：%q", cause.Error())
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -183,27 +182,5 @@ func TestExecRunnerBoundsCombinedOutputAndStopsFlood(t *testing.T) {
 	}
 }
 
-func TestCommandCaptureSharesExactBudgetAcrossConcurrentStreams(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	capture := &commandCapture{cancel: cancel}
-	writers := []captureWriter{{capture: capture}, {capture: capture, stderr: true}}
-	var wg sync.WaitGroup
-	for _, writer := range writers {
-		wg.Add(1)
-		go func(w captureWriter) {
-			defer wg.Done()
-			_, _ = w.Write([]byte(strings.Repeat("x", MaxCommandOutputBytes/2)))
-		}(writer)
-	}
-	wg.Wait()
-	output, exceeded := capture.result()
-	if exceeded || ctx.Err() != nil || len(output.Stdout)+len(output.Stderr) != MaxCommandOutputBytes {
-		t.Fatal("恰好达到合计预算时不应截断或取消")
-	}
-	_, _ = writers[1].Write([]byte("y"))
-	output, exceeded = capture.result()
-	if !exceeded || ctx.Err() == nil || len(output.Stdout)+len(output.Stderr) != MaxCommandOutputBytes {
-		t.Fatal("多一字节即须取消，且不得继续增长内存")
-	}
-}
+// commandCapture 的精确并发共享预算单测已由 internal/backend/cmdrun/runner_test.go 承接；
+// 本文件仅验证 Linux ExecRunner 委托 cmdrun 后的 LC_ALL=C/LANG=C、输出上限与取消回收语义。
