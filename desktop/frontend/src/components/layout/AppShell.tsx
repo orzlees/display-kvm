@@ -3,25 +3,25 @@ import {
   Keyboard,
   Layers,
   LayoutGrid,
-  Loader2,
   Monitor,
   PanelLeftClose,
   PanelLeftOpen,
-  Play,
-  Power,
-  RefreshCw,
   Settings,
   Workflow,
 } from 'lucide-react';
 import type React from 'react';
 import { useCallback, useEffect, useState } from 'react';
 import { useDaemon, useI18n, useNavigation, useToast } from '../../context/AppContext';
+import { isEditableElement } from '../../hooks/useAppShortcuts';
 import type { PageId } from '../../types/api';
+import { ConfirmModal, Modal } from '../ui/Modal';
 import { ToastViewport } from '../ui/Toast';
 import { InfoTooltip, Tooltip } from '../ui/Tooltip';
+import { DaemonStatusCapsule } from './DaemonStatusCapsule';
+import { SidebarBrand } from './SidebarBrand';
 
 const SIDEBAR_STORAGE_KEY = 'displaykvm-sidebar-collapsed';
-const COMPACT_BREAKPOINT_PX = 900;
+const COMPACT_BREAKPOINT_PX = 860;
 
 interface NavItemConfig {
   id: PageId;
@@ -49,7 +49,7 @@ export const NAV_ITEMS: NavItemConfig[] = [
   {
     id: 'targets',
     labelKey: 'nav.targets',
-    fallback: 'Targets & Groups',
+    fallback: 'Targets & groups',
     shortcutDigit: '3',
     icon: Layers,
   },
@@ -82,6 +82,11 @@ export const NAV_ITEMS: NavItemConfig[] = [
     icon: Settings,
   },
 ];
+
+function getIsNarrowViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.innerWidth <= COMPACT_BREAKPOINT_PX;
+}
 
 function readStoredCollapsePref(): boolean | null {
   if (typeof window === 'undefined') return null;
@@ -137,7 +142,7 @@ export function PageHeader({
           </p>
         )}
       </div>
-      {actions && <div className="shrink-0 flex items-center gap-2">{actions}</div>}
+      {actions && <div className="shrink-0 flex flex-wrap items-center gap-2">{actions}</div>}
     </div>
   );
 }
@@ -160,11 +165,15 @@ export interface AppShellProps {
 
 export function AppShell({ children }: AppShellProps) {
   const {
+    loading,
+    reloading,
+    error,
     platform,
     daemon,
     workbench,
     hotkeys,
     refresh,
+    reloadBootstrap,
     startDaemon,
     startingDaemon,
     stopDaemon,
@@ -173,15 +182,16 @@ export function AppShell({ children }: AppShellProps) {
   const { activePage, navigate } = useNavigation();
   const { t } = useI18n();
 
-  const [isNarrow, setIsNarrow] = useState<boolean>(
-    () => typeof window !== 'undefined' && window.innerWidth <= COMPACT_BREAKPOINT_PX,
-  );
+  const [isNarrow, setIsNarrow] = useState<boolean>(getIsNarrowViewport);
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(readStoredCollapsePref);
   const [narrowOverride, setNarrowOverride] = useState<boolean | null>(null);
+  const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
 
-  // 同步平台标记至根文档，供 Windows Mica 透明层级按平台启用，非 Windows 平台保持实底
+  // 同步平台标记至根文档，供 Windows Mica 透明层级按平台启用，非 Windows 平台保持实底；
+  // 跳过 unknown 占位值，避免 bootstrap 未完成时覆写既有平台标记。
   useEffect(() => {
-    if (typeof document === 'undefined') return;
+    if (typeof document === 'undefined' || !platform || platform === 'unknown') return;
     document.documentElement.dataset.platform = platform;
     return () => {
       if (document.documentElement.dataset.platform === platform) {
@@ -190,11 +200,10 @@ export function AppShell({ children }: AppShellProps) {
     };
   }, [platform]);
 
-  // 监听窗口宽度变化：860px 窄窗自动进入紧凑收起模式，避免挤压主工作区
+  // 监听窗口宽度变化：<= 860px 窄窗自动进入紧凑收起模式；同时订阅 matchMedia 与 resize 兼容 WebView 与 jsdom。
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const onResize = () => {
-      const nextNarrow = window.innerWidth <= COMPACT_BREAKPOINT_PX;
+    const syncNarrow = (nextNarrow: boolean) => {
       setIsNarrow((prev) => {
         if (prev !== nextNarrow) {
           setNarrowOverride(null);
@@ -202,12 +211,25 @@ export function AppShell({ children }: AppShellProps) {
         return nextNarrow;
       });
     };
+    const onResize = () => syncNarrow(getIsNarrowViewport());
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+
+    const mq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia(`(max-width: ${COMPACT_BREAKPOINT_PX}px)`)
+        : null;
+    const onMediaChange = (ev: MediaQueryListEvent) => syncNarrow(ev.matches);
+    mq?.addEventListener?.('change', onMediaChange);
+
+    return () => {
+      window.removeEventListener('resize', onResize);
+      mq?.removeEventListener?.('change', onMediaChange);
+    };
   }, []);
 
   const collapsed =
     narrowOverride !== null ? narrowOverride : isNarrow ? true : manualCollapsed === true;
+  const isDrawerOpen = isNarrow && !collapsed;
 
   const handleToggleSidebar = useCallback(() => {
     const next = !collapsed;
@@ -219,6 +241,67 @@ export function AppShell({ children }: AppShellProps) {
     }
   }, [collapsed, isNarrow]);
 
+  const handleNavClick = useCallback(
+    (page: PageId) => {
+      navigate(page);
+      if (isNarrow) {
+        setNarrowOverride(true);
+      }
+    },
+    [isNarrow, navigate],
+  );
+
+  // 窄窗抽屉展开时支持按 Escape 收起（有弹窗打开时交由 Modal 自行处理）
+  useEffect(() => {
+    if (!isDrawerOpen) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && !document.querySelector('[role="dialog"]')) {
+        setNarrowOverride(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isDrawerOpen]);
+
+  // 无主修饰键 `?` 打开快捷键速查弹窗：四重互斥守卫防止输入框、热键录制、下拉与既有弹窗冲突
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== '?') return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.isComposing) return;
+      if (isEditableElement(ev.target) || isEditableElement(document.activeElement)) return;
+      if (document.querySelector('[data-hotkey-recording="true"]')) return;
+      if (document.querySelector('[role="dialog"], [role="listbox"]')) return;
+      ev.preventDefault();
+      setShortcutHelpOpen(true);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleRefresh = useCallback(() => {
+    void refresh().catch(() => {});
+  }, [refresh]);
+
+  const handleRetryBootstrap = useCallback(() => {
+    void reloadBootstrap({ notifyOnError: true });
+  }, [reloadBootstrap]);
+
+  const handleStartDaemon = useCallback(() => {
+    void startDaemon().catch(() => {});
+  }, [startDaemon]);
+
+  const handleRequestStopDaemon = useCallback(() => {
+    setStopConfirmOpen(true);
+  }, []);
+
+  const handleConfirmStopDaemon = useCallback(async () => {
+    try {
+      await stopDaemon();
+    } finally {
+      setStopConfirmOpen(false);
+    }
+  }, [stopDaemon]);
+
   const isMac = platform === 'darwin';
   const modKeyLabel = isMac ? '⌘' : 'Ctrl+';
   const titlebarHeightClass = isMac
@@ -226,114 +309,69 @@ export function AppShell({ children }: AppShellProps) {
     : 'h-[var(--titlebar-height)]';
   const conflictCount = hotkeys.filter((h) => h.state === 'conflict').length;
   const unconfiguredCount = workbench?.unconfigured_count ?? 0;
-
-  const daemonTransitioning = startingDaemon || stoppingDaemon || daemon.connecting;
-
-  const statusTone = daemonTransitioning
-    ? 'warning'
-    : daemon.connected
-      ? daemon.busy
-        ? 'accent'
-        : 'success'
-      : 'danger';
-
-  const statusLabel = stoppingDaemon
-    ? t('nav.daemon_stopping', 'Stopping…')
-    : daemon.connecting || startingDaemon
-      ? t('nav.daemon_connecting', 'Connecting…')
-      : daemon.connected
-        ? daemon.busy
-          ? t('nav.daemon_busy', 'Switching…')
-          : t('nav.daemon_connected', 'Service Online')
-        : t('nav.daemon_disconnected', 'Service Offline');
-
-  const statusDotClass =
-    statusTone === 'success'
-      ? 'bg-[var(--success-dot)]'
-      : statusTone === 'warning'
-        ? 'bg-[var(--warning-dot)] animate-pulse'
-        : statusTone === 'accent'
-          ? 'bg-[var(--accent)] animate-pulse'
-          : 'bg-[var(--danger-dot)]';
+  const bootstrapFailed = !loading && !reloading && Boolean(error && !workbench);
 
   const activeNav = NAV_ITEMS.find((item) => item.id === activePage);
   const toggleSidebarLabel = collapsed
     ? t('nav.expand_sidebar', 'Expand sidebar')
     : t('nav.collapse_sidebar', 'Collapse sidebar');
+  const shortcutHelpLabel = t('nav.shortcuts_help', 'Keyboard shortcuts');
 
-  const handleStatusAction = () => {
-    if (daemon.connected) {
-      void refresh().catch(() => {});
-    } else {
-      void startDaemon().catch(() => {});
-    }
-  };
+  const shortcutHelpRows = [
+    {
+      keys: `${modKeyLabel}1–7`,
+      label: t('nav.shortcuts_switch_page', 'Switch between core pages'),
+    },
+    {
+      keys: `${modKeyLabel},`,
+      label: t('nav.shortcuts_open_settings', 'Open settings'),
+    },
+    {
+      keys: `${modKeyLabel}S`,
+      label: t('nav.shortcuts_save', 'Save current page'),
+    },
+    {
+      keys: `${modKeyLabel}R`,
+      label: t('nav.shortcuts_refresh', 'Refresh current page'),
+    },
+    {
+      keys: '?',
+      label: t('nav.shortcuts_help', 'Keyboard shortcuts'),
+    },
+  ];
 
   return (
     <div
       data-platform={platform}
       className="flex h-full w-full overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]"
     >
+      {/* 窄窗抽屉展开时保留紧凑占位并渲染遮罩层，避免主工作区宽度跳变 */}
+      {isDrawerOpen && (
+        <>
+          <div aria-hidden="true" className="w-[var(--sidebar-width-collapsed)] shrink-0" />
+          <div
+            data-testid="sidebar-backdrop"
+            aria-hidden="true"
+            onClick={() => setNarrowOverride(true)}
+            className="fixed inset-0 z-30 bg-[var(--bg-overlay)]"
+          />
+        </>
+      )}
+
       {/* 可紧凑收起的左侧导航栏（展开 220px / 紧凑 64px，集成 macOS 红绿灯安全区与 Windows Mica 透层） */}
       <aside
         data-collapsed={collapsed ? 'true' : 'false'}
         className={[
           'flex flex-col shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] select-none',
           'transition-[width] duration-[var(--duration-normal)] ease-[var(--ease-standard)]',
+          isDrawerOpen ? 'fixed inset-y-0 left-0 z-40 shadow-[var(--shadow-lg)]' : '',
           collapsed ? 'w-[var(--sidebar-width-collapsed)]' : 'w-[var(--sidebar-width)]',
-        ].join(' ')}
+        ]
+          .filter(Boolean)
+          .join(' ')}
         aria-label={t('nav.label', 'Navigation')}
       >
-        {isMac ? (
-          <>
-            {/* macOS MacTitleBarHiddenInset 红绿灯独占 52px 顶部拖拽安全区，避免跨版本与品牌图标重叠 */}
-            <div
-              data-testid="mac-titlebar-safe-zone"
-              aria-hidden="true"
-              className="wails-drag h-[var(--titlebar-height-mac)] shrink-0"
-            />
-            <div
-              data-testid="sidebar-brand"
-              className={[
-                'pt-0.5 pb-2.5 shrink-0 flex items-center',
-                collapsed ? 'justify-center px-2' : 'px-3.5 gap-2.5',
-              ].join(' ')}
-            >
-              <span
-                aria-hidden="true"
-                className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--accent)] text-[var(--text-inverse)] shadow-[var(--shadow-xs)] shrink-0"
-              >
-                <Monitor className="h-3 w-3" />
-              </span>
-              {!collapsed && (
-                <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] truncate">
-                  DisplayKVM
-                </span>
-              )}
-            </div>
-          </>
-        ) : (
-          /* Windows / Linux 紧凑 38px 标题栏拖拽区域 */
-          <div
-            data-testid="sidebar-brand"
-            className={[
-              'wails-drag h-[var(--titlebar-height)] shrink-0 flex items-center',
-              collapsed ? 'justify-center px-2' : 'gap-2 pl-4 pr-3',
-            ].join(' ')}
-          >
-            <span
-              aria-hidden="true"
-              className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--accent)] text-[var(--text-inverse)] shadow-[var(--shadow-xs)] shrink-0"
-            >
-              <Monitor className="h-3 w-3" />
-            </span>
-            {!collapsed && (
-              <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] truncate">
-                DisplayKVM
-              </span>
-            )}
-          </div>
-        )}
+        <SidebarBrand isMac={isMac} collapsed={collapsed} />
 
         {/* 7 大核心功能模块导航（紧凑模式下以图标 + 右侧 Tooltip 呈现） */}
         <nav
@@ -375,7 +413,7 @@ export function AppShell({ children }: AppShellProps) {
                   data-nav-id={item.id}
                   aria-label={collapsed ? label : undefined}
                   aria-current={isActive ? 'page' : undefined}
-                  onClick={() => navigate(item.id)}
+                  onClick={() => handleNavClick(item.id)}
                   className={[
                     'wails-nodrag relative w-full flex items-center h-[34px] rounded-[var(--radius-sm)]',
                     'text-[13px] transition-colors duration-[var(--duration-fast)] ease-[var(--ease-standard)] cursor-pointer',
@@ -413,7 +451,7 @@ export function AppShell({ children }: AppShellProps) {
                         className={[
                           'px-1.5 py-0.2 rounded-full text-[10.5px] font-semibold tabular-nums',
                           badgeWarning
-                            ? 'bg-[var(--danger-soft)] text-[var(--danger)]'
+                            ? 'bg-[var(--danger-soft)] text-[var(--danger-text)]'
                             : 'bg-[var(--accent-soft)] text-[var(--accent)]',
                         ].join(' ')}
                       >
@@ -426,130 +464,27 @@ export function AppShell({ children }: AppShellProps) {
           })}
         </nav>
 
-        {/* 底部守护进程健康状态胶囊（紧凑模式保留完整启停与诊断入口） */}
+        {/* 底部守护进程健康状态胶囊（紧凑模式保留完整启停、刷新与诊断入口） */}
         <div
-          className={[
-            'border-t border-[var(--border-subtle)] space-y-1.5',
-            collapsed ? 'p-2' : 'p-2.5',
-          ].join(' ')}
-        >
-          {collapsed ? (
-            <div className="flex flex-col items-center gap-1.5 py-1.5 px-1 rounded-[var(--radius-md)] bg-[var(--bg-surface)] border border-[var(--border-default)] shadow-[var(--shadow-xs)]">
-              <Tooltip side="right" content={daemon.message || statusLabel}>
-                <button
-                  type="button"
-                  aria-label={statusLabel}
-                  onClick={() => navigate(daemon.connected ? 'diagnostics' : 'workbench')}
-                  className="flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] hover:bg-[var(--bg-surface-hover)] cursor-pointer transition-colors"
-                >
-                  <span
-                    aria-hidden="true"
-                    className={['h-2.5 w-2.5 rounded-full shrink-0', statusDotClass].join(' ')}
-                  />
-                </button>
-              </Tooltip>
-              {daemon.connected ? (
-                <Tooltip side="right" content={t('workbench.stop_daemon', '停止后台服务')}>
-                  <button
-                    type="button"
-                    data-testid="sidebar-stop-daemon"
-                    onClick={() => void stopDaemon()}
-                    disabled={daemonTransitioning}
-                    aria-label={t('workbench.stop_daemon', '停止后台服务')}
-                    className="flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] disabled:opacity-40 cursor-pointer transition-colors"
-                  >
-                    {stoppingDaemon ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Power className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                  </button>
-                </Tooltip>
-              ) : (
-                <Tooltip side="right" content={t('workbench.start_daemon', '一键启动后台服务')}>
-                  <button
-                    type="button"
-                    data-testid="sidebar-start-daemon"
-                    onClick={handleStatusAction}
-                    disabled={daemonTransitioning}
-                    aria-label={t('workbench.start_daemon', '一键启动后台服务')}
-                    className="flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--accent)] text-[var(--text-inverse)] hover:opacity-90 disabled:opacity-50 cursor-pointer transition-opacity"
-                  >
-                    {daemonTransitioning ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                  </button>
-                </Tooltip>
-              )}
-            </div>
-          ) : (
-            <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-[var(--radius-md)] bg-[var(--bg-surface)] border border-[var(--border-default)] shadow-[var(--shadow-xs)]">
-              <button
-                type="button"
-                onClick={() => navigate(daemon.connected ? 'diagnostics' : 'workbench')}
-                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
-                title={daemon.message || statusLabel}
-              >
-                <span
-                  aria-hidden="true"
-                  className={['h-2 w-2 rounded-full shrink-0', statusDotClass].join(' ')}
-                />
-                <span className="text-[12px] font-medium text-[var(--text-primary)] truncate">
-                  {statusLabel}
-                </span>
-              </button>
-              {daemon.connected ? (
-                <div className="flex items-center gap-0.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handleStatusAction}
-                    disabled={daemonTransitioning || daemon.busy}
-                    aria-label={t('common.refresh', 'Refresh')}
-                    title={t('common.refresh', 'Refresh')}
-                    className="p-1 rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-40 cursor-pointer transition-colors"
-                  >
-                    <RefreshCw
-                      className={['h-3.5 w-3.5', daemon.connecting ? 'animate-spin' : ''].join(' ')}
-                    />
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="sidebar-stop-daemon"
-                    onClick={() => void stopDaemon()}
-                    disabled={daemonTransitioning}
-                    aria-label={t('workbench.stop_daemon', '停止后台服务')}
-                    title={t('workbench.stop_daemon', '停止后台服务')}
-                    className="p-1 rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] disabled:opacity-40 cursor-pointer transition-colors"
-                  >
-                    {stoppingDaemon ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Power className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  data-testid="sidebar-start-daemon"
-                  onClick={handleStatusAction}
-                  disabled={daemonTransitioning}
-                  aria-label={t('workbench.start_daemon', '一键启动后台服务')}
-                  title={t('workbench.start_daemon', '一键启动后台服务')}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-[var(--radius-sm)] bg-[var(--accent)] text-[var(--text-inverse)] hover:opacity-90 disabled:opacity-50 text-[11px] font-medium cursor-pointer transition-opacity shrink-0"
-                >
-                  {daemonTransitioning ? (
-                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Play className="h-3 w-3" aria-hidden="true" />
-                  )}
-                  <span>{t('workbench.start_daemon_short', '启动')}</span>
-                </button>
-              )}
-            </div>
+          className={['border-t border-[var(--border-subtle)]', collapsed ? 'p-2' : 'p-2.5'].join(
+            ' ',
           )}
+        >
+          <DaemonStatusCapsule
+            collapsed={collapsed}
+            loading={loading}
+            reloading={reloading}
+            bootstrapFailed={bootstrapFailed}
+            daemon={daemon}
+            startingDaemon={startingDaemon}
+            stoppingDaemon={stoppingDaemon}
+            onNavigate={handleNavClick}
+            onRefresh={handleRefresh}
+            onRetryBootstrap={handleRetryBootstrap}
+            onStartDaemon={handleStartDaemon}
+            onRequestStopDaemon={handleRequestStopDaemon}
+            t={t}
+          />
         </div>
       </aside>
 
@@ -563,14 +498,14 @@ export function AppShell({ children }: AppShellProps) {
           ].join(' ')}
         >
           <div className="flex items-center gap-2 min-w-0">
-            <Tooltip side="bottom" content={toggleSidebarLabel}>
+            <Tooltip side="bottom" content={toggleSidebarLabel} className="wails-nodrag">
               <button
                 type="button"
                 data-testid="sidebar-collapse-toggle"
                 aria-expanded={!collapsed}
                 aria-label={toggleSidebarLabel}
                 onClick={handleToggleSidebar}
-                className="wails-nodrag p-1 rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer transition-colors shrink-0"
+                className="wails-nodrag inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer transition-colors shrink-0"
               >
                 {collapsed ? (
                   <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
@@ -587,6 +522,17 @@ export function AppShell({ children }: AppShellProps) {
             {workbench?.displays && workbench.displays.length > 0 && (
               <span>{t('devices.display_count', { count: workbench.displays.length })}</span>
             )}
+            <Tooltip side="bottom" align="end" content={shortcutHelpLabel} className="wails-nodrag">
+              <button
+                type="button"
+                data-testid="shortcut-help-toggle"
+                aria-label={shortcutHelpLabel}
+                onClick={() => setShortcutHelpOpen(true)}
+                className="wails-nodrag inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer transition-colors shrink-0"
+              >
+                <Keyboard className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </Tooltip>
           </div>
         </header>
 
@@ -595,6 +541,46 @@ export function AppShell({ children }: AppShellProps) {
           <div className="mx-auto w-full max-w-[var(--workspace-max-width)]">{children}</div>
         </main>
       </div>
+
+      {/* 停服二次确认弹窗，防止侧边栏一键误触中断后台服务与热键监听 */}
+      <ConfirmModal
+        open={stopConfirmOpen}
+        onClose={() => setStopConfirmOpen(false)}
+        onConfirm={() => void handleConfirmStopDaemon()}
+        title={t('workbench.stop_daemon_confirm_title', 'Stop background service?')}
+        description={t(
+          'workbench.stop_daemon_confirm_desc',
+          'Active global hotkeys and automated switching will pause until the service is started again.',
+        )}
+        confirmLabel={t('workbench.stop_daemon', 'Stop Background Service')}
+        cancelLabel={t('common.cancel', 'Cancel')}
+        closeLabel={t('common.close', 'Close')}
+        danger
+        loading={stoppingDaemon}
+      />
+
+      {/* 全局快捷键速查弹窗 */}
+      <Modal
+        open={shortcutHelpOpen}
+        onClose={() => setShortcutHelpOpen(false)}
+        title={shortcutHelpLabel}
+        closeLabel={t('common.close', 'Close')}
+        size="sm"
+      >
+        <ul data-testid="shortcut-help-list" className="divide-y divide-[var(--border-subtle)]">
+          {shortcutHelpRows.map((row) => (
+            <li
+              key={row.keys}
+              className="flex items-center justify-between gap-4 py-2.5 text-[13px]"
+            >
+              <span className="text-[var(--text-secondary)]">{row.label}</span>
+              <kbd className="shrink-0 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                {row.keys}
+              </kbd>
+            </li>
+          ))}
+        </ul>
+      </Modal>
 
       <ShellToastViewport />
     </div>

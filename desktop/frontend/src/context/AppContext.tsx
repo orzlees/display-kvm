@@ -1,5 +1,6 @@
 import type React from 'react';
 import { useMemo } from 'react';
+import { ShortcutStackProvider } from '../hooks/useAppShortcuts';
 import type { PageId } from '../types/api';
 import { type DaemonContextValue, DaemonProvider, useDaemon } from './DaemonContext';
 import { type I18nContextValue, I18nProvider, useI18n } from './I18nContext';
@@ -12,7 +13,13 @@ import { type ThemeContextValue, ThemeProvider, useTheme } from './ThemeContext'
 import { type ToastContextValue, ToastProvider, useToast } from './ToastContext';
 import { UnsavedDraftGuardModal } from './UnsavedDraftGuardModal';
 
-export { type DaemonContextValue, DaemonProvider, useDaemon } from './DaemonContext';
+export {
+  type DaemonActionsContextValue,
+  type DaemonContextValue,
+  DaemonProvider,
+  useDaemon,
+  useDaemonActions,
+} from './DaemonContext';
 export {
   type I18nContextValue,
   I18nProvider,
@@ -68,8 +75,10 @@ export function AppProvider({ children, initialPage }: AppProviderProps) {
         <ThemeProvider>
           <I18nProvider>
             <DaemonProvider>
-              {children}
-              <UnsavedDraftGuardModal />
+              <ShortcutStackProvider>
+                {children}
+                <UnsavedDraftGuardModal />
+              </ShortcutStackProvider>
             </DaemonProvider>
           </I18nProvider>
         </ThemeProvider>

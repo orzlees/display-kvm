@@ -1,6 +1,6 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from './App';
+import { App, PageErrorBoundary } from './App';
 import { ApiError, api, setToken, TOKEN_HEADER } from './lib/api';
 import type { BootstrapResponse } from './types/api';
 
@@ -83,6 +83,13 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function ThrowOnDemand({ shouldThrow }: { shouldThrow: boolean }) {
+  if (shouldThrow) {
+    throw new Error('Lazy chunk exploded');
+  }
+  return <div data-testid="recovered-page">Healthy</div>;
+}
+
 describe('AppShell, navigation, theme, i18n, and API client', () => {
   const originalFetch = globalThis.fetch;
 
@@ -107,10 +114,29 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
 
   it('renders i18n navigation items, switches pages, and persists theme toggle with token header', async () => {
     const boot = makeBootstrap();
+    const emptyDisplaysState = {
+      connected: true,
+      busy: false,
+      generation: 'g1',
+      displays: [],
+      candidates: [],
+      targets: [],
+      input_schemes: [],
+      input_presets: [],
+      diagnostics: {},
+      can_scan: true,
+      can_bind: true,
+    };
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/v1/bootstrap') {
         return jsonResponse(boot);
+      }
+      if (url === '/api/v1/displays') {
+        return jsonResponse(emptyDisplaysState);
+      }
+      if (url === '/api/v1/displays/probe-all' && init?.method === 'POST') {
+        return jsonResponse(emptyDisplaysState);
       }
       if (url === '/api/v1/settings' && init?.method === 'PUT') {
         const headers = new Headers(init.headers);
@@ -136,12 +162,18 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
     expect(screen.getByRole('button', { name: '设置' })).toBeTruthy();
     expect(screen.getByText('后台在线')).toBeTruthy();
 
-    // 切换导航至显示器与设置页
+    // 切换导航至显示器与设置页（非首页懒加载分包，等待加载完成并确认未落入 ErrorBoundary）
     fireEvent.click(screen.getByRole('button', { name: '显示器' }));
-    expect(screen.getByRole('heading', { level: 1, name: '显示器与校准' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { level: 1, name: '显示器与校准' })).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.queryByTestId('page-skeleton')).toBeNull();
+      expect(screen.getAllByRole('button', { name: 'Scan Displays' }).length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByTestId('error-state')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: '设置' }));
-    expect(screen.getByRole('heading', { level: 1, name: '设置' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { level: 1, name: '设置' })).toBeTruthy();
+    expect(screen.queryByTestId('error-state')).toBeNull();
 
     // 切换外观主题至深色并验证 data-theme 同步与 PUT /api/v1/settings 调用
     fireEvent.click(screen.getByRole('radio', { name: '深色' }));
@@ -284,8 +316,20 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
       expect(screen.getByTestId('sidebar-stop-daemon')).toBeTruthy();
     });
 
-    // 在线态点击侧边栏停止按钮 -> 直连 POST /api/v1/daemon/stop（无确认弹窗）
+    // 在线态点击侧边栏停止按钮 -> 先弹出 ConfirmModal，取消不调用 stop API
     fireEvent.click(screen.getByTestId('sidebar-stop-daemon'));
+    const cancelDialog = await screen.findByRole('dialog');
+    expect(stopCalls).toBe(0);
+    fireEvent.click(within(cancelDialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    expect(stopCalls).toBe(0);
+
+    // 再次点击并确认停服 -> 调用 POST /api/v1/daemon/stop
+    fireEvent.click(screen.getByTestId('sidebar-stop-daemon'));
+    const confirmDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '停止后台服务' }));
     await waitFor(() => {
       expect(stopCalls).toBe(1);
       expect(screen.getByTestId('sidebar-start-daemon')).toBeTruthy();
@@ -303,6 +347,8 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
 
     failNextStop = true;
     fireEvent.click(screen.getByTestId('sidebar-stop-daemon'));
+    const failDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(failDialog).getByRole('button', { name: '停止后台服务' }));
     await waitFor(() => {
       expect(stopCalls).toBe(2);
       expect(screen.getByText('无法停止外部托管后台')).toBeTruthy();
@@ -491,8 +537,10 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
       expect(screen.getByRole('heading', { level: 1, name: '设置' })).toBeTruthy();
     });
 
-    // Ctrl+3 跳转目标页
+    // darwin 下按 Ctrl+3 不应触发切页；按 Cmd+3 跳转目标页
     fireEvent.keyDown(window, { key: '3', ctrlKey: true });
+    expect(screen.getByRole('heading', { level: 1, name: '设置' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: '3', metaKey: true });
     await waitFor(() => {
       expect(screen.getByTestId('targets-matrix')).toBeTruthy();
     });
@@ -545,9 +593,276 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
     });
     expect(screen.getByText('Bootstrap service temporarily unavailable')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    fireEvent.click(
+      within(screen.getByTestId('error-state')).getByRole('button', { name: 'Retry' }),
+    );
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '工作台' })).toBeTruthy();
     });
+  });
+
+  it('infers macOS safe zone on first frame before bootstrap resolves, avoids offline red dot while loading/failed, and overrides with Windows bootstrap', async () => {
+    const origPlatformDesc = Object.getOwnPropertyDescriptor(window.navigator, 'platform');
+    Object.defineProperty(window.navigator, 'platform', {
+      configurable: true,
+      value: 'MacIntel',
+    });
+
+    let resolveBoot!: (resp: Response) => void;
+    const pendingBoot = new Promise<Response>((resolve) => {
+      resolveBoot = resolve;
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        return pendingBoot;
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    try {
+      const { container } = render(<App />);
+      // bootstrap 未返回前即渲染 macOS 52px 安全区，且状态胶囊为 loading（不误报离线）
+      expect(screen.getByTestId('mac-titlebar-safe-zone')).toBeTruthy();
+      expect(
+        container.querySelector('[data-daemon-state]')?.getAttribute('data-daemon-state'),
+      ).toBe('loading');
+
+      // 服务端下发 windows 后应无条件覆盖平台与安全区
+      await act(async () => {
+        resolveBoot(jsonResponse(makeBootstrap({ platform: 'windows' })));
+      });
+      await waitFor(() => {
+        expect(document.documentElement.dataset.platform).toBe('windows');
+      });
+      expect(screen.queryByTestId('mac-titlebar-safe-zone')).toBeNull();
+      expect(container.querySelector('header')?.className).toContain('h-[var(--titlebar-height)]');
+    } finally {
+      if (origPlatformDesc) {
+        Object.defineProperty(window.navigator, 'platform', origPlatformDesc);
+      } else {
+        delete (window.navigator as unknown as Record<string, unknown>).platform;
+      }
+    }
+  });
+
+  it('sets data-mica only on Windows when resolved theme matches system theme and keeps wails-nodrag on header tooltips', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        return jsonResponse(makeBootstrap({ platform: 'windows', theme: 'light' }));
+      }
+      if (url === '/api/v1/settings' && init?.method === 'PUT') {
+        return jsonResponse({ revision: 2, theme: 'dark', language: 'zh-CN' });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { container } = render(<App />);
+    await waitFor(() => {
+      expect(document.documentElement.dataset.platform).toBe('windows');
+      expect(document.documentElement.dataset.mica).toBe('true');
+    });
+
+    // 顶栏工具栏按钮外层 Tooltip 包装必须带 wails-nodrag 防止拖拽区域吞悬停
+    const collapseBtn = screen.getByTestId('sidebar-collapse-toggle');
+    const helpBtn = screen.getByTestId('shortcut-help-toggle');
+    expect(collapseBtn.parentElement?.className).toContain('wails-nodrag');
+    expect(helpBtn.parentElement?.className).toContain('wails-nodrag');
+
+    // 切换至显式反色主题（默认系统浅色 -> 应用深色），data-mica 必须置 false
+    fireEvent.click(screen.getByRole('button', { name: '设置' }));
+    const darkRadio = await screen.findByRole('radio', { name: '深色' });
+    fireEvent.click(darkRadio);
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe('dark');
+      expect(document.documentElement.dataset.mica).toBe('false');
+    });
+
+    // 检查引导失败胶囊状态为 error 而非 offline，且无离线红点
+    cleanup();
+    globalThis.fetch = vi.fn(async () =>
+      jsonResponse({ error: 'Boot failed' }, 503),
+    ) as typeof fetch;
+    const failedRender = render(<App />);
+    await waitFor(() => {
+      expect(
+        failedRender.container
+          .querySelector('[data-daemon-state]')
+          ?.getAttribute('data-daemon-state'),
+      ).toBe('error');
+    });
+    expect(screen.getByTestId('sidebar-retry-bootstrap')).toBeTruthy();
+    expect(container.isConnected).toBe(false);
+  });
+
+  it('auto-collapses narrow drawer on navigation, exposes refresh in collapsed online state, and guards shortcut help modal', async () => {
+    let refreshCount = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') {
+        return jsonResponse(makeBootstrap());
+      }
+      if (url === '/api/v1/refresh' && init?.method === 'POST') {
+        refreshCount += 1;
+        return jsonResponse(makeBootstrap().workbench);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 860,
+    });
+
+    const { container } = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('sidebar-refresh-daemon')).toBeTruthy();
+    });
+
+    const aside = container.querySelector('aside');
+    expect(aside?.getAttribute('data-collapsed')).toBe('true');
+
+    // 收起态在线胶囊保留刷新入口
+    fireEvent.click(screen.getByTestId('sidebar-refresh-daemon'));
+    await waitFor(() => {
+      expect(refreshCount).toBe(1);
+    });
+
+    // 窄窗展开抽屉后点击导航项自动收起
+    fireEvent.click(screen.getByTestId('sidebar-collapse-toggle'));
+    expect(aside?.getAttribute('data-collapsed')).toBe('false');
+    expect(screen.getByTestId('sidebar-backdrop')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '设置' }));
+    await waitFor(() => {
+      expect(aside?.getAttribute('data-collapsed')).toBe('true');
+    });
+
+    // 点击顶栏快捷键速查入口按钮打开速查弹窗，关闭后再验证 `?` 快捷键入口
+    fireEvent.click(screen.getByTestId('shortcut-help-toggle'));
+    expect(await screen.findByTestId('shortcut-help-list')).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+
+    // 无主修饰键 `?` 打开速查弹窗；已有弹窗时再按 `?` 不叠层
+    fireEvent.keyDown(window, { key: '?' });
+    expect(await screen.findByTestId('shortcut-help-list')).toBeTruthy();
+    fireEvent.keyDown(window, { key: '?' });
+    expect(screen.getAllByRole('dialog').length).toBe(1);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+
+    // 输入框内键入 `?` 不触发速查且 defaultPrevented === false
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    const inputEv = new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true });
+    input.dispatchEvent(inputEv);
+    expect(inputEv.defaultPrevented).toBe(false);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    input.remove();
+
+    // 下拉 listbox 展开时屏蔽 `?` 与 Cmd+1 切页
+    const listbox = document.createElement('div');
+    listbox.setAttribute('role', 'listbox');
+    document.body.appendChild(listbox);
+    try {
+      const lbEv = new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true });
+      window.dispatchEvent(lbEv);
+      expect(lbEv.defaultPrevented).toBe(false);
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      fireEvent.keyDown(window, { key: '1', metaKey: true });
+      expect(
+        container.querySelector('[data-nav-id="settings"]')?.getAttribute('aria-current'),
+      ).toBe('page');
+    } finally {
+      listbox.remove();
+    }
+
+    // 未注册 onSave 的页面（设置页无显式保存处理器）按 Cmd+S 不拦截默认行为
+    const saveEv = new KeyboardEvent('keydown', {
+      key: 's',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(saveEv);
+    expect(saveEv.defaultPrevented).toBe(false);
+  });
+
+  it('recovers PageErrorBoundary on page switch and Retry click', async () => {
+    const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { rerender } = render(
+        <PageErrorBoundary
+          resetKey="displays"
+          title="Failed to load"
+          retryLabel="Retry"
+          copyLabel="Copy details"
+          copiedLabel="Copied"
+          copyFailedLabel="Copy failed"
+        >
+          <ThrowOnDemand shouldThrow={true} />
+        </PageErrorBoundary>,
+      );
+
+      expect(screen.getByTestId('error-state')).toBeTruthy();
+      expect(screen.getByText('Lazy chunk exploded')).toBeTruthy();
+
+      // 切换页面（resetKey 改变）自动清空错误状态并恢复渲染
+      rerender(
+        <PageErrorBoundary
+          resetKey="settings"
+          title="Failed to load"
+          retryLabel="Retry"
+          copyLabel="Copy details"
+          copiedLabel="Copied"
+          copyFailedLabel="Copy failed"
+        >
+          <ThrowOnDemand shouldThrow={false} />
+        </PageErrorBoundary>,
+      );
+      expect(screen.getByTestId('recovered-page')).toBeTruthy();
+
+      // 再次抛错后点击 Retry 自愈
+      rerender(
+        <PageErrorBoundary
+          resetKey="targets"
+          title="Failed to load"
+          retryLabel="Retry"
+          copyLabel="Copy details"
+          copiedLabel="Copied"
+          copyFailedLabel="Copy failed"
+        >
+          <ThrowOnDemand shouldThrow={true} />
+        </PageErrorBoundary>,
+      );
+      expect(screen.getByTestId('error-state')).toBeTruthy();
+      rerender(
+        <PageErrorBoundary
+          resetKey="targets"
+          title="Failed to load"
+          retryLabel="Retry"
+          copyLabel="Copy details"
+          copiedLabel="Copied"
+          copyFailedLabel="Copy failed"
+        >
+          <ThrowOnDemand shouldThrow={false} />
+        </PageErrorBoundary>,
+      );
+      fireEvent.click(
+        within(screen.getByTestId('error-state')).getByRole('button', { name: 'Retry' }),
+      );
+      expect(screen.getByTestId('recovered-page')).toBeTruthy();
+    } finally {
+      consoleErr.mockRestore();
+    }
   });
 });

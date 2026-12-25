@@ -468,7 +468,7 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
     });
     blurActiveElement();
 
-    fireEvent.keyDown(window, { key: '1', ctrlKey: true });
+    fireEvent.keyDown(window, { key: '1', metaKey: true });
     await waitFor(() => {
       expect(screen.getByTestId('unsaved-draft-guard-modal')).toBeTruthy();
     });
