@@ -105,13 +105,36 @@ func TestParseDisplaysExplicitEmptyAndInvalidBlocks(t *testing.T) {
 }
 
 func TestParseInputUsesHexAndRejectsUnknownStatus(t *testing.T) {
-	for text, want := range map[string]uint16{"VCP 60 SNC x11\n": 17, "VCP 60 SNC x0f\n": 15, "VCP 60 SNC xFFFF\n": 65535} {
+	for text, want := range map[string]uint16{
+		"VCP 60 SNC x11\n":             17,
+		"VCP 60 SNC x0f\n":             15,
+		"VCP 60 SNC xFFFF\n":           65535,
+		"VCP 60 CNC xff xff x00 x11\n": 17,
+		"VCP 60 CNC x01 x02 x0f x12\n": 0x0f12,
+		"VCP 60 CNC x0 x0 x0 xf\n":     15,
+	} {
 		value, err := parseInput(CommandOutput{Stdout: text})
 		if err != nil || value != want {
-			t.Fatalf("SNC值按十六进制解码：%q => %d %v", text, value, err)
+			t.Fatalf("SNC/CNC值按十六进制解码：%q => %d %v", text, value, err)
 		}
 	}
-	for _, text := range []string{"", "VCP 60 ERR\n", "VCP 60 C 17 100\n", "VCP 61 SNC x11\n", "VCP 60 SNC 17\n", "VCP 60 SNC x00\n", "VCP 60 SNC x10000\n", "VCP 60\nSNC x11\n", "VCP 60 SNC x11\nVCP 60 SNC x12\n"} {
+	for _, text := range []string{
+		"",
+		"VCP 60 ERR\n",
+		"VCP 60 C 17 100\n",
+		"VCP 61 SNC x11\n",
+		"VCP 60 SNC 17\n",
+		"VCP 60 SNC x00\n",
+		"VCP 60 SNC x10000\n",
+		"VCP 60 SNC x11 extra\n",
+		"VCP 60 CNC xff xff x00 x00\n",
+		"VCP 60 CNC xff xff x00\n",
+		"VCP 60 CNC xff xff x00 x11 x22\n",
+		"VCP 60 CNC x100 x00 x00 x11\n",
+		"VCP 60 CNC 00 x00 x00 x11\n",
+		"VCP 60\nSNC x11\n",
+		"VCP 60 SNC x11\nVCP 60 SNC x12\n",
+	} {
 		if _, err := parseInput(CommandOutput{Stdout: text}); model.CodeOf(err) != model.CodeTransport {
 			t.Fatalf("未知/异常读回不能宣称成功或不支持：%q %v", text, err)
 		}

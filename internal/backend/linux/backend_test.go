@@ -482,6 +482,50 @@ func TestBackendVersionCacheUsesRegularFileMetadataAndSkipsInvalid(t *testing.T)
 	if _, err := bDir.Enumerate(context.Background()); err != nil || versionCalls != 7 {
 		t.Fatalf("目录路径第二次不得命中缓存：err=%v calls=%d", err, versionCalls)
 	}
+
+	// 元数据失配触发重检且失败（错误或版本不满足）时必须主动清零 versionCache。
+	versionValue = "2.2.7\n"
+	versionErr = nil
+	if err := os.WriteFile(toolPath, []byte("v3"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Enumerate(context.Background()); err != nil {
+		t.Fatalf("预置缓存失败：%v", err)
+	}
+	if b.versionCache == nil {
+		t.Fatalf("成功校验后应写入 versionCache")
+	}
+	prevInfo, err := os.Stat(toolPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(toolPath, []byte("v3-changed"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	versionErr = errors.New("recheck failed")
+	if _, err := b.Enumerate(context.Background()); err == nil || b.versionCache != nil {
+		t.Fatalf("重检失败应返回错误并清零 versionCache：err=%v cache=%+v", err, b.versionCache)
+	}
+	// 恢复旧文件内容与 ModTime 后也不得复用已清零的旧缓存。
+	versionErr = nil
+	if err := os.WriteFile(toolPath, []byte("v3"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(toolPath, prevInfo.ModTime(), prevInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	beforeCalls := versionCalls
+	if _, err := b.Enumerate(context.Background()); err != nil || versionCalls != beforeCalls+1 {
+		t.Fatalf("清零后恢复旧元数据应重新执行--version：err=%v calls=%d->%d", err, beforeCalls, versionCalls)
+	}
+	// 版本不满足最低要求同样须清零 versionCache。
+	if err := os.WriteFile(toolPath, []byte("v3-badver"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	versionValue = "1.0.0\n"
+	if _, err := b.Enumerate(context.Background()); model.CodeOf(err) != model.CodeUnsupportedVersion || b.versionCache != nil {
+		t.Fatalf("重检版本不满足要求应清零 versionCache：err=%v cache=%+v", err, b.versionCache)
+	}
 }
 
 func TestBackendPermissionDiagnosticsVariants(t *testing.T) {

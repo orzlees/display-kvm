@@ -113,6 +113,17 @@ func TestSummarizeCommandErrorRedactsPathsControlsAndTruncates(t *testing.T) {
 		t.Fatalf("不应误伤普通斜杠文本 I/O：%q", got)
 	}
 
+	// 验证同父目录兄弟子路径不会先替换父目录而残留 "[路径]/..." 后缀。
+	siblingGot := SummarizeCommandError("/opt/m1ddc: failed reading /opt/alice/secret.conf", "", "/opt/m1ddc", "m1ddc", DarwinSummaryOptions)
+	for _, forbidden := range []string{"/opt/m1ddc", "/opt/alice", "alice", "secret.conf", "[路径]/"} {
+		if strings.Contains(siblingGot, forbidden) {
+			t.Fatalf("同父目录兄弟路径脱敏残留 %q：%q", forbidden, siblingGot)
+		}
+	}
+	if siblingGot != "m1ddc: failed reading [路径]" {
+		t.Fatalf("同父目录兄弟路径摘要异常：%q", siblingGot)
+	}
+
 	// 验证超过 160 runes 时按 rune 截断（含多字节中文）。
 	longCN := strings.Repeat("错", MaxPublicErrorSummaryRunes+40)
 	truncated := SummarizeCommandError(longCN, "", "", "ddcutil", LinuxSummaryOptions)

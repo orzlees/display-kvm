@@ -113,10 +113,12 @@ func (b *Backend) ensureDDCUtilVersion(ctx context.Context) error {
 	}
 	version, err := b.run(ctx, true, "确认工具版本", "--terse", "--version")
 	if err != nil {
+		b.clearVersionCache()
 		slog.Warn("ddcutil查询版本失败", "backend", b.Name(), "code", model.CodeOf(err), "error", err, "cause", diagCause(err))
 		return err
 	}
 	if err := checkDDCUtilVersion(version.Stdout); err != nil {
+		b.clearVersionCache()
 		slog.Warn("ddcutil版本不满足最低要求", "backend", b.Name(), "raw_version", cmdrun.TruncateDiag(strings.TrimSpace(version.Stdout), cmdrun.MaxDiagBytes), "error", err, "cause", diagCause(err))
 		return err
 	}
@@ -127,6 +129,12 @@ func (b *Backend) ensureDDCUtilVersion(ctx context.Context) error {
 		b.versionMu.Unlock()
 	}
 	return nil
+}
+
+func (b *Backend) clearVersionCache() {
+	b.versionMu.Lock()
+	b.versionCache = nil
+	b.versionMu.Unlock()
 }
 
 func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {

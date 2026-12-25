@@ -602,6 +602,66 @@ func TestRetryableSemanticsAndTransportErrorDetails(t *testing.T) {
 	if !errors.As(err, &mErr) || mErr.Retryable {
 		t.Fatalf("monitors.close()失败严禁置Retryable=true：%#v", mErr)
 	}
+
+	// 双错同时发生时：首错 readErr (Retryable=true) 与 destroyErrors 合并，外层 errors.As 命中首个 *model.Error 也必须为 Retryable=false。
+	readCause := errors.New("transient read failure")
+	destroyCause := errors.New("destroy handle failure")
+	readOrig := model.NewError(model.CodeTransport, "transient read", readCause)
+	readOrig.Field = "vcp_input"
+	readOrig.Retryable = true
+	transport.readErr = readOrig
+	transport.destroyErrors[101] = destroyCause
+	_, err = b.ReadInput(context.Background(), device, standardScheme())
+	requireCode(t, err, model.CodeTransport)
+	if !errors.As(err, &mErr) || mErr.Retryable || mErr.Field != "vcp_input" {
+		t.Fatalf("readErr与destroyErrors同时非空时必须清零Retryable并保留Field：%#v", mErr)
+	}
+	if !errors.Is(err, readCause) || !errors.Is(err, destroyCause) {
+		t.Fatalf("双错合并不得丢失任一cause链：%v", err)
+	}
+	if !readOrig.Retryable {
+		t.Fatalf("不得直接修改原始入参 *model.Error 指针的 Retryable 字段")
+	}
+
+	// withDevice: readErr (Retryable=true) 与 cancelErr 同时非空时也必须清零首错 Retryable。
+	transport.destroyErrors = make(map[uintptr]error)
+	ctx, cancel := context.WithCancel(context.Background())
+	transport.onRead = cancel
+	_, err = b.ReadInput(ctx, device, standardScheme())
+	transport.onRead = nil
+	if !errors.As(err, &mErr) || mErr.Retryable || mErr.Field != "vcp_input" {
+		t.Fatalf("readErr与cancelErr同时非空时必须清零Retryable并保留Field：%#v", mErr)
+	}
+	if !errors.Is(err, readCause) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("readErr与cancelErr合并不得丢失任一cause链：%v", err)
+	}
+
+	// scanMonitors: openErr (Retryable=true) 与 destroyErrors 同时非空时也必须清零首错 Retryable。
+	openCause := errors.New("transient open failure")
+	openOrig := model.NewError(model.CodeTransport, "transient open", openCause)
+	openOrig.Field = "physical_open"
+	openOrig.Retryable = true
+	transport.readErr = nil
+	transport.openErrors["logical-a"] = openOrig
+	transport.destroyErrors[101] = destroyCause
+	_, err = b.Enumerate(context.Background())
+	requireCode(t, err, model.CodeTransport)
+	if !errors.As(err, &mErr) || mErr.Retryable || mErr.Field != "physical_open" {
+		t.Fatalf("scanMonitors双错合并时必须清零Retryable并保留Field：%#v", mErr)
+	}
+	if !errors.Is(err, openCause) || !errors.Is(err, destroyCause) || !openOrig.Retryable {
+		t.Fatalf("scanMonitors双错合并应保留cause链且不改原指针：%v orig=%#v", err, openOrig)
+	}
+
+	// withoutRetry 直接调用不修改原指针，保留 Field 和原 cause 链。
+	direct := model.NewError(model.CodeTransport, "direct transient", readCause)
+	direct.Field = "f1"
+	direct.Retryable = true
+	cloned := withoutRetry(direct)
+	var clonedErr *model.Error
+	if !errors.As(cloned, &clonedErr) || clonedErr == direct || clonedErr.Retryable || !direct.Retryable || clonedErr.Field != "f1" || !errors.Is(cloned, readCause) {
+		t.Fatalf("withoutRetry 必须克隆而非原地修改：direct=%#v cloned=%#v", direct, clonedErr)
+	}
 }
 
 func TestScanMonitorsFiltersTargetAfterGlobalUniquenessCheck(t *testing.T) {

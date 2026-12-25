@@ -558,6 +558,17 @@ func TestNativeCapabilityIsolationEmptyAndRelaxedMCCS(t *testing.T) {
 			}
 		})
 	}
+
+	// 无根括号分支外层分区名与尾随段含 < 0x20 非空白控制字符时必须拒绝。
+	for _, bad := range []string{
+		"prot\x01(monitor) vcp(60)\x00",
+		"v\x07cp(60)\x00",
+		"vcp(60)\x01\x00",
+	} {
+		if got, err := parseNativeCapabilities([]byte(bad)); err == nil || got {
+			t.Fatalf("无根括号含非法控制字符应被拒绝：input=%q got=%v err=%v", bad, got, err)
+		}
+	}
 }
 
 func TestNativeErrorPathRedactionPrefixAndRetryable(t *testing.T) {
@@ -592,6 +603,17 @@ func TestNativeErrorPathRedactionPrefixAndRetryable(t *testing.T) {
 		if mErr := nativeError("stage", cause).(*model.Error); mErr.Retryable {
 			t.Fatalf("非瞬时错误%v严禁置Retryable=true：%#v", cause, mErr)
 		}
+	}
+
+	// redactNativeStageError 复用 nativeError 的错误码与 Retryable 分类，并固定脱敏文案。
+	transient := redactNativeStageError("查找入口", "查找入口失败", fmt.Errorf(`C:\Windows\System32\x.dll: %w`, syscall.Errno(31)))
+	var stageErr *model.Error
+	if !errors.As(transient, &stageErr) || stageErr.Code != model.CodeTransport || !stageErr.Retryable || !errors.Is(transient, syscall.Errno(31)) || strings.Contains(stageErr.Message, `System32`) {
+		t.Fatalf("redactNativeStageError 应保留瞬时 Retryable 与错误链并脱敏路径：%+v", stageErr)
+	}
+	unavailable := redactNativeStageError("查找入口", "查找入口失败", syscall.Errno(127))
+	if !errors.As(unavailable, &stageErr) || stageErr.Code != model.CodeBackendUnavailable || stageErr.Retryable || !errors.Is(unavailable, syscall.Errno(127)) {
+		t.Fatalf("redactNativeStageError 对非瞬时错误不得置 Retryable=true：%+v", stageErr)
 	}
 }
 

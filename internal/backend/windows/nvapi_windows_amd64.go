@@ -71,14 +71,12 @@ func windowsEnumDisplayDevicesProc() (*syscall.LazyProc, error) {
 	}
 	user32, err := winsec.NewSystemLazyDLL("user32.dll")
 	if err != nil {
-		code := model.CodeOf(nativeError("定位系统目录加载user32.dll", err))
-		return nil, model.NewError(code, "定位系统目录加载user32.dll失败", err)
+		return nil, redactNativeStageError("定位系统目录加载user32.dll", "定位系统目录加载user32.dll失败", err)
 	}
 	proc := user32.NewProc("EnumDisplayDevicesW")
 	if err := proc.Find(); err != nil {
-		// 保留系统基础 DLL 的 nativeError 既有错误码分类，仅剥离公共 Message 中的系统绝对路径。
-		code := model.CodeOf(nativeError("查找EnumDisplayDevicesW", err))
-		return nil, model.NewError(code, "查找EnumDisplayDevicesW失败", err)
+		// 保留系统基础 DLL 的 nativeError 错误码与 Retryable 分类，仅剥离公共 Message 中的系统绝对路径。
+		return nil, redactNativeStageError("查找EnumDisplayDevicesW", "查找EnumDisplayDevicesW失败", err)
 	}
 	enumDisplayDevicesProc = proc
 	return enumDisplayDevicesProc, nil

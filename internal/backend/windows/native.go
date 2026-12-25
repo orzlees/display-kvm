@@ -333,7 +333,7 @@ func nativeCapabilityFailure(stage string, cause error) (model.DeviceCapabilitie
 }
 
 func nativeCapabilityUnsupported(err error) bool {
-	return errors.Is(err, syscall.Errno(0xc0262581)) || // ERROR_GRAPHICS_DDCCI_VCP_NOT_SUPPORTED / no 0x6E slave
+	return errors.Is(err, syscall.Errno(0xc0262581)) || // ERROR_GRAPHICS_I2C_DEVICE_DOES_NOT_EXIST (no 0x6E slave)
 		errors.Is(err, syscall.Errno(0xc0262587)) || // ERROR_GRAPHICS_INVALID_CAPABILITIES_STRING
 		errors.Is(err, syscall.Errno(0xc0262589)) // ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND
 }
@@ -461,6 +461,20 @@ func nativeError(stage string, cause error) error {
 	return err
 }
 
+// redactNativeStageError 复用 nativeError 的错误码与 Retryable 分类，
+// 并以不含系统绝对路径的固定文案重建公共错误，保留原 cause 链。
+func redactNativeStageError(stage, message string, cause error) error {
+	classified := nativeError(stage, cause)
+	retryable := false
+	var mErr *model.Error
+	if errors.As(classified, &mErr) && mErr != nil {
+		retryable = mErr.Retryable
+	}
+	err := model.NewError(model.CodeOf(classified), message, cause)
+	err.Retryable = retryable
+	return err
+}
+
 func nativeBOOLResult(stage string, result uintptr, cause error) error {
 	if result != 0 {
 		return nil
@@ -503,6 +517,9 @@ func parseNativeCapabilities(data []byte) (bool, error) {
 		}
 		start := offset
 		for offset < end && !nativeCapabilitySep(text[offset]) && text[offset] != '(' && text[offset] != ')' {
+			if text[offset] < 0x20 && !nativeSpace(text[offset]) {
+				return false, nativeInvalid("MCCS能力串含非法控制字符")
+			}
 			offset++
 		}
 		name := text[start:offset]

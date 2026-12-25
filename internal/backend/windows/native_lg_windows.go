@@ -9,7 +9,6 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/winsec"
 )
 
@@ -67,13 +66,11 @@ func windowsEDIDProcedures() (*winEDIDProcedures, error) {
 	}
 	setup, err := winsec.NewSystemLazyDLL("setupapi.dll")
 	if err != nil {
-		code := model.CodeOf(nativeError("定位系统目录加载setupapi.dll", err))
-		return nil, model.NewError(code, "定位系统目录加载setupapi.dll失败", err)
+		return nil, redactNativeStageError("定位系统目录加载setupapi.dll", "定位系统目录加载setupapi.dll失败", err)
 	}
 	registry, err := winsec.NewSystemLazyDLL("advapi32.dll")
 	if err != nil {
-		code := model.CodeOf(nativeError("定位系统目录加载advapi32.dll", err))
-		return nil, model.NewError(code, "定位系统目录加载advapi32.dll失败", err)
+		return nil, redactNativeStageError("定位系统目录加载advapi32.dll", "定位系统目录加载advapi32.dll失败", err)
 	}
 	p := &winEDIDProcedures{
 		getClass: setup.NewProc("SetupDiGetClassDevsW"), enumInterface: setup.NewProc("SetupDiEnumDeviceInterfaces"),
@@ -82,9 +79,8 @@ func windowsEDIDProcedures() (*winEDIDProcedures, error) {
 	}
 	for _, proc := range []*syscall.LazyProc{p.getClass, p.enumInterface, p.interfaceDetail, p.openKey, p.destroyList, p.queryValue, p.closeKey} {
 		if err := proc.Find(); err != nil {
-			// 保留系统基础 DLL 的 nativeError 既有错误码分类，仅剥离公共 Message 中的系统绝对路径。
-			code := model.CodeOf(nativeError("查找显示实例EDID入口 "+proc.Name, err))
-			return nil, model.NewError(code, "查找显示实例EDID入口 "+proc.Name+" 失败", err)
+			// 保留系统基础 DLL 的 nativeError 错误码与 Retryable 分类，仅剥离公共 Message 中的系统绝对路径。
+			return nil, redactNativeStageError("查找显示实例EDID入口 "+proc.Name, "查找显示实例EDID入口 "+proc.Name+" 失败", err)
 		}
 	}
 	winEDIDBindings = p

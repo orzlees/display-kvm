@@ -114,11 +114,15 @@ func SummarizeCommandError(stdout, stderr, toolPath, toolLabel string, opts Summ
 	}
 	if toolPath != "" {
 		line = strings.ReplaceAll(line, toolPath, label)
+	}
+	// 先执行通用路径脱敏，防止先替换父目录导致同父目录兄弟子路径残留 "[路径]/..." 后缀；
+	// 再以父目录字面量替换兜底含空格目录场景。
+	line = RedactPaths(line)
+	if toolPath != "" {
 		if dir := filepath.Dir(toolPath); dir != "" && dir != "." && dir != string(filepath.Separator) {
 			line = strings.ReplaceAll(line, dir, "[路径]")
 		}
 	}
-	line = RedactPaths(line)
 	summary := collapseWhitespaceAndControls(line)
 	if summary == "" {
 		return ""

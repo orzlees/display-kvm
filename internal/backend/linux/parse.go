@@ -174,19 +174,38 @@ func parseInput(output CommandOutput) (uint16, error) {
 		return 0, invalidOutput("读取输入，响应不是单条记录", output, nil)
 	}
 	fields := strings.Fields(text)
-	if len(fields) != 4 || fields[0] != "VCP" || fields[1] != "60" || fields[2] != "SNC" {
+	if len(fields) < 4 || fields[0] != "VCP" || fields[1] != "60" {
 		// 2.2.7的ERR合并了不支持与其他通信失败，不能把它解释成硬件明确不支持。
 		return 0, invalidOutput("读取输入，缺少有效VCP观测", output, nil)
 	}
-	parts := inputValue.FindStringSubmatch(fields[3])
-	if parts == nil {
-		return 0, invalidOutput("读取输入，数值格式无效", output, nil)
+	switch fields[2] {
+	case "SNC":
+		if len(fields) != 4 {
+			return 0, invalidOutput("读取输入，缺少有效VCP观测", output, nil)
+		}
+		parts := inputValue.FindStringSubmatch(fields[3])
+		if parts == nil {
+			return 0, invalidOutput("读取输入，数值格式无效", output, nil)
+		}
+		value, err := strconv.ParseUint(parts[1], 16, 16)
+		if err != nil || value == 0 {
+			return 0, invalidOutput("读取输入，数值超出有效输入范围", output, err)
+		}
+		return uint16(value), nil
+	case "CNC":
+		// 默认 ddcutil 静态将 0x60 归类为 SNC，仅用户自定义 UDF 覆盖时可能返回 7 字段 CNC。
+		rawBytes, err := parseCNCBytes(fields, "读取输入", output)
+		if err != nil {
+			return 0, err
+		}
+		value := uint16(rawBytes[2])<<8 | uint16(rawBytes[3])
+		if value == 0 {
+			return 0, invalidOutput("读取输入，数值超出有效输入范围", output, nil)
+		}
+		return value, nil
+	default:
+		return 0, invalidOutput("读取输入，缺少有效VCP观测", output, nil)
 	}
-	value, err := strconv.ParseUint(parts[1], 16, 16)
-	if err != nil || value == 0 {
-		return 0, invalidOutput("读取输入，数值超出有效输入范围", output, err)
-	}
-	return uint16(value), nil
 }
 
 // parseVCP解析ddcutil getvcp --terse的通用单行输出：
@@ -239,20 +258,9 @@ func parseVCP(output CommandOutput, code uint8) (model.VCPObservation, error) {
 		}
 		return model.VCPObservation{Code: code, Value: uint16(value)}, nil
 	case "CNC":
-		if len(fields) != 7 {
-			return model.VCPObservation{}, invalidOutput("读取VCP特性，复杂非连续特性字段数无效", output, nil)
-		}
-		var rawBytes [4]uint8
-		for i := range rawBytes {
-			parts := cncByteValue.FindStringSubmatch(fields[3+i])
-			if parts == nil {
-				return model.VCPObservation{}, invalidOutput("读取VCP特性，复杂非连续数值格式无效", output, nil)
-			}
-			v, err := strconv.ParseUint(parts[1], 16, 8)
-			if err != nil {
-				return model.VCPObservation{}, invalidOutput("读取VCP特性，复杂非连续数值超出单字节范围", output, err)
-			}
-			rawBytes[i] = uint8(v)
+		rawBytes, err := parseCNCBytes(fields, "读取VCP特性", output)
+		if err != nil {
+			return model.VCPObservation{}, err
 		}
 		// CNC 4 字节为 (mh, ml, sh, sl)，mh/ml 可能为 xff xff 或厂商位域，不能当作十进制上限，强制保持 MaxValue=nil。
 		value := uint16(rawBytes[2])<<8 | uint16(rawBytes[3])
@@ -260,6 +268,25 @@ func parseVCP(output CommandOutput, code uint8) (model.VCPObservation, error) {
 	default:
 		return model.VCPObservation{}, invalidOutput("读取VCP特性，缺少有效VCP观测", output, nil)
 	}
+}
+
+func parseCNCBytes(fields []string, stage string, output CommandOutput) ([4]uint8, error) {
+	var rawBytes [4]uint8
+	if len(fields) != 7 {
+		return rawBytes, invalidOutput(stage+"，复杂非连续特性字段数无效", output, nil)
+	}
+	for i := range rawBytes {
+		parts := cncByteValue.FindStringSubmatch(fields[3+i])
+		if parts == nil {
+			return rawBytes, invalidOutput(stage+"，复杂非连续数值格式无效", output, nil)
+		}
+		v, err := strconv.ParseUint(parts[1], 16, 8)
+		if err != nil {
+			return rawBytes, invalidOutput(stage+"，复杂非连续数值超出单字节范围", output, err)
+		}
+		rawBytes[i] = uint8(v)
+	}
+	return rawBytes, nil
 }
 
 func parseDecimalUint16(text string) (uint16, bool) {

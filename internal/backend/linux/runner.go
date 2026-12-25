@@ -22,17 +22,18 @@ type CommandRunner interface {
 	Run(ctx context.Context, executable string, args ...string) (CommandOutput, error)
 }
 
+var defaultExecRunner = cmdrun.ExecRunner{
+	Options: cmdrun.Options{
+		ToolLabel:    "ddcutil",
+		ForceCLocale: true,
+	},
+}
+
 // ExecRunner仅执行显式绝对路径，不经shell，不从PATH寻找或安装ddcutil。
 // 内部委托cmdrun.ExecRunner并固定LC_ALL=C/LANG=C，保留既有导出类型与签名零破坏。
 type ExecRunner struct{}
 
 func (ExecRunner) Run(ctx context.Context, executable string, args ...string) (CommandOutput, error) {
-	runner := cmdrun.ExecRunner{
-		Options: cmdrun.Options{
-			ToolLabel:    "ddcutil",
-			ForceCLocale: true,
-		},
-	}
-	output, err := runner.Run(ctx, executable, args...)
+	output, err := defaultExecRunner.Run(ctx, executable, args...)
 	return CommandOutput{Stdout: output.Stdout, Stderr: output.Stderr}, err
 }
