@@ -29,12 +29,19 @@ type winSecurityProcs struct {
 	lockFile          *syscall.Proc
 }
 
-// 仅在进程生命周期内缓存从可信系统目录加载的系统 API 入口，不缓存任何路径、SID 或 ACL 核验结果。
+// 仅在进程生命周期内缓存从可信系统目录加载的系统 API 入口，不缓存任何 SID 或 ACL 核验结果。
 var securityProcsState struct {
 	once  sync.Once
 	procs *winSecurityProcs
 	err   error
 }
+
+// 仅缓存成功解析的系统目录；瞬时失败不固化，后续调用可重试（不使用 sync.Once）。
+var (
+	systemDirectoryMu     sync.Mutex
+	systemDirectoryCached string
+	resolveSystemDir      = loadSystemDirectory
+)
 
 func normalizeCallErr(err error) error {
 	if err == nil || errors.Is(err, syscall.Errno(0)) {
@@ -44,8 +51,22 @@ func normalizeCallErr(err error) error {
 }
 
 // SystemDirectory 通过进程启动时已载入的 KnownDLL kernel32.dll 解析真实 Windows 系统目录，
-// 并严格校验返回长度、绝对路径与 UTF-16 合法性，防止 DLL 搜索劫持。
+// 并严格校验返回长度、绝对路径与 UTF-16 合法性，防止 DLL 搜索劫持。仅缓存成功结果，瞬时失败可重试。
 func SystemDirectory() (string, error) {
+	systemDirectoryMu.Lock()
+	defer systemDirectoryMu.Unlock()
+	if systemDirectoryCached != "" {
+		return systemDirectoryCached, nil
+	}
+	directory, err := resolveSystemDir()
+	if err != nil {
+		return "", err
+	}
+	systemDirectoryCached = directory
+	return directory, nil
+}
+
+func loadSystemDirectory() (string, error) {
 	kernel := syscall.NewLazyDLL("kernel32.dll")
 	proc := kernel.NewProc("GetSystemDirectoryW")
 	if err := proc.Find(); err != nil {

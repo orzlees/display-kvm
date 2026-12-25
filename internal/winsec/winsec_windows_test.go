@@ -5,6 +5,7 @@ package winsec
 import (
 	"errors"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -94,5 +95,68 @@ func TestWindowsCheckSecurityDescriptorAndPrivateDirectory(t *testing.T) {
 	}
 	if err := CheckHandleSecurity(handle, policy); err != nil {
 		t.Fatalf("新建私有目录安全核验失败: %v", err)
+	}
+}
+
+func TestWindowsSystemDirectoryCachesSuccessAndRetriesAfterFailure(t *testing.T) {
+	systemDirectoryMu.Lock()
+	origCached := systemDirectoryCached
+	origResolve := resolveSystemDir
+	systemDirectoryCached = ""
+	systemDirectoryMu.Unlock()
+	t.Cleanup(func() {
+		systemDirectoryMu.Lock()
+		systemDirectoryCached = origCached
+		resolveSystemDir = origResolve
+		systemDirectoryMu.Unlock()
+	})
+
+	sentinel := errors.New("transient GetSystemDirectoryW failure")
+	calls := 0
+	const want = `C:\Windows\System32`
+	systemDirectoryMu.Lock()
+	resolveSystemDir = func() (string, error) {
+		calls++
+		if calls == 1 {
+			return "", sentinel
+		}
+		return want, nil
+	}
+	systemDirectoryMu.Unlock()
+
+	if dir, err := SystemDirectory(); !errors.Is(err, sentinel) || dir != "" {
+		t.Fatalf("首次失败应透传且不返回目录: dir=%q err=%v", dir, err)
+	}
+	if calls != 1 {
+		t.Fatalf("首次调用次数异常: got=%d want=1", calls)
+	}
+
+	dir, err := SystemDirectory()
+	if err != nil || dir != want {
+		t.Fatalf("瞬时失败后应可重试成功: dir=%q err=%v", dir, err)
+	}
+	if calls != 2 {
+		t.Fatalf("重试调用次数异常: got=%d want=2", calls)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, callErr := SystemDirectory()
+			if callErr != nil || got != want {
+				errs <- errors.Join(callErr, errors.New("cached value mismatch"))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("并发读取缓存系统目录失败: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("成功后必须复用缓存，不得重复解析: got=%d want=2", calls)
 	}
 }

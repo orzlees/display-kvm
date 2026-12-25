@@ -130,7 +130,15 @@ func openManaged(path string) (*os.File, error) {
 	// 不跟随末级reparse；读取期间不共享写入/删除，防止内容和链接身份被替换。
 	handle, err := syscall.CreateFile(name, syscall.GENERIC_READ, syscall.FILE_SHARE_READ, nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		return nil, windowsSettingsFailure("CreateFileW(读取配置)", err)
+		// 保留底层系统错误码与原因链，同时归类为 *model.Error，避免边界层误降级为 CodeInternal/CodeInvalidConfig。
+		cause := windowsSettingsFailure("CreateFileW(读取配置)", err)
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
+			return nil, model.NewError(model.CodePermissionDenied, "无法安全打开配置文件", cause)
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) {
+			return nil, model.NewError(model.CodeNotFound, "配置文件不存在", cause)
+		}
+		return nil, model.NewError(model.CodeIO, "无法安全打开配置文件", cause)
 	}
 	file := os.NewFile(uintptr(handle), path)
 	if _, err := windowsSettingsHandleInfo(file, false); err != nil {
@@ -193,13 +201,20 @@ func windowsSettingsOwnerAllowed(owner, current string, private, configDirectory
 	return winsec.OwnerAllowed(owner, current, windowsSettingsOwnerPolicy(private, configDirectory))
 }
 
-func checkWindowsSettingsACL(file *os.File, sid string, private, configDirectory bool) error {
-	policy := winsec.DACLPolicy{
-		CurrentSID:           sid,
-		Owner:                windowsSettingsOwnerPolicy(private, configDirectory),
-		PrivateOnly:          private,
-		AllowAddSubdirectory: true,
+// windowsSettingsACLPolicy 统一构造 Windows 句柄安全校验策略：始终拒绝未知访问掩码位，
+// 仅目录场景允许非可信主体保留 FILE_ADD_SUBDIRECTORY(0x4)，文件场景必须为 false。
+func windowsSettingsACLPolicy(sid string, private, configDirectory, directory bool) winsec.DACLPolicy {
+	return winsec.DACLPolicy{
+		CurrentSID:            sid,
+		Owner:                 windowsSettingsOwnerPolicy(private, configDirectory),
+		PrivateOnly:           private,
+		AllowAddSubdirectory:  directory,
+		RejectUnknownMaskBits: true,
 	}
+}
+
+func checkWindowsSettingsACL(file *os.File, sid string, private, configDirectory, directory bool) error {
+	policy := windowsSettingsACLPolicy(sid, private, configDirectory, directory)
 	err := winsec.CheckHandleSecurity(syscall.Handle(file.Fd()), policy)
 	runtime.KeepAlive(file)
 	if err == nil {
@@ -268,7 +283,7 @@ func pinWindowsSettingsDirectories(path, sid string, create bool) (files []*os.F
 		if _, err := windowsSettingsHandleInfo(file, true); err != nil {
 			return files, err
 		}
-		if err := checkWindowsSettingsACL(file, sid, index < 2, index == 2); err != nil {
+		if err := checkWindowsSettingsACL(file, sid, index < 2, index == 2, true); err != nil {
 			// 仅在拒绝时追加目录和模式，区分ConfigDir与更高祖先；层级从settings-locks=0向上递增。
 			// 按实际分层模式记录检查条件，错误链保留原分类；原因在前、字段分行，便于截断采集诊断。
 			return files, fmt.Errorf("%w\n目录层级=%d private=%t currentOwner=%t configDirectory=%t\n目录=%q", err, index, index < 2, index < 2, index == 2, directory)
@@ -381,10 +396,11 @@ func windowsSettingsTargetKey(target string) (key string, result error) {
 		// FileCaseSensitiveInfo=23，结构为四字节ULONG Flags。查询不支持或失败
 		// 时保留阶段及系统码并拒绝，不能把未知目录规则假定为大小写不敏感。
 		if err := windowsSettingsBool("GetFileInformationByHandleEx", file.Fd(), 23, uintptr(unsafe.Pointer(&caseFlags)), unsafe.Sizeof(caseFlags)); err != nil {
-			return "", model.NewError(model.CodeUnsupportedOperation, fmt.Sprintf("无法核验配置目标祖先目录%s的Windows大小写规则", directory), err)
+			// 本地目录路径仅保留在进程内 cause，避免用户可见 Message 泄漏宿主机目录结构。
+			return "", model.NewError(model.CodeUnsupportedOperation, "无法核验配置目标祖先目录的Windows大小写规则", fmt.Errorf("dir=%q: %w", directory, err))
 		}
 		if caseFlags&1 != 0 {
-			return "", model.NewError(model.CodeUnsupportedOperation, fmt.Sprintf("配置写锁不支持启用大小写敏感的目标祖先目录: %s", directory), nil)
+			return "", model.NewError(model.CodeUnsupportedOperation, "配置写锁不支持启用大小写敏感的目标祖先目录", fmt.Errorf("dir=%q caseFlags=0x%x", directory, caseFlags))
 		}
 	}
 	openedParent, err := parent.Stat()
@@ -521,7 +537,7 @@ func checkSettingsLock(file *os.File) (result error) {
 		return err
 	}
 	defer func() { result = errors.Join(result, closeWindowsSettingsDirectories(directories)) }()
-	if err := checkWindowsSettingsACL(file, sid, true, false); err != nil {
+	if err := checkWindowsSettingsACL(file, sid, true, false, false); err != nil {
 		return err
 	}
 	current, err := os.Lstat(file.Name())

@@ -118,12 +118,12 @@ func TestWindowsSettingsExistingConfigDirectoryDefaultOwnerKeepsLockLifecycle(t 
 	if owner != sid && owner != "S-1-5-18" && owner != "S-1-5-32-544" {
 		t.Fatalf("默认所有者不在ConfigDir允许的固定主体内: %s", owner)
 	}
-	if err := checkWindowsSettingsACL(directory, sid, false, true); err != nil {
+	if err := checkWindowsSettingsACL(directory, sid, false, true, true); err != nil {
 		t.Fatalf("安全的现有ConfigDir应通过访问控制核验: %v", err)
 	}
 	if owner != sid {
 		// 原生提升令牌分支还需证明同一真实对象不能冒充当前用户的私有目录。
-		windowsExpectCode(t, checkWindowsSettingsACL(directory, sid, true, false), model.CodePermissionDenied)
+		windowsExpectCode(t, checkWindowsSettingsACL(directory, sid, true, false, true), model.CodePermissionDenied)
 	}
 	path := filepath.Join(root, "settings.json")
 	writer, err := store.OpenWriter(context.Background(), path)
@@ -131,25 +131,31 @@ func TestWindowsSettingsExistingConfigDirectoryDefaultOwnerKeepsLockLifecycle(t 
 		t.Fatalf("默认所有者ConfigDir下应能取得真实写锁: %v", err)
 	}
 	defer writer.Close()
-	privateObjects := []*os.File{writer.lock}
+	privateObjects := []struct {
+		file      *os.File
+		directory bool
+	}{{file: writer.lock, directory: false}}
 	for _, path := range []string{filepath.Dir(writer.lock.Name()), filepath.Dir(filepath.Dir(writer.lock.Name()))} {
 		file, err := openWindowsSettingsDirectory(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer file.Close()
-		privateObjects = append(privateObjects, file)
+		privateObjects = append(privateObjects, struct {
+			file      *os.File
+			directory bool
+		}{file: file, directory: true})
 	}
-	for _, file := range privateObjects {
-		if owner := readOwner(file); owner != sid {
-			t.Fatalf("私有锁对象必须仍由当前用户所有: %s owner=%s", file.Name(), owner)
+	for _, item := range privateObjects {
+		if owner := readOwner(item.file); owner != sid {
+			t.Fatalf("私有锁对象必须仍由当前用户所有: %s owner=%s", item.file.Name(), owner)
 		}
-		if err := checkWindowsSettingsACL(file, sid, true, false); err != nil {
+		if err := checkWindowsSettingsACL(item.file, sid, true, false, item.directory); err != nil {
 			t.Fatal(err)
 		}
 		// 仅替换检查输入的current SID，证明真实锁文件和两级私有目录仍拒绝异主；
 		// 这不代表切换了运行令牌，也不修改对象的实际owner或DACL。
-		windowsExpectCode(t, checkWindowsSettingsACL(file, "S-1-1-0", true, false), model.CodePermissionDenied)
+		windowsExpectCode(t, checkWindowsSettingsACL(item.file, "S-1-1-0", true, false, item.directory), model.CodePermissionDenied)
 	}
 	other, conflict := store.OpenWriter(context.Background(), path)
 	if other != nil {
@@ -523,6 +529,13 @@ func TestWindowsSettingsRejectsCaseSensitiveAncestorWithInsensitiveParents(t *te
 				t.Fatal("祖先大小写敏感时不得创建配置写者")
 			}
 			windowsExpectCode(t, err, model.CodeUnsupportedOperation)
+			var problem *model.Error
+			if !errors.As(err, &problem) || strings.Contains(problem.Message, ancestor) || strings.Contains(problem.Message, path) {
+				t.Fatalf("错误信息Message不得暴露宿主路径: %v", err)
+			}
+			if cause := errors.Unwrap(problem); cause == nil || !strings.Contains(cause.Error(), "dir=") {
+				t.Fatalf("错误cause应保留诊断目录上下文: %v", cause)
+			}
 		})
 	}
 	if err := os.Rename(ancestor, ancestor+"-released"); err != nil {
@@ -639,6 +652,10 @@ func TestWindowsSettingsRejectsNonPrivateACLAndHardLinks(t *testing.T) {
 		t.Fatal("所有者正确但Everyone可写的目录必须被拒绝")
 	} else {
 		windowsExpectCode(t, err, model.CodePermissionDenied)
+		var problem *model.Error
+		if !errors.As(err, &problem) || strings.Contains(problem.Message, store.environment.ConfigDir) {
+			t.Fatalf("ACL拒绝的Message不得暴露宿主路径: %v", err)
+		}
 	}
 	if err := os.Rename(store.environment.ConfigDir, store.environment.ConfigDir+"-rejected"); err != nil {
 		t.Fatalf("ACL拒绝后短期目录句柄必须全部释放: %v", err)
@@ -732,4 +749,63 @@ func TestWindowsSettingsLockProcessHelper(t *testing.T) {
 		t.Fatal("另一进程不得取得已持有的路径锁")
 	}
 	windowsExpectCode(t, err, model.CodeInvalidRequest)
+}
+
+func TestWindowsSettingsACLPolicyStrictFlags(t *testing.T) {
+	const sid = "S-1-5-21-111-222-333-1001"
+	for _, tc := range []struct {
+		name               string
+		private            bool
+		configDirectory    bool
+		directory          bool
+		wantOwner          winsec.OwnerPolicy
+		wantAddSubdirAllow bool
+	}{
+		{
+			name:               "lock-file",
+			private:            true,
+			directory:          false,
+			wantOwner:          winsec.OwnerCurrentOnly,
+			wantAddSubdirAllow: false,
+		},
+		{
+			name:               "private-directory",
+			private:            true,
+			directory:          true,
+			wantOwner:          winsec.OwnerCurrentOnly,
+			wantAddSubdirAllow: true,
+		},
+		{
+			name:               "config-directory",
+			configDirectory:    true,
+			directory:          true,
+			wantOwner:          winsec.OwnerCurrentOrAdmin,
+			wantAddSubdirAllow: true,
+		},
+		{
+			name:               "higher-ancestor",
+			directory:          true,
+			wantOwner:          winsec.OwnerTrustedSystem,
+			wantAddSubdirAllow: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := windowsSettingsACLPolicy(sid, tc.private, tc.configDirectory, tc.directory)
+			if !policy.RejectUnknownMaskBits {
+				t.Fatalf("必须始终开启 RejectUnknownMaskBits")
+			}
+			if policy.AllowAddSubdirectory != tc.wantAddSubdirAllow {
+				t.Fatalf("AllowAddSubdirectory 不符: got=%t want=%t", policy.AllowAddSubdirectory, tc.wantAddSubdirAllow)
+			}
+			if policy.PrivateOnly != tc.private {
+				t.Fatalf("PrivateOnly 不符: got=%t want=%t", policy.PrivateOnly, tc.private)
+			}
+			if policy.Owner != tc.wantOwner {
+				t.Fatalf("Owner 策略不符: got=%v want=%v", policy.Owner, tc.wantOwner)
+			}
+			if policy.CurrentSID != sid {
+				t.Fatalf("CurrentSID 不符: got=%q want=%q", policy.CurrentSID, sid)
+			}
+		})
+	}
 }
