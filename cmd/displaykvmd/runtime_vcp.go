@@ -11,6 +11,9 @@ import (
 )
 
 func (m *runtimeManager) handleVCPGet(ctx context.Context, round *runtimeRound, request model.ManagementRequest, response model.ManagementResponse) (model.ManagementResponse, error) {
+	if err := m.ensureNoActivePreview(round); err != nil {
+		return response, err
+	}
 	var data model.VCPReadRequest
 	if err := managementData(request.Data, &data); err != nil {
 		return response, err
@@ -53,6 +56,9 @@ func (m *runtimeManager) handleVCPGet(ctx context.Context, round *runtimeRound, 
 }
 
 func (m *runtimeManager) handleVCPSet(ctx context.Context, round *runtimeRound, request model.ManagementRequest, response model.ManagementResponse) (model.ManagementResponse, error) {
+	if err := m.ensureNoActivePreview(round); err != nil {
+		return response, err
+	}
 	var data model.VCPWriteRequest
 	if err := managementData(request.Data, &data); err != nil {
 		return response, err
@@ -89,6 +95,9 @@ func (m *runtimeManager) handleVCPSet(ctx context.Context, round *runtimeRound, 
 }
 
 func (m *runtimeManager) handleInputTest(ctx context.Context, round *runtimeRound, request model.ManagementRequest, response model.ManagementResponse) (model.ManagementResponse, error) {
+	if err := m.ensureNoActivePreview(round); err != nil {
+		return response, err
+	}
 	var data model.ManagementInputTestRequest
 	if err := managementData(request.Data, &data); err != nil {
 		return response, err

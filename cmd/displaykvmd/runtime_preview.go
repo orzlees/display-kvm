@@ -114,10 +114,21 @@ func (m *runtimeManager) runPreview(round *runtimeRound, id string, request mode
 		}
 		m.mu.Unlock()
 	})
+	status = m.recordPreviewResult(round, id, status, err)
+
+	if err != nil {
+		slog.Warn("目标输入预览执行失败", "session_id", id, "target_id", request.TargetID, "state", status.State, "error", ipc.PublicError(err))
+		return
+	}
+	slog.Info("目标输入预览执行完成", "session_id", id, "target_id", request.TargetID, "state", status.State, "displays", len(status.Displays))
+}
+
+func (m *runtimeManager) recordPreviewResult(round *runtimeRound, id string, status model.InputPreviewStatus, err error) model.InputPreviewStatus {
 	m.mu.Lock()
 	if session := m.sessions[id]; session != nil {
 		if err != nil {
-			// 尚未入队的语法/映射拒绝也要终结已应答会话，避免永远停在 queued。
+			// 尚未入队的语法/映射拒绝也要终结已应答会话，避免永远停在 queued；
+			// 写入公开状态前必须经 ipc.PublicError 脱敏，防止底层路径或输出泄漏给对端。
 			status = session.preview.Clone()
 			status.State, status.Phase = "failed", "finished"
 			if code := model.CodeOf(err); code == model.CodeCanceled || code == model.CodeTimeout {
@@ -125,8 +136,9 @@ func (m *runtimeManager) runPreview(round *runtimeRound, id string, request mode
 			}
 			now := time.Now()
 			status.FinishedAt, status.HoldUntil, status.ActiveDisplayID = &now, nil, ""
+			publicDetail := "预览未执行：" + ipc.PublicError(err).Error()
 			for i := range status.Displays {
-				status.Displays[i].SwitchStatus, status.Displays[i].RestoreStatus, status.Displays[i].Detail = "skipped", "not_needed", "预览未执行："+err.Error()
+				status.Displays[i].SwitchStatus, status.Displays[i].RestoreStatus, status.Displays[i].Detail = "skipped", "not_needed", publicDetail
 			}
 		}
 		copied := status.Clone()
@@ -137,15 +149,25 @@ func (m *runtimeManager) runPreview(round *runtimeRound, id string, request mode
 		round.activePreview = ""
 	}
 	m.mu.Unlock()
+	return status
+}
 
-	if err != nil {
-		slog.Warn("目标输入预览执行失败", "session_id", id, "target_id", request.TargetID, "state", status.State, "error", ipc.PublicError(err))
-		return
+// ensureNoActivePreview 仅拦截进入 round.queue 的硬件管理操作：预览保持及恢复期约 5s 以上，
+// 若放行排队会撞上非切换 IPC 请求 10s 硬超时，并在预览恢复后产生尾随误写。
+func (m *runtimeManager) ensureNoActivePreview(round *runtimeRound) error {
+	m.mu.Lock()
+	active := round.activePreview != ""
+	m.mu.Unlock()
+	if active {
+		return model.NewError(model.CodeBackendUnavailable, "正在执行限时输入预览，请等待预览恢复后再操作", nil)
 	}
-	slog.Info("目标输入预览执行完成", "session_id", id, "target_id", request.TargetID, "state", status.State, "displays", len(status.Displays))
+	return nil
 }
 
 func (m *runtimeManager) handleDiagnose(ctx context.Context, round *runtimeRound, request model.ManagementRequest, response model.ManagementResponse) (model.ManagementResponse, error) {
+	if err := m.ensureNoActivePreview(round); err != nil {
+		return response, err
+	}
 	var data model.ManagementDiagnoseData
 	if err := managementData(request.Data, &data); err != nil {
 		return response, err
@@ -168,6 +190,9 @@ func (m *runtimeManager) handleDiagnose(ctx context.Context, round *runtimeRound
 }
 
 func (m *runtimeManager) handleSessionBegin(ctx context.Context, round *runtimeRound, request model.ManagementRequest, response model.ManagementResponse) (model.ManagementResponse, error) {
+	if err := m.ensureNoActivePreview(round); err != nil {
+		return response, err
+	}
 	sessionID, err := runtimeID("session-")
 	if err != nil {
 		return response, err
@@ -225,6 +250,11 @@ func (m *runtimeManager) handleSessionBegin(ctx context.Context, round *runtimeR
 }
 
 func (m *runtimeManager) handleTrialAction(ctx context.Context, round *runtimeRound, request model.ManagementRequest, response model.ManagementResponse) (model.ManagementResponse, error) {
+	if request.Action != model.ManagementTrialStop {
+		if err := m.ensureNoActivePreview(round); err != nil {
+			return response, err
+		}
+	}
 	if len(request.Data) != 0 {
 		return response, managementError("data", "试切步骤与停止不接受负载")
 	}

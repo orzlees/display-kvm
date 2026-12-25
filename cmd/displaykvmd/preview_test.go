@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -391,6 +393,288 @@ func TestManagementPreviewStatusRejectsStaleGenerationAndUnknownSession(t *testi
 	} {
 		if _, err := connection.Management(context.Background(), request); err == nil {
 			t.Fatalf("预览接受过期代、未知会话或非法负载: %+v", request)
+		}
+	}
+}
+
+type dualPreviewBackend struct {
+	mu     sync.Mutex
+	values map[string]uint16
+	sets   int
+}
+
+func (*dualPreviewBackend) Name() string { return "dual-preview-test" }
+func (*dualPreviewBackend) Enumerate(context.Context) ([]model.Device, error) {
+	return []model.Device{
+		{BackendID: "physical-left", Name: "左屏", Identity: model.IdentityHints{Manufacturer: "ABC", ProductCode: "management-panel", Serial: "left-sn", Path: "management-left"}},
+		{BackendID: "physical-right", Name: "右屏", Identity: model.IdentityHints{Manufacturer: "ABC", ProductCode: "management-panel", Serial: "right-sn", Path: "management-right"}},
+	}, nil
+}
+func (*dualPreviewBackend) Capabilities(context.Context, model.Device) (model.DeviceCapabilities, error) {
+	return model.DeviceCapabilities{Protocols: []model.InputProtocol{model.ProtocolVCP}, CanReadInput: true}, nil
+}
+func (b *dualPreviewBackend) ReadInput(_ context.Context, device model.Device, _ model.InputScheme) (model.InputObservation, error) {
+	b.mu.Lock()
+	value := b.values[device.BackendID]
+	b.mu.Unlock()
+	return model.InputObservation{Value: &value, ObservedAt: time.Now()}, nil
+}
+func (b *dualPreviewBackend) SetInput(_ context.Context, device model.Device, scheme model.InputScheme) (model.WriteReceipt, error) {
+	b.mu.Lock()
+	b.sets++
+	b.values[device.BackendID] = scheme.Value
+	b.mu.Unlock()
+	return model.WriteReceipt{SentAt: time.Now()}, nil
+}
+
+func TestManagementPreviewRejectsConcurrentHardwareOpsDuringDualDisplayHold(t *testing.T) {
+	m, cfg, rules, root, _ := managementFixture(t)
+	cfg.Displays = append([]model.Display(nil), cfg.Displays...)
+	cfg.Displays[0].Identity.Serial = "left-sn"
+	cfg.Displays = append(cfg.Displays, model.Display{
+		ID:       "right",
+		Name:     "右屏",
+		Identity: model.IdentityHints{Manufacturer: "ABC", ProductCode: "management-panel", Serial: "right-sn", Path: "management-right"},
+	})
+	cfg.Targets = append([]model.Target(nil), cfg.Targets...)
+	cfg.Targets[0].Inputs = append([]model.TargetInput(nil), cfg.Targets[0].Inputs...)
+	cfg.Targets[0].Inputs = append(cfg.Targets[0].Inputs, model.TargetInput{DisplayID: "right", SchemeID: "hdmi"})
+	cfg.Groups = append([]model.Group(nil), cfg.Groups...)
+	cfg.Groups[0].DisplayIDs = []model.DisplayID{"left", "right"}
+
+	doc := settings.NewDocument()
+	doc.Configuration, doc.Rules, doc.Runtime = cfg, rules, m.settingsSnapshot.Document.Runtime
+	managementSetDocument(t, m, doc)
+
+	dual := &dualPreviewBackend{values: map[string]uint16{"physical-left": 18, "physical-right": 18}}
+	m.selected = dual
+	connection, snapshot := managementStart(t, m, cfg, rules, root)
+
+	// 先创建试切会话，用于验证预览保持期拦截 trial_step 同时放行 trial_stop。
+	trialBegin, err := connection.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementTrialBegin,
+		ExpectedGeneration: snapshot.Generation,
+		Data:               json.RawMessage(`{"requests":[{"id":"trial-req-1","target_id":"work","display_ids":["left"]}]}`),
+	})
+	if err != nil || trialBegin.Session == nil {
+		t.Fatalf("预创建试切会话失败: %+v %v", trialBegin, err)
+	}
+
+	started, err := connection.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementPreviewStart,
+		ExpectedGeneration: snapshot.Generation,
+		Data:               json.RawMessage(`{"request":{"id":"dual-preview","target_id":"work"}}`),
+	})
+	if err != nil || started.Session == nil {
+		t.Fatalf("启动双屏预览失败: %+v %v", started, err)
+	}
+
+	managementWait(t, func() bool {
+		resp, err := connection.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementPreviewStatus,
+			ExpectedGeneration: snapshot.Generation,
+			SessionID:          started.Session.ID,
+		})
+		if err != nil {
+			t.Fatalf("预览期间 preview_status 应无阻塞响应: %v", err)
+		}
+		var status model.InputPreviewStatus
+		if err := model.DecodeJSON(resp.Data, &status); err != nil {
+			t.Fatal(err)
+		}
+		return status.Phase == "holding" &&
+			len(status.Displays) == 2 &&
+			status.Displays[0].DisplayID == "left" &&
+			status.Displays[0].SwitchStatus == "verified" &&
+			status.Displays[1].DisplayID == "right" &&
+			status.Displays[1].SwitchStatus == "pending"
+	})
+
+	blocked := []struct {
+		name string
+		req  model.ManagementRequest
+	}{
+		{
+			name: "vcp_get",
+			req: model.ManagementRequest{
+				Action:             model.ManagementVCPGet,
+				ExpectedGeneration: snapshot.Generation,
+				Data:               json.RawMessage(`{"display_id":"left","vcp_code":96}`),
+			},
+		},
+		{
+			name: "vcp_set",
+			req: model.ManagementRequest{
+				Action:             model.ManagementVCPSet,
+				ExpectedGeneration: snapshot.Generation,
+				Data:               json.RawMessage(`{"display_id":"left","vcp_code":96,"value":19}`),
+			},
+		},
+		{
+			name: "input_test",
+			req: model.ManagementRequest{
+				Action:             model.ManagementActionInputTest,
+				ExpectedGeneration: snapshot.Generation,
+				Data:               json.RawMessage(`{"display_id":"left","scheme":{"id":"hdmi","protocol":"vcp","vcp_code":96,"value":19}}`),
+			},
+		},
+		{
+			name: "diagnose",
+			req: model.ManagementRequest{
+				Action:             model.ManagementDiagnose,
+				ExpectedGeneration: snapshot.Generation,
+				Data:               json.RawMessage(`{"display_id":"left"}`),
+			},
+		},
+		{
+			name: "calibration_begin",
+			req: model.ManagementRequest{
+				Action:             model.ManagementCalibrationBegin,
+				ExpectedGeneration: snapshot.Generation,
+				Data:               json.RawMessage(`{"display_id":"left","target_id":"work","port_name":"HDMI-1","scheme":{"id":"hdmi","protocol":"vcp","vcp_code":96,"value":17}}`),
+			},
+		},
+		{
+			name: "trial_begin",
+			req: model.ManagementRequest{
+				Action:             model.ManagementTrialBegin,
+				ExpectedGeneration: snapshot.Generation,
+				Data:               json.RawMessage(`{"requests":[{"id":"trial-req-2","target_id":"work","display_ids":["left"]}]}`),
+			},
+		},
+		{
+			name: "trial_step",
+			req: model.ManagementRequest{
+				Action:             model.ManagementTrialStep,
+				ExpectedGeneration: snapshot.Generation,
+				SessionID:          trialBegin.Session.ID,
+				Confirmed:          true,
+			},
+		},
+	}
+
+	for _, tc := range blocked {
+		start := time.Now()
+		_, err := connection.Management(context.Background(), tc.req)
+		elapsed := time.Since(start)
+		if model.CodeOf(err) != model.CodeBackendUnavailable || !strings.Contains(err.Error(), "限时输入预览") {
+			t.Fatalf("%s 应快速返回含“限时输入预览”的 CodeBackendUnavailable: elapsed=%v err=%v", tc.name, elapsed, err)
+		}
+		if elapsed >= 100*time.Millisecond {
+			t.Fatalf("%s 未快速失败（可能排队等待硬件）: elapsed=%v", tc.name, elapsed)
+		}
+	}
+
+	// preview_status 与 trial_stop 在预览保持期内仍应无阻塞成功。
+	if resp, err := connection.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementPreviewStatus,
+		ExpectedGeneration: snapshot.Generation,
+		SessionID:          started.Session.ID,
+	}); err != nil || resp.Session == nil {
+		t.Fatalf("预览期间 preview_status 失败: %+v %v", resp, err)
+	}
+	if resp, err := connection.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementTrialStop,
+		ExpectedGeneration: snapshot.Generation,
+		SessionID:          trialBegin.Session.ID,
+	}); err != nil || resp.Session == nil {
+		t.Fatalf("预览期间 trial_stop 不应被门禁拦截: %+v %v", resp, err)
+	}
+
+	m.mu.Lock()
+	round := m.current
+	m.mu.Unlock()
+	m.closeRound(round)
+	finished := make(chan struct{})
+	go func() { round.previewWG.Wait(); close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("双屏预览轮次关闭未完成恢复")
+	}
+
+	dual.mu.Lock()
+	leftVal, rightVal, writes := dual.values["physical-left"], dual.values["physical-right"], dual.sets
+	dual.mu.Unlock()
+	if leftVal != 18 || rightVal != 18 || writes != 2 {
+		t.Fatalf("双屏预览恢复异常或发生并发尾随覆写: left=%d right=%d writes=%d", leftVal, rightVal, writes)
+	}
+}
+
+func TestManagementPreviewSanitizesErrorDetails(t *testing.T) {
+	const secretPath = "/Users/private-secret/displaykvm/helper-tool"
+	m, cfg, rules, root, _ := managementFixture(t)
+	connection, snapshot := managementStart(t, m, cfg, rules, root)
+
+	cases := []struct {
+		name     string
+		err      error
+		wantText string
+	}{
+		{
+			name:     "unclassified",
+			err:      errors.New("exec failed at " + secretPath + ": permission denied"),
+			wantText: "预览未执行：" + string(model.CodeInternal) + ": 后台操作失败",
+		},
+		{
+			name:     "classified_cause",
+			err:      model.NewError(model.CodeIO, "读取失败", errors.New(secretPath)),
+			wantText: "预览未执行：" + string(model.CodeIO) + ": 读取失败",
+		},
+	}
+
+	m.mu.Lock()
+	round := m.current
+	m.mu.Unlock()
+
+	for _, tc := range cases {
+		id := "session-sanitize-" + tc.name
+		now := time.Now()
+		initial := model.InputPreviewStatus{
+			State:     "queued",
+			Phase:     "queued",
+			TargetID:  "work",
+			StartedAt: now,
+			Displays: []model.InputPreviewDisplayResult{
+				{DisplayID: "left", TargetInput: 17, SwitchStatus: "pending", RestoreStatus: "pending"},
+			},
+		}
+		m.mu.Lock()
+		m.sessions[id] = &managedSession{
+			view: model.CalibrationSession{
+				ID:         id,
+				Kind:       "input_preview",
+				Generation: round.generation,
+				ExpiresAt:  now.Add(managementLifetime),
+			},
+			preview: &initial,
+		}
+		round.activePreview, round.latestPreview = id, id
+		m.mu.Unlock()
+
+		m.recordPreviewResult(round, id, model.InputPreviewStatus{}, tc.err)
+
+		resp, err := connection.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementPreviewStatus,
+			ExpectedGeneration: snapshot.Generation,
+			SessionID:          id,
+		})
+		if err != nil {
+			t.Fatalf("%s 查询脱敏后的 preview_status 失败: %v", tc.name, err)
+		}
+		var status model.InputPreviewStatus
+		if err := model.DecodeJSON(resp.Data, &status); err != nil {
+			t.Fatalf("%s 解码预览状态失败: %v", tc.name, err)
+		}
+		if status.State != "failed" || status.Phase != "finished" || len(status.Displays) != 1 {
+			t.Fatalf("%s 预览终态异常: %+v", tc.name, status)
+		}
+		detail := status.Displays[0].Detail
+		if strings.Contains(detail, secretPath) || strings.Contains(detail, "permission denied") {
+			t.Fatalf("%s preview_status Detail 泄漏了底层私有错误信息: %q", tc.name, detail)
+		}
+		if detail != tc.wantText {
+			t.Fatalf("%s preview_status Detail 不符预期: got=%q want=%q", tc.name, detail, tc.wantText)
 		}
 	}
 }
