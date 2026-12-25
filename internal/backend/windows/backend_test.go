@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/orzlee/displayKvm/internal/model"
@@ -476,4 +479,221 @@ func TestVCPControllerWorksWithLegacyTransportAndWithoutMCCS60(t *testing.T) {
 	if transport.destroyed[101] != 4 {
 		t.Fatalf("每次枚举与VCP操作均须释放物理句柄：destroyed=%v", transport.destroyed)
 	}
+}
+
+func TestReadInputRejectsZeroWhileGetVCPAllowsZero(t *testing.T) {
+	transport := newFakeTransport()
+	b := New(transport)
+	device := enumerateOne(t, b)
+	transport.readValue = 0
+
+	obs, err := b.ReadInput(context.Background(), device, standardScheme())
+	requireCode(t, err, model.CodeTransport)
+	var classified *model.Error
+	if !errors.As(err, &classified) || classified.Retryable {
+		t.Fatalf("ReadInput读回0值必须不可重试：%v", err)
+	}
+	if obs.Value != nil || !obs.ObservedAt.IsZero() {
+		t.Fatalf("ReadInput读回0值不得构造观测：%+v", obs)
+	}
+
+	vcpObs, err := b.GetVCP(context.Background(), device, model.VCPBrightness)
+	if err != nil || vcpObs.Value != 0 {
+		t.Fatalf("GetVCP必须仍允许0值：%+v err=%v", vcpObs, err)
+	}
+}
+
+type fakeLGTransport struct {
+	*fakeTransport
+	checkErr error
+	setErr   error
+}
+
+func (f *fakeLGTransport) checkLGInput(context.Context, PhysicalMonitor) error { return f.checkErr }
+func (f *fakeLGTransport) setLGInput(context.Context, PhysicalMonitor, uint16) error {
+	return f.setErr
+}
+
+func TestCapabilitiesLGChecksIdentityAndDoesNotSwallowPermissionError(t *testing.T) {
+	t.Run("binding-mismatch-skips-lg-protocol", func(t *testing.T) {
+		base := newFakeTransport()
+		base.physical["logical-a"][0].Capabilities = model.DeviceCapabilities{}
+		base.physical["logical-a"][0].lgEDIDHash = "hash-old"
+		transport := &fakeLGTransport{fakeTransport: base}
+		b := New(transport)
+		device := enumerateOne(t, b)
+
+		// 扫描返回的 EDID hash 或路由与绑定不一致时，不得追加 ProtocolLGInputAlt。
+		base.physical["logical-a"][0].lgEDIDHash = "hash-new"
+		caps, err := b.Capabilities(context.Background(), device)
+		if err != nil || len(caps.Protocols) != 0 || caps.UnavailableReason == "" {
+			t.Fatalf("LG绑定不一致不应宣称LG能力：caps=%+v err=%v", caps, err)
+		}
+	})
+
+	t.Run("empty-binding-hash-still-surfaces-permission-error", func(t *testing.T) {
+		base := newFakeTransport()
+		base.physical["logical-a"][0].Capabilities = model.DeviceCapabilities{}
+		base.physical["logical-a"][0].lgEDIDHash = ""
+		transport := &fakeLGTransport{
+			fakeTransport: base,
+			checkErr:      nativeError("RegQueryValueExW(EDID内容)", syscall.Errno(5)),
+		}
+		b := New(transport)
+		device := enumerateOne(t, b)
+
+		caps, err := b.Capabilities(context.Background(), device)
+		requireCode(t, err, model.CodePermissionDenied)
+		if caps.UnavailableReason == "" {
+			t.Fatalf("Capabilities失败必须返回非空UnavailableReason：%+v err=%v", caps, err)
+		}
+	})
+}
+
+func TestRetryableSemanticsAndTransportErrorDetails(t *testing.T) {
+	transport := newFakeTransport()
+	b := New(transport)
+	device := enumerateOne(t, b)
+
+	// 只读原始未包装传输错误 -> Retryable=true
+	rawErr := errors.New("transient i2c bus busy")
+	transport.readErr = rawErr
+	_, err := b.ReadInput(context.Background(), device, standardScheme())
+	requireCode(t, err, model.CodeTransport)
+	var mErr *model.Error
+	if !errors.As(err, &mErr) || !mErr.Retryable {
+		t.Fatalf("只读瞬时CodeTransport应为Retryable=true：%#v", mErr)
+	}
+
+	// 只读 GetVCP 携带 Field 的不可重试 CodeTransport -> 保留 Field、Retryable=false、去重复前缀
+	nonRetry := model.NewError(model.CodeTransport, "malformed reply", nil)
+	nonRetry.Field = "vcp_value"
+	transport.readErr = nonRetry
+	_, err = b.GetVCP(context.Background(), device, model.VCPBrightness)
+	requireCode(t, err, model.CodeTransport)
+	if !errors.As(err, &mErr) || mErr.Retryable || mErr.Field != "vcp_value" {
+		t.Fatalf("只读不可重试错误未保留Retryable=false或Field：%#v", mErr)
+	}
+	if strings.Contains(mErr.Message, "transport: ") {
+		t.Fatalf("transportError未消除重复code:前缀：%q", mErr.Message)
+	}
+
+	// 写阶段 SetInput / SetVCP 即使内层标记 Retryable=true，外层也必须强制清零为 false
+	transport.readErr = nil
+	retryableInner := model.NewError(model.CodeTransport, "transient write glitch", nil)
+	retryableInner.Retryable = true
+	transport.writeErr = retryableInner
+	_, err = b.SetInput(context.Background(), device, standardScheme())
+	requireCode(t, err, model.CodeTransport)
+	if !errors.As(err, &mErr) || mErr.Retryable {
+		t.Fatalf("SetInput写阶段严禁置Retryable=true：%#v", mErr)
+	}
+	err = b.SetVCP(context.Background(), device, model.VCPBrightness, 50)
+	requireCode(t, err, model.CodeTransport)
+	if !errors.As(err, &mErr) || mErr.Retryable {
+		t.Fatalf("SetVCP写阶段严禁置Retryable=true：%#v", mErr)
+	}
+
+	// monitors.close() 即使发生在只读路径，也必须恒置 Retryable=false
+	transport.writeErr = nil
+	transport.destroyErrors[101] = errors.New("destroy boom")
+	_, err = b.ReadInput(context.Background(), device, standardScheme())
+	requireCode(t, err, model.CodeTransport)
+	if !errors.As(err, &mErr) || mErr.Retryable {
+		t.Fatalf("monitors.close()失败严禁置Retryable=true：%#v", mErr)
+	}
+}
+
+func TestScanMonitorsFiltersTargetAfterGlobalUniquenessCheck(t *testing.T) {
+	transport := newFakeTransport()
+	transport.logical = append(transport.logical, LogicalMonitor{ID: "logical-b", Handle: 2})
+	second := transport.physical["logical-a"][0]
+	second.ID, second.Handle = "physical-b", 102
+	transport.physical["logical-b"] = []PhysicalMonitor{second}
+	b := New(transport)
+	devices, err := b.Enumerate(context.Background())
+	if err != nil || len(devices) != 2 {
+		t.Fatalf("枚举双屏失败：%v %+v", err, devices)
+	}
+
+	// 无关屏 logical-b 发生瞬时打开失败，不得连坐针对 logical-a 的读取。
+	transport.openErrors["logical-b"] = errors.New("unrelated monitor transient error")
+	openBefore := transport.openCalls
+	obs, err := b.ReadInput(context.Background(), devices[0], standardScheme())
+	if err != nil || obs.Value == nil || *obs.Value != 17 {
+		t.Fatalf("无关屏故障连坐目标屏：%v %+v", err, obs)
+	}
+	if transport.openCalls-openBefore != 1 {
+		t.Fatalf("定向扫描应仅打开目标逻辑屏，实际打开=%d", transport.openCalls-openBefore)
+	}
+
+	// 全量逻辑 ID 重复必须在跳过非目标屏前就被拒绝。
+	transport.logical = append(transport.logical, LogicalMonitor{ID: "logical-b", Handle: 3})
+	_, err = b.ReadInput(context.Background(), devices[0], standardScheme())
+	requireCode(t, err, model.CodeIdentityAmbiguous)
+}
+
+type threadSafeFakeTransport struct {
+	mu    sync.Mutex
+	inner *fakeTransport
+}
+
+func (s *threadSafeFakeTransport) EnumDisplayMonitors(ctx context.Context) ([]LogicalMonitor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.EnumDisplayMonitors(ctx)
+}
+
+func (s *threadSafeFakeTransport) GetPhysicalMonitors(ctx context.Context, logical LogicalMonitor) ([]PhysicalMonitor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.GetPhysicalMonitors(ctx, logical)
+}
+
+func (s *threadSafeFakeTransport) DestroyPhysicalMonitor(monitor PhysicalMonitor) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.DestroyPhysicalMonitor(monitor)
+}
+
+func (s *threadSafeFakeTransport) GetVCPFeature(ctx context.Context, monitor PhysicalMonitor, code uint8) (uint32, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.GetVCPFeature(ctx, monitor, code)
+}
+
+func (s *threadSafeFakeTransport) SetVCPFeature(ctx context.Context, monitor PhysicalMonitor, code uint8, value uint32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.SetVCPFeature(ctx, monitor, code, value)
+}
+
+func TestWindowsBackendConcurrentInterleavingRace(t *testing.T) {
+	transport := &threadSafeFakeTransport{inner: newFakeTransport()}
+	b := New(transport)
+	device := enumerateOne(t, b)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				switch (id + j) % 5 {
+				case 0:
+					_, _ = b.Enumerate(ctx)
+				case 1:
+					_, _ = b.Capabilities(ctx, device)
+				case 2:
+					_, _ = b.ReadInput(ctx, device, standardScheme())
+				case 3:
+					_, _ = b.GetVCP(ctx, device, model.VCPBrightness)
+				case 4:
+					_ = b.SetVCP(ctx, device, model.VCPBrightness, 50)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

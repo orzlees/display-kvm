@@ -102,11 +102,13 @@ type winProcedures struct {
 	destroy      *syscall.LazyProc
 }
 
-// 仅系统绑定和无捕获回调按进程缓存；每次枚举的句柄和上下文仅在同步调用期间暂存并随 defer 清理，不进入全局业务状态。
+// 仅系统绑定和无捕获回调按进程缓存；系统绑定仅缓存成功结果，瞬时加载失败可重试。
+// winCallbackOnce 维持独立 sync.Once 以避免耗尽有限的 syscall.NewCallback 槽位。
+// 每次枚举的句柄和上下文仅在同步调用期间暂存并随 defer 清理，不进入全局业务状态。
 var (
-	winProceduresOnce sync.Once
+	winProceduresMu   sync.Mutex
 	winBindings       *winProcedures
-	winBindingsErr    error
+	winLoadProcedures = loadWindowsProcedures
 	winCallbackOnce   sync.Once
 	winCallback       uintptr
 	winEnumMu         sync.Mutex
@@ -119,10 +121,17 @@ type windowsNativeAPI struct{}
 func newPlatformTransport() Transport { return newNativeTransport(windowsNativeAPI{}) }
 
 func windowsProcedures() (*winProcedures, error) {
-	winProceduresOnce.Do(func() {
-		winBindings, winBindingsErr = loadWindowsProcedures()
-	})
-	return winBindings, winBindingsErr
+	winProceduresMu.Lock()
+	defer winProceduresMu.Unlock()
+	if winBindings != nil {
+		return winBindings, nil
+	}
+	bindings, err := winLoadProcedures()
+	if err != nil {
+		return nil, err
+	}
+	winBindings = bindings
+	return winBindings, nil
 }
 
 func loadWindowsProcedures() (*winProcedures, error) {
@@ -368,12 +377,12 @@ func (windowsNativeAPI) capabilitiesLength(handle uintptr) (uint32, error) {
 }
 
 func (windowsNativeAPI) capabilities(handle uintptr, length uint32) ([]byte, error) {
+	if length < 1 || length > maxNativeCapabilities {
+		return nil, nativeInvalid("MCCS能力缓冲区长度无效")
+	}
 	p, err := windowsProcedures()
 	if err != nil {
 		return nil, err
-	}
-	if length < 2 || length > maxNativeCapabilities {
-		return nil, nativeInvalid("MCCS能力缓冲区长度无效")
 	}
 	buffer := make([]byte, int(length))
 	ok, _, callErr := p.capReply.Call(handle, uintptr(unsafe.Pointer(&buffer[0])), uintptr(length))

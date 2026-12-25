@@ -3,6 +3,7 @@ package windows
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"syscall"
 	"testing"
@@ -150,7 +151,8 @@ func TestNativeAdapterMapsStablePathAndUsesFreshHandles(t *testing.T) {
 	if err != nil || receipt.SentAt.IsZero() || len(f.writes) != 1 || f.writes[0] != (vcpCall{203, 0x60, 18}) || len(f.reads) != 1 || f.reads[0].handle != 203 {
 		t.Fatalf("原生映射或输入值错误：%+v %v reads=%v writes=%v", receipt, err, f.reads, f.writes)
 	}
-	if f.destroyed[101] != 1 || f.destroyed[102] != 3 || f.destroyed[203] != 2 {
+	// ReadInput/SetInput按targetLogicalID定向扫描，跳过无关屏handle 102，故仅枚举阶段释放1次。
+	if f.destroyed[101] != 1 || f.destroyed[102] != 1 || f.destroyed[203] != 2 {
 		t.Fatalf("新旧句柄未完整清理：%v", f.destroyed)
 	}
 }
@@ -500,5 +502,122 @@ func TestNativeVCPControllerPreservesMaxAndMapsUnsupported(t *testing.T) {
 			t.Fatalf("Win32不支持写错误0x%X应映射为unsupported_operation，得到：%v", uint32(errno), err)
 		}
 		f.writeErr = nil
+	}
+}
+
+func TestNativeCapabilityIsolationEmptyAndRelaxedMCCS(t *testing.T) {
+	// 0xC0262581/87/89 仅在能力探测阶段单屏隔离，不阻断正常外屏。
+	for _, errno := range []syscall.Errno{0xc0262581, 0xc0262587, 0xc0262589} {
+		t.Run(fmt.Sprintf("cap-isolate-0x%X", uint32(errno)), func(t *testing.T) {
+			f := newFakeNativeAPI()
+			f.addMonitor(2, 102, 2, `\\.\DISPLAY2`, `\\?\DISPLAY#EXTERNAL`)
+			f.capErrors[101] = errno
+			b := New(newNativeTransport(f))
+			devices, err := b.Enumerate(context.Background())
+			if err != nil || len(devices) != 2 {
+				t.Fatalf("能力错误0x%X不应阻断整机枚举：%v %+v", uint32(errno), err, devices)
+			}
+			caps, err := b.Capabilities(context.Background(), devices[0])
+			if err != nil || len(caps.Protocols) != 0 || !strings.Contains(caps.UnavailableReason, fmt.Sprintf("%d", uint32(errno))) {
+				t.Fatalf("能力隔离原因异常：%+v err=%v", caps, err)
+			}
+			// 0xC0262589 绝不能进入全局 nativeUnsupported，GetVCP/SetVCP 仍须判为 CodeTransport。
+			if errno == 0xc0262589 {
+				f.readErr = errno
+				if _, err := b.GetVCP(context.Background(), devices[1], model.VCPBrightness); model.CodeOf(err) != model.CodeTransport {
+					t.Fatalf("GetVCP不得将0xC0262589误判为不支持：%v", err)
+				}
+				f.readErr = nil
+				f.writeErr = errno
+				if err := b.SetVCP(context.Background(), devices[1], model.VCPBrightness, 50); model.CodeOf(err) != model.CodeTransport {
+					t.Fatalf("SetVCP不得将0xC0262589误判为不支持：%v", err)
+				}
+			}
+		})
+	}
+
+	// 空能力串 "\x00"（length==1）、无根括号与逗号分隔兼容性。
+	for _, tc := range []struct {
+		name      string
+		content   string
+		supported bool
+	}{
+		{"empty-nul", "\x00", false},
+		{"no-root-parens", "prot(monitor) type(LCD) vcp(10 60(0F 11))", true},
+		{"comma-separated", "(prot(monitor), type(LCD), vcp(10, 60(0F, 11)))", true},
+		{"no-root-comma-no-60", "prot(monitor), vcp(10, 12)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.content)
+			if len(data) == 0 || data[len(data)-1] != 0 {
+				data = append(data, 0)
+			}
+			got, err := parseNativeCapabilities(data)
+			if err != nil || got != tc.supported {
+				t.Fatalf("parseNativeCapabilities(%q) = (%v, %v), want (%v, nil)", tc.content, got, err, tc.supported)
+			}
+		})
+	}
+}
+
+func TestNativeErrorPathRedactionPrefixAndRetryable(t *testing.T) {
+	// 盘符路径与 UNC 路径在公共 Message 中脱敏，但保留 \\?\ 与 \\.\ 设备路径以及 errors.Is 链。
+	raw := fmt.Errorf(`LoadLibrary C:\Windows\System32\dxva2.dll and \\fileserver\share\mod.dll for \\?\DISPLAY#ABC#ONE on \\.\DISPLAY1: %w`, syscall.Errno(126))
+	f := newFakeNativeAPI()
+	f.probeErr = raw
+	_, err := New(newNativeTransport(f)).Enumerate(context.Background())
+	requireCode(t, err, model.CodeBackendUnavailable)
+	if !errors.Is(err, syscall.Errno(126)) {
+		t.Fatalf("脱敏不得破坏errors.Is(syscall.Errno(126))：%v", err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, `C:\Windows\System32\dxva2.dll`) || strings.Contains(msg, `\\fileserver\share\mod.dll`) {
+		t.Fatalf("公共Message泄漏Windows系统路径或UNC路径：%q", msg)
+	}
+	if !strings.Contains(msg, `\\?\DISPLAY#ABC#ONE`) || !strings.Contains(msg, `\\.\DISPLAY1`) {
+		t.Fatalf("脱敏误删显示设备命名空间路径：%q", msg)
+	}
+	if strings.Count(msg, "backend_unavailable:") != 1 {
+		t.Fatalf("存在重复code:前缀：%q", msg)
+	}
+
+	// Retryable 判定：仅瞬时 CodeTransport 置 true。
+	if mErr := nativeInvalid("bad payload").(*model.Error); mErr.Retryable {
+		t.Fatalf("nativeInvalid必须保持Retryable=false：%#v", mErr)
+	}
+	if mErr := nativeError("GetVCPFeatureAndVCPFeatureReply", syscall.Errno(31)).(*model.Error); !mErr.Retryable || mErr.Code != model.CodeTransport {
+		t.Fatalf("瞬时Win32 CodeTransport应置Retryable=true：%#v", mErr)
+	}
+	for _, cause := range []error{syscall.Errno(5), syscall.Errno(126), syscall.Errno(6), syscall.Errno(50), context.Canceled} {
+		if mErr := nativeError("stage", cause).(*model.Error); mErr.Retryable {
+			t.Fatalf("非瞬时错误%v严禁置Retryable=true：%#v", cause, mErr)
+		}
+	}
+}
+
+func TestNativeGetPhysicalMonitorsMergesTargetRecheckAndChecksRoute(t *testing.T) {
+	f := newFakeNativeAPI()
+	nt := newNativeTransport(f)
+	logical := LogicalMonitor{ID: `\\?\display#abc#one`, Handle: 1}
+	monitors, err := nt.GetPhysicalMonitors(context.Background(), logical)
+	if err != nil || len(monitors) != 1 {
+		t.Fatalf("GetPhysicalMonitors失败：%+v err=%v", monitors, err)
+	}
+	// 打开前 1 次 + 外层统一复核 1 次，共 2 次 QueryDisplayConfig。
+	if f.queryCalls != 2 {
+		t.Fatalf("queryCalls=%d，期望合并冗余复核后为2", f.queryCalls)
+	}
+	if err := nt.DestroyPhysicalMonitor(monitors[0]); err != nil {
+		t.Fatal(err)
+	}
+	// 打开期间源路由变化（目标 Path 不变）也必须被外层复核拒绝。
+	f.onOpen = func() {
+		f.sources[f.paths[0].Source] = `\\.\DISPLAY9`
+		f.gdi[1] = `\\.\DISPLAY9`
+	}
+	monitors, err = nt.GetPhysicalMonitors(context.Background(), logical)
+	requireCode(t, err, model.CodeUnreachable)
+	if len(monitors) != 1 {
+		t.Fatalf("复核失败仍须交回句柄供清理：%+v", monitors)
 	}
 }

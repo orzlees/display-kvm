@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -262,9 +263,6 @@ func (t *nativeTransport) GetPhysicalMonitors(ctx context.Context, monitor Logic
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if _, err := t.targetForMonitor(ctx, monitor); err != nil {
-		return result, err
-	}
 	result[0].Capabilities, err = t.monitorCapabilities(ctx, result[0].Handle)
 	if err != nil {
 		return result, err
@@ -282,11 +280,17 @@ func (t *nativeTransport) GetPhysicalMonitors(ctx context.Context, monitor Logic
 		} else {
 			result[0].lgIdentityErr = readErr
 		}
-		if _, err := t.targetForMonitor(ctx, monitor); err != nil {
-			return result, err
-		}
 	}
-	return result, err
+	// 在能力探测与可选EDID采集全部完成后统一复核拓扑一次，合并冗余QueryDisplayConfig，
+	// 并同时校验target.Path与源/目标路由一致。
+	afterTarget, err := t.targetForMonitor(ctx, monitor)
+	if err != nil {
+		return result, err
+	}
+	if afterTarget.Path != target.Path || lgRouteForTarget(afterTarget) != lgRouteForTarget(target) {
+		return result, model.NewError(model.CodeUnreachable, "Windows显示目标路径或路由在打开期间已经变化", nil)
+	}
+	return result, nil
 }
 
 func (t *nativeTransport) monitorCapabilities(ctx context.Context, handle uintptr) (model.DeviceCapabilities, error) {
@@ -294,7 +298,7 @@ func (t *nativeTransport) monitorCapabilities(ctx context.Context, handle uintpt
 	if err != nil {
 		return nativeCapabilityFailure("GetCapabilitiesStringLength", err)
 	}
-	if length < 2 || length > maxNativeCapabilities {
+	if length < 1 || length > maxNativeCapabilities {
 		return model.DeviceCapabilities{}, nativeInvalid("GetCapabilitiesStringLength返回不可信的能力串长度")
 	}
 	if err := ctx.Err(); err != nil {
@@ -319,11 +323,19 @@ func (t *nativeTransport) monitorCapabilities(ctx context.Context, handle uintpt
 
 func nativeCapabilityFailure(stage string, cause error) (model.DeviceCapabilities, error) {
 	err := nativeError(stage, cause)
-	if nativeUnsupported(cause) {
-		// 明确的不支持只影响当前屏；权限、设备失联和未知传输失败必须继续作为错误返回。
+	if nativeUnsupported(cause) || nativeCapabilityUnsupported(cause) {
+		// 明确的不支持或仅限能力探测阶段的DDC异常（0xC0262581无0x6E从机、
+		// 0xC0262587无效能力串、0xC0262589无效命令码）仅隔离当前屏；
+		// 严禁将其放宽进全局nativeUnsupported，避免SetVCP/GetVCP误判为不支持。
 		return model.DeviceCapabilities{UnavailableReason: "显示器不支持原生DDC输入能力：" + err.Error()}, nil
 	}
 	return model.DeviceCapabilities{}, err
+}
+
+func nativeCapabilityUnsupported(err error) bool {
+	return errors.Is(err, syscall.Errno(0xc0262581)) || // ERROR_GRAPHICS_DDCCI_VCP_NOT_SUPPORTED / no 0x6E slave
+		errors.Is(err, syscall.Errno(0xc0262587)) || // ERROR_GRAPHICS_INVALID_CAPABILITIES_STRING
+		errors.Is(err, syscall.Errno(0xc0262589)) // ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND
 }
 
 func (t *nativeTransport) DestroyPhysicalMonitor(monitor PhysicalMonitor) error {
@@ -374,14 +386,54 @@ func nativeUnsupported(err error) bool {
 		errors.Is(err, syscall.Errno(0xc0262584)) // ERROR_GRAPHICS_DDCCI_VCP_NOT_SUPPORTED
 }
 
+// windowsSystemPathPattern 匹配盘符绝对路径与常规 UNC 共享路径，刻意排除 \\.\ 与 \\?\ 设备命名空间路径。
+var windowsSystemPathPattern = regexp.MustCompile(`(?i)(^|[^a-z0-9_\\])(?:[a-z]:[\\/][^\s"'` + "`" + `,;:()\[\]{}<>|，；：（）]+|\\\\[^.\s\\/?*"'<>|:][^\\\s/"'<>|:]*\\[^\s"'` + "`" + `,;:()\[\]{}<>|，；：（）]+)`)
+
+func redactWindowsSystemPath(text string) string {
+	return windowsSystemPathPattern.ReplaceAllString(text, "${1}[路径]")
+}
+
+func causeDetail(cause error) string {
+	if cause == nil {
+		return ""
+	}
+	if classified, ok := cause.(*model.Error); ok && classified != nil {
+		return classified.Message
+	}
+	if multi, ok := cause.(interface{ Unwrap() []error }); ok {
+		subs := multi.Unwrap()
+		parts := make([]string, 0, len(subs))
+		for _, sub := range subs {
+			if sub != nil {
+				parts = append(parts, causeDetail(sub))
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+	}
+	var classified *model.Error
+	if errors.As(cause, &classified) && classified != nil {
+		return classified.Message
+	}
+	return cause.Error()
+}
+
 func nativeError(stage string, cause error) error {
 	if cause == nil {
 		return nil
 	}
-	var errno syscall.Errno
 	code := model.CodeTransport
-	if errors.As(cause, &errno) {
+	var classified *model.Error
+	hasClassified := errors.As(cause, &classified) && classified != nil
+	var errno syscall.Errno
+	hasErrno := errors.As(cause, &errno)
+	detail := causeDetail(cause)
+	if hasClassified {
+		code = classified.Code
+	} else if hasErrno {
 		cause = fmt.Errorf("Win32 %d (0x%08X): %w", uint32(errno), uint32(errno), cause)
+		detail = fmt.Sprintf("Win32 %d (0x%08X): %s", uint32(errno), uint32(errno), detail)
 		switch errno {
 		case 5:
 			code = model.CodePermissionDenied
@@ -395,9 +447,18 @@ func nativeError(stage string, cause error) error {
 			}
 		}
 	}
-	// model.Error的文本不自动包含cause；原码既要保留在可errors.Is追溯的错误链中，
-	// 也要写入消息，否则能力隔离后仅剩UnavailableReason时会丢失排查依据。
-	return model.NewError(code, stage+"失败："+cause.Error(), cause)
+	// model.Error的文本不自动包含cause；公共Message剥离Windows盘符/UNC绝对路径
+	// 并保留原码，原始未脱敏cause仍留在错误链中以保证errors.Is(err, syscall.Errno(126))。
+	err := model.NewError(code, stage+"失败："+redactWindowsSystemPath(detail), cause)
+	if hasClassified && classified.Field != "" {
+		err.Field = classified.Field
+	}
+	// 仅真实瞬时Win32 CodeTransport置Retryable=true；nativeInvalid、取消、超时、
+	// 权限、失联、不可用及不支持均保持Retryable=false。
+	if err.Code == model.CodeTransport && (!hasClassified || classified.Retryable) {
+		err.Retryable = true
+	}
+	return err
 }
 
 func nativeBOOLResult(stage string, result uintptr, cause error) error {
@@ -412,33 +473,40 @@ func nativeBOOLResult(stage string, result uintptr, cause error) error {
 
 // parseNativeCapabilities只解释根能力串的vcp分区；model/name中的“60”不能证明支持。
 // 长度、NUL、嵌套深度和十六进制token都来自不可信设备，必须在读取和转换前有界校验。
-// 原包没有MCCS解析器，因此在原生边界局部实现，不扩展公共能力模型或生成端口默认值。
+// 兼容空串"\x00"、无根括号以及逗号分隔，但不放松括号闭合与token语法校验。
 func parseNativeCapabilities(data []byte) (bool, error) {
-	if len(data) < 2 || len(data) > maxNativeCapabilities || data[len(data)-1] != 0 || bytes.IndexByte(data[:len(data)-1], 0) >= 0 {
+	if len(data) == 1 && data[0] == 0 {
+		return false, nil
+	}
+	if len(data) < 1 || len(data) > maxNativeCapabilities || data[len(data)-1] != 0 || bytes.IndexByte(data[:len(data)-1], 0) >= 0 {
 		return false, nativeInvalid("MCCS能力串缺少正确的NUL边界")
 	}
 	text := strings.TrimSpace(string(data[:len(data)-1]))
-	if len(text) < 2 || text[0] != '(' {
-		return false, nativeInvalid("MCCS能力串缺少根括号")
+	if text == "" {
+		return false, nativeInvalid("MCCS能力串内容为空")
 	}
-	end, err := nativeCapabilityEnd(text, 0)
-	if err != nil || end != len(text)-1 {
-		return false, nativeInvalid("MCCS能力串括号损坏或存在额外数据")
+	offset, end := 0, len(text)
+	if text[0] == '(' {
+		closeAt, err := nativeCapabilityEnd(text, 0)
+		if err != nil || closeAt != len(text)-1 {
+			return false, nativeInvalid("MCCS能力串括号损坏或存在额外数据")
+		}
+		offset, end = 1, closeAt
 	}
 	found, supported := false, false
-	for offset := 1; offset < end; {
-		for offset < end && nativeSpace(text[offset]) {
+	for offset < end {
+		for offset < end && nativeCapabilitySep(text[offset]) {
 			offset++
 		}
 		if offset == end {
 			break
 		}
 		start := offset
-		for offset < end && !nativeSpace(text[offset]) && text[offset] != '(' && text[offset] != ')' {
+		for offset < end && !nativeCapabilitySep(text[offset]) && text[offset] != '(' && text[offset] != ')' {
 			offset++
 		}
 		name := text[start:offset]
-		for offset < end && nativeSpace(text[offset]) {
+		for offset < end && nativeCapabilitySep(text[offset]) {
 			offset++
 		}
 		if name == "" || offset >= end || text[offset] != '(' {
@@ -488,14 +556,14 @@ func nativeCapabilityEnd(text string, start int) (int, error) {
 func nativeVCPSection(text string) (bool, error) {
 	supported := false
 	for offset := 0; offset < len(text); {
-		for offset < len(text) && nativeSpace(text[offset]) {
+		for offset < len(text) && nativeCapabilitySep(text[offset]) {
 			offset++
 		}
 		if offset == len(text) {
 			break
 		}
 		start := offset
-		for offset < len(text) && !nativeSpace(text[offset]) && text[offset] != '(' && text[offset] != ')' {
+		for offset < len(text) && !nativeCapabilitySep(text[offset]) && text[offset] != '(' && text[offset] != ')' {
 			offset++
 		}
 		token := text[start:offset]
@@ -509,7 +577,7 @@ func nativeVCPSection(text string) (bool, error) {
 		if feature == 0x60 {
 			supported = true
 		}
-		for offset < len(text) && nativeSpace(text[offset]) {
+		for offset < len(text) && nativeCapabilitySep(text[offset]) {
 			offset++
 		}
 		if offset < len(text) && text[offset] == '(' {
@@ -518,7 +586,7 @@ func nativeVCPSection(text string) (bool, error) {
 				return false, err
 			}
 			// 输入值仅校验真实语法，不推导HDMI/DP含义；目标值继续使用现有配置uint16。
-			values := strings.FieldsFunc(text[offset+1:end], func(c rune) bool { return c == '(' || c == ')' || c == ' ' || c == '\t' || c == '\r' || c == '\n' })
+			values := strings.FieldsFunc(text[offset+1:end], func(c rune) bool { return c == '(' || c == ')' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' })
 			for _, value := range values {
 				if len(value) > 4 {
 					return false, nativeInvalid("MCCS VCP值超出uint16范围")
@@ -533,4 +601,5 @@ func nativeVCPSection(text string) (bool, error) {
 	return supported, nil
 }
 
-func nativeSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+func nativeSpace(c byte) bool         { return c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+func nativeCapabilitySep(c byte) bool { return nativeSpace(c) || c == ',' }

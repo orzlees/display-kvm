@@ -3,8 +3,11 @@
 package windows
 
 import (
+	"errors"
 	"testing"
 	"unsafe"
+
+	"github.com/orzlee/displayKvm/internal/model"
 )
 
 // 交叉编译不能执行Windows测试；双向数组长度在编译时锁定关键大小及偏移，
@@ -82,5 +85,70 @@ func TestNativeWindowsUTF16Boundaries(t *testing.T) {
 	value, err := winUTF16String([]uint16{'a', 0xd83d, 0xde00, 0})
 	if err != nil || value != "a😀" {
 		t.Fatalf("有效UTF-16解码错误：%q %v", value, err)
+	}
+}
+
+func TestNativeWindowsProceduresCachesOnlySuccess(t *testing.T) {
+	prevLoad, prevBindings := winLoadProcedures, winBindings
+	t.Cleanup(func() {
+		winProceduresMu.Lock()
+		winLoadProcedures = prevLoad
+		winBindings = prevBindings
+		winProceduresMu.Unlock()
+	})
+	winProceduresMu.Lock()
+	winBindings = nil
+	winProceduresMu.Unlock()
+
+	sentinel := errors.New("transient load failure")
+	calls := 0
+	expected := &winProcedures{}
+	winLoadProcedures = func() (*winProcedures, error) {
+		calls++
+		if calls == 1 {
+			return nil, sentinel
+		}
+		return expected, nil
+	}
+
+	if _, err := windowsProcedures(); !errors.Is(err, sentinel) {
+		t.Fatalf("首次加载失败应原样返回：%v", err)
+	}
+	got, err := windowsProcedures()
+	if err != nil || got != expected || calls != 2 {
+		t.Fatalf("失败不得被缓存且重试应成功：got=%p err=%v calls=%d", got, err, calls)
+	}
+	got2, err := windowsProcedures()
+	if err != nil || got2 != expected || calls != 2 {
+		t.Fatalf("成功绑定应被缓存复用：got2=%p err=%v calls=%d", got2, err, calls)
+	}
+}
+
+func TestNativeWindowsCapabilitiesLengthBounds(t *testing.T) {
+	prevLoad, prevBindings := winLoadProcedures, winBindings
+	t.Cleanup(func() {
+		winProceduresMu.Lock()
+		winLoadProcedures = prevLoad
+		winBindings = prevBindings
+		winProceduresMu.Unlock()
+	})
+	winProceduresMu.Lock()
+	winBindings = nil
+	winProceduresMu.Unlock()
+
+	reachedLoader := errors.New("passed length guard")
+	winLoadProcedures = func() (*winProcedures, error) {
+		return nil, reachedLoader
+	}
+
+	var api windowsNativeAPI
+	if _, err := api.capabilities(0, 0); model.CodeOf(err) != model.CodeTransport || errors.Is(err, reachedLoader) {
+		t.Fatalf("length==0必须被长度守卫拒绝：%v", err)
+	}
+	if _, err := api.capabilities(0, maxNativeCapabilities+1); model.CodeOf(err) != model.CodeTransport || errors.Is(err, reachedLoader) {
+		t.Fatalf("超限长度必须被长度守卫拒绝：%v", err)
+	}
+	if _, err := api.capabilities(0, 1); !errors.Is(err, reachedLoader) {
+		t.Fatalf("length==1必须通过长度守卫（兼容\"\\x00\"）：%v", err)
 	}
 }

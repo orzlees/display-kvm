@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/orzlee/displayKvm/internal/logging"
@@ -76,5 +77,21 @@ func TestWindowsBackendStructuredLoggingLevels(t *testing.T) {
 	}
 	if !strings.Contains(failBuf.String(), `"level":"WARN"`) || !strings.Contains(failBuf.String(), `"backend":"windows"`) {
 		t.Fatalf("expected WARN log on SetInput failure, got: %s", failBuf.String())
+	}
+
+	// Capabilities failure must emit WARN with redacted path and return non-empty UnavailableReason.
+	transport.writeErr = nil
+	transport.openErrors["logical-a"] = nativeError("加载Windows显示器API", errors.Join(errors.New(`load C:\Windows\System32\dxva2.dll failed`), syscall.Errno(126)))
+	capFailBuf := installBackendLogCapture(t, slog.LevelWarn)
+	caps, err := backend.Capabilities(context.Background(), devices[0])
+	if err == nil || caps.UnavailableReason == "" {
+		t.Fatalf("expected Capabilities failure with non-empty UnavailableReason, got caps=%+v err=%v", caps, err)
+	}
+	capLog := capFailBuf.String()
+	if !strings.Contains(capLog, `"level":"WARN"`) || !strings.Contains(capLog, `"backend":"windows"`) {
+		t.Fatalf("expected WARN log on Capabilities failure, got: %s", capLog)
+	}
+	if strings.Contains(capLog, `C:\\Windows\\System32\\dxva2.dll`) || strings.Contains(caps.UnavailableReason, `C:\Windows\System32\dxva2.dll`) {
+		t.Fatalf("Capabilities failure leaked Windows system path: reason=%q log=%s", caps.UnavailableReason, capLog)
 	}
 }

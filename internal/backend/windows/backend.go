@@ -121,7 +121,7 @@ func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {
 	b.bindings = nil
 	b.mu.Unlock()
 
-	monitors, err := b.scan(ctx)
+	monitors, err := b.scanMonitors(ctx, "", true)
 	if err != nil {
 		slog.Warn("Windows后端枚举显示器失败", "backend", b.Name(), "generation", generation, "code", model.CodeOf(err), "error", err)
 		return nil, err
@@ -136,7 +136,7 @@ func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {
 		bindings[id] = deviceBinding{key: monitor.key, name: monitor.physical.Name, identity: monitor.physical.Identity, lgEDIDHash: monitor.physical.lgEDIDHash, lgRoute: monitor.physical.lgRoute}
 	}
 	// 只有完整枚举且全部清理成功后才发布新周期；释放失败不能变成半份成功设备列表。
-	if err = errors.Join(monitors.close(), operationError(ctx, "结束Windows显示器枚举", nil)); err != nil {
+	if err = errors.Join(monitors.close(), operationError(ctx, "结束Windows显示器枚举", nil, true)); err != nil {
 		slog.Warn("Windows后端枚举后清理物理句柄失败", "backend", b.Name(), "generation", generation, "code", model.CodeOf(err), "error", err)
 		return nil, err
 	}
@@ -152,10 +152,21 @@ func (b *Backend) Enumerate(ctx context.Context) ([]model.Device, error) {
 }
 
 func (b *Backend) Capabilities(ctx context.Context, device model.Device) (capabilities model.DeviceCapabilities, err error) {
-	err = b.withDevice(ctx, device, false, func(monitor PhysicalMonitor) error {
+	// BackendID 含单调递增的 instance:generation:index，绑定快照写入后不可变；
+	// 实际存在性与周期有效性仍由下方 withDevice 复核。
+	b.mu.RLock()
+	binding := b.bindings[device.BackendID]
+	b.mu.RUnlock()
+	err = b.withDevice(ctx, device, false, true, func(monitor PhysicalMonitor) error {
 		capabilities = supportedCapabilities(monitor.Capabilities)
 		if lg, ok := b.transport.(lgInputTransport); ok {
-			if checkErr := lg.checkLGInput(ctx, monitor); checkErr == nil {
+			// 必须先执行 checkLGInput，避免在 binding.lgEDIDHash 为空时提前跳过而吞掉
+			// monitor.lgIdentityErr 中可能携带的 Errno(5) 等真实权限故障。
+			checkErr := lg.checkLGInput(ctx, monitor)
+			if checkErr == nil && (binding.lgEDIDHash == "" || monitor.lgEDIDHash != binding.lgEDIDHash || monitor.lgRoute != binding.lgRoute) {
+				checkErr = lgUnsupported("LG显示实例EDID或源目标路由与当前枚举绑定不一致，需要重新枚举")
+			}
+			if checkErr == nil {
 				capabilities.Protocols = append(capabilities.Protocols, model.ProtocolLGInputAlt)
 				capabilities.UnavailableReason = ""
 				// CanReadInput保留标准0x60读回能力。LG方案本身的ReadInput始终拒绝，
@@ -174,7 +185,8 @@ func (b *Backend) Capabilities(ctx context.Context, device model.Device) (capabi
 		return nil
 	})
 	if err != nil {
-		return model.DeviceCapabilities{}, err
+		slog.Warn("Windows后端探测显示器能力失败", "backend", b.Name(), "device_id", device.BackendID, "code", model.CodeOf(err), "error", err)
+		return model.DeviceCapabilities{UnavailableReason: err.Error()}, err
 	}
 	return capabilities, nil
 }
@@ -186,23 +198,23 @@ func (b *Backend) ReadInput(ctx context.Context, device model.Device, scheme mod
 	if scheme.Protocol == model.ProtocolLGInputAlt {
 		return observation, lgUnsupported("LG私有输入协议未提供可靠读回，不能用于预览预读或确认")
 	}
-	err = b.withDevice(ctx, device, false, func(monitor PhysicalMonitor) error {
+	err = b.withDevice(ctx, device, false, true, func(monitor PhysicalMonitor) error {
 		if err := requireVCP(monitor, true); err != nil {
 			return err
 		}
 		value, callErr := b.transport.GetVCPFeature(ctx, monitor, scheme.VCPCode)
 		if callErr != nil {
-			return operationError(ctx, "读取VCP 0x60", callErr)
+			return operationError(ctx, "读取VCP 0x60", callErr, true)
 		}
-		if value > 65535 {
-			return model.NewError(model.CodeTransport, "VCP读回超出输入值范围，不能截断为有效输入", nil)
+		if value == 0 || value > 65535 {
+			return model.NewError(model.CodeTransport, "VCP读回超出有效输入值范围（1至65535），不能当作有效输入", nil)
 		}
 		current := uint16(value)
 		observation = model.InputObservation{Value: &current, ObservedAt: time.Now()}
 		slog.Debug("Windows后端读取显示器输入完成", "backend", b.Name(), "device_id", device.BackendID, "protocol", scheme.Protocol, "value", current)
 		// 同步读回已成功时，即使随后发现取消或释放失败，观测仍是有效历史事实。
 		// 保留该值和原时间并同时返回错误，由上层决定是否可用于本次确认。
-		return operationError(ctx, "完成VCP 0x60读回", nil)
+		return operationError(ctx, "完成VCP 0x60读回", nil, true)
 	})
 	if err != nil {
 		slog.Warn("Windows后端读取显示器输入失败", "backend", b.Name(), "device_id", device.BackendID, "protocol", scheme.Protocol, "code", model.CodeOf(err), "error", err)
@@ -215,10 +227,10 @@ func (b *Backend) SetInput(ctx context.Context, device model.Device, scheme mode
 		return model.WriteReceipt{}, err
 	}
 	var sentAt time.Time
-	err := b.withDevice(ctx, device, scheme.Protocol == model.ProtocolLGInputAlt, func(monitor PhysicalMonitor) error {
+	err := b.withDevice(ctx, device, scheme.Protocol == model.ProtocolLGInputAlt, false, func(monitor PhysicalMonitor) error {
 		if scheme.Protocol == model.ProtocolLGInputAlt {
 			callErr := b.transport.(lgInputTransport).setLGInput(ctx, monitor, scheme.Value)
-			if err := operationError(ctx, "提交LG 0x50/0xF4输入命令，失败时不能排除已经发送", callErr); err != nil {
+			if err := operationError(ctx, "提交LG 0x50/0xF4输入命令，失败时不能排除已经发送", callErr, false); err != nil {
 				return err
 			}
 			sentAt = time.Now()
@@ -228,7 +240,7 @@ func (b *Backend) SetInput(ctx context.Context, device model.Device, scheme mode
 			return err
 		}
 		callErr := b.transport.SetVCPFeature(ctx, monitor, scheme.VCPCode, uint32(scheme.Value))
-		if err := operationError(ctx, "提交VCP 0x60输入命令，失败时不能排除已经发送", callErr); err != nil {
+		if err := operationError(ctx, "提交VCP 0x60输入命令，失败时不能排除已经发送", callErr, false); err != nil {
 			return err
 		}
 		sentAt = time.Now()
@@ -252,7 +264,7 @@ func (b *Backend) GetVCP(ctx context.Context, device model.Device, code uint8) (
 	if code == 0 {
 		return model.VCPObservation{}, model.NewError(model.CodeInvalidRequest, "VCP特性码必须为1至255", nil)
 	}
-	err = b.withDevice(ctx, device, false, func(monitor PhysicalMonitor) error {
+	err = b.withDevice(ctx, device, false, true, func(monitor PhysicalMonitor) error {
 		var value, maximum uint32
 		var hasMax bool
 		var callErr error
@@ -263,7 +275,7 @@ func (b *Backend) GetVCP(ctx context.Context, device model.Device, code uint8) (
 			value, callErr = b.transport.GetVCPFeature(ctx, monitor, code)
 		}
 		if callErr != nil {
-			return operationError(ctx, fmt.Sprintf("读取VCP 0x%02X", code), callErr)
+			return operationError(ctx, fmt.Sprintf("读取VCP 0x%02X", code), callErr, true)
 		}
 		if value > 65535 {
 			return model.NewError(model.CodeTransport, "VCP读回超出uint16范围，不能截断", nil)
@@ -282,7 +294,7 @@ func (b *Backend) GetVCP(ctx context.Context, device model.Device, code uint8) (
 		}
 		observation = obs
 		slog.Debug("Windows后端读取VCP特性完成", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", fmt.Sprintf("0x%02X", code), "value", obs.Value, "has_max", obs.MaxValue != nil)
-		return operationError(ctx, fmt.Sprintf("完成VCP 0x%02X读回", code), nil)
+		return operationError(ctx, fmt.Sprintf("完成VCP 0x%02X读回", code), nil, true)
 	})
 	if err != nil {
 		slog.Warn("Windows后端读取VCP特性失败", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", fmt.Sprintf("0x%02X", code), "code", model.CodeOf(err), "error", err)
@@ -296,9 +308,9 @@ func (b *Backend) SetVCP(ctx context.Context, device model.Device, code uint8, v
 	if code == 0 {
 		return model.NewError(model.CodeInvalidRequest, "VCP特性码必须为1至255", nil)
 	}
-	err := b.withDevice(ctx, device, false, func(monitor PhysicalMonitor) error {
+	err := b.withDevice(ctx, device, false, false, func(monitor PhysicalMonitor) error {
 		callErr := b.transport.SetVCPFeature(ctx, monitor, code, uint32(value))
-		return operationError(ctx, fmt.Sprintf("写入VCP 0x%02X", code), callErr)
+		return operationError(ctx, fmt.Sprintf("写入VCP 0x%02X", code), callErr, false)
 	})
 	if err != nil {
 		slog.Warn("Windows后端写入VCP特性失败", "backend", b.Name(), "device_id", device.BackendID, "vcp_code", fmt.Sprintf("0x%02X", code), "value", value, "code", model.CodeOf(err), "error", err)
@@ -349,8 +361,8 @@ func requireVCP(monitor PhysicalMonitor, read bool) error {
 	return nil
 }
 
-func (b *Backend) withDevice(ctx context.Context, device model.Device, requireLGIdentity bool, operation func(PhysicalMonitor) error) (err error) {
-	if err = operationError(ctx, "开始Windows显示器操作", nil); err != nil {
+func (b *Backend) withDevice(ctx context.Context, device model.Device, requireLGIdentity bool, readonly bool, operation func(PhysicalMonitor) error) (err error) {
+	if err = operationError(ctx, "开始Windows显示器操作", nil, readonly); err != nil {
 		return err
 	}
 	if b.transport == nil {
@@ -363,12 +375,12 @@ func (b *Backend) withDevice(ctx context.Context, device model.Device, requireLG
 	if !found {
 		return model.NewError(model.CodeNotFound, "设备不属于当前Windows后端枚举周期", nil)
 	}
-	monitors, err := b.scan(ctx)
+	monitors, err := b.scanMonitors(ctx, binding.key.logicalID, readonly)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		err = errors.Join(err, monitors.close(), operationError(ctx, "结束Windows显示器操作", nil))
+		err = errors.Join(err, monitors.close(), operationError(ctx, "结束Windows显示器操作", nil, readonly))
 	}()
 	for _, monitor := range monitors.monitors {
 		if monitor.key != binding.key {
@@ -388,7 +400,7 @@ func (b *Backend) withDevice(ctx context.Context, device model.Device, requireLG
 		if !current {
 			return model.NewError(model.CodeNotFound, "设备所属Windows显示器枚举周期已失效", nil)
 		}
-		if err = operationError(ctx, "访问Windows物理显示器前检查取消", nil); err != nil {
+		if err = operationError(ctx, "访问Windows物理显示器前检查取消", nil, readonly); err != nil {
 			return err
 		}
 		return operation(monitor.physical)
@@ -396,8 +408,8 @@ func (b *Backend) withDevice(ctx context.Context, device model.Device, requireLG
 	return model.NewError(model.CodeUnreachable, "原Windows显示器对象已不在当前通路，不能选择其他候选", nil)
 }
 
-func (b *Backend) scan(ctx context.Context) (set *monitorSet, err error) {
-	if err = operationError(ctx, "开始枚举Windows显示器", nil); err != nil {
+func (b *Backend) scanMonitors(ctx context.Context, targetLogicalID string, readonly bool) (set *monitorSet, err error) {
+	if err = operationError(ctx, "开始枚举Windows显示器", nil, readonly); err != nil {
 		return nil, err
 	}
 	if b.transport == nil {
@@ -411,18 +423,25 @@ func (b *Backend) scan(ctx context.Context) (set *monitorSet, err error) {
 		}
 	}()
 	logicalMonitors, callErr := b.transport.EnumDisplayMonitors(ctx)
-	if err = operationError(ctx, "枚举Windows逻辑显示器", callErr); err != nil {
+	if err = operationError(ctx, "枚举Windows逻辑显示器", callErr, readonly); err != nil {
 		return set, err
 	}
-	logicalIDs := make(map[string]bool)
-	physicalIDs := make(map[monitorKey]bool)
-	handles := make(map[uintptr]bool)
+	// 先完成全量逻辑显示器ID非空与唯一性核验，再按targetLogicalID跳过非目标屏物理打开，
+	// 避免定向扫描漏检重复逻辑屏，同时防止无关屏瞬时故障连坐目标操作。
+	logicalIDs := make(map[string]bool, len(logicalMonitors))
 	for _, logical := range logicalMonitors {
 		if logical.ID == "" || logicalIDs[logical.ID] {
 			return set, model.NewError(model.CodeIdentityAmbiguous, "逻辑显示器缺少可核验的唯一对象标记", nil)
 		}
 		logicalIDs[logical.ID] = true
-		if err = operationError(ctx, "打开Windows物理显示器前检查取消", nil); err != nil {
+	}
+	physicalIDs := make(map[monitorKey]bool)
+	handles := make(map[uintptr]bool)
+	for _, logical := range logicalMonitors {
+		if targetLogicalID != "" && logical.ID != targetLogicalID {
+			continue
+		}
+		if err = operationError(ctx, "打开Windows物理显示器前检查取消", nil, readonly); err != nil {
 			return set, err
 		}
 		physicalMonitors, openErr := b.transport.GetPhysicalMonitors(ctx, logical)
@@ -442,11 +461,12 @@ func (b *Backend) scan(ctx context.Context) (set *monitorSet, err error) {
 			}
 			physicalIDs[key] = true
 		}
-		if err = operationError(ctx, "取得Windows物理显示器", errors.Join(openErr, ownershipErr)); err != nil {
+		// 若存在无效/重复句柄等所有权异常，强制readonly=false，防openErr瞬时可重试标志覆盖ownershipErr。
+		if err = operationError(ctx, "取得Windows物理显示器", errors.Join(openErr, ownershipErr), readonly && ownershipErr == nil); err != nil {
 			return set, err
 		}
 	}
-	if err = operationError(ctx, "完成Windows物理显示器枚举", nil); err != nil {
+	if err = operationError(ctx, "完成Windows物理显示器枚举", nil, readonly); err != nil {
 		return set, err
 	}
 	return set, nil
@@ -463,23 +483,24 @@ func (set *monitorSet) close() error {
 			// 一次释放失败也继续清理其余物理句柄。保留每个失败的原始原因和阶段，
 			// 不重试销毁未知状态的句柄，也绝不对逻辑HMONITOR调用物理句柄释放接口。
 			slog.Warn("释放Windows物理显示器句柄失败", "logical_id", monitor.key.logicalID, "physical_id", monitor.key.physicalID, "error", err)
-			result = errors.Join(result, transportError("释放Windows物理显示器", err))
+			result = errors.Join(result, transportError("释放Windows物理显示器", err, false))
 		}
 	}
 	return result
 }
 
-func operationError(ctx context.Context, stage string, cause error) error {
-	return transportError(stage, errors.Join(cause, ctx.Err()))
+func operationError(ctx context.Context, stage string, cause error, readonly bool) error {
+	return transportError(stage, errors.Join(cause, ctx.Err()), readonly)
 }
 
-func transportError(stage string, cause error) error {
+func transportError(stage string, cause error, readonly bool) error {
 	if cause == nil {
 		return nil
 	}
 	code := model.CodeOf(cause)
 	var classified *model.Error
-	if !errors.As(cause, &classified) && code != model.CodeCanceled && code != model.CodeTimeout {
+	hasClassified := errors.As(cause, &classified) && classified != nil
+	if !hasClassified && code != model.CodeCanceled && code != model.CodeTimeout {
 		switch {
 		case errors.Is(cause, fs.ErrPermission):
 			code = model.CodePermissionDenied
@@ -493,5 +514,17 @@ func transportError(stage string, cause error) error {
 	}
 	// model.Error的可见文本不展开cause，需在消息中保留底层API阶段和原码，
 	// 避免再次包装后丢失诊断依据；同一cause仍用于错误链和既有分类。
-	return model.NewError(code, stage+"失败："+cause.Error(), cause)
+	// 若内层已为*model.Error则只取Message，消除重复"code:"前缀。
+	err := model.NewError(code, stage+"失败："+causeDetail(cause), cause)
+	if hasClassified && classified.Field != "" {
+		err.Field = classified.Field
+	}
+	// 仅只读路径的瞬时CodeTransport允许重试（未分类原始传输错误或内层已标记Retryable）；
+	// 写阶段（readonly=false）与monitors.close()恒置Retryable=false。
+	if readonly && err.Code == model.CodeTransport {
+		err.Retryable = classified == nil || classified.Retryable
+	} else {
+		err.Retryable = false
+	}
+	return err
 }
