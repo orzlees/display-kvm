@@ -1,11 +1,40 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppProvider } from '../../context/AppContext';
+import { AppProvider, useApp } from '../../context/AppContext';
 import { setToken } from '../../lib/api';
 import { type BootstrapResponse, type DisplaysStateResponse, VCP_CODE } from '../../types/api';
 import { clearDisplayVcpCache } from '../core/DisplayVcpStrip';
 import { DisplaysPage } from '../DisplaysPage';
+
+function NavAndWorkbenchProbe() {
+  const { navigate, workbench, setWorkbench } = useApp();
+  return (
+    <div>
+      <button type="button" data-testid="probe-nav-workbench" onClick={() => navigate('workbench')}>
+        Go Workbench
+      </button>
+      <button
+        type="button"
+        data-testid="probe-go-offline"
+        onClick={() =>
+          setWorkbench((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  view: { ...prev.view, connected: false, revision: prev.view.revision + 1 },
+                }
+              : prev,
+          )
+        }
+      >
+        Force Offline
+      </button>
+      <span data-testid="probe-wb-revision">{workbench?.view.revision ?? 0}</span>
+      <span data-testid="probe-wb-connected">{String(workbench?.view.connected ?? false)}</span>
+    </div>
+  );
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -406,7 +435,10 @@ describe('DisplaysPage', () => {
     fireEvent.click(within(savedRow).getByRole('button', { name: '测试切换' }));
     await waitFor(() => {
       expect(testBodies[0]).toEqual({ scheme_id: 'in-1' });
-      expect(screen.getByTestId('test-input-result').textContent).toContain('已切换并确认输入源');
+      const resultEl = screen.getByTestId('test-input-result');
+      expect(resultEl.textContent).toContain('已切换并确认输入源');
+      expect(resultEl.getAttribute('role')).toBe('status');
+      expect(resultEl.getAttribute('aria-live')).toBe('polite');
     });
 
     // 2. 标准 DDC/CI 模式下默认占位符 15，选 HDMI 2 (18) 后提交固定 vcp_code: 96 (0x60)
@@ -466,7 +498,7 @@ describe('DisplaysPage', () => {
         value: 144,
       });
       const lgRow = document.querySelector('[data-scheme-row="scheme-2"]') as HTMLElement;
-      expect(lgRow.textContent).toContain('LG 专用 · HDMI 1 (144)');
+      expect(lgRow.textContent).toContain('LG Native · HDMI 1 (144)');
     });
 
     // 6. 切回标准 DDC/CI：144 自动换算为 17，占位符恢复 15，提交固定 vcp_code: 96
@@ -771,5 +803,588 @@ describe('DisplaysPage', () => {
       expect(reprobeBtn.disabled).toBe(false);
     });
     expect(displaysGetCount).toBe(1);
+  });
+
+  it('handles bindDisplaysBatch: blocks duplicate/empty onboard IDs, confirms unconfirmed claimed candidate, swaps two matched displays via sidebar, swaps ambiguous, blocks missing claimed, and respects can_bind/can_scan', async () => {
+    const batchPayloads: unknown[] = [];
+    const baseState = makeProbedState({
+      can_bind: true,
+      can_scan: true,
+      displays: [
+        {
+          id: 'disp-a',
+          name: 'LG Left',
+          identity: { manufacturer: 'LG', product_code: '27GP950', path: 'path-1' },
+          binding: { path: 'path-1' },
+          match_status: 'matched',
+          mapped_targets: [],
+          calibrations: [],
+          ddc_status: 'ok',
+        },
+        {
+          id: 'disp-b',
+          name: 'LG Right',
+          identity: { manufacturer: 'LG', product_code: '27GP950', path: 'path-2' },
+          binding: { path: 'path-2' },
+          match_status: 'matched',
+          mapped_targets: [],
+          calibrations: [],
+          ddc_status: 'ok',
+        },
+        {
+          id: 'disp-unconf',
+          name: 'Unconfirmed Monitor',
+          identity: { manufacturer: 'DEL', path: 'path-3' },
+          binding: { path: 'path-3' },
+          match_status: 'unconfirmed',
+          mapped_targets: [],
+          calibrations: [],
+        },
+        {
+          id: 'disp-ambig',
+          name: 'Ambiguous Monitor',
+          identity: { manufacturer: 'LG', path: 'path-4' },
+          binding: { path: 'path-4' },
+          match_status: 'ambiguous',
+          mapped_targets: [],
+          calibrations: [],
+        },
+        {
+          id: 'disp-missing',
+          name: 'Offline Monitor',
+          identity: { manufacturer: 'BENQ', path: 'path-offline' },
+          binding: { path: 'path-offline' },
+          match_status: 'missing',
+          mapped_targets: [],
+          calibrations: [],
+        },
+      ],
+      candidates: [
+        { backend_id: 'b1', name: 'LG #1', identity: { path: 'path-1' }, claimed: true },
+        { backend_id: 'b2', name: 'LG #2', identity: { path: 'path-2' }, claimed: true },
+        { backend_id: 'b3', name: 'Dell Unconf', identity: { path: 'path-3' }, claimed: true },
+        { backend_id: 'b4', name: 'LG #4', identity: { path: 'path-4' }, claimed: true },
+        {
+          backend_id: 'b-new',
+          name: 'New Monitor',
+          identity: { path: 'path-new' },
+          claimed: false,
+        },
+      ],
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(baseState);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST') return jsonResponse(baseState);
+      if (url === '/api/v1/displays/bind-batch' && method === 'POST') {
+        batchPayloads.push(JSON.parse(String(init?.body)));
+        return jsonResponse(baseState);
+      }
+      if (url === '/api/v1/workbench') return jsonResponse(makeBootstrap().workbench);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('swap-toggle-disp-a')).toBeTruthy();
+    });
+
+    // 1. 两台 'matched' 在线同型号屏通过侧边栏互换提交 2 项原子互换 payload
+    fireEvent.click(screen.getByTestId('swap-toggle-disp-a'));
+    const swapPanel = screen.getByTestId('sidebar-swap-panel-disp-a');
+    fireEvent.click(within(swapPanel).getAllByRole('button', { name: 'Swap' })[0]);
+    await waitFor(() => {
+      expect(batchPayloads).toContainEqual({
+        confirmed: true,
+        bindings: [
+          { display_id: 'disp-a', backend_id: 'b2' },
+          { display_id: 'disp-b', backend_id: 'b1' },
+        ],
+        generation: 'gen-10',
+      });
+    });
+
+    // 2. 'unconfirmed' 确认自身 claimed 候选提交 1 项 payload
+    fireEvent.click(document.querySelector('[data-display-item="disp-unconf"]') as HTMLElement);
+    const unconfRow = document.querySelector('[data-rebind-candidate="b3"]') as HTMLElement;
+    fireEvent.click(within(unconfRow).getByRole('button', { name: 'Confirm / Rebind' }));
+    await waitFor(() => {
+      expect(batchPayloads).toContainEqual({
+        confirmed: true,
+        bindings: [{ display_id: 'disp-unconf', backend_id: 'b3' }],
+        generation: 'gen-10',
+      });
+    });
+
+    // 3. 'ambiguous' 选他屏占用且双端在线候选自动组装 2 项互换 payload
+    fireEvent.click(document.querySelector('[data-display-item="disp-ambig"]') as HTMLElement);
+    const ambigSwapRow = document.querySelector('[data-rebind-candidate="b2"]') as HTMLElement;
+    fireEvent.click(within(ambigSwapRow).getByRole('button', { name: 'Swap with disp-b' }));
+    await waitFor(() => {
+      expect(batchPayloads).toContainEqual({
+        confirmed: true,
+        bindings: [
+          { display_id: 'disp-ambig', backend_id: 'b2' },
+          { display_id: 'disp-b', backend_id: 'b4' },
+        ],
+        generation: 'gen-10',
+      });
+    });
+
+    // 4. 'missing' 离线屏禁用已占用候选
+    fireEvent.click(document.querySelector('[data-display-item="disp-missing"]') as HTMLElement);
+    const missingRow = document.querySelector('[data-rebind-candidate="b2"]') as HTMLElement;
+    expect(
+      (within(missingRow).getByRole('button', { name: 'Unavailable' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // 5. 新候选 onboard 拒绝既有 display_id 与空名
+    const prevCount = batchPayloads.length;
+    fireEvent.click(within(screen.getByTestId('unbound-candidates-card')).getByText('New Monitor'));
+    const bindPanel = screen.getByTestId('candidate-bind-panel');
+    const idInput = within(bindPanel).getByLabelText('Display ID (optional)') as HTMLInputElement;
+    const nameInput = within(bindPanel).getByLabelText('显示器名称') as HTMLInputElement;
+    fireEvent.change(idInput, { target: { value: 'disp-a' } });
+    fireEvent.submit(bindPanel.querySelector('form') as HTMLFormElement);
+    await waitFor(() => {
+      expect(within(bindPanel).getByRole('alert').textContent).toContain('disp-a');
+    });
+    expect(batchPayloads).toHaveLength(prevCount);
+
+    fireEvent.change(idInput, { target: { value: 'disp-new-id' } });
+    fireEvent.change(nameInput, { target: { value: '   ' } });
+    fireEvent.submit(bindPanel.querySelector('form') as HTMLFormElement);
+    await waitFor(() => {
+      expect(within(bindPanel).getByRole('alert').textContent).toContain('disp-new-id');
+    });
+    expect(batchPayloads).toHaveLength(prevCount);
+
+    // 合法新 display_id 与非空名提交 bindDisplaysBatch
+    fireEvent.change(nameInput, { target: { value: 'Fresh Monitor' } });
+    fireEvent.submit(bindPanel.querySelector('form') as HTMLFormElement);
+    await waitFor(() => {
+      expect(batchPayloads).toContainEqual({
+        confirmed: true,
+        bindings: [{ display_id: 'disp-new-id', name: 'Fresh Monitor', backend_id: 'b-new' }],
+        generation: 'gen-10',
+      });
+    });
+
+    // 侧边栏批量纳管表单验证（拦截空名/碰撞）
+    fireEvent.click(screen.getByTestId('toggle-batch-onboard'));
+    const batchPanel = screen.getByTestId('batch-onboard-panel');
+    const batchIdInput = within(batchPanel).getByLabelText('Display ID b-new') as HTMLInputElement;
+    fireEvent.change(batchIdInput, { target: { value: 'disp-b' } });
+    fireEvent.submit(batchPanel);
+    await waitFor(() => {
+      expect(within(batchPanel).getByRole('alert').textContent).toContain('disp-b');
+    });
+  });
+
+  it('disables scan & bind controls when can_scan/can_bind are false, including empty state', async () => {
+    const lockedEmptyState = makeDisplaysState({
+      displays: [],
+      candidates: [
+        {
+          backend_id: 'b-unclaimed',
+          name: 'Locked Monitor',
+          identity: { path: 'p-1' },
+          claimed: false,
+        },
+      ],
+      can_scan: false,
+      can_bind: false,
+    });
+    let scanCalls = 0;
+    let bindCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(lockedEmptyState);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST')
+        return jsonResponse(lockedEmptyState);
+      if (url === '/api/v1/displays/scan') {
+        scanCalls += 1;
+        return jsonResponse(lockedEmptyState);
+      }
+      if (url === '/api/v1/displays/quick-bind' || url === '/api/v1/displays/bind-batch') {
+        bindCalls += 1;
+        return jsonResponse(lockedEmptyState);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      const scanBtn = screen.getByRole('button', { name: 'Scan Displays' }) as HTMLButtonElement;
+      expect(scanBtn.disabled).toBe(true);
+    });
+    const quickBindBtns = screen.getAllByRole('button', {
+      name: '一键纳管',
+    }) as HTMLButtonElement[];
+    for (const btn of quickBindBtns) {
+      expect(btn.disabled).toBe(true);
+    }
+    expect((screen.getByTestId('toggle-batch-onboard') as HTMLButtonElement).disabled).toBe(true);
+    expect(scanCalls).toBe(0);
+    expect(bindCalls).toBe(0);
+  });
+
+  it('keeps draft untouched and suppresses RemoteUpdateBanner on volatile runtime updates while updating DDC badge live; shows banner on config change and converges on undo/reload', async () => {
+    let serverState = makeProbedState({
+      displays: [
+        {
+          id: 'disp-main',
+          name: 'Dell U2723QE',
+          identity: { manufacturer: 'DEL', serial: 'SN-1001', path: 'i2c-1' },
+          match_status: 'matched',
+          mapped_targets: ['tgt-work'],
+          calibrations: [],
+          ddc_status: 'ok',
+          current_input_label: 'DisplayPort 1 (15)',
+          probed_at: '2026-12-01T10:00:00Z',
+        },
+      ],
+      diagnostics: {
+        'disp-main': {
+          display_id: 'disp-main',
+          probed_at: '2026-12-01T10:00:00Z',
+          ddc_status: 'ok',
+          readable: true,
+          protocols: ['vcp'],
+          current_input_label: 'DisplayPort 1 (15)',
+        },
+      },
+    });
+    let wbRev = 1;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(serverState);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST')
+        return jsonResponse(serverState);
+      if (url === '/api/v1/workbench') {
+        const wb = makeBootstrap().workbench;
+        wb.view.revision = wbRev;
+        return jsonResponse(wb);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <NavAndWorkbenchProbe />
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC 正常');
+    });
+
+    // 进入脏态（输入港口备注名）
+    const portNameInput = screen.getByLabelText('端口备注名称（可选）') as HTMLInputElement;
+    fireEvent.change(portNameInput, { target: { value: 'My Draft Port' } });
+
+    // 1. 远端仅更新运行态易变字段（ddc_status: 'error'）-> 不弹 RemoteUpdateBanner 且即时刷新 DDC 徽标为 danger
+    serverState = {
+      ...serverState,
+      displays: [
+        {
+          ...serverState.displays[0],
+          ddc_status: 'error',
+          ddc_message: 'DDC bus timeout',
+          probed_at: '2026-12-01T10:01:00Z',
+          current_input_value: 17,
+          current_input_label: 'HDMI 1 (17)',
+        },
+      ],
+      diagnostics: {
+        'disp-main': {
+          display_id: 'disp-main',
+          probed_at: '2026-12-01T10:01:00Z',
+          ddc_status: 'error',
+          ddc_message: 'DDC bus timeout',
+          readable: false,
+          protocols: ['vcp'],
+        },
+      },
+    };
+    wbRev += 1;
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('desktop:state', {
+          detail: {
+            ...makeBootstrap().workbench,
+            view: { ...makeBootstrap().workbench.view, revision: wbRev },
+          },
+        }),
+      );
+    });
+    // 若未通过 desktop:state 事件监听，触发一次 resync 模拟远端变化
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('probe-nav-workbench'));
+    });
+    // 脏草稿触发未保存守卫
+    expect(await screen.findByTestId('unsaved-draft-guard-modal')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('draft-guard-cancel'));
+
+    // 触发 resync：在页面中通过点击重新探测更新 liveState（只变运行态）
+    fireEvent.click(screen.getAllByRole('button', { name: '重新探测' })[0]);
+    await waitFor(() => {
+      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC Error');
+    });
+    expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+    expect(portNameInput.value).toBe('My Draft Port');
+
+    // 2. 远端配置变化（generation 变更）-> 弹 RemoteUpdateBanner 且不覆写本地草稿
+    serverState = {
+      ...serverState,
+      generation: 'gen-11',
+      input_schemes: [
+        ...serverState.input_schemes,
+        { id: 'in-remote', protocol: 'vcp', vcp_code: 0x60, value: 18 },
+      ],
+    };
+    fireEvent.click(screen.getAllByRole('button', { name: '重新探测' })[0]);
+    await waitFor(() => {
+      expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
+    });
+    expect(portNameInput.value).toBe('My Draft Port');
+
+    // 3. 点击 Reload latest 追平基线并重置表单草稿
+    fireEvent.click(
+      within(screen.getByTestId('remote-update-banner')).getByRole('button', {
+        name: 'Reload latest',
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+      expect(portNameInput.value).toBe('');
+      expect(document.querySelector('[data-scheme-row="in-remote"]')).toBeTruthy();
+    });
+  });
+
+  it('guards mutationEpoch against stale background probe, isolates in-flight testResult by display_id, refreshes on 409 generation conflict, and shows cross-display delete refs', async () => {
+    let resolveAutoProbe: ((resp: Response) => void) | null = null;
+    let resolveSlowTest: ((resp: Response) => void) | null = null;
+    let getDisplaysCount = 0;
+    let saveAttempt = 0;
+
+    const initial = makeDisplaysState({
+      can_scan: true,
+      can_bind: true,
+      targets: [
+        {
+          id: 'tgt-other',
+          name: 'Other Desk PC',
+          inputs: [{ display_id: 'disp-ambig', scheme_id: 'in-1' }],
+        },
+      ],
+    });
+    const scannedState = makeDisplaysState({
+      can_scan: true,
+      can_bind: true,
+      generation: 'gen-20',
+      candidates: [
+        {
+          backend_id: 'fresh-cand',
+          name: 'Scanned Fresh',
+          identity: { path: 'p-fresh' },
+          claimed: false,
+        },
+      ],
+      targets: initial.targets,
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && method === 'GET') {
+        getDisplaysCount += 1;
+        return jsonResponse(getDisplaysCount === 1 ? initial : scannedState);
+      }
+      if (url === '/api/v1/displays/probe-all' && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveAutoProbe = resolve;
+        });
+      }
+      if (url === '/api/v1/displays/scan' && method === 'POST') {
+        return jsonResponse(scannedState);
+      }
+      if (url === '/api/v1/displays/disp-main/test-input' && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveSlowTest = resolve;
+        });
+      }
+      if (url === '/api/v1/displays/disp-ambig/schemes' && method === 'POST') {
+        saveAttempt += 1;
+        return jsonResponse(
+          { code: 'invalid_request', field: 'generation', message: 'Stale generation' },
+          409,
+        );
+      }
+      if (url === '/api/v1/workbench') return jsonResponse(makeBootstrap().workbench);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Scan Displays' })).toBeTruthy();
+    });
+
+    // 1. 后台慢 probeAllDisplays 未返回前用户先扫描 -> 之后旧探测返回不得覆盖扫描结果
+    fireEvent.click(screen.getByRole('button', { name: 'Scan Displays' }));
+    await waitFor(() => {
+      expect(screen.getByText('Scanned Fresh')).toBeTruthy();
+    });
+    await act(async () => {
+      resolveAutoProbe?.(jsonResponse(makeProbedState()));
+    });
+    expect(screen.getByText('Scanned Fresh')).toBeTruthy();
+
+    // 2. 跨屏删除引用提示：在 disp-main 点删除 in-1，弹窗需列明 tgt-other (Dual Identical Monitor)
+    fireEvent.click(screen.getByRole('button', { name: 'Delete in-1' }));
+    const confirmDialog = await screen.findByRole('dialog');
+    expect(confirmDialog.textContent).toContain('Other Desk PC');
+    expect(confirmDialog.textContent).toContain('Dual Identical Monitor');
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Cancel' }));
+
+    // 3. 在途 test-input 切屏隔离：在 disp-main 发起测试后切到 disp-ambig，响应不串屏
+    const savedRow = document.querySelector('[data-scheme-row="in-1"]') as HTMLElement;
+    fireEvent.click(within(savedRow).getByRole('button', { name: '测试切换' }));
+    await waitFor(() => {
+      expect(resolveSlowTest).not.toBeNull();
+    });
+    fireEvent.click(document.querySelector('[data-display-item="disp-ambig"]') as HTMLElement);
+    await act(async () => {
+      resolveSlowTest?.(
+        jsonResponse({
+          display_id: 'disp-main',
+          state: 'confirmed',
+          message: 'Switched disp-main',
+        }),
+      );
+    });
+    expect(screen.queryByTestId('test-input-result')).toBeNull();
+
+    // 等待测试状态复位后校验 409 generation 冲突自动触发 GET /api/v1/displays 刷新
+    const prevGets = getDisplaysCount;
+    const addForm = screen.getByTestId('add-port-form');
+    const saveBtn = within(addForm).getByRole('button', {
+      name: '添加并保存',
+    }) as HTMLButtonElement;
+    await waitFor(() => {
+      expect(saveBtn.disabled).toBe(false);
+    });
+    fireEvent.click(saveBtn);
+    await waitFor(() => {
+      expect(saveAttempt).toBe(1);
+      expect(getDisplaysCount).toBeGreaterThan(prevGets);
+    });
+  });
+
+  it('drops stale online workbench snapshot after offlineEpochRef increments and invalidates VCP cache on reprobe', async () => {
+    let resolveWb: ((resp: Response) => void) | null = null;
+    let vcpGetCalls = 0;
+    const stateWithSchemes = makeProbedState({ can_bind: true });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(stateWithSchemes);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST')
+        return jsonResponse(stateWithSchemes);
+      if (url === '/api/v1/displays/disp-main/schemes/in-1' && method === 'DELETE') {
+        return jsonResponse(stateWithSchemes);
+      }
+      if (url.startsWith('/api/v1/displays/disp-main/vcp') && method === 'GET') {
+        vcpGetCalls += 1;
+        const code = Number(new URL(url, 'http://localhost').searchParams.get('code'));
+        return jsonResponse({
+          generation: 'gen-10',
+          result: {
+            display_id: 'disp-main',
+            code,
+            error: { code: 'unsupported_operation', message: 'Not supported' },
+          },
+        });
+      }
+      if (url === '/api/v1/workbench') {
+        return new Promise<Response>((resolve) => {
+          resolveWb = resolve;
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <NavAndWorkbenchProbe />
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('display-ports-tab')).toBeTruthy();
+    });
+
+    // 先读一次 VCP 建立缓存
+    fireEvent.click(screen.getByRole('radio', { name: '画质与音量' }));
+    await waitFor(() => {
+      expect(vcpGetCalls).toBe(4);
+    });
+
+    // 重新探测应触发 clearDisplayVcpCache() 与 workbench 刷新
+    fireEvent.click(screen.getAllByRole('button', { name: '重新探测' })[0]);
+    await waitFor(() => {
+      expect(resolveWb).not.toBeNull();
+    });
+
+    // 重新探测清空 VCP 缓存后，在线状态下切回 Tab 1 再切回 Tab 2 会重新串行读取
+    fireEvent.click(screen.getByRole('radio', { name: '输入端口与测试' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('display-ports-tab')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('radio', { name: '画质与音量' }));
+    await waitFor(() => {
+      expect(vcpGetCalls).toBe(8);
+    });
+
+    // 模拟在途 workbench 返回前发生掉线（daemon.connected true -> false，offlineEpochRef 递增）
+    fireEvent.click(screen.getByTestId('probe-go-offline'));
+    const lateOnlineWb = makeBootstrap().workbench;
+    lateOnlineWb.view.revision = 99;
+    lateOnlineWb.view.connected = true;
+    await act(async () => {
+      resolveWb?.(jsonResponse(lateOnlineWb));
+    });
+    expect(screen.getByTestId('probe-wb-connected').textContent).toBe('false');
+    expect(screen.getByTestId('probe-wb-revision').textContent).not.toBe('99');
   });
 });

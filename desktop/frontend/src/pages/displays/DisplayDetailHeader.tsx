@@ -1,32 +1,41 @@
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import type { BadgeTone } from '../../components/ui';
 import { Badge, Button, Card } from '../../components/ui';
-import type { DisplayItemView } from '../../types/api';
-import type { ResolvedDisplayDiag } from './helpers';
+import type { DisplayCandidateView, DisplayItemView, DisplaysStateResponse } from '../../types/api';
+import { buildIdentityChips, getDisplayCandidatePlans, type ResolvedDisplayDiag } from './helpers';
 
 export interface DisplayDetailHeaderProps {
   display: DisplayItemView;
+  state: DisplaysStateResponse;
   badge: { tone: BadgeTone; label: string; detail?: string };
   diag: ResolvedDisplayDiag;
   probing: boolean;
+  canBind: boolean;
+  rebinding: boolean;
   onReprobeAll: () => void;
-  t: (k: string, fb?: string) => string;
+  onRebindExisting: (display: DisplayItemView, candidate: DisplayCandidateView) => void;
+  t: (k: string, paramsOrFb?: Record<string, string | number> | string, fb?: string) => string;
 }
 
 export function DisplayDetailHeader({
   display,
+  state,
   badge,
   diag,
   probing,
+  canBind,
+  rebinding,
   onReprobeAll,
+  onRebindExisting,
   t,
 }: DisplayDetailHeaderProps) {
-  const idChips = [
-    display.identity.manufacturer,
-    display.identity.product_code,
-    display.identity.serial ? `SN ${display.identity.serial}` : undefined,
-    display.binding?.path || display.identity.path,
-  ].filter(Boolean);
+  const idChips = buildIdentityChips(display.identity, display.binding?.path);
+  // 行内异常提示与直接重绑入口限 'ambiguous' | 'missing' | 'unconfirmed' 状态（K03）
+  const showInlineBindingAlert =
+    display.match_status === 'ambiguous' ||
+    display.match_status === 'missing' ||
+    display.match_status === 'unconfirmed';
+  const candidatePlans = showInlineBindingAlert ? getDisplayCandidatePlans(display, state) : [];
 
   return (
     <Card padding="md" className="space-y-3" data-testid="display-detail-header">
@@ -71,10 +80,10 @@ export function DisplayDetailHeader({
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
               {idChips.map((chip) => (
                 <span
-                  key={chip}
-                  className="px-2 py-0.5 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] border border-[var(--border-subtle)] text-[11px] font-mono text-[var(--text-tertiary)]"
+                  key={chip.key}
+                  className="max-w-full break-all px-2 py-0.5 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] border border-[var(--border-subtle)] text-[11px] font-mono text-[var(--text-tertiary)]"
                 >
-                  {chip}
+                  {chip.label}
                 </span>
               ))}
             </div>
@@ -92,16 +101,72 @@ export function DisplayDetailHeader({
         </Button>
       </div>
 
-      {display.match_status === 'ambiguous' && (
-        <div className="rounded-[var(--radius-md)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2 text-[12px] text-[var(--warning)] flex items-start gap-2">
-          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-          <span>
-            {display.diagnostic?.message ||
-              t(
-                'displays.ambiguous_hint',
-                '检测到多台相同型号的显示器，请扫描后选择对应的物理设备重新绑定。',
-              )}
-          </span>
+      {showInlineBindingAlert && (
+        <div
+          data-testid="display-rebind-panel"
+          className="rounded-[var(--radius-md)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2.5 text-[12px] text-[var(--warning)] space-y-2"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              {display.diagnostic?.message ||
+                (display.match_status === 'missing'
+                  ? t(
+                      'displays.missing_hint',
+                      'This monitor is currently offline. Scan and rebind after reconnecting.',
+                    )
+                  : display.match_status === 'unconfirmed'
+                    ? t(
+                        'displays.unconfirmed_hint',
+                        'This binding has not been confirmed yet. Select the matching physical monitor below.',
+                      )
+                    : t(
+                        'displays.ambiguous_hint',
+                        '检测到多台相同型号的显示器，请扫描后选择对应的物理设备重新绑定。',
+                      ))}
+            </span>
+          </div>
+
+          {candidatePlans.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              {candidatePlans.map(({ candidate, ownerId, plan }) => (
+                <div
+                  key={candidate.backend_id}
+                  data-rebind-candidate={candidate.backend_id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[var(--text-primary)]"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="text-[12px] font-medium truncate">
+                      {candidate.name || candidate.backend_id}
+                    </div>
+                    <div className="text-[11px] font-mono text-[var(--text-tertiary)] max-w-full break-all">
+                      {candidate.identity.path || candidate.backend_id}
+                      {ownerId
+                        ? ` · ${t('displays.bound_to_owner', { owner: ownerId }, `bound to ${ownerId}`)}`
+                        : ''}
+                    </div>
+                  </div>
+                  <Button
+                    variant={plan?.kind === 'swap' ? 'secondary' : 'primary'}
+                    size="sm"
+                    loading={rebinding}
+                    disabled={!canBind || !plan || rebinding}
+                    onClick={() => onRebindExisting(display, candidate)}
+                  >
+                    {plan?.kind === 'swap'
+                      ? t(
+                          'displays.rebind_swap_with',
+                          { owner: plan.swapWithDisplayId ?? '' },
+                          `Swap with ${plan.swapWithDisplayId ?? ''}`,
+                        )
+                      : plan?.kind === 'rebind'
+                        ? t('displays.rebind_confirm', 'Confirm / Rebind')
+                        : t('displays.bind_unavailable', 'Unavailable')}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </Card>

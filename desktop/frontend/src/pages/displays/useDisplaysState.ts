@@ -1,28 +1,42 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useApp } from '../../context/AppContext';
+import { useApp, useUnsavedDraftGuard } from '../../context/AppContext';
+import { useSyncedBaseline } from '../../hooks/useSyncedBaseline';
 import { api } from '../../lib/api';
 import type {
   DisplayCandidateView,
   DisplayID,
   DisplayItemView,
   DisplaysStateResponse,
-  InputProtocol,
   InputScheme,
   TargetID,
 } from '../../types/api';
+import { clearDisplayVcpCache } from '../core/DisplayVcpStrip';
 import {
+  buildErrorCopyText,
   extractDiagnostic,
   extractErrorMessage,
-  mapInputValueBetweenProtocols,
-  parseInputValue,
-  type QuickPortPreset,
+  isGenerationConflict,
+  isWorkbenchViewStale,
 } from '../core/format';
 import {
+  buildRebindOrSwapBindings,
   type DetailTab,
+  isDisplaysConfigEqual,
   normalizeTestInputFeedback,
+  type OnboardDraftItem,
+  overlayDisplaysRuntimeState,
   type SelectionKind,
   type TestInputFeedback,
+  validateOnboardBatch,
 } from './helpers';
+import { useDisplayPortForm } from './useDisplayPortForm';
+
+export interface SchemeTargetRef {
+  targetId: TargetID;
+  targetName: string;
+  displayId: DisplayID;
+  displayName: string;
+}
 
 export function useDisplaysState() {
   const {
@@ -34,15 +48,21 @@ export function useDisplaysState() {
     reconnect,
     startDaemon,
     startingDaemon,
+    workbench,
     setWorkbench,
+    subscribeResync,
   } = useApp();
 
-  const [state, setState] = useState<DisplaysStateResponse | null>(null);
+  // liveState 始终保存最新服务端快照，作为 useSyncedBaseline 的 remote 输入与实时运行态叠加源
+  const [liveState, setLiveState] = useState<DisplaysStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string>('');
+  const [loadErrorCopyText, setLoadErrorCopyText] = useState<string>('');
   const [probing, setProbing] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [bindingBackendId, setBindingBackendId] = useState<string | null>(null);
+  const [batchBinding, setBatchBinding] = useState(false);
+  const [rebindingDisplayId, setRebindingDisplayId] = useState<DisplayID | null>(null);
   const [savingScheme, setSavingScheme] = useState(false);
   const [testingKey, setTestingKey] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<TestInputFeedback | null>(null);
@@ -52,17 +72,25 @@ export function useDisplaysState() {
   const [selection, setSelection] = useState<SelectionKind>(null);
   const [detailTab, setDetailTab] = useState<DetailTab>('ports');
 
-  // 候选设备自定义名称缓冲（支持点击前按需改名）
+  // 候选设备自定义名称、可选 display_id 与批量纳管草稿
   const [candidateNameDrafts, setCandidateNameDrafts] = useState<Record<string, string>>({});
-
-  // 快捷添加输入端口表单状态（后端强约束 vcp=0x60、lg_input_alt=0，不提供必被拒绝的自定义 VCP 码输入框）
-  const [portName, setPortName] = useState('');
-  const [portProtocol, setPortProtocol] = useState<InputProtocol>('vcp');
-  const [portValue, setPortValue] = useState('15');
-  const [portFormError, setPortFormError] = useState('');
+  const [candidateIdDrafts, setCandidateIdDrafts] = useState<Record<string, string>>({});
+  const [candidateBindError, setCandidateBindError] = useState('');
+  const [batchPanelOpen, setBatchPanelOpen] = useState(false);
+  const [batchDrafts, setBatchDrafts] = useState<
+    Record<string, { displayId: string; name: string }>
+  >({});
+  const [batchError, setBatchError] = useState('');
+  const [sidebarSwapDisplayId, setSidebarSwapDisplayId] = useState<DisplayID | null>(null);
 
   const autoProbedRef = useRef(false);
   const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const mutationEpochRef = useRef(0);
+  const offlineEpochRef = useRef(0);
+  const prevConnectedRef = useRef(daemon.connected);
+  const prevWbVersionRef = useRef<string | null>(null);
+  const initialLoadDoneRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -70,6 +98,91 @@ export function useDisplaysState() {
       mountedRef.current = false;
     };
   }, []);
+
+  // 监听连接态切换：掉线递增 offlineEpochRef 拦截在途在线快照回写；重连时失效 VCP 缓存
+  useEffect(() => {
+    if (prevConnectedRef.current && !daemon.connected) {
+      offlineEpochRef.current += 1;
+    }
+    if (!prevConnectedRef.current && daemon.connected) {
+      clearDisplayVcpCache();
+    }
+    prevConnectedRef.current = daemon.connected;
+  }, [daemon.connected]);
+
+  const clearBindDrafts = useCallback(() => {
+    setCandidateNameDrafts({});
+    setCandidateIdDrafts({});
+    setCandidateBindError('');
+    setBatchDrafts({});
+    setBatchError('');
+    setBatchPanelOpen(false);
+    setSidebarSwapDisplayId(null);
+  }, []);
+
+  // 计算候选/重绑草稿脏态
+  const isBindDraftDirty = useMemo(() => {
+    const candidatesByBackend = new Map(
+      (liveState?.candidates ?? []).map((c) => [c.backend_id, c]),
+    );
+    for (const [backendId, draftName] of Object.entries(candidateNameDrafts)) {
+      const cand = candidatesByBackend.get(backendId);
+      const defaultName = cand?.name ?? backendId;
+      if (draftName !== defaultName) return true;
+    }
+    for (const draftId of Object.values(candidateIdDrafts)) {
+      if (draftId.trim() !== '') return true;
+    }
+    for (const entry of Object.values(batchDrafts)) {
+      if (entry.displayId.trim() !== '' || entry.name.trim() !== '') return true;
+    }
+    return false;
+  }, [candidateNameDrafts, candidateIdDrafts, batchDrafts, liveState?.candidates]);
+
+  const selectedDisplayIdFromSelection = selection?.type === 'display' ? selection.id : undefined;
+  const selectedDisplayIdRef = useRef<DisplayID | undefined>(selectedDisplayIdFromSelection);
+  selectedDisplayIdRef.current = selectedDisplayIdFromSelection;
+
+  const portForm = useDisplayPortForm(selectedDisplayIdFromSelection, t);
+  const {
+    portName,
+    setPortName,
+    portProtocol,
+    portValue,
+    setPortValue,
+    portFormError,
+    setPortFormError,
+    isFormDirty: isPortFormDirty,
+    resetPortForm,
+    markFormSaved,
+    applyPresetChip,
+    handleProtocolChange,
+    parseFormPortInputs,
+  } = portForm;
+
+  const isPageDirty = isPortFormDirty || isBindDraftDirty;
+  const isPageDirtyRef = useRef(isPageDirty);
+  isPageDirtyRef.current = isPageDirty;
+
+  // 双层基线：仅比对纯配置骨架，运行态字段变更不弹 RemoteUpdateBanner
+  const synced = useSyncedBaseline<DisplaysStateResponse | null>({
+    remote: liveState,
+    dirty: isPageDirty,
+    isEqual: isDisplaysConfigEqual,
+  });
+
+  // 撤销全部本地修改使 dirty 归零后，立即将 draft 追平至最新远端 baseline
+  useEffect(() => {
+    if (!isPageDirty && !isDisplaysConfigEqual(synced.draft, synced.baseline)) {
+      synced.acceptRemote();
+    }
+  }, [isPageDirty, synced.draft, synced.baseline, synced.acceptRemote]);
+
+  // 派生视图：以 synced.draft 为配置骨架，按 display.id 叠加 liveState 的实时运行态字段
+  const state = useMemo(
+    () => overlayDisplaysRuntimeState(synced.draft ?? (!isPageDirty ? liveState : null), liveState),
+    [synced.draft, isPageDirty, liveState],
+  );
 
   const syncSelection = useCallback((next: DisplaysStateResponse) => {
     setSelection((prev) => {
@@ -93,51 +206,98 @@ export function useDisplaysState() {
     });
   }, []);
 
+  /**
+   * 写操作成功后免 mountedRef 刷新全局工作台，并同时执行：
+   * ① offlineEpochRef 掉线世代丢弃（防掉线瞬间新 revision 在途快照把 UI 覆写回在线）
+   * ② isWorkbenchViewStale 旧视图防倒灌 + 同代际离线态保护
+   */
   const syncWorkbenchSilently = useCallback(() => {
+    const capturedEpoch = offlineEpochRef.current;
     void api
       .getWorkbench()
       .then((wb) => {
-        if (mountedRef.current) setWorkbench(wb);
+        if (offlineEpochRef.current !== capturedEpoch) return;
+        setWorkbench((prev) =>
+          prev &&
+          (isWorkbenchViewStale(wb.view, prev.view) ||
+            (!prev.view.connected &&
+              wb.view.connected &&
+              !isWorkbenchViewStale(prev.view, wb.view)))
+            ? prev
+            : wb,
+        );
       })
       .catch(() => {});
   }, [setWorkbench]);
 
-  const loadDisplaysAndAutoProbe = useCallback(
+  const refreshDisplaysSilently = useCallback(
     async (signal?: AbortSignal) => {
-      setLoadError('');
+      const capturedSeq = ++reqSeqRef.current;
       try {
         const next = await api.getDisplays(signal);
-        if (signal?.aborted || !mountedRef.current) return;
-        setState(next);
+        if (signal?.aborted || !mountedRef.current || capturedSeq !== reqSeqRef.current) return;
+        setLiveState(next);
         setLoadError('');
+        setLoadErrorCopyText('');
+        if (!isPageDirtyRef.current) {
+          syncSelection(next);
+        }
+      } catch {
+        // 静默回拉失败保留当前视图，不打断用户编辑
+      }
+    },
+    [syncSelection],
+  );
+
+  const loadDisplaysAndAutoProbe = useCallback(
+    async (signal?: AbortSignal) => {
+      const capturedSeq = ++reqSeqRef.current;
+      setLoadError('');
+      setLoadErrorCopyText('');
+      try {
+        const next = await api.getDisplays(signal);
+        if (signal?.aborted || !mountedRef.current || capturedSeq !== reqSeqRef.current) return;
+        setLiveState(next);
+        setLoadError('');
+        setLoadErrorCopyText('');
         syncSelection(next);
         setLoading(false);
+        initialLoadDoneRef.current = true;
 
-        // 连接正常时打开页面自动触发一次非强制探测（命中后端内存缓存时不会重复读写 DDC）
+        // 连接正常时打开页面自动触发一次非强制探测（受 mutationEpochRef 隔离，防覆盖后续用户操作）
         if (next.connected && !autoProbedRef.current) {
           autoProbedRef.current = true;
+          const capturedMutationEpoch = mutationEpochRef.current;
+          const probeSeq = ++reqSeqRef.current;
           setProbing(true);
           try {
             const probed = await api.probeAllDisplays(false);
-            if (!signal?.aborted && mountedRef.current) {
-              setState(probed);
-              syncSelection(probed);
+            if (
+              !signal?.aborted &&
+              mountedRef.current &&
+              capturedMutationEpoch === mutationEpochRef.current &&
+              probeSeq === reqSeqRef.current
+            ) {
+              setLiveState(probed);
+              if (!isPageDirtyRef.current) {
+                syncSelection(probed);
+              }
             }
           } catch {
             // 探测失败不阻塞页面主流程，状态仍保持可编辑
           } finally {
-            // 仅要求组件仍处于挂载态即复位探测态；不能因 signal?.aborted 跳过，
-            // 否则 effect 重跑中止旧请求后 probing 会永久卡在 true。
             if (mountedRef.current) {
               setProbing(false);
             }
           }
         }
       } catch (err) {
-        if (!signal?.aborted && mountedRef.current) {
+        if (!signal?.aborted && mountedRef.current && capturedSeq === reqSeqRef.current) {
           const msg = extractErrorMessage(err);
+          const copyText = buildErrorCopyText(err, 'displays.load');
           setLoadError(msg);
-          toast({ title: msg, tone: 'danger' });
+          setLoadErrorCopyText(copyText);
+          toast({ title: msg, tone: 'danger', copyText });
           setLoading(false);
         }
       }
@@ -150,12 +310,12 @@ export function useDisplaysState() {
     await loadDisplaysAndAutoProbe();
   }, [loadDisplaysAndAutoProbe]);
 
-  // 等待应用 bootstrap 完成且后台在线后再拉取显示器状态，避免初始化阶段
-  // daemon.connected 从 false 变为 true 触发双次 GET /api/v1/displays 与自动探测竞态。
+  // 等待应用 bootstrap 完成且后台在线后再拉取显示器状态，避免双次 GET /api/v1/displays 与自动探测竞态
   useEffect(() => {
     if (appLoading) return;
     if (!daemon.connected) {
       autoProbedRef.current = false;
+      initialLoadDoneRef.current = false;
       setLoading(false);
       return;
     }
@@ -163,6 +323,41 @@ export function useDisplaysState() {
     void loadDisplaysAndAutoProbe(controller.signal);
     return () => controller.abort();
   }, [appLoading, daemon.connected, loadDisplaysAndAutoProbe]);
+
+  // 订阅 workbench generation/revision 变化执行静默回拉（不置骨架 loading=true）
+  const wbVersionKey = workbench?.view
+    ? `${workbench.view.generation}:${workbench.view.revision}`
+    : null;
+  useEffect(() => {
+    if (wbVersionKey === null) return;
+    if (prevWbVersionRef.current === null) {
+      prevWbVersionRef.current = wbVersionKey;
+      return;
+    }
+    if (prevWbVersionRef.current === wbVersionKey) return;
+    prevWbVersionRef.current = wbVersionKey;
+    if (!appLoading && daemon.connected && initialLoadDoneRef.current) {
+      void refreshDisplaysSilently();
+    }
+  }, [wbVersionKey, appLoading, daemon.connected, refreshDisplaysSilently]);
+
+  // 订阅 SSE resync 事件执行静默回拉
+  useEffect(() => {
+    if (!subscribeResync) return;
+    return subscribeResync(() => {
+      if (!appLoading && daemon.connected && initialLoadDoneRef.current) {
+        void refreshDisplaysSilently();
+      }
+    });
+  }, [subscribeResync, appLoading, daemon.connected, refreshDisplaysSilently]);
+
+  const handleReloadRemote = useCallback(() => {
+    synced.acceptRemote();
+    resetPortForm();
+    clearBindDrafts();
+    setDeletingScheme(null);
+    setTestResult(null);
+  }, [synced, resetPortForm, clearBindDrafts]);
 
   const selectedDisplay: DisplayItemView | null = useMemo(() => {
     if (!state || selection?.type !== 'display') return null;
@@ -184,35 +379,57 @@ export function useDisplaysState() {
   useEffect(() => {
     if (selectedDisplayId === undefined) return;
     setTestResult(null);
-    setPortFormError('');
   }, [selectedDisplayId]);
 
+  const notifyActionError = useCallback(
+    (err: unknown, context: string) => {
+      const msg = extractErrorMessage(err);
+      const copyText = buildErrorCopyText(err, context);
+      toast({ title: msg, tone: 'danger', copyText });
+      if (isGenerationConflict(err)) {
+        void refreshDisplaysSilently();
+      }
+      return msg;
+    },
+    [toast, refreshDisplaysSilently],
+  );
+
+  const connected = daemon.connected && (state ? state.connected : true);
+
   const handleReprobeAll = useCallback(async () => {
+    mutationEpochRef.current += 1;
+    const probeSeq = ++reqSeqRef.current;
     setProbing(true);
     try {
       const next = await api.probeAllDisplays(true);
-      if (!mountedRef.current) return;
-      setState(next);
-      syncSelection(next);
+      clearDisplayVcpCache();
       syncWorkbenchSilently();
+      if (!mountedRef.current || probeSeq !== reqSeqRef.current) return;
+      setLiveState(next);
+      if (!isPageDirtyRef.current) {
+        syncSelection(next);
+      }
       toast({
         title: t('displays.notice.probed', '已完成全部显示器 DDC 状态探测'),
         tone: 'success',
         duration: 2400,
       });
     } catch (err) {
-      toast({ title: extractErrorMessage(err), tone: 'danger' });
+      notifyActionError(err, 'displays.probeAll');
     } finally {
       if (mountedRef.current) setProbing(false);
     }
-  }, [syncSelection, syncWorkbenchSilently, t, toast]);
+  }, [syncSelection, syncWorkbenchSilently, notifyActionError, t, toast]);
 
   const handleScan = useCallback(async () => {
+    if (!connected || (state !== null && !state.can_scan)) return;
+    mutationEpochRef.current += 1;
+    const scanSeq = ++reqSeqRef.current;
     setScanning(true);
     try {
       const next = await api.scanDisplays(state?.generation || undefined);
-      if (!mountedRef.current) return;
-      setState(next);
+      if (!mountedRef.current || scanSeq !== reqSeqRef.current) return;
+      setLiveState(next);
       const unclaimed = next.candidates.filter((c) => !c.claimed);
       toast({
         title: t(
@@ -227,31 +444,101 @@ export function useDisplaysState() {
         setSelection({ type: 'candidate', backendId: unclaimed[0].backend_id });
       }
     } catch (err) {
-      toast({ title: extractErrorMessage(err), tone: 'danger' });
+      notifyActionError(err, 'displays.scan');
     } finally {
       if (mountedRef.current) setScanning(false);
     }
-  }, [state?.generation, selection, t, toast]);
+  }, [connected, state, selection, notifyActionError, t, toast]);
 
   const handleQuickBind = useCallback(
     async (candidate: DisplayCandidateView, existingDisplayId?: DisplayID) => {
+      if (!connected || !state?.can_bind) return;
+      setCandidateBindError('');
+      const customId = (candidateIdDrafts[candidate.backend_id] ?? '').trim();
       const customName = (
         candidateNameDrafts[candidate.backend_id] ??
         candidate.name ??
         candidate.backend_id
       ).trim();
-      const finalName = customName || candidate.name || candidate.backend_id;
+
+      // 若用户填写了自定义新逻辑 ID，走 bindDisplaysBatch + onboard 强校验防碰撞静默覆写
+      if (customId && !existingDisplayId) {
+        const validation = validateOnboardBatch(
+          [{ backend_id: candidate.backend_id, display_id: customId, name: customName }],
+          state.displays,
+        );
+        if (!validation.ok) {
+          const msg = t(
+            validation.errorKey ?? 'displays.error.invalid_display_id',
+            validation.errorValues,
+            validation.errorFallback ?? 'Invalid bind parameters.',
+          );
+          setCandidateBindError(msg);
+          toast({ title: msg, tone: 'danger' });
+          return;
+        }
+        mutationEpochRef.current += 1;
+        const reqSeq = ++reqSeqRef.current;
+        setBindingBackendId(candidate.backend_id);
+        try {
+          const next = await api.bindDisplaysBatch({
+            confirmed: true,
+            bindings: validation.bindings,
+            generation: state.generation || undefined,
+          });
+          clearDisplayVcpCache();
+          syncWorkbenchSilently();
+          if (!mountedRef.current || reqSeq !== reqSeqRef.current) return;
+          setLiveState(next);
+          clearBindDrafts();
+          setSelection({ type: 'display', id: customId });
+          setDetailTab('ports');
+          toast({
+            title: t(
+              'displays.notice.quick_bound',
+              { name: customName },
+              `已纳管显示器「${customName}」`,
+            ),
+            tone: 'success',
+            duration: 2600,
+          });
+        } catch (err) {
+          const msg = notifyActionError(err, 'displays.bindBatch');
+          if (mountedRef.current) setCandidateBindError(msg);
+        } finally {
+          if (mountedRef.current) setBindingBackendId(null);
+        }
+        return;
+      }
+
+      if (!customName) {
+        const msg = t(
+          'displays.error.display_name_required',
+          { id: candidate.backend_id },
+          `Display name is required for ${candidate.backend_id}.`,
+        );
+        setCandidateBindError(msg);
+        toast({ title: msg, tone: 'danger' });
+        return;
+      }
+
+      const finalName = customName;
+      mutationEpochRef.current += 1;
+      const reqSeq = ++reqSeqRef.current;
       setBindingBackendId(candidate.backend_id);
       try {
-        const prevIds = new Set((state?.displays ?? []).map((d) => d.id));
+        const prevIds = new Set(state.displays.map((d) => d.id));
         const next = await api.quickBindDisplay({
           display_id: existingDisplayId,
           backend_id: candidate.backend_id,
           name: finalName,
-          generation: state?.generation || undefined,
+          generation: state.generation || undefined,
         });
-        if (!mountedRef.current) return;
-        setState(next);
+        clearDisplayVcpCache();
+        syncWorkbenchSilently();
+        if (!mountedRef.current || reqSeq !== reqSeqRef.current) return;
+        setLiveState(next);
+        clearBindDrafts();
         const newlyAdded = existingDisplayId
           ? next.displays.find((d) => d.id === existingDisplayId)
           : (next.displays.find((d) => !prevIds.has(d.id)) ??
@@ -260,7 +547,6 @@ export function useDisplaysState() {
           setSelection({ type: 'display', id: newlyAdded.id });
           setDetailTab('ports');
         }
-        syncWorkbenchSilently();
         toast({
           title: t(
             'displays.notice.quick_bound',
@@ -271,65 +557,140 @@ export function useDisplaysState() {
           duration: 2600,
         });
       } catch (err) {
-        toast({ title: extractErrorMessage(err), tone: 'danger' });
+        const msg = notifyActionError(err, 'displays.quickBind');
+        if (mountedRef.current) setCandidateBindError(msg);
       } finally {
         if (mountedRef.current) setBindingBackendId(null);
       }
     },
-    [candidateNameDrafts, state?.displays, state?.generation, syncWorkbenchSilently, t, toast],
+    [
+      connected,
+      state,
+      candidateIdDrafts,
+      candidateNameDrafts,
+      clearBindDrafts,
+      syncWorkbenchSilently,
+      notifyActionError,
+      t,
+      toast,
+    ],
   );
 
-  const applyPresetChip = useCallback((preset: QuickPortPreset) => {
-    setPortProtocol(preset.protocol);
-    setPortValue(String(preset.value));
-    setPortName(preset.label.replace(/\s*\(\d+\)$/, ''));
-    setPortFormError('');
-  }, []);
-
-  const handleProtocolChange = useCallback(
-    (next: InputProtocol) => {
-      if (next === portProtocol) return;
-      const parsed = parseInputValue(portValue);
-      if (parsed !== null) {
-        const mapped = mapInputValueBetweenProtocols(parsed, portProtocol, next);
-        if (mapped !== null) {
-          setPortValue(String(mapped));
-        }
-      } else if (!portValue.trim()) {
-        setPortValue(next === 'lg_input_alt' ? '208' : '15');
+  const handleBatchOnboard = useCallback(
+    async (items: OnboardDraftItem[]) => {
+      if (!connected || !state?.can_bind) return;
+      setBatchError('');
+      const validation = validateOnboardBatch(items, state.displays);
+      if (!validation.ok) {
+        const msg = t(
+          validation.errorKey ?? 'displays.error.batch_empty',
+          validation.errorValues,
+          validation.errorFallback ?? 'Invalid batch bind request.',
+        );
+        setBatchError(msg);
+        toast({ title: msg, tone: 'danger' });
+        return;
       }
-      setPortProtocol(next);
-      setPortFormError('');
+
+      mutationEpochRef.current += 1;
+      const reqSeq = ++reqSeqRef.current;
+      setBatchBinding(true);
+      try {
+        const next = await api.bindDisplaysBatch({
+          confirmed: true,
+          bindings: validation.bindings,
+          generation: state.generation || undefined,
+        });
+        clearDisplayVcpCache();
+        syncWorkbenchSilently();
+        if (!mountedRef.current || reqSeq !== reqSeqRef.current) return;
+        setLiveState(next);
+        clearBindDrafts();
+        const firstId = validation.bindings[0]?.display_id;
+        if (firstId && next.displays.some((d) => d.id === firstId)) {
+          setSelection({ type: 'display', id: firstId });
+          setDetailTab('ports');
+        }
+        toast({
+          title: t(
+            'displays.notice.batch_bound',
+            { count: validation.bindings.length },
+            `Bound ${validation.bindings.length} display(s)`,
+          ),
+          tone: 'success',
+          duration: 2600,
+        });
+      } catch (err) {
+        const msg = notifyActionError(err, 'displays.bindBatch');
+        if (mountedRef.current) setBatchError(msg);
+      } finally {
+        if (mountedRef.current) setBatchBinding(false);
+      }
     },
-    [portProtocol, portValue],
+    [connected, state, clearBindDrafts, syncWorkbenchSilently, notifyActionError, t, toast],
   );
 
-  const parseFormPortInputs = useCallback((): {
-    protocol: InputProtocol;
-    vcpCode: number;
-    value: number;
-    name: string;
-  } | null => {
-    setPortFormError('');
-    const parsedVal = parseInputValue(portValue);
-    if (parsedVal === null) {
-      setPortFormError(
-        t('devices.error.input_value', '输入值必须是 1–65535 的十进制或 0x 十六进制整数'),
-      );
-      return null;
-    }
-    return {
-      protocol: portProtocol,
-      vcpCode: portProtocol === 'lg_input_alt' ? 0 : 0x60,
-      value: parsedVal,
-      name: portName.trim(),
-    };
-  }, [portName, portProtocol, portValue, t]);
+  const handleRebindExisting = useCallback(
+    async (display: DisplayItemView, candidate: DisplayCandidateView) => {
+      if (!connected || !state?.can_bind) return;
+      const plan = buildRebindOrSwapBindings(display, candidate, state);
+      if (!plan) {
+        toast({
+          title: t(
+            'displays.error.rebind_unavailable',
+            'Cannot bind this device because the current path is offline or ownership is unknown.',
+          ),
+          tone: 'danger',
+        });
+        return;
+      }
 
-  const handleSaveScheme = useCallback(async () => {
-    if (!selectedDisplay) return;
+      mutationEpochRef.current += 1;
+      const reqSeq = ++reqSeqRef.current;
+      setRebindingDisplayId(display.id);
+      try {
+        const next = await api.bindDisplaysBatch({
+          confirmed: true,
+          bindings: plan.bindings,
+          generation: state.generation || undefined,
+        });
+        clearDisplayVcpCache();
+        syncWorkbenchSilently();
+        if (!mountedRef.current || reqSeq !== reqSeqRef.current) return;
+        setLiveState(next);
+        setSidebarSwapDisplayId(null);
+        setSelection({ type: 'display', id: display.id });
+        toast({
+          title:
+            plan.kind === 'swap'
+              ? t(
+                  'displays.notice.swapped',
+                  { a: display.name, b: plan.swapWithDisplayId ?? '' },
+                  `Swapped display bindings for ${display.name} and ${plan.swapWithDisplayId ?? ''}`,
+                )
+              : t(
+                  'displays.notice.rebound',
+                  { name: display.name },
+                  `Updated binding for ${display.name}`,
+                ),
+          tone: 'success',
+          duration: 2600,
+        });
+      } catch (err) {
+        notifyActionError(err, 'displays.rebindBatch');
+      } finally {
+        if (mountedRef.current) setRebindingDisplayId(null);
+      }
+    },
+    [connected, state, syncWorkbenchSilently, notifyActionError, t, toast],
+  );
+
+  const handleSaveScheme = useCallback(async (): Promise<boolean> => {
+    if (!selectedDisplay) return false;
     const parsed = parseFormPortInputs();
-    if (!parsed) return;
+    if (!parsed) return false;
+    mutationEpochRef.current += 1;
+    const reqSeq = ++reqSeqRef.current;
     setSavingScheme(true);
     try {
       const next = await api.upsertDisplayScheme(selectedDisplay.id, {
@@ -338,103 +699,79 @@ export function useDisplaysState() {
         vcp_code: parsed.vcpCode,
         value: parsed.value,
       });
-      if (!mountedRef.current) return;
-      setState(next);
-      setPortName('');
       syncWorkbenchSilently();
+      if (!mountedRef.current || reqSeq !== reqSeqRef.current) return true;
+      setLiveState(next);
+      markFormSaved();
       toast({
         title: t('displays.notice.scheme_saved', '输入端口已保存并生效'),
         tone: 'success',
         duration: 2400,
       });
+      return true;
     } catch (err) {
-      const msg = extractErrorMessage(err);
-      setPortFormError(msg);
-      toast({ title: msg, tone: 'danger' });
+      const msg = notifyActionError(err, 'displays.saveScheme');
+      if (mountedRef.current) setPortFormError(msg);
+      return false;
     } finally {
       if (mountedRef.current) setSavingScheme(false);
     }
-  }, [selectedDisplay, parseFormPortInputs, syncWorkbenchSilently, t, toast]);
+  }, [
+    selectedDisplay,
+    parseFormPortInputs,
+    markFormSaved,
+    setPortFormError,
+    syncWorkbenchSilently,
+    notifyActionError,
+    t,
+    toast,
+  ]);
 
   const presentTestInputError = useCallback(
     (displayId: DisplayID, err: unknown) => {
       const msg = extractErrorMessage(err);
+      const copyText = buildErrorCopyText(err, 'displays.testInput');
       const diag = extractDiagnostic(err);
       const rawDetail = diag?.detail?.trim();
       const detail = rawDetail && rawDetail !== msg.trim() ? rawDetail : undefined;
-      setTestResult({
-        display_id: displayId,
-        state: 'failed',
-        message: msg,
-        detail,
-      });
+      if (selectedDisplayIdRef.current === displayId) {
+        setTestResult({
+          display_id: displayId,
+          state: 'failed',
+          message: msg,
+          detail,
+        });
+      }
       toast({
         title: msg,
         description: detail,
         tone: 'danger',
+        copyText,
         duration: 5000,
       });
     },
     [toast],
   );
 
-  const handleTestFormInput = useCallback(async () => {
-    if (!selectedDisplay) return;
-    const parsed = parseFormPortInputs();
-    if (!parsed) return;
-    setTestingKey('form');
-    setTestResult(null);
-    try {
-      const resp = await api.testDisplayInput(selectedDisplay.id, {
-        protocol: parsed.protocol,
-        vcp_code: parsed.vcpCode,
-        value: parsed.value,
-      });
-      if (!mountedRef.current) return;
-      const feedback = normalizeTestInputFeedback(resp, t('displays.test_done', '输入测试已完成'));
-      setTestResult(feedback);
-      toast({
-        title: feedback.message,
-        description: feedback.detail,
-        tone:
-          feedback.state === 'failed'
-            ? 'danger'
-            : feedback.state === 'confirmed'
-              ? 'success'
-              : 'info',
-        duration: feedback.state === 'failed' ? 5000 : 4000,
-      });
-      if (feedback.state === 'confirmed') {
-        syncWorkbenchSilently();
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        presentTestInputError(selectedDisplay.id, err);
-      }
-    } finally {
-      if (mountedRef.current) setTestingKey(null);
-    }
-  }, [
-    selectedDisplay,
-    parseFormPortInputs,
-    presentTestInputError,
-    syncWorkbenchSilently,
-    t,
-    toast,
-  ]);
-
-  const handleTestSavedScheme = useCallback(
-    async (scheme: InputScheme) => {
-      if (!selectedDisplay) return;
-      setTestingKey(scheme.id);
+  // 合并表单输入测试与已保存方案测试的公共请求流程
+  const runTestInput = useCallback(
+    async (
+      displayId: DisplayID,
+      key: string,
+      payload: Parameters<typeof api.testDisplayInput>[1],
+    ) => {
+      setTestingKey(key);
       setTestResult(null);
       try {
-        const resp = await api.testDisplayInput(selectedDisplay.id, { scheme_id: scheme.id });
-        if (!mountedRef.current) return;
+        const resp = await api.testDisplayInput(displayId, payload);
         const feedback = normalizeTestInputFeedback(
-          resp,
+          { ...resp, display_id: resp.display_id || displayId },
           t('displays.test_done', '输入测试已完成'),
         );
+        if (feedback.state === 'confirmed') {
+          syncWorkbenchSilently();
+        }
+        if (!mountedRef.current || selectedDisplayIdRef.current !== displayId) return;
         setTestResult(feedback);
         toast({
           title: feedback.message,
@@ -447,54 +784,101 @@ export function useDisplaysState() {
                 : 'info',
           duration: feedback.state === 'failed' ? 5000 : 4000,
         });
-        if (feedback.state === 'confirmed') {
-          syncWorkbenchSilently();
-        }
       } catch (err) {
         if (mountedRef.current) {
-          presentTestInputError(selectedDisplay.id, err);
+          presentTestInputError(displayId, err);
         }
       } finally {
         if (mountedRef.current) setTestingKey(null);
       }
     },
-    [selectedDisplay, presentTestInputError, syncWorkbenchSilently, t, toast],
+    [presentTestInputError, syncWorkbenchSilently, t, toast],
+  );
+
+  const handleTestFormInput = useCallback(async () => {
+    if (!selectedDisplay) return;
+    const parsed = parseFormPortInputs();
+    if (!parsed) return;
+    await runTestInput(selectedDisplay.id, 'form', {
+      protocol: parsed.protocol,
+      vcp_code: parsed.vcpCode,
+      value: parsed.value,
+    });
+  }, [selectedDisplay, parseFormPortInputs, runTestInput]);
+
+  const handleTestSavedScheme = useCallback(
+    async (scheme: InputScheme) => {
+      if (!selectedDisplay) return;
+      await runTestInput(selectedDisplay.id, scheme.id, { scheme_id: scheme.id });
+    },
+    [selectedDisplay, runTestInput],
   );
 
   const handleConfirmDeleteScheme = useCallback(async () => {
     if (!selectedDisplay || !deletingScheme) return;
+    mutationEpochRef.current += 1;
+    const reqSeq = ++reqSeqRef.current;
     setDeleteBusy(true);
     try {
       const next = await api.deleteDisplayScheme(selectedDisplay.id, deletingScheme.id);
-      if (!mountedRef.current) return;
-      setState(next);
-      setDeletingScheme(null);
       syncWorkbenchSilently();
+      if (!mountedRef.current || reqSeq !== reqSeqRef.current) return;
+      setLiveState(next);
+      setDeletingScheme(null);
       toast({
         title: t('displays.notice.scheme_deleted', '输入端口方案已删除'),
         tone: 'success',
         duration: 2400,
       });
     } catch (err) {
-      toast({ title: extractErrorMessage(err), tone: 'danger' });
+      notifyActionError(err, 'displays.deleteScheme');
     } finally {
       if (mountedRef.current) setDeleteBusy(false);
     }
-  }, [selectedDisplay, deletingScheme, syncWorkbenchSilently, t, toast]);
+  }, [selectedDisplay, deletingScheme, syncWorkbenchSilently, notifyActionError, t, toast]);
 
+  // 跨屏汇总方案引用目标（不再过滤他屏），防止删除方案时遗漏跨屏影响
   const schemeTargetsMap = useMemo(() => {
     const map = new Map<string, string[]>();
     if (!state) return map;
+    const seenByScheme = new Map<string, Set<string>>();
     for (const target of state.targets) {
+      const targetName = target.name || target.id;
       for (const inp of target.inputs) {
-        if (selectedDisplay && inp.display_id !== selectedDisplay.id) continue;
+        let seen = seenByScheme.get(inp.scheme_id);
+        if (!seen) {
+          seen = new Set<string>();
+          seenByScheme.set(inp.scheme_id, seen);
+        }
+        if (seen.has(target.id)) continue;
+        seen.add(target.id);
         const list = map.get(inp.scheme_id) ?? [];
-        list.push(target.name || target.id);
+        list.push(targetName);
         map.set(inp.scheme_id, list);
       }
     }
     return map;
-  }, [state, selectedDisplay]);
+  }, [state]);
+
+  const schemeTargetRefsMap = useMemo(() => {
+    const map = new Map<string, SchemeTargetRef[]>();
+    if (!state) return map;
+    const displayNameMap = new Map(state.displays.map((d) => [d.id, d.name || d.id]));
+    for (const target of state.targets) {
+      const targetName = target.name || target.id;
+      for (const inp of target.inputs) {
+        const list = map.get(inp.scheme_id) ?? [];
+        list.push({
+          targetId: target.id,
+          targetName,
+          displayId: inp.display_id,
+          displayName: displayNameMap.get(inp.display_id) ?? inp.display_id,
+        });
+        map.set(inp.scheme_id, list);
+      }
+    }
+    return map;
+  }, [state]);
 
   const targetNameMap = useMemo(() => {
     const map = new Map<TargetID, string>();
@@ -504,7 +888,22 @@ export function useDisplaysState() {
     return map;
   }, [state?.targets]);
 
-  const connected = daemon.connected && (state ? state.connected : true);
+  // 接入未保存草稿守卫（覆盖端口表单脏态与候选/重绑草稿）
+  useUnsavedDraftGuard({
+    id: 'displays-draft',
+    dirty: isPageDirty,
+    label: t('displays.title', 'Displays & Calibration'),
+    canSave: isPortFormDirty && !isBindDraftDirty && Boolean(selectedDisplay) && connected,
+    onSave: async () => {
+      if (isBindDraftDirty || !isPortFormDirty || !selectedDisplay) return false;
+      return handleSaveScheme();
+    },
+    onDiscard: () => {
+      resetPortForm();
+      clearBindDrafts();
+      synced.acceptRemote();
+    },
+  });
 
   return {
     daemon,
@@ -516,10 +915,13 @@ export function useDisplaysState() {
     state,
     loading,
     loadError,
+    loadErrorCopyText,
     retryLoad,
     probing,
     scanning,
     bindingBackendId,
+    batchBinding,
+    rebindingDisplayId,
     savingScheme,
     testingKey,
     testResult,
@@ -532,21 +934,41 @@ export function useDisplaysState() {
     setDetailTab,
     candidateNameDrafts,
     setCandidateNameDrafts,
+    candidateIdDrafts,
+    setCandidateIdDrafts,
+    candidateBindError,
+    setCandidateBindError,
+    batchPanelOpen,
+    setBatchPanelOpen,
+    batchDrafts,
+    setBatchDrafts,
+    batchError,
+    setBatchError,
+    sidebarSwapDisplayId,
+    setSidebarSwapDisplayId,
     portName,
     setPortName,
     portProtocol,
     portValue,
     setPortValue,
     portFormError,
+    isPortFormDirty,
+    isPageDirty,
+    remoteUpdated: synced.remoteUpdated,
+    onReloadRemote: handleReloadRemote,
+    onKeepDraft: synced.dismissRemoteUpdate,
     selectedDisplay,
     unclaimedCandidates,
     selectedCandidate,
     schemeTargetsMap,
+    schemeTargetRefsMap,
     targetNameMap,
     connected,
     handleReprobeAll,
     handleScan,
     handleQuickBind,
+    handleBatchOnboard,
+    handleRebindExisting,
     applyPresetChip,
     handleProtocolChange,
     handleSaveScheme,
