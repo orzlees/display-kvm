@@ -3,6 +3,7 @@ package logging
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -195,7 +196,8 @@ func TestManagerReconfigureConcurrentRaceAndNoGoroutineLeak(t *testing.T) {
 		}(g)
 	}
 
-	// 并发热重配与 CleanNow 协程。
+	// 并发热重配与 CleanNow 协程：收集全部合法操作错误，不再以 _ = 吞错。
+	opErrCh := make(chan error, 64)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -212,23 +214,33 @@ func TestManagerReconfigureConcurrentRaceAndNoGoroutineLeak(t *testing.T) {
 				Format:          formats[i%len(formats)],
 				CleanupInterval: 15 * time.Millisecond,
 			}
-			_ = mgr.Reconfigure(next)
-			_, _ = mgr.CleanNow()
+			if err := mgr.Reconfigure(next); err != nil {
+				opErrCh <- err
+				return
+			}
+			if _, err := mgr.CleanNow(); err != nil {
+				opErrCh <- err
+				return
+			}
 			_ = mgr.Config()
 			_ = mgr.EffectiveConfig()
 		}
 	}()
 
 	wg.Wait()
+	close(opErrCh)
+	for opErr := range opErrCh {
+		t.Fatalf("concurrent Manager operation error: %v", opErr)
+	}
 
 	if err := mgr.Close(); err != nil {
 		t.Fatalf("Close() error: %v", err)
 	}
 
-	// 等待运行时回收已退出协程，确认无定时清理 goroutine 泄漏。
+	// 等待运行时回收已退出协程，严格断言无 goroutine 泄漏（<= baseGoroutines）。
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		if runtime.NumGoroutine() <= baseGoroutines+1 {
+		if runtime.NumGoroutine() <= baseGoroutines {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -309,6 +321,93 @@ func TestManagerReconfigureWhitespaceInheritAndOldCloseSync(t *testing.T) {
 	if !strings.Contains(string(data2), "written-to-dir2-after-close-err") {
 		t.Fatalf("dir2 log missing message after reconfigure: %q", string(data2))
 	}
+}
+
+func TestManagerSyncDefaultMaxArchivesLockFreeEnabledAndWarnCallback(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
+
+	// 预先放置 DefaultMaxArchives + 3 个未过期归档，验证启动清理透传 DefaultMaxArchives。
+	for i := 0; i < DefaultMaxArchives+3; i++ {
+		ts := now.Add(-time.Duration(DefaultMaxArchives+3-i) * time.Minute)
+		name := fmt.Sprintf("displaykvmd-%s.log", ts.Format(archiveTimestampLayout))
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("old\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s) error: %v", name, err)
+		}
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatalf("Chtimes(%s) error: %v", name, err)
+		}
+	}
+
+	cfg := DefaultConfig()
+	cfg.Dir = dir
+	cfg.FileBase = "displaykvmd"
+	cfg.Level = LevelWarn
+	cfg.AutoClean = true
+	cfg.RetentionDays = 365
+	cfg.CleanupInterval = time.Hour
+
+	mgr, err := New(cfg, WithClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+
+	if mgr.writer.maxArchives != DefaultMaxArchives {
+		t.Fatalf("writer.maxArchives = %d, want %d", mgr.writer.maxArchives, DefaultMaxArchives)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir() error: %v", err)
+	}
+	archives := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "displaykvmd-") && strings.HasSuffix(e.Name(), ".log") {
+			archives++
+		}
+	}
+	if archives != DefaultMaxArchives {
+		t.Fatalf("archive count after startup clean = %d, want %d", archives, DefaultMaxArchives)
+	}
+
+	// 验证派生子 Logger Enabled() 走无锁快判：不触发 cachedImpl 初始化也能随等级变更实时生效。
+	child := mgr.Logger().With("sub", "fastpath")
+	dynChild, ok := child.Handler().(*dynamicHandler)
+	if !ok {
+		t.Fatalf("child handler type = %T, want *dynamicHandler", child.Handler())
+	}
+	if dynChild.Enabled(t.Context(), slog.LevelInfo) {
+		t.Fatalf("child.Enabled(Info) = true at Warn level, want false")
+	}
+	if dynChild.cachedImpl != nil {
+		t.Fatalf("child.Enabled() unexpectedly initialized cachedImpl")
+	}
+	if !dynChild.Enabled(t.Context(), slog.LevelWarn) {
+		t.Fatalf("child.Enabled(Warn) = false at Warn level, want true")
+	}
+
+	// 验证未注入 WithOnError 时默认清理告警回调会输出 WARN。
+	mgr.reportCleanError(errors.New("simulated cleanup failure"))
+	if err := mgr.Sync(); err != nil {
+		t.Fatalf("Sync() error: %v", err)
+	}
+	data, err := os.ReadFile(mgr.ActivePath())
+	if err != nil {
+		t.Fatalf("ReadFile(active) error: %v", err)
+	}
+	if !strings.Contains(string(data), "log archive cleanup failed") || !strings.Contains(string(data), "simulated cleanup failure") {
+		t.Fatalf("default clean error warning missing from log:\n%s", string(data))
+	}
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	// 关闭后再调用 Sync 返回 ErrClosed；默认回调读 closed==true 后不再写入已关闭的 logger。
+	if err := mgr.Sync(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Sync(after close) err = %v, want ErrClosed", err)
+	}
+	mgr.reportCleanError(errors.New("post-close failure"))
 }
 
 func bytesTrimSpace(b []byte) []byte {

@@ -89,6 +89,7 @@ func New(cfg Config, opts ...Option) (*Manager, error) {
 		effective.MaxSizeBytes(),
 		WithWriterClock(mopts.now),
 		WithWriterFallback(mopts.fallback),
+		WithMaxArchives(DefaultMaxArchives),
 	)
 	if err != nil {
 		return nil, err
@@ -97,7 +98,7 @@ func New(cfg Config, opts ...Option) (*Manager, error) {
 	levelVar := new(slog.LevelVar)
 	levelVar.Set(lvl)
 
-	root := newDynamicRoot(buildHandler(writer, levelVar, effective.Format, effective.AddSource))
+	root := newDynamicRoot(levelVar, buildHandler(writer, levelVar, effective.Format, effective.AddSource))
 	logger := slog.New(newDynamicHandler(root, nil))
 
 	m := &Manager{
@@ -112,17 +113,18 @@ func New(cfg Config, opts ...Option) (*Manager, error) {
 	}
 
 	if effective.AutoClean {
-		// 启动阶段同步清理一次历史过期归档，保证重启后立即生效且行为可确定性验证。
-		if _, cleanErr := cleanDirAt(effective.Dir, []string{effective.FileBase}, effective.RetentionDays, m.now()); cleanErr != nil && m.onError != nil {
-			m.onError(cleanErr)
+		// 启动阶段同步清理一次历史过期或超额归档，保证重启后立即生效且行为可确定性验证。
+		if _, cleanErr := cleanDirAtWithLimit(effective.Dir, []string{effective.FileBase}, effective.RetentionDays, DefaultMaxArchives, m.now()); cleanErr != nil {
+			m.reportCleanError(cleanErr)
 		}
 		m.cleaner = startPeriodicCleaner(
 			effective.Dir,
 			effective.FileBase,
 			effective.RetentionDays,
+			DefaultMaxArchives,
 			effective.CleanupInterval,
 			m.now,
-			m.onError,
+			m.reportCleanError,
 		)
 	}
 
@@ -228,17 +230,18 @@ func (m *Manager) Reconfigure(cfg Config) error {
 				effective.FileBase != prevEff.FileBase ||
 				effective.RetentionDays != prevEff.RetentionDays
 			if shouldCleanImmediately {
-				if _, cleanErr := cleanDirAt(effective.Dir, []string{effective.FileBase}, effective.RetentionDays, m.now()); cleanErr != nil && m.onError != nil {
-					m.onError(cleanErr)
+				if _, cleanErr := cleanDirAtWithLimit(effective.Dir, []string{effective.FileBase}, effective.RetentionDays, DefaultMaxArchives, m.now()); cleanErr != nil {
+					m.reportCleanError(cleanErr)
 				}
 			}
 			m.cleaner = startPeriodicCleaner(
 				effective.Dir,
 				effective.FileBase,
 				effective.RetentionDays,
+				DefaultMaxArchives,
 				effective.CleanupInterval,
 				m.now,
-				m.onError,
+				m.reportCleanError,
 			)
 		}
 	}
@@ -253,8 +256,11 @@ func (m *Manager) Reconfigure(cfg Config) error {
 	return nil
 }
 
-// CleanNow 立即按当前生效目录、文件基名与保留天数执行一次安全清理，并返回清理统计。
+// CleanNow 立即按当前生效目录、文件基名、保留天数与默认归档上限执行一次安全清理，并返回清理统计。
 func (m *Manager) CleanNow() (CleanResult, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.stateMu.RLock()
 	if m.closed {
 		m.stateMu.RUnlock()
@@ -265,10 +271,24 @@ func (m *Manager) CleanNow() (CleanResult, error) {
 	retentionDays := m.effectiveCfg.RetentionDays
 	m.stateMu.RUnlock()
 
-	return cleanDirAt(dir, []string{fileBase}, retentionDays, m.now())
+	return cleanDirAtWithLimit(dir, []string{fileBase}, retentionDays, DefaultMaxArchives, m.now())
 }
 
-// Close 优雅停止后台定时清理协程并关闭底层活跃文件句柄，支持幂等调用。
+// Sync 将当前活跃日志文件的底层缓冲区刷盘。
+func (m *Manager) Sync() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.stateMu.RLock()
+	closed := m.closed
+	m.stateMu.RUnlock()
+	if closed {
+		return ErrClosed
+	}
+	return m.writer.Sync()
+}
+
+// Close 优雅停止后台定时清理协程、刷盘并关闭底层活跃文件句柄，支持幂等调用。
 func (m *Manager) Close() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -285,7 +305,28 @@ func (m *Manager) Close() error {
 		m.cleaner.Stop()
 		m.cleaner = nil
 	}
-	return m.writer.Close()
+	// 已持有 opMu，直接调用底层 writer.Sync() 而非 m.Sync()，避免同锁重入死锁。
+	syncErr := m.writer.Sync()
+	closeErr := m.writer.Close()
+	return errors.Join(syncErr, closeErr)
+}
+
+func (m *Manager) reportCleanError(err error) {
+	if err == nil {
+		return
+	}
+	if m.onError != nil {
+		m.onError(err)
+		return
+	}
+	// 后台 periodicCleaner 也会触发本回调，必须仅以 stateMu.RLock() 读取 closed，
+	// 严禁在此获取 m.opMu，避免与持有 opMu 等待 cleaner.Stop() 的 Close() 死锁或触发数据竞态。
+	m.stateMu.RLock()
+	closed := m.closed
+	m.stateMu.RUnlock()
+	if !closed {
+		m.logger.Warn("log archive cleanup failed", "error", err)
+	}
 }
 
 func buildHandler(w io.Writer, levelVar *slog.LevelVar, format string, addSource bool) slog.Handler {
@@ -308,11 +349,12 @@ type handlerSnapshot struct {
 }
 
 type dynamicRoot struct {
+	level   *slog.LevelVar
 	current atomic.Pointer[handlerSnapshot]
 }
 
-func newDynamicRoot(h slog.Handler) *dynamicRoot {
-	r := &dynamicRoot{}
+func newDynamicRoot(level *slog.LevelVar, h slog.Handler) *dynamicRoot {
+	r := &dynamicRoot{level: level}
 	r.current.Store(&handlerSnapshot{version: 1, handler: h})
 	return r
 }
@@ -379,6 +421,9 @@ func (h *dynamicHandler) resolve() slog.Handler {
 }
 
 func (h *dynamicHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	if h.root.level != nil {
+		return level >= h.root.level.Level()
+	}
 	return h.resolve().Enabled(ctx, level)
 }
 

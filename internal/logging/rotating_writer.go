@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,11 @@ import (
 	"time"
 )
 
-const archiveTimestampLayout = "20060102-150405.000"
+const (
+	archiveTimestampLayout = "20060102-150405.000"
+	rotateRetryCooldown    = 2 * time.Second
+	rotateRetryBytes       = 64 * 1024
+)
 
 // oldHandleCloseError 表示目录热切换时新日志文件已成功接管，仅旧文件句柄 Close() 返回错误。
 // 调用方（如 Manager.Reconfigure）据此区分“新目标打开失败（需保持旧状态）”与“已切换仅旧句柄关闭异常（需同步更新元数据与清理器）”。
@@ -30,16 +35,19 @@ func (e *oldHandleCloseError) Unwrap() error {
 // RotatingWriter 是并发安全、按单文件字节数自动滚动归档的 io.WriteCloser。
 // 活跃日志写入 <dir>/<fileBase>.log，超出阈值后原子更名为 <dir>/<fileBase>-YYYYMMDD-HHMMSS.NNN.log。
 type RotatingWriter struct {
-	mu             sync.Mutex
-	dir            string
-	fileBase       string
-	maxBytes       int64
-	now            func() time.Time
-	fallback       io.Writer
-	file           *os.File
-	size           int64
-	lastRotateTime time.Time
-	closed         bool
+	mu                  sync.Mutex
+	dir                 string
+	fileBase            string
+	maxBytes            int64
+	maxArchives         int
+	now                 func() time.Time
+	fallback            io.Writer
+	file                *os.File
+	size                int64
+	lastRotateTime      time.Time
+	nextRotateRetry     time.Time
+	nextRotateRetrySize int64
+	closed              bool
 }
 
 // RotatingWriterOption 用于配置 RotatingWriter 的可选行为。
@@ -61,13 +69,23 @@ func WithWriterFallback(fallback io.Writer) RotatingWriterOption {
 	}
 }
 
+// WithMaxArchives 设置轮转成功后保留的历史归档数量上限；<= 0 表示不限制（默认 0 以保持底层无损写入语义）。
+func WithMaxArchives(n int) RotatingWriterOption {
+	return func(w *RotatingWriter) {
+		if n > 0 {
+			w.maxArchives = n
+		} else {
+			w.maxArchives = 0
+		}
+	}
+}
+
 // NewRotatingWriter 创建并初始化滚动日志写入器，立即确保目录权限（0700）并打开活跃日志文件（0600）。
 func NewRotatingWriter(dir, fileBase string, maxBytes int64, opts ...RotatingWriterOption) (*RotatingWriter, error) {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
-		dir = DefaultDir()
+	dir, err := resolveLogDir(dir)
+	if err != nil {
+		return nil, err
 	}
-	dir = filepath.Clean(dir)
 
 	fileBase = strings.TrimSpace(fileBase)
 	if fileBase == "" {
@@ -122,16 +140,24 @@ func (w *RotatingWriter) Write(p []byte) (int, error) {
 		}
 	}
 
-	// 仅在当前活跃文件已有内容（w.size > 0）时触发滚动，避免单条日志自身大于 maxBytes 时产生 0 字节空归档。
-	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
+	// 仅在当前活跃文件已有内容（w.size > 0）且不在轮转失败冷却期内时触发滚动，避免单条大日志产生 0 字节空归档或每次写入抖动重试。
+	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes && w.shouldAttemptRotateLocked() {
+		prevSize := w.size
 		if err := w.rotateLocked(); err != nil {
-			// 滚动失败时先尝试继续写入或重建句柄，防止日志静默丢失或残留损坏句柄。
+			// closeFileLocked 会将 w.size 清零，冷却字节阈值须基于关闭前或重开恢复后的文件大小计算，
+			// 避免阈值退化为 64 KiB 导致大文件每次写入都立即重试轮转。
+			baseSize := prevSize
 			if w.file == nil {
 				if reopenErr := w.openLocked(); reopenErr != nil {
+					w.recordRotateFailureLocked(baseSize)
 					w.writeFallback(p)
 					return 0, errors.Join(err, reopenErr)
 				}
 			}
+			if w.size > baseSize {
+				baseSize = w.size
+			}
+			w.recordRotateFailureLocked(baseSize)
 			n, writeErr := w.file.Write(p)
 			w.size += int64(n)
 			if writeErr != nil {
@@ -140,6 +166,11 @@ func (w *RotatingWriter) Write(p []byte) (int, error) {
 				return n, errors.Join(err, writeErr)
 			}
 			return n, nil
+		}
+		w.clearRotateFailureLocked()
+		if w.maxArchives > 0 {
+			// 轮转与新活跃文件打开均已成功，超额归档淘汰失败不回滚或丢弃本次日志，后续轮转或定期清理会重试。
+			_, _ = cleanDirAtWithLimit(w.dir, []string{w.fileBase}, math.MaxInt, w.maxArchives, w.now())
 		}
 	}
 
@@ -157,11 +188,10 @@ func (w *RotatingWriter) Write(p []byte) (int, error) {
 // Reconfigure 支持无重启热切换日志目录、文件基名与单文件字节上限。
 // 切换目录或基名时先打开新文件再关闭旧句柄，确保目标目录不可写时原子保留原写入状态而不丢句柄。
 func (w *RotatingWriter) Reconfigure(dir, fileBase string, maxBytes int64) error {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
-		dir = DefaultDir()
+	dir, err := resolveLogDir(dir)
+	if err != nil {
+		return err
 	}
-	dir = filepath.Clean(dir)
 
 	fileBase = strings.TrimSpace(fileBase)
 	if fileBase == "" {
@@ -203,6 +233,7 @@ func (w *RotatingWriter) Reconfigure(dir, fileBase string, maxBytes int64) error
 	w.file = newFile
 	w.size = newSize
 	w.lastRotateTime = time.Time{}
+	w.clearRotateFailureLocked()
 	if oldCloseErr != nil {
 		return &oldHandleCloseError{err: oldCloseErr}
 	}
@@ -304,17 +335,35 @@ func (w *RotatingWriter) writeFallback(p []byte) {
 	}
 }
 
-// ensureLogDir 确保日志目录存在且末端目录本身非符号链接，新建目录使用用户私有权限 0700。
+func (w *RotatingWriter) shouldAttemptRotateLocked() bool {
+	if w.nextRotateRetry.IsZero() {
+		return true
+	}
+	if !w.now().Before(w.nextRotateRetry) {
+		return true
+	}
+	return w.size >= w.nextRotateRetrySize
+}
+
+func (w *RotatingWriter) recordRotateFailureLocked(baseSize int64) {
+	w.nextRotateRetry = w.now().Add(rotateRetryCooldown)
+	if baseSize > math.MaxInt64-rotateRetryBytes {
+		w.nextRotateRetrySize = math.MaxInt64
+		return
+	}
+	w.nextRotateRetrySize = baseSize + rotateRetryBytes
+}
+
+func (w *RotatingWriter) clearRotateFailureLocked() {
+	w.nextRotateRetry = time.Time{}
+	w.nextRotateRetrySize = 0
+}
+
+// ensureLogDir 确保日志目录存在并调用平台校验函数验证末端目录安全性，新建目录使用用户私有权限 0700。
 // 仅对末端日志目录执行 Lstat 检查，避免误拒 macOS /var -> /private/var 等合法系统祖先符号链接。
 func ensureLogDir(dir string) error {
 	if info, err := os.Lstat(dir); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("logging: log directory %q must not be a symlink", dir)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("logging: log directory %q is not a directory", dir)
-		}
-		return nil
+		return verifyLogDir(dir, info, false)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -326,8 +375,5 @@ func ensureLogDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("logging: log directory %q is invalid after creation", dir)
-	}
-	return nil
+	return verifyLogDir(dir, info, true)
 }

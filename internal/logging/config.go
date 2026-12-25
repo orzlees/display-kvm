@@ -33,10 +33,18 @@ const (
 	DefaultFileBase        = "displaykvm"
 	DefaultFormat          = FormatText
 	DefaultCleanupInterval = time.Hour
+	// DefaultMaxArchives 为 Manager 默认保留的历史轮转归档文件数量上限。
+	DefaultMaxArchives = 32
 )
 
 // ErrClosed 表示日志组件已经关闭，拒绝后续写入、重配或清理操作。
 var ErrClosed = errors.New("logging: manager or writer is closed")
+
+// ErrInvalidConfig 表示日志配置字段值、路径格式或参数范围非法。
+var ErrInvalidConfig = errors.New("logging: invalid configuration")
+
+// ErrUnsafePath 表示目标日志目录或文件不符合安全约束（如符号链接、重解析点、FIFO、弱权限、异主或硬链接）。
+var ErrUnsafePath = errors.New("logging: unsafe log path")
 
 // 文件基名严格限制为字母/数字开头且仅含字母、数字、下划线与连字符。
 // 禁止包含点号与路径分隔符，避免路径穿越并与 `<base>-YYYYMMDD-HHMMSS.NNN.log` 归档正则产生歧义。
@@ -80,6 +88,21 @@ func DefaultConfig() Config {
 // DefaultDir 返回当前操作系统下的默认隔离日志目录：<os.TempDir()>/displaykvm/logs。
 func DefaultDir() string {
 	return filepath.Join(os.TempDir(), "displaykvm", "logs")
+}
+
+// resolveLogDir 统一裁剪目录字符串、处理默认值回退、拒绝控制字符与相对路径并返回规范化绝对路径。
+func resolveLogDir(dir string) (string, error) {
+	if strings.ContainsAny(dir, "\x00\r\n") {
+		return "", fmt.Errorf("%w: dir must not contain NUL or newline characters", ErrInvalidConfig)
+	}
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return DefaultDir(), nil
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("%w: dir %q must be an absolute path", ErrInvalidConfig, trimmed)
+	}
+	return filepath.Clean(trimmed), nil
 }
 
 // EffectiveDir 返回解析后的实际日志目录；当 Dir 为空或仅空白时回落到 DefaultDir()。
@@ -134,7 +157,7 @@ func ParseLevel(level string) (slog.Level, error) {
 	case LevelError:
 		return slog.LevelError, nil
 	default:
-		return slog.LevelWarn, fmt.Errorf("logging: invalid level %q (must be one of debug, info, warn, error)", level)
+		return slog.LevelWarn, fmt.Errorf("%w: invalid level %q (must be one of debug, info, warn, error)", ErrInvalidConfig, level)
 	}
 }
 
@@ -148,17 +171,17 @@ func NormalizeLevel(level string) (string, error) {
 
 // Validate 对日志配置执行严格范围与安全性校验。
 func (c Config) Validate() error {
-	if strings.ContainsRune(c.Dir, '\x00') {
-		return errors.New("logging: dir must not contain NUL byte")
+	if _, err := resolveLogDir(c.Dir); err != nil {
+		return err
 	}
 	if _, err := ParseLevel(c.Level); err != nil {
 		return err
 	}
 	if c.MaxSizeMB < MinMaxSizeMB || c.MaxSizeMB > MaxMaxSizeMB {
-		return fmt.Errorf("logging: max_size_mb %d out of range [%d, %d]", c.MaxSizeMB, MinMaxSizeMB, MaxMaxSizeMB)
+		return fmt.Errorf("%w: max_size_mb %d out of range [%d, %d]", ErrInvalidConfig, c.MaxSizeMB, MinMaxSizeMB, MaxMaxSizeMB)
 	}
 	if c.RetentionDays < MinRetentionDays {
-		return fmt.Errorf("logging: retention_days %d must be >= %d", c.RetentionDays, MinRetentionDays)
+		return fmt.Errorf("%w: retention_days %d must be >= %d", ErrInvalidConfig, c.RetentionDays, MinRetentionDays)
 	}
 	if err := validateFileBase(c.EffectiveFileBase()); err != nil {
 		return err
@@ -166,10 +189,10 @@ func (c Config) Validate() error {
 	switch c.EffectiveFormat() {
 	case FormatText, FormatJSON:
 	default:
-		return fmt.Errorf("logging: invalid format %q (must be text or json)", c.Format)
+		return fmt.Errorf("%w: invalid format %q (must be text or json)", ErrInvalidConfig, c.Format)
 	}
 	if c.CleanupInterval < 0 {
-		return fmt.Errorf("logging: cleanup_interval %s must be >= 0", c.CleanupInterval)
+		return fmt.Errorf("%w: cleanup_interval %s must be >= 0", ErrInvalidConfig, c.CleanupInterval)
 	}
 	return nil
 }
@@ -195,7 +218,7 @@ func (c Config) Normalized() (Config, error) {
 
 func validateFileBase(base string) error {
 	if !validFileBasePattern.MatchString(base) {
-		return fmt.Errorf("logging: invalid file_base %q (must match %s)", base, validFileBasePattern.String())
+		return fmt.Errorf("%w: invalid file_base %q (must match %s)", ErrInvalidConfig, base, validFileBasePattern.String())
 	}
 	return nil
 }

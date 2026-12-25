@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -41,6 +42,9 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	if cfg.EffectiveCleanupInterval() != time.Hour {
 		t.Fatalf("EffectiveCleanupInterval() = %v, want %v", cfg.EffectiveCleanupInterval(), time.Hour)
+	}
+	if DefaultMaxArchives != 32 {
+		t.Fatalf("DefaultMaxArchives = %d, want 32", DefaultMaxArchives)
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("DefaultConfig().Validate() unexpected error: %v", err)
@@ -124,6 +128,10 @@ func TestConfigValidation(t *testing.T) {
 		{name: "max_size_mb over upper bound", mutate: func(c *Config) { c.MaxSizeMB = 501 }},
 		{name: "negative retention_days", mutate: func(c *Config) { c.RetentionDays = -1 }},
 		{name: "nul byte in dir", mutate: func(c *Config) { c.Dir = "/tmp/bad\x00dir" }},
+		{name: "lf in dir", mutate: func(c *Config) { c.Dir = "/tmp/bad\ndir" }},
+		{name: "cr in dir", mutate: func(c *Config) { c.Dir = "/tmp/bad\rdir" }},
+		{name: "relative dir", mutate: func(c *Config) { c.Dir = "relative/logs" }},
+		{name: "dot relative dir", mutate: func(c *Config) { c.Dir = "./logs" }},
 		{name: "file_base path traversal", mutate: func(c *Config) { c.FileBase = "../evil" }},
 		{name: "file_base slash", mutate: func(c *Config) { c.FileBase = "a/b" }},
 		{name: "file_base with dot suffix", mutate: func(c *Config) { c.FileBase = "app.log" }},
@@ -135,8 +143,12 @@ func TestConfigValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := DefaultConfig()
 			tc.mutate(&cfg)
-			if err := cfg.Validate(); err == nil {
+			err := cfg.Validate()
+			if err == nil {
 				t.Fatalf("Validate() expected error for case %q, got nil", tc.name)
+			}
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("Validate() err = %v, want errors.Is(ErrInvalidConfig)", err)
 			}
 		})
 	}

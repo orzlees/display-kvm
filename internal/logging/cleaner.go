@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -29,16 +30,29 @@ func CleanDir(dir string, fileBases []string, retentionDays int) (CleanResult, e
 }
 
 func cleanDirAt(dir string, fileBases []string, retentionDays int, now time.Time) (CleanResult, error) {
+	return cleanDirAtWithLimit(dir, fileBases, retentionDays, 0, now)
+}
+
+type archiveCandidate struct {
+	name     string
+	fullPath string
+	modTime  time.Time
+	size     int64
+}
+
+func cleanDirAtWithLimit(dir string, fileBases []string, retentionDays, maxArchives int, now time.Time) (CleanResult, error) {
 	var result CleanResult
 
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
-		dir = DefaultDir()
+	dir, err := resolveLogDir(dir)
+	if err != nil {
+		return result, err
 	}
-	dir = filepath.Clean(dir)
 
 	if retentionDays < MinRetentionDays {
-		return result, fmt.Errorf("logging: retention_days %d must be >= %d", retentionDays, MinRetentionDays)
+		return result, fmt.Errorf("%w: retention_days %d must be >= %d", ErrInvalidConfig, retentionDays, MinRetentionDays)
+	}
+	if maxArchives < 0 {
+		return result, fmt.Errorf("%w: max_archives %d must be >= 0", ErrInvalidConfig, maxArchives)
 	}
 	if len(fileBases) == 0 {
 		fileBases = []string{DefaultFileBase}
@@ -58,10 +72,10 @@ func cleanDirAt(dir string, fileBases []string, retentionDays int, now time.Time
 		return result, err
 	}
 	if dirInfo.Mode()&os.ModeSymlink != 0 {
-		return result, fmt.Errorf("logging: refusing to clean symlink directory %q", dir)
+		return result, fmt.Errorf("%w: %w: refusing to clean symlink directory %q", ErrUnsafePath, os.ErrPermission, dir)
 	}
 	if !dirInfo.IsDir() {
-		return result, fmt.Errorf("logging: clean target %q is not a directory", dir)
+		return result, fmt.Errorf("%w: %w: clean target %q is not a directory", ErrUnsafePath, os.ErrPermission, dir)
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -69,12 +83,15 @@ func cleanDirAt(dir string, fileBases []string, retentionDays int, now time.Time
 		return result, err
 	}
 
-	// 保留天数超过 time.Duration 可表达上限时，任意历史文件都不可能过期；提前短路返回防止 int64 溢出误删。
-	if int64(retentionDays) > maxRetentionDurationDays {
-		return result, nil
+	// 保留天数超过 time.Duration 可表达上限时仅跳过过期时间判断（防止 int64 溢出误删），
+	// 但仍须继续执行 maxArchives > 0 的归档总数量上限淘汰。
+	skipExpiry := int64(retentionDays) > maxRetentionDurationDays
+	var cutoff time.Time
+	if !skipExpiry {
+		cutoff = now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
 	}
-	cutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
 	var errs []error
+	var remaining []archiveCandidate
 
 	for _, entry := range entries {
 		name := entry.Name()
@@ -96,20 +113,49 @@ func cleanDirAt(dir string, fileBases []string, retentionDays int, now time.Time
 			continue
 		}
 
-		if !isArchiveExpired(info.ModTime(), cutoff, retentionDays) {
+		if !skipExpiry && isArchiveExpired(info.ModTime(), cutoff, retentionDays) {
+			size := info.Size()
+			if removeErr := os.Remove(fullPath); removeErr != nil {
+				if errors.Is(removeErr, os.ErrNotExist) {
+					continue
+				}
+				errs = append(errs, removeErr)
+				continue
+			}
+			result.RemovedFiles++
+			result.FreedBytes += size
 			continue
 		}
 
-		size := info.Size()
-		if removeErr := os.Remove(fullPath); removeErr != nil {
-			if errors.Is(removeErr, os.ErrNotExist) {
+		if maxArchives > 0 {
+			remaining = append(remaining, archiveCandidate{
+				name:     name,
+				fullPath: fullPath,
+				modTime:  info.ModTime(),
+				size:     info.Size(),
+			})
+		}
+	}
+
+	if maxArchives > 0 && len(remaining) > maxArchives {
+		sort.Slice(remaining, func(i, j int) bool {
+			if !remaining[i].modTime.Equal(remaining[j].modTime) {
+				return remaining[i].modTime.Before(remaining[j].modTime)
+			}
+			return remaining[i].name < remaining[j].name
+		})
+		excess := len(remaining) - maxArchives
+		for _, item := range remaining[:excess] {
+			if removeErr := os.Remove(item.fullPath); removeErr != nil {
+				if errors.Is(removeErr, os.ErrNotExist) {
+					continue
+				}
+				errs = append(errs, removeErr)
 				continue
 			}
-			errs = append(errs, removeErr)
-			continue
+			result.RemovedFiles++
+			result.FreedBytes += item.size
 		}
-		result.RemovedFiles++
-		result.FreedBytes += size
 	}
 
 	return result, errors.Join(errs...)
@@ -170,6 +216,7 @@ func startPeriodicCleaner(
 	dir string,
 	fileBase string,
 	retentionDays int,
+	maxArchives int,
 	interval time.Duration,
 	nowFn func() time.Time,
 	onError func(error),
@@ -194,7 +241,7 @@ func startPeriodicCleaner(
 			case <-c.stopCh:
 				return
 			case <-ticker.C:
-				if _, err := cleanDirAt(dir, []string{fileBase}, retentionDays, nowFn()); err != nil && onError != nil {
+				if _, err := cleanDirAtWithLimit(dir, []string{fileBase}, retentionDays, maxArchives, nowFn()); err != nil && onError != nil {
 					onError(err)
 				}
 			}

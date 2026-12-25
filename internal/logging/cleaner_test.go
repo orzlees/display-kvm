@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -117,9 +118,9 @@ func TestCleanerSymlinkDirAndEdgeCases(t *testing.T) {
 		t.Fatalf("CleanDir(non-existent) = %+v, want zero", res)
 	}
 
-	// 负保留天数报错。
-	if _, err := CleanDir(t.TempDir(), []string{"displaykvmd"}, -1); err == nil {
-		t.Fatalf("CleanDir(retention=-1) expected error, got nil")
+	// 负保留天数报错且包装 ErrInvalidConfig。
+	if _, err := CleanDir(t.TempDir(), []string{"displaykvmd"}, -1); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("CleanDir(retention=-1) err = %v, want ErrInvalidConfig", err)
 	}
 
 	// retentionDays == 0 清理全部匹配归档但保留活跃日志与无关文件。
@@ -166,8 +167,8 @@ func TestCleanerSymlinkDirAndEdgeCases(t *testing.T) {
 		if err := os.Symlink(realDir, symDir); err != nil {
 			t.Fatalf("Symlink() error: %v", err)
 		}
-		if _, err := CleanDir(symDir, []string{"displaykvmd"}, 7); err == nil {
-			t.Fatalf("CleanDir(symlink dir) expected error, got nil")
+		if _, err := CleanDir(symDir, []string{"displaykvmd"}, 7); !errors.Is(err, ErrUnsafePath) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("CleanDir(symlink dir) err = %v, want ErrUnsafePath and os.ErrPermission", err)
 		}
 		if _, err := os.Lstat(targetArchive); err != nil {
 			t.Fatalf("file inside symlink target dir should not be deleted: %v", err)
@@ -245,6 +246,61 @@ func TestCleanerHugeRetentionDaysNoOverflow(t *testing.T) {
 		}
 		if _, err := os.Lstat(archive); err != nil {
 			t.Fatalf("archive unexpectedly removed for retentionDays=%d: %v", days, err)
+		}
+	}
+}
+
+func TestCleanerMaxArchivesEnforcedWithHugeRetentionDays(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
+
+	// 构造 4 个未过期归档（其中最后两个 modTime 相同，验证按 (modTime, name) 升序淘汰最旧者）。
+	names := []string{
+		"displaykvmd-20261210-080000.000.log", // 最旧（t0）
+		"displaykvmd-20261210-090000.000.log", // 次旧（t1）
+		"displaykvmd-20261210-100000.000.log", // t2, 名称更小
+		"displaykvmd-20261210-100000.001.log", // t2, 名称更大（应保留）
+	}
+	times := []time.Time{
+		now.Add(-4 * time.Hour),
+		now.Add(-3 * time.Hour),
+		now.Add(-2 * time.Hour),
+		now.Add(-2 * time.Hour),
+	}
+	for i, name := range names {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("archive-data\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s) error: %v", name, err)
+		}
+		if err := os.Chtimes(p, times[i], times[i]); err != nil {
+			t.Fatalf("Chtimes(%s) error: %v", name, err)
+		}
+	}
+	active := filepath.Join(dir, "displaykvmd.log")
+	if err := os.WriteFile(active, []byte("active\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(active) error: %v", err)
+	}
+	unrelated := filepath.Join(dir, "keep.txt")
+	if err := os.WriteFile(unrelated, []byte("keep\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(unrelated) error: %v", err)
+	}
+
+	// 超大 retentionDays 仅跳过过期判断，不跳过 maxArchives=2 的上限淘汰。
+	res, err := cleanDirAtWithLimit(dir, []string{"displaykvmd"}, math.MaxInt, 2, now)
+	if err != nil {
+		t.Fatalf("cleanDirAtWithLimit() error: %v", err)
+	}
+	if res.RemovedFiles != 2 || res.FreedBytes != int64(2*len("archive-data\n")) {
+		t.Fatalf("cleanDirAtWithLimit() = %+v, want RemovedFiles=2 FreedBytes=%d", res, 2*len("archive-data\n"))
+	}
+	for _, gone := range names[:2] {
+		if _, err := os.Lstat(filepath.Join(dir, gone)); !os.IsNotExist(err) {
+			t.Fatalf("expected oldest archive %q to be evicted, err=%v", gone, err)
+		}
+	}
+	for _, keep := range []string{filepath.Join(dir, names[2]), filepath.Join(dir, names[3]), active, unrelated} {
+		if _, err := os.Lstat(keep); err != nil {
+			t.Fatalf("expected %q to be preserved, err=%v", keep, err)
 		}
 	}
 }
