@@ -27,7 +27,13 @@ const (
 	EventDesktopLanguage = "desktop:language"
 	EventDesktopTheme    = "desktop:theme"
 	EventDesktopHotkeys  = "desktop:hotkeys"
+	EventDesktopNavigate = "desktop:navigate"
 )
+
+// NavigateEventPayload 描述宿主向前端派发的站内路由导航事件负载。
+type NavigateEventPayload struct {
+	Route string `json:"route"`
+}
 
 // EventBridge 在构造 RootHandler 时即可注入上层 API，待 Wails 原生应用创建后绑定至 native.Event.Emit。
 type EventBridge struct {
@@ -168,9 +174,11 @@ func RunWithOptions(opts RuntimeOptions) error {
 	window := native.Window.NewWithOptions(windowOptions)
 	lifecycle.showWindow = buildShowWindow(loginStart, window.IsMinimised, window.UnMinimise, func() { window.Show().Focus() })
 	lifecycle.hideWindow = func() { window.Hide() }
-	// SetURL会由Wails按资源基址解析站内路径，macOS使用wails://localhost；
-	// 保留框架解析，不能把/startup/当成磁盘路径或另起原生窗口。
-	lifecycle.navigateWindow = func(route string) { window.SetURL(route) }
+	// 改用 desktop:navigate 事件交由前端路由处理（配合脏草稿拦截），避免 window.SetURL 触发整页硬刷新丢草稿；
+	// 窗口显示与聚焦仍由 lifecycle.openStartupSettings() 独立调用 restore() 完成。
+	lifecycle.navigateWindow = buildNavigateWindowFunc(ctx, func(name string, payload any) {
+		native.Event.Emit(name, payload)
+	})
 	lifecycle.quitApp = native.Quit
 	window.RegisterHook(events.Common.WindowClosing, lifecycle.closeWindow)
 
@@ -366,6 +374,17 @@ func RunWithOptions(opts RuntimeOptions) error {
 		}()
 	})
 	return native.Run()
+}
+
+// buildNavigateWindowFunc 构造基于 Wails 事件总线的站内导航回调，替代 window.SetURL(route)。
+// 边界：若冷启动极早期前端监听尚未挂载即点击托盘「设置…」，本次导航事件可能未被接收，但窗口唤醒不受影响。
+func buildNavigateWindowFunc(ctx context.Context, emit func(name string, payload any)) func(string) {
+	return func(route string) {
+		if (ctx != nil && ctx.Err() != nil) || emit == nil || route == "" {
+			return
+		}
+		emit(EventDesktopNavigate, NavigateEventPayload{Route: route})
+	}
 }
 
 // dispatchHostThemeChange 统一分发主题状态变更：若上层注入了 OnThemeChange（负责 SSE+Wails 双发）

@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"reflect"
@@ -422,4 +423,73 @@ afterStop:
 		}
 	}
 	t.Fatal("失败返回后单飞门禁未释放，connect 无法执行")
+}
+
+func TestNavigateWindowEmitsEventAndRespectsCancel(t *testing.T) {
+	t.Run("正常发射desktop:navigate与JSON负载", func(t *testing.T) {
+		var gotName string
+		var gotPayload any
+		var calls int
+		nav := buildNavigateWindowFunc(context.Background(), func(name string, payload any) {
+			calls++
+			gotName = name
+			gotPayload = payload
+		})
+		nav("/startup/")
+		if calls != 1 {
+			t.Fatalf("应精确发射 1 次导航事件：calls=%d", calls)
+		}
+		if gotName != EventDesktopNavigate {
+			t.Fatalf("事件名不匹配：got=%q want=%q", gotName, EventDesktopNavigate)
+		}
+		if EventDesktopNavigate != "desktop:navigate" {
+			t.Fatalf("事件常量值不匹配：got=%q want=%q", EventDesktopNavigate, "desktop:navigate")
+		}
+		want := NavigateEventPayload{Route: "/startup/"}
+		if gotPayload != want {
+			t.Fatalf("事件负载不匹配：got=%#v want=%#v", gotPayload, want)
+		}
+		raw, err := json.Marshal(gotPayload)
+		if err != nil {
+			t.Fatalf("序列化负载失败：%v", err)
+		}
+		if string(raw) != `{"route":"/startup/"}` {
+			t.Fatalf("JSON 契约不匹配：got=%s", raw)
+		}
+	})
+
+	t.Run("context取消后不再发射", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		calls := 0
+		nav := buildNavigateWindowFunc(ctx, func(string, any) { calls++ })
+		cancel()
+		nav("/startup/")
+		if calls != 0 {
+			t.Fatalf("context 取消后不应发射导航事件：calls=%d", calls)
+		}
+	})
+
+	t.Run("空route不发射且emit为nil不panic", func(t *testing.T) {
+		calls := 0
+		nav := buildNavigateWindowFunc(context.Background(), func(string, any) { calls++ })
+		nav("")
+		if calls != 0 {
+			t.Fatalf("空 route 不应发射导航事件：calls=%d", calls)
+		}
+
+		nilEmit := buildNavigateWindowFunc(context.Background(), nil)
+		nilEmit("/startup/")
+
+		nilCtxCalls := 0
+		nilCtx := buildNavigateWindowFunc(nil, func(name string, payload any) {
+			nilCtxCalls++
+			if name != EventDesktopNavigate || payload != (NavigateEventPayload{Route: "/startup/"}) {
+				t.Fatalf("nil context 发射内容错误：name=%q payload=%#v", name, payload)
+			}
+		})
+		nilCtx("/startup/")
+		if nilCtxCalls != 1 {
+			t.Fatalf("nil context 时仍应允许正常发射：calls=%d", nilCtxCalls)
+		}
+	})
 }
