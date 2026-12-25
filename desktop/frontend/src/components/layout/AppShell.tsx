@@ -255,7 +255,7 @@ export function AppShell({ children }: AppShellProps) {
   useEffect(() => {
     if (!isDrawerOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape' && !document.querySelector('[role="dialog"]')) {
+      if (ev.key === 'Escape' && !ev.isComposing && !document.querySelector('[role="dialog"]')) {
         setNarrowOverride(true);
       }
     };

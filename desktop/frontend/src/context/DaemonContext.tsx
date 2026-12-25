@@ -139,10 +139,12 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
   const applyServerPlatform = useCallback(
     (nextPlatform: string | undefined) => {
       const normalized = (nextPlatform || '').trim().toLowerCase() || 'unknown';
-      setPlatform(normalized);
-      if (normalized !== 'unknown') {
-        syncPlatform(normalized);
+      if (normalized === 'unknown') {
+        // 忽略 unknown 占位值，保留既有有效推断平台避免与 dataset.platform 脱节
+        return;
       }
+      setPlatform(normalized);
+      syncPlatform(normalized);
     },
     [syncPlatform],
   );
@@ -243,6 +245,13 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
   // 语言切换强刷 bootstrap 后，同步更新工作台、快捷键与平台信息。
   useEffect(() => {
     registerBootstrapListener((refreshed) => {
+      // 作废更早发出的在途 bootstrap 请求，并同步兜底清零 loading/reloading 防 seq 失配永久卡加载。
+      bootstrapSeqRef.current += 1;
+      bootstrapAbortRef.current?.abort();
+      bootstrapAbortRef.current = null;
+      setLoading(false);
+      setReloading(false);
+
       setBootstrapData(refreshed);
       if (refreshed.workbench && daemonTransitionRef.current === null) {
         applyWorkbenchSnapshot(refreshed.workbench, { force: true });

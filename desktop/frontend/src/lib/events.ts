@@ -82,7 +82,10 @@ export function ensureWailsRuntime(): Promise<boolean> {
         script.type = 'module';
         script.src = '/wails/runtime.js';
         script.onload = () => resolve(Boolean(window.wails?.Events?.On));
-        script.onerror = () => resolve(false);
+        script.onerror = () => {
+          script.remove();
+          resolve(false);
+        };
         document.head.appendChild(script);
       });
     })

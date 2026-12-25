@@ -321,4 +321,116 @@ describe('Toast & ToastContext', () => {
     });
     expect(screen.getByTestId('headless-count').textContent).toBe('0');
   });
+
+  it('keeps persistent toast (duration: 0) mounted across hover/focus interactions and keeps timed toast paused while focused after mouseLeave', () => {
+    const onDismiss = vi.fn();
+    const persistentItem: ToastItem = {
+      id: 'toast-persist',
+      title: 'Persistent warning',
+      tone: 'warning',
+      duration: 0,
+      action: { label: 'Inspect', onClick: vi.fn() },
+    };
+    const timedItem: ToastItem = {
+      id: 'toast-timed-focus',
+      title: 'Timed notice',
+      tone: 'info',
+      duration: 2000,
+      action: { label: 'Undo', onClick: vi.fn() },
+    };
+
+    render(
+      <ToastViewport
+        toasts={[persistentItem, timedItem]}
+        onDismiss={onDismiss}
+        dismissLabel="Close"
+      />,
+    );
+
+    // 先验证普通 Toast 按钮持焦时 mouseLeave 仍保持 paused="true" 不提前消失
+    const timedCard = document.querySelector('[data-toast-id="toast-timed-focus"]') as HTMLElement;
+    const undoBtn = screen.getByRole('button', { name: 'Undo' });
+    fireEvent.mouseEnter(timedCard);
+    fireEvent.focus(undoBtn);
+    expect(timedCard.getAttribute('data-toast-paused')).toBe('true');
+
+    fireEvent.mouseLeave(timedCard);
+    expect(timedCard.getAttribute('data-toast-paused')).toBe('true');
+
+    // 同步验证常驻 Toast 经悬停/聚焦交互后推进 5000ms 仍不被卸载
+    const persistCard = document.querySelector('[data-toast-id="toast-persist"]') as HTMLElement;
+    const inspectBtn = screen.getByRole('button', { name: 'Inspect' });
+    fireEvent.mouseEnter(persistCard);
+    fireEvent.mouseLeave(persistCard);
+    fireEvent.focus(inspectBtn);
+    fireEvent.blur(inspectBtn, { relatedTarget: null });
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(onDismiss).not.toHaveBeenCalledWith('toast-persist');
+    expect(document.querySelector('[data-toast-id="toast-persist"]')).toBeTruthy();
+    expect(persistCard.getAttribute('data-toast-paused')).toBe('false');
+
+    // 普通 Toast 因按钮仍持焦，推进 5000ms 依然不被卸载且处于暂停态
+    expect(onDismiss).not.toHaveBeenCalledWith('toast-timed-focus');
+    expect(timedCard.getAttribute('data-toast-exiting')).toBe('false');
+    expect(timedCard.getAttribute('data-toast-paused')).toBe('true');
+
+    // 真正失焦后才恢复计时并在剩余 2000ms 后退出
+    fireEvent.blur(undoBtn, { relatedTarget: null });
+    expect(timedCard.getAttribute('data-toast-paused')).toBe('false');
+    act(() => {
+      vi.advanceTimersByTime(1999);
+    });
+    expect(onDismiss).not.toHaveBeenCalledWith('toast-timed-focus');
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(onDismiss).toHaveBeenCalledWith('toast-timed-focus');
+  });
+
+  it('resets paused state when a paused timed toast is revived as persistent (duration: 0)', () => {
+    const onDismiss = vi.fn();
+    const { rerender } = render(
+      <ToastViewport
+        toasts={[
+          {
+            id: 'toast-upgrade',
+            title: 'Temporary error',
+            tone: 'danger',
+            duration: 1500,
+            updatedAt: 1,
+          },
+        ]}
+        onDismiss={onDismiss}
+      />,
+    );
+
+    const card = document.querySelector('[data-toast-id="toast-upgrade"]') as HTMLElement;
+    fireEvent.mouseEnter(card);
+    expect(card.getAttribute('data-toast-paused')).toBe('true');
+
+    // 同 id 去重复活为常驻条目：暂停态须立即复位且移出鼠标后不触发退出
+    rerender(
+      <ToastViewport
+        toasts={[
+          {
+            id: 'toast-upgrade',
+            title: 'Persistent error',
+            tone: 'danger',
+            duration: 0,
+            updatedAt: 2,
+          },
+        ]}
+        onDismiss={onDismiss}
+      />,
+    );
+    expect(card.getAttribute('data-toast-paused')).toBe('false');
+    fireEvent.mouseLeave(card);
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-toast-id="toast-upgrade"]')).toBeTruthy();
+  });
 });

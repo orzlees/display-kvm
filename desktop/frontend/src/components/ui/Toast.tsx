@@ -39,24 +39,28 @@ interface ManagedToast {
 }
 
 interface TimerMeta {
+  duration: number;
   remainingMs: number;
   startedAt: number;
   paused: boolean;
   everPaused: boolean;
   activeHover: boolean;
+  activeFocus: boolean;
   manuallyDismissed: boolean;
   lastUpdatedAt: number | undefined;
   timerId: number | null;
   exitTimerId: number | null;
 }
 
+type PauseSource = 'pointer' | 'focus';
+
 type CopyState = 'idle' | 'copied' | 'failed';
 
 interface ToastCardProps {
   entry: ManagedToast;
   dismissLabel: string;
-  onPause: (id: string) => void;
-  onResume: (id: string) => void;
+  onPause: (id: string, source: PauseSource) => void;
+  onResume: (id: string, source: PauseSource) => void;
   onDismiss: (id: string) => void;
 }
 
@@ -118,13 +122,13 @@ function ToastCard({ entry, dismissLabel, onPause, onResume, onDismiss }: ToastC
       data-toast-id={item.id}
       data-toast-paused={paused ? 'true' : 'false'}
       data-toast-exiting={exiting ? 'true' : 'false'}
-      onMouseEnter={() => onPause(item.id)}
-      onMouseLeave={() => onResume(item.id)}
-      onFocus={() => onPause(item.id)}
+      onMouseEnter={() => onPause(item.id, 'pointer')}
+      onMouseLeave={() => onResume(item.id, 'pointer')}
+      onFocus={() => onPause(item.id, 'focus')}
       onBlur={(ev) => {
         const nextTarget = ev.relatedTarget as Node | null;
         if (nextTarget && ev.currentTarget.contains(nextTarget)) return;
-        onResume(item.id);
+        onResume(item.id, 'focus');
       }}
       className={[
         'pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-[var(--radius-md)]',
@@ -287,11 +291,13 @@ export function ToastViewport({
       const existingMeta = metaMapRef.current.get(item.id);
       if (!existingMeta) {
         const meta: TimerMeta = {
+          duration: item.duration,
           remainingMs: item.duration,
           startedAt: Date.now(),
           paused: false,
           everPaused: false,
           activeHover: false,
+          activeFocus: false,
           manuallyDismissed: false,
           lastUpdatedAt: item.updatedAt,
           timerId: null,
@@ -313,18 +319,21 @@ export function ToastViewport({
         }
         existingMeta.lastUpdatedAt = item.updatedAt;
         existingMeta.manuallyDismissed = false;
+        existingMeta.duration = item.duration;
         existingMeta.remainingMs = item.duration;
         existingMeta.startedAt = Date.now();
         existingMeta.everPaused = false;
         revivedIds.add(item.id);
-        if (existingMeta.activeHover) {
+        if (item.duration <= 0) {
+          // 若同 id 复活为常驻 Toast，强制复位暂停标记防止后续移出/失焦误触发退出
+          existingMeta.paused = false;
+          existingMeta.everPaused = false;
+        } else if (existingMeta.activeHover || existingMeta.activeFocus) {
           existingMeta.paused = true;
           existingMeta.everPaused = true;
         } else {
           existingMeta.paused = false;
-          if (item.duration > 0) {
-            scheduleCountdown(item.id, item.duration);
-          }
+          scheduleCountdown(item.id, item.duration);
         }
       }
     }
@@ -385,11 +394,18 @@ export function ToastViewport({
     };
   }, []);
 
-  const handlePause = useCallback((id: string) => {
+  const handlePause = useCallback((id: string, source: PauseSource) => {
     const meta = metaMapRef.current.get(id);
     if (!meta) return;
-    meta.activeHover = true;
-    if (meta.paused || meta.manuallyDismissed || meta.exitTimerId !== null) return;
+    if (source === 'pointer') {
+      meta.activeHover = true;
+    } else {
+      meta.activeFocus = true;
+    }
+    // 常驻 Toast（duration <= 0）无自动消失倒计时，跳过暂停标记防恢复时误触 beginExit
+    if (meta.duration <= 0 || meta.paused || meta.manuallyDismissed || meta.exitTimerId !== null) {
+      return;
+    }
     if (meta.timerId !== null) {
       window.clearTimeout(meta.timerId);
       meta.timerId = null;
@@ -402,10 +418,16 @@ export function ToastViewport({
   }, []);
 
   const handleResume = useCallback(
-    (id: string) => {
+    (id: string, source: PauseSource) => {
       const meta = metaMapRef.current.get(id);
       if (!meta) return;
-      meta.activeHover = false;
+      if (source === 'pointer') {
+        meta.activeHover = false;
+      } else {
+        meta.activeFocus = false;
+      }
+      // 悬停与焦点任一仍激活，或条目已为常驻时，均不恢复倒计时或触发退出
+      if (meta.activeHover || meta.activeFocus || meta.duration <= 0) return;
       if (!meta.paused || meta.manuallyDismissed || meta.exitTimerId !== null) return;
       meta.paused = false;
       setEntries((prev) => prev.map((e) => (e.item.id === id ? { ...e, paused: false } : e)));

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { Suspense } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { App, PageErrorBoundary } from './App';
+import { App, lazyWithRetry, PageErrorBoundary } from './App';
 import { ApiError, api, setToken, TOKEN_HEADER } from './lib/api';
 import type { BootstrapResponse } from './types/api';
 
@@ -800,6 +801,7 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
   it('recovers PageErrorBoundary on page switch and Retry click', async () => {
     const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
+      let shouldThrow = true;
       const { rerender } = render(
         <PageErrorBoundary
           resetKey="displays"
@@ -808,15 +810,15 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
           copyLabel="Copy details"
           copiedLabel="Copied"
           copyFailedLabel="Copy failed"
-        >
-          <ThrowOnDemand shouldThrow={true} />
-        </PageErrorBoundary>,
+          renderContent={() => <ThrowOnDemand shouldThrow={shouldThrow} />}
+        />,
       );
 
       expect(screen.getByTestId('error-state')).toBeTruthy();
       expect(screen.getByText('Lazy chunk exploded')).toBeTruthy();
 
       // 切换页面（resetKey 改变）自动清空错误状态并恢复渲染
+      shouldThrow = false;
       rerender(
         <PageErrorBoundary
           resetKey="settings"
@@ -825,13 +827,13 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
           copyLabel="Copy details"
           copiedLabel="Copied"
           copyFailedLabel="Copy failed"
-        >
-          <ThrowOnDemand shouldThrow={false} />
-        </PageErrorBoundary>,
+          renderContent={() => <ThrowOnDemand shouldThrow={shouldThrow} />}
+        />,
       );
       expect(screen.getByTestId('recovered-page')).toBeTruthy();
 
-      // 再次抛错后点击 Retry 自愈
+      // 再次抛错后点击 Retry，由 renderContent 重新求值自愈
+      shouldThrow = true;
       rerender(
         <PageErrorBoundary
           resetKey="targets"
@@ -840,27 +842,67 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
           copyLabel="Copy details"
           copiedLabel="Copied"
           copyFailedLabel="Copy failed"
-        >
-          <ThrowOnDemand shouldThrow={true} />
-        </PageErrorBoundary>,
+          renderContent={() => <ThrowOnDemand shouldThrow={shouldThrow} />}
+        />,
       );
       expect(screen.getByTestId('error-state')).toBeTruthy();
-      rerender(
-        <PageErrorBoundary
-          resetKey="targets"
-          title="Failed to load"
-          retryLabel="Retry"
-          copyLabel="Copy details"
-          copiedLabel="Copied"
-          copyFailedLabel="Copy failed"
-        >
-          <ThrowOnDemand shouldThrow={false} />
-        </PageErrorBoundary>,
-      );
+      shouldThrow = false;
       fireEvent.click(
         within(screen.getByTestId('error-state')).getByRole('button', { name: 'Retry' }),
       );
       expect(screen.getByTestId('recovered-page')).toBeTruthy();
+    } finally {
+      consoleErr.mockRestore();
+    }
+  });
+
+  it('retries async lazyWithRetry import when clicking Retry inside PageErrorBoundary without parent rerender', async () => {
+    const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let attempts = 0;
+      const getPage = lazyWithRetry(async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error('Transient chunk load error');
+        }
+        return {
+          default: () => <div data-testid="async-recovered">Loaded on attempt {attempts}</div>,
+        };
+      });
+
+      render(
+        <PageErrorBoundary
+          resetKey="displays"
+          title="Failed to load"
+          retryLabel="Retry"
+          copyLabel="Copy details"
+          copiedLabel="Copied"
+          copyFailedLabel="Copy failed"
+          renderContent={() => {
+            const LazyComp = getPage();
+            return (
+              <Suspense fallback={<div data-testid="loading">Loading…</div>}>
+                <LazyComp />
+              </Suspense>
+            );
+          }}
+        />,
+      );
+
+      expect(await screen.findByTestId('error-state')).toBeTruthy();
+      expect(screen.getByText('Transient chunk load error')).toBeTruthy();
+      expect(attempts).toBe(1);
+
+      // 不触发父组件 rerender，仅点击 Retry：必须发起第 2 次 import() 并成功渲染健康页面
+      fireEvent.click(
+        within(screen.getByTestId('error-state')).getByRole('button', { name: 'Retry' }),
+      );
+      expect(await screen.findByTestId('async-recovered')).toBeTruthy();
+      expect(screen.getByTestId('async-recovered').textContent).toBe('Loaded on attempt 2');
+      expect(attempts).toBe(2);
+
+      // 成功后再次获取必须缓存同一 lazy 引用
+      expect(getPage()).toBe(getPage());
     } finally {
       consoleErr.mockRestore();
     }

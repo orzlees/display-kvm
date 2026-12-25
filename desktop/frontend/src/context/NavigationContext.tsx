@@ -167,8 +167,15 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
         return;
       }
       if (page === activePageRef.current) {
-        if (opts?.fromPopState && typeof window !== 'undefined') {
-          lastCommittedPathRef.current = window.location.pathname;
+        if (opts?.fromPopState) {
+          if (typeof window !== 'undefined') {
+            lastCommittedPathRef.current = window.location.pathname;
+          }
+          // 浏览器前进/后退回到当前活动页时，撤销挂起的页面切换守卫并清理回滚路径
+          if (pendingGuardRef.current?.kind === 'page') {
+            rollbackPathRef.current = null;
+            setPendingGuard(null);
+          }
         }
         return;
       }
@@ -177,7 +184,11 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
         commitPageChange(page, { skipHistoryPush: opts?.fromPopState });
         return;
       }
-      rollbackPathRef.current = opts?.fromPopState ? lastCommittedPathRef.current : null;
+      // popstate 守卫弹窗挂起期间若再触发非 popstate 导航（如 desktop:navigate），
+      // 保留既有 rollbackPathRef 以保证取消后仍可回滚至原页面路径。
+      if (opts?.fromPopState) {
+        rollbackPathRef.current = lastCommittedPathRef.current;
+      }
       setPendingGuard({
         kind: 'page',
         targetPage: page,
@@ -222,7 +233,6 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
         action();
         return;
       }
-      rollbackPathRef.current = null;
       setPendingGuard({
         kind: 'action',
         onProceed: action,
@@ -248,11 +258,16 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
       if (pending.kind === 'page') {
         commitPageChange(pending.targetPage);
       } else {
+        // 执行非导航动作仍停留在 activePage，若先前存在 popstate 挂起回滚路径需先回写地址栏
+        const rollbackPath = rollbackPathRef.current;
         rollbackPathRef.current = null;
+        if (rollbackPath) {
+          replaceHistoryPath(activePageRef.current, rollbackPath);
+        }
         pending.onProceed();
       }
     },
-    [commitPageChange],
+    [commitPageChange, replaceHistoryPath],
   );
 
   const discardAndProceed = useCallback(() => {

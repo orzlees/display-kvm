@@ -6,23 +6,48 @@ import { useAppShortcuts } from './hooks/useAppShortcuts';
 import { WorkbenchPage } from './pages/WorkbenchPage';
 import type { PageId } from './types/api';
 
-// 非首页 6 大页面按需懒加载分包，减小首屏 JS 体积；首页 Workbench 保持静态直出
-const DisplaysPage = lazy(() =>
+/**
+ * 可重试的懒加载工厂：成功时缓存同一 lazy 组件引用避免无谓卸载重挂；
+ * import() reject 时仅清理当前失败实例的缓存，确保下次渲染重建 lazy 实例发起重试。
+ */
+export function lazyWithRetry<T extends React.ComponentType<object>>(
+  factory: () => Promise<{ default: T }>,
+): () => React.LazyExoticComponent<T> {
+  let cached: React.LazyExoticComponent<T> | null = null;
+  return () => {
+    if (!cached) {
+      let instance: React.LazyExoticComponent<T> | null = null;
+      instance = lazy(() =>
+        factory().catch((err) => {
+          if (cached === instance) {
+            cached = null;
+          }
+          throw err;
+        }),
+      );
+      cached = instance;
+    }
+    return cached;
+  };
+}
+
+// 非首页 6 大页面按需懒加载分包并支持失败后重建重试；首页 Workbench 保持静态直出
+const getDisplaysPage = lazyWithRetry(() =>
   import('./pages/DisplaysPage').then((m) => ({ default: m.DisplaysPage })),
 );
-const TargetsPage = lazy(() =>
+const getTargetsPage = lazyWithRetry(() =>
   import('./pages/TargetsPage').then((m) => ({ default: m.TargetsPage })),
 );
-const AutomationPage = lazy(() =>
+const getAutomationPage = lazyWithRetry(() =>
   import('./pages/AutomationPage').then((m) => ({ default: m.AutomationPage })),
 );
-const HotkeysPage = lazy(() =>
+const getHotkeysPage = lazyWithRetry(() =>
   import('./pages/HotkeysPage').then((m) => ({ default: m.HotkeysPage })),
 );
-const DiagnosticsPage = lazy(() =>
+const getDiagnosticsPage = lazyWithRetry(() =>
   import('./pages/DiagnosticsPage').then((m) => ({ default: m.DiagnosticsPage })),
 );
-const SettingsPage = lazy(() =>
+const getSettingsPage = lazyWithRetry(() =>
   import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
 );
 
@@ -48,7 +73,7 @@ interface PageErrorBoundaryProps {
   copyLabel: string;
   copiedLabel: string;
   copyFailedLabel: string;
-  children: React.ReactNode;
+  renderContent: () => React.ReactNode;
 }
 
 interface PageErrorBoundaryState {
@@ -57,7 +82,7 @@ interface PageErrorBoundaryState {
 
 /**
  * 页面级极简错误边界：捕获懒加载分包失败或渲染异常，避免单页故障导致应用白屏；
- * 通过 key={activePage} / resetKey 保证切页与点击重试均可清空错误状态自愈。
+ * 通过 renderContent 回调在重试时重新求值重建 <Page /> 元素，配合 lazyWithRetry 发起新一次 import()。
  */
 export class PageErrorBoundary extends React.Component<
   PageErrorBoundaryProps,
@@ -95,7 +120,7 @@ export class PageErrorBoundary extends React.Component<
         />
       );
     }
-    return this.props.children;
+    return this.props.renderContent();
   }
 }
 
@@ -103,18 +128,30 @@ function renderActivePage(activePage: PageId) {
   switch (activePage) {
     case 'workbench':
       return <WorkbenchPage />;
-    case 'displays':
+    case 'displays': {
+      const DisplaysPage = getDisplaysPage();
       return <DisplaysPage />;
-    case 'targets':
+    }
+    case 'targets': {
+      const TargetsPage = getTargetsPage();
       return <TargetsPage />;
-    case 'automation':
+    }
+    case 'automation': {
+      const AutomationPage = getAutomationPage();
       return <AutomationPage />;
-    case 'hotkeys':
+    }
+    case 'hotkeys': {
+      const HotkeysPage = getHotkeysPage();
       return <HotkeysPage />;
-    case 'diagnostics':
+    }
+    case 'diagnostics': {
+      const DiagnosticsPage = getDiagnosticsPage();
       return <DiagnosticsPage />;
-    case 'settings':
+    }
+    case 'settings': {
+      const SettingsPage = getSettingsPage();
       return <SettingsPage />;
+    }
     default:
       return <WorkbenchPage />;
   }
@@ -146,13 +183,14 @@ function ActivePageView() {
       copyLabel={t('common.copy_details', 'Copy details')}
       copiedLabel={t('common.copied', 'Copied')}
       copyFailedLabel={t('common.copy_failed', 'Copy failed')}
-    >
-      <Suspense
-        fallback={<PageSkeleton variant={getSkeletonVariant(activePage)} label={loadingLabel} />}
-      >
-        {renderActivePage(activePage)}
-      </Suspense>
-    </PageErrorBoundary>
+      renderContent={() => (
+        <Suspense
+          fallback={<PageSkeleton variant={getSkeletonVariant(activePage)} label={loadingLabel} />}
+        >
+          {renderActivePage(activePage)}
+        </Suspense>
+      )}
+    />
   );
 }
 

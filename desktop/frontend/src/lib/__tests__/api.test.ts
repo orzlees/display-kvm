@@ -362,6 +362,30 @@ describe('API 客户端模块化拆分与核心传输契约', () => {
       code: 'permission_denied',
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 收到 403 authentication_failed 时若并发请求已刷新 sessionToken，跳过二次 bootstrap 直接携新令牌单次重发
+    fetchMock.mockReset();
+    setToken('tok-stale-sent');
+    let bootSkipCalls = 0;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url === '/api/v1/bootstrap') {
+        bootSkipCalls++;
+        return jsonResponse({ token: 'tok-unexpected' });
+      }
+      if (headers[TOKEN_HEADER] === 'tok-stale-sent') {
+        // 模拟另一并发请求已率先刷新全局 sessionToken
+        setToken('tok-already-refreshed');
+        return jsonResponse({ error: 'token expired', code: 'authentication_failed' }, 403);
+      }
+      expect(headers[TOKEN_HEADER]).toBe('tok-already-refreshed');
+      return jsonResponse({ view: { connected: true } });
+    });
+    const refreshedRes = await api.refresh();
+    expect(refreshedRes.view.connected).toBe(true);
+    expect(bootSkipCalls).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('displaysApi.bindDisplaysBatch 发送正确路径与载荷并返回 DisplaysStateResponse', async () => {

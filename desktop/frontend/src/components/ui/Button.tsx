@@ -21,7 +21,7 @@ const SIZE_CLASSES: Record<ButtonSize, string> = {
 
 const VARIANT_STYLES: Record<ButtonVariant, string> = {
   primary:
-    'bg-[var(--accent-solid)] text-[var(--text-inverse)] border border-transparent shadow-[var(--shadow-primary-btn)] hover:bg-[var(--accent-solid-hover)] active:bg-[var(--accent-active)]',
+    'bg-[var(--accent-solid)] text-[var(--text-inverse)] border border-transparent shadow-[var(--shadow-primary-btn)] hover:bg-[var(--accent-solid-hover)] active:bg-[var(--accent-solid-active)]',
   secondary:
     'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-default)] shadow-[var(--shadow-xs)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-strong)] active:bg-[var(--bg-surface-active)]',
   ghost:

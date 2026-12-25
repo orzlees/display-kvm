@@ -39,6 +39,7 @@
   --accent-active: #0649a6;
   --accent-solid: #0a66e6;
   --accent-solid-hover: #0857c5;
+  --accent-solid-active: #0649a6;
   --accent-soft: rgba(10, 102, 230, 0.11);
   --accent-border: rgba(10, 102, 230, 0.3);
 
@@ -126,12 +127,13 @@
   --border-default: rgba(255, 255, 255, 0.13);
   --border-strong: rgba(255, 255, 255, 0.22);
 
-  /* Accent（保留 --accent 原语义；实底主按钮专用 --accent-solid 4.68:1 / hover 5.62:1 满足 AA） */
+  /* Accent（保留 --accent 原语义；实底主按钮专用 --accent-solid 4.68:1 / hover 5.62:1 / active 6.69:1 满足 AA） */
   --accent: #3b8bff;
   --accent-hover: #539aff;
   --accent-active: #2a78eb;
   --accent-solid: #1d6fe8;
   --accent-solid-hover: #1862d4;
+  --accent-solid-active: #1557be;
   --accent-soft: rgba(59, 139, 255, 0.17);
   --accent-border: rgba(59, 139, 255, 0.4);
 

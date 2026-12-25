@@ -378,6 +378,45 @@ function RetryHarness({ refreshRef }: { refreshRef: { current: (() => Promise<vo
   );
 }
 
+function GuardProbe({
+  navRef,
+  guardRef,
+}: {
+  navRef: { current: ReturnType<typeof useNavigation> | null };
+  guardRef: { current: ReturnType<typeof useNavigationGuardUI> | null };
+}) {
+  const nav = useNavigation();
+  const guard = useNavigationGuardUI();
+  navRef.current = nav;
+  guardRef.current = guard;
+  useUnsavedDraftGuard({
+    id: 'settings-dirty',
+    dirty: true,
+    label: 'Settings',
+    onSave: async () => true,
+    onDiscard: () => {},
+  });
+  return <div data-testid="active-page">{nav.activePage}</div>;
+}
+
+function DaemonProbe({
+  reloadRef,
+  switchRef,
+}: {
+  reloadRef: { current: (() => Promise<void>) | null };
+  switchRef: { current: ((lang: 'zh-CN' | 'en') => Promise<void>) | null };
+}) {
+  const daemon = useDaemon();
+  const { setLanguage } = useI18n();
+  reloadRef.current = () => daemon.reloadBootstrap();
+  switchRef.current = (lang) => setLanguage(lang);
+  return (
+    <div data-testid="daemon-probe">
+      {String(daemon.loading)}|{String(daemon.reloading)}|{daemon.platform}
+    </div>
+  );
+}
+
 describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -1044,14 +1083,15 @@ describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
     expect(window.localStorage.getItem('displaykvm-locale')).toBe('en');
   });
 
-  it('useSyncedBaseline 在 dirty=true 时静默更新基线而不覆写本地草稿', () => {
+  it('useSyncedBaseline 在 dirty=true 时静默更新基线而不覆写本地草稿，并覆盖保存回流、dismissRemoteUpdate 与编辑回等于基线消警', () => {
     const { result, rerender } = renderHook(
-      ({ remote, dirty }) => useSyncedBaseline({ remote, dirty }),
+      ({ remote, dirty }: { remote: { name: string }; dirty?: boolean }) =>
+        useSyncedBaseline({ remote, dirty }),
       {
         initialProps: {
           remote: { name: 'A' },
           dirty: false,
-        },
+        } as { remote: { name: string }; dirty?: boolean },
       },
     );
 
@@ -1065,10 +1105,200 @@ describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
     expect(result.current.remoteUpdated).toBe(true);
     expect(result.current.isDirty).toBe(true);
 
+    // 1. 异值冲突后调用 dismissRemoteUpdate()：仅消除提示，保留本地草稿
+    act(() => {
+      result.current.dismissRemoteUpdate();
+    });
+    expect(result.current.remoteUpdated).toBe(false);
+    expect(result.current.draft).toEqual({ name: 'Local Edit' });
+    expect(result.current.baseline).toEqual({ name: 'Remote B' });
+
     act(() => {
       result.current.acceptRemote();
     });
     expect(result.current.draft).toEqual({ name: 'Remote B' });
     expect(result.current.remoteUpdated).toBe(false);
+
+    // 2. 本地保存回流收敛：remote 更新为与草稿相等值时同步基线并自动消警（isDirty === false）
+    rerender({ remote: { name: 'Remote B' }, dirty: undefined });
+    act(() => {
+      result.current.setDraft({ name: 'Saved C' });
+    });
+    expect(result.current.isDirty).toBe(true);
+    rerender({ remote: { name: 'Saved C' }, dirty: undefined });
+    expect(result.current.baseline).toEqual({ name: 'Saved C' });
+    expect(result.current.draft).toEqual({ name: 'Saved C' });
+    expect(result.current.remoteUpdated).toBe(false);
+    expect(result.current.isDirty).toBe(false);
+
+    // 3. 远端更新产生冲突后，本地草稿编辑回等于基线时自动消警
+    act(() => {
+      result.current.setDraft({ name: 'Draft D' });
+    });
+    rerender({ remote: { name: 'Remote E' }, dirty: undefined });
+    expect(result.current.remoteUpdated).toBe(true);
+    expect(result.current.isDirty).toBe(true);
+    act(() => {
+      result.current.setDraft({ name: 'Remote E' });
+    });
+    expect(result.current.isDirty).toBe(false);
+    expect(result.current.remoteUpdated).toBe(false);
+
+    // 4. 非受控干净状态下 remote 变化必须自动同步 draft 且不误报冲突
+    rerender({ remote: { name: 'Remote F' }, dirty: undefined });
+    expect(result.current.baseline).toEqual({ name: 'Remote F' });
+    expect(result.current.draft).toEqual({ name: 'Remote F' });
+    expect(result.current.isDirty).toBe(false);
+    expect(result.current.remoteUpdated).toBe(false);
+
+    // 5. 受控模式 dirty=true 触发 remoteUpdated=true 后，仅将 dirty 切回 false 自动消警
+    rerender({ remote: { name: 'Remote F' }, dirty: true });
+    rerender({ remote: { name: 'Remote G' }, dirty: true });
+    expect(result.current.remoteUpdated).toBe(true);
+    rerender({ remote: { name: 'Remote G' }, dirty: false });
+    expect(result.current.isDirty).toBe(false);
+    expect(result.current.remoteUpdated).toBe(false);
+  });
+
+  it('popstate 守卫弹窗挂起期间触发二次非 popstate 导航仍保留回滚路径，前进回原页则撤销守卫', async () => {
+    window.history.replaceState({ page: 'settings' }, '', '/settings');
+    const navRef: { current: ReturnType<typeof useNavigation> | null } = { current: null };
+    const guardRef: { current: ReturnType<typeof useNavigationGuardUI> | null } = {
+      current: null,
+    };
+
+    render(
+      <AppProvider initialPage="settings">
+        <GuardProbe navRef={navRef} guardRef={guardRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-page').textContent).toBe('settings');
+    });
+
+    // 浏览器后退至 /workbench，触发 popstate 守卫并记录 rollbackPath = /settings
+    act(() => {
+      window.history.pushState({ page: 'workbench' }, '', '/workbench');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(guardRef.current?.pendingGuard).toMatchObject({
+      kind: 'page',
+      targetPage: 'workbench',
+    });
+
+    // 弹窗挂起期间触发二次非 popstate 导航（displays），不得清空 rollbackPath
+    act(() => {
+      navRef.current?.navigate('displays');
+    });
+    expect(guardRef.current?.pendingGuard).toMatchObject({
+      kind: 'page',
+      targetPage: 'displays',
+    });
+
+    // 触发 requestGuardedAction 亦不得丢失 rollbackPath
+    const action = vi.fn();
+    act(() => {
+      navRef.current?.requestGuardedAction(action);
+    });
+    expect(guardRef.current?.pendingGuard?.kind).toBe('action');
+
+    // 点击取消后地址栏必须回滚至 /settings
+    act(() => {
+      guardRef.current?.cancelPendingGuard();
+    });
+    expect(window.location.pathname).toBe('/settings');
+    expect(guardRef.current?.pendingGuard).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+
+    // 再次后退挂起页面守卫后，浏览器前进回到当前活动页（/settings）应自动撤销守卫
+    act(() => {
+      window.history.pushState({ page: 'workbench' }, '', '/workbench');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(guardRef.current?.pendingGuard).toMatchObject({
+      kind: 'page',
+      targetPage: 'workbench',
+    });
+    act(() => {
+      window.history.pushState({ page: 'settings' }, '', '/settings');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(guardRef.current?.pendingGuard).toBeNull();
+  });
+
+  it('registerBootstrapListener 作废在途 bootstrap 时同步清除 loading/reloading，且 unknown 平台不覆盖既有推断平台', async () => {
+    const initialBoot = createMockBootstrap({ platform: 'darwin' });
+    const stalledReload = createDeferred<BootstrapResponse>();
+    const langBoot = createMockBootstrap({
+      platform: 'unknown',
+      language: { preference: 'en', locale: 'en', revision: 2, supported: ['zh-CN', 'en'] },
+      i18n: {
+        preference: 'en',
+        locale: 'en',
+        revision: 2,
+        messages: { 'nav.workbench': 'Workbench' },
+      },
+    });
+
+    vi.spyOn(api, 'bootstrap')
+      .mockResolvedValueOnce(initialBoot)
+      .mockImplementationOnce(() => stalledReload.promise)
+      .mockResolvedValueOnce(langBoot);
+    vi.spyOn(api, 'updateSettings').mockResolvedValue({
+      revision: 2,
+      version: '1',
+      loaded: true,
+      uncertain: false,
+      file_unknown: false,
+      theme: 'light',
+      language: 'en',
+      config_path: '',
+      active_config_path: '',
+      config_known: true,
+      profile_exists: true,
+      unsaved_document: false,
+      document_available: true,
+      service: { supported: false, known: true, enabled: false },
+      desktop: { supported: false, known: true, enabled: false },
+      can_pick: false,
+      can_save_file: true,
+      can_save: true,
+    });
+
+    const reloadRef: { current: (() => Promise<void>) | null } = { current: null };
+    const switchRef: { current: ((lang: 'zh-CN' | 'en') => Promise<void>) | null } = {
+      current: null,
+    };
+
+    render(
+      <AppProvider initialPage="workbench">
+        <DaemonProbe reloadRef={reloadRef} switchRef={switchRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('daemon-probe').textContent).toBe('false|false|darwin');
+    });
+
+    // 发起卡住的 reloadBootstrap 进入 reloading=true
+    let pendingReload!: Promise<void>;
+    act(() => {
+      pendingReload = reloadRef.current?.() ?? Promise.resolve();
+    });
+    expect(screen.getByTestId('daemon-probe').textContent).toBe('false|true|darwin');
+
+    // 语言切换完成并触发 registerBootstrapListener：作废旧 reload，同步清零 reloading，且 unknown 不覆写 darwin
+    await act(async () => {
+      await switchRef.current?.('en');
+    });
+    expect(screen.getByTestId('daemon-probe').textContent).toBe('false|false|darwin');
+
+    // 旧 reload 即使晚到结束也不得造成异常或覆盖状态
+    await act(async () => {
+      stalledReload.resolve(createMockBootstrap({ platform: 'linux' }));
+      await pendingReload;
+    });
+    expect(screen.getByTestId('daemon-probe').textContent).toBe('false|false|darwin');
   });
 });

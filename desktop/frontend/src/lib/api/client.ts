@@ -239,8 +239,10 @@ async function requestJSONInternal<T>(
     Accept: 'application/json',
   };
 
+  let sentToken: string | undefined;
   if (isMutating(method)) {
     const token = opts.skipTokenEnsure ? sessionToken : await ensureToken(opts.signal);
+    sentToken = token;
     if (token) {
       headers[TOKEN_HEADER] = token;
     }
@@ -320,6 +322,13 @@ async function requestJSONInternal<T>(
       response.status === 403 &&
       payload.code === 'authentication_failed'
     ) {
+      // 若并发请求已刷新 sessionToken，跳过二次重签直接携新令牌单次重发
+      if (sentToken !== undefined && sessionToken && sessionToken !== sentToken) {
+        if (opts.signal?.aborted) {
+          throw makeCanceledError(opts.signal);
+        }
+        return requestJSONInternal<T>(path, opts, true);
+      }
       await raceAbort(runSingleFlightReauth(), opts.signal);
       if (opts.signal?.aborted) {
         throw makeCanceledError(opts.signal);

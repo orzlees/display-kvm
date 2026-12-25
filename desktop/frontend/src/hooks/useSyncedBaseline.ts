@@ -28,6 +28,7 @@ export interface UseSyncedBaselineResult<T> {
   isDirty: boolean;
   remoteUpdated: boolean;
   acceptRemote: () => void;
+  dismissRemoteUpdate: () => void;
   resetToBaseline: () => void;
 }
 
@@ -57,16 +58,27 @@ export function useSyncedBaseline<T>({
 
   useEffect(() => {
     const eq = isEqualRef.current;
-    if (eq(remote, baselineRef.current)) {
+    const prevBaseline = baselineRef.current;
+    if (eq(remote, prevBaseline)) {
       return;
     }
+
+    // 必须在覆写 baselineRef.current 之前基于旧基线判定脏状态，避免非受控干净表单误判为冲突
     const isCurrentlyDirty =
       dirtyPropRef.current !== undefined
         ? dirtyPropRef.current
-        : !eq(draftRef.current, baselineRef.current);
+        : !eq(draftRef.current, prevBaseline);
 
     baselineRef.current = remote;
     setBaseline(remote);
+
+    // 若远端新快照与当前草稿相等，视作本地保存回流收敛：同步基线并消除远端变更提示。
+    if (eq(remote, draftRef.current)) {
+      draftRef.current = remote;
+      setDraftState(remote);
+      setRemoteUpdated(false);
+      return;
+    }
 
     if (isCurrentlyDirty) {
       setRemoteUpdated(true);
@@ -85,13 +97,6 @@ export function useSyncedBaseline<T>({
     });
   }, []);
 
-  const acceptRemote = useCallback(() => {
-    const latest = baselineRef.current;
-    draftRef.current = latest;
-    setDraftState(latest);
-    setRemoteUpdated(false);
-  }, []);
-
   const resetToBaseline = useCallback(() => {
     const latest = baselineRef.current;
     draftRef.current = latest;
@@ -99,7 +104,20 @@ export function useSyncedBaseline<T>({
     setRemoteUpdated(false);
   }, []);
 
+  const acceptRemote = resetToBaseline;
+
+  const dismissRemoteUpdate = useCallback(() => {
+    setRemoteUpdated(false);
+  }, []);
+
   const isDirty = dirty !== undefined ? dirty : !isEqual(draft, baseline);
+
+  // 非受控草稿编辑回等于基线，或受控 dirty 回到 false 时，自动消除 remoteUpdated（避免在 updater 内触发副作用）。
+  useEffect(() => {
+    if (!isDirty && remoteUpdated) {
+      setRemoteUpdated(false);
+    }
+  }, [isDirty, remoteUpdated]);
 
   return {
     baseline,
@@ -108,6 +126,7 @@ export function useSyncedBaseline<T>({
     isDirty,
     remoteUpdated,
     acceptRemote,
+    dismissRemoteUpdate,
     resetToBaseline,
   };
 }
