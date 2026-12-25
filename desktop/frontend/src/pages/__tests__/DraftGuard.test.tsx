@@ -4,6 +4,7 @@ import { App } from '../../App';
 import { setToken } from '../../lib/api';
 import type {
   BootstrapResponse,
+  DisplaysStateResponse,
   HistoryListResponse,
   HotkeysResponse,
   LoggingResponse,
@@ -11,6 +12,7 @@ import type {
   SchedulesStateResponse,
   SettingsResponse,
   TargetsStateResponse,
+  WorkbenchResponse,
 } from '../../types/api';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -20,47 +22,101 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function makeBootstrap(): BootstrapResponse {
+function makeWorkbench(
+  overrides?: Partial<WorkbenchResponse['view']>,
+  extra?: Pick<Partial<WorkbenchResponse>, 'groups' | 'displays'>,
+): WorkbenchResponse {
+  return {
+    view: {
+      generation: 1,
+      revision: 1,
+      connected: true,
+      connecting: false,
+      busy: false,
+      connectionMessage: 'Connected',
+      message: '',
+      selection: { kind: 'display', displayID: '', groupID: '', targetID: '', generation: 1 },
+      canSwitch: false,
+      blockedReason: '',
+      displays: [],
+      groups: [],
+      targets: [],
+      results: [],
+      requestID: '',
+      attemptTarget: '',
+      summary: '',
+      appearance: 'light',
+      trayMessage: '',
+      unconfiguredCount: 0,
+      ...overrides,
+    },
+    groups: extra?.groups ?? [],
+    displays: extra?.displays ?? [],
+    unconfigured_count: 0,
+    start_commands: [],
+  };
+}
+
+function makeBootstrap(options?: {
+  platform?: string;
+  locale?: string;
+  messages?: Record<string, string>;
+  workbench?: WorkbenchResponse;
+}): BootstrapResponse {
+  const locale = options?.locale ?? 'en';
   return {
     token: 'tok-guard',
-    platform: 'darwin',
+    platform: options?.platform ?? 'darwin',
     theme: 'light',
-    language: { preference: 'en', locale: 'en', revision: 1, supported: ['system', 'zh-CN', 'en'] },
-    i18n: { preference: 'en', locale: 'en', revision: 1, messages: {} },
+    language: { preference: locale, locale, revision: 1, supported: ['system', 'zh-CN', 'en'] },
+    i18n: { preference: locale, locale, revision: 1, messages: options?.messages ?? {} },
     daemon: { connected: true, connecting: false, busy: false, message: 'Connected' },
-    workbench: {
-      view: {
-        generation: 1,
-        revision: 1,
-        connected: true,
-        connecting: false,
-        busy: false,
-        connectionMessage: 'Connected',
-        message: '',
-        selection: { kind: 'display', displayID: '', groupID: '', targetID: '', generation: 1 },
-        canSwitch: false,
-        blockedReason: '',
-        displays: [],
-        groups: [],
-        targets: [],
-        results: [],
-        requestID: '',
-        attemptTarget: '',
-        summary: '',
-        appearance: 'light',
-        trayMessage: '',
-        unconfiguredCount: 0,
-      },
-      groups: [],
-      displays: [],
-      unconfigured_count: 0,
-      start_commands: [],
-    },
+    workbench: options?.workbench ?? makeWorkbench(),
     hotkeys: [],
   };
 }
 
-function makeTargetsState(): TargetsStateResponse {
+function makeDisplaysState(overrides?: Partial<DisplaysStateResponse>): DisplaysStateResponse {
+  return {
+    connected: true,
+    busy: false,
+    generation: 'gen-disp-1',
+    displays: [
+      {
+        id: 'disp-main',
+        name: 'Dell U2723QE',
+        identity: { manufacturer: 'DEL', serial: 'SN-1001', path: 'i2c-1' },
+        binding: { path: 'i2c-1' },
+        match_status: 'matched',
+        ddc_status: 'ok',
+        mapped_targets: ['tgt-1'],
+        calibrations: [],
+      },
+    ],
+    candidates: [
+      {
+        backend_id: 'cand-new',
+        name: 'Extra Display',
+        identity: { manufacturer: 'LG', serial: 'SN-2002', path: 'i2c-2' },
+        claimed: false,
+      },
+    ],
+    targets: [
+      {
+        id: 'tgt-1',
+        name: 'MacBook Pro',
+        inputs: [{ display_id: 'disp-main', scheme_id: 'in-1' }],
+      },
+    ],
+    input_schemes: [{ id: 'in-1', protocol: 'vcp', vcp_code: 0x60, value: 15 }],
+    input_presets: [],
+    can_scan: true,
+    can_bind: true,
+    ...overrides,
+  };
+}
+
+function makeTargetsState(overrides?: Partial<TargetsStateResponse>): TargetsStateResponse {
   return {
     connected: true,
     ready: true,
@@ -80,6 +136,7 @@ function makeTargetsState(): TargetsStateResponse {
     ],
     presence: { 'disp-1': { available: true, stale: false, reason: '' } },
     preview: { active: false, unknown: false, pending: false },
+    ...overrides,
   };
 }
 
@@ -597,5 +654,513 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
       expect(loggingSaves).toBe(1);
       expect(container.querySelector('[data-page="workbench"]')).not.toBeNull();
     });
+  });
+
+  it('guards Displays page for port form and candidate drafts and refreshes workbench after Save & Leave', async () => {
+    let displaysState = makeDisplaysState();
+    let schemeSaves = 0;
+    let workbenchFetches = 0;
+    let latestWorkbench = makeWorkbench(
+      {
+        revision: 1,
+        targets: [{ id: 'tgt-1', name: 'Old Target' }],
+      },
+      {
+        groups: [
+          {
+            id: 'grp-1',
+            name: 'Desk Pair',
+            display_ids: ['disp-main'],
+            targets: [
+              {
+                target_id: 'tgt-1',
+                target_name: 'Old Target',
+                ready: true,
+                display_count: 1,
+              },
+            ],
+          },
+        ],
+        displays: [
+          {
+            id: 'disp-main',
+            name: 'Dell U2723QE',
+            available: true,
+            reason: '',
+            selected: false,
+            targets: [],
+          },
+        ],
+      },
+    );
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') {
+        return jsonResponse(makeBootstrap({ workbench: latestWorkbench }));
+      }
+      if (url === '/api/v1/displays' && method === 'GET') {
+        return jsonResponse(displaysState);
+      }
+      if (url === '/api/v1/displays/probe-all' && method === 'POST') {
+        return jsonResponse(displaysState);
+      }
+      if (url === '/api/v1/displays/disp-main/schemes' && method === 'POST') {
+        schemeSaves += 1;
+        displaysState = {
+          ...displaysState,
+          input_schemes: [
+            ...displaysState.input_schemes,
+            { id: 'in-2', protocol: 'vcp', vcp_code: 0x60, value: 18 },
+          ],
+        };
+        latestWorkbench = makeWorkbench(
+          {
+            revision: 5,
+            canSwitch: true,
+            targets: [{ id: 'tgt-1', name: 'Refreshed Display Target v5' }],
+            displays: [
+              {
+                id: 'disp-main',
+                name: 'Dell U2723QE',
+                available: true,
+                reason: '',
+                selected: false,
+              },
+            ],
+          },
+          {
+            groups: [
+              {
+                id: 'grp-1',
+                name: 'Desk Pair',
+                display_ids: ['disp-main'],
+                targets: [
+                  {
+                    target_id: 'tgt-1',
+                    target_name: 'Refreshed Display Target v5',
+                    ready: true,
+                    display_count: 1,
+                  },
+                ],
+              },
+            ],
+            displays: [
+              {
+                id: 'disp-main',
+                name: 'Dell U2723QE',
+                available: true,
+                reason: '',
+                selected: false,
+                targets: [],
+              },
+            ],
+          },
+        );
+        return jsonResponse(displaysState);
+      }
+      if (url === '/api/v1/workbench' && method === 'GET') {
+        workbenchFetches += 1;
+        return jsonResponse(latestWorkbench);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { container } = render(<App initialPage="displays" />);
+
+    const portNameInput = (await waitFor(() => {
+      const el = document.getElementById('port-name-input');
+      if (!(el instanceof HTMLInputElement)) throw new Error('port-name-input not mounted');
+      return el;
+    })) as HTMLInputElement;
+
+    // 1. 端口表单脏态：侧栏点击拦截 -> 取消留原页并保留草稿
+    fireEvent.change(portNameInput, { target: { value: 'HDMI Draft' } });
+    blurActiveElement();
+    fireEvent.click(navButton('workbench'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unsaved-draft-guard-modal')).toBeTruthy();
+    });
+    expect((screen.getByTestId('draft-guard-save') as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByTestId('draft-guard-cancel'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('unsaved-draft-guard-modal')).toBeNull();
+    });
+    expect(container.querySelector('[data-page="displays"]')).not.toBeNull();
+    expect((document.getElementById('port-name-input') as HTMLInputElement).value).toBe(
+      'HDMI Draft',
+    );
+
+    // 2. 候选纳管草稿脏态：Save & Leave 应禁用，放弃修改后可切页
+    fireEvent.click(container.querySelector('[data-candidate-item="cand-new"] button') as Element);
+    const candNameInput = (await waitFor(() => {
+      const el = document.getElementById('candidate-display-name');
+      if (!(el instanceof HTMLInputElement)) throw new Error('candidate-display-name not mounted');
+      return el;
+    })) as HTMLInputElement;
+    fireEvent.change(candNameInput, { target: { value: 'Side Display Draft' } });
+    blurActiveElement();
+
+    fireEvent.click(navButton('workbench'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unsaved-draft-guard-modal')).toBeTruthy();
+    });
+    expect((screen.getByTestId('draft-guard-save') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId('draft-guard-discard'));
+    await waitFor(() => {
+      expect(container.querySelector('[data-page="workbench"]')).not.toBeNull();
+    });
+
+    // 3. 切回显示器页并编辑端口表单 -> Save & Leave 保存并卸载后触发顶层工作台刷新
+    fireEvent.click(navButton('displays'));
+    const reloadedPortInput = (await waitFor(() => {
+      const el = document.getElementById('port-name-input');
+      if (!(el instanceof HTMLInputElement)) throw new Error('port-name-input not reloaded');
+      return el;
+    })) as HTMLInputElement;
+    expect(reloadedPortInput.value).toBe('');
+    fireEvent.change(reloadedPortInput, { target: { value: 'USB-C Work' } });
+    blurActiveElement();
+
+    fireEvent.keyDown(window, { key: '1', metaKey: true });
+    await waitFor(() => {
+      expect(screen.getByTestId('unsaved-draft-guard-modal')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('draft-guard-save'));
+
+    await waitFor(() => {
+      expect(schemeSaves).toBe(1);
+      expect(container.querySelector('[data-page="workbench"]')).not.toBeNull();
+      expect(workbenchFetches).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText('Refreshed Display Target v5')).toBeTruthy();
+      expect(screen.queryByText('Old Target')).toBeNull();
+    });
+  });
+
+  it('refreshes top-level workbench after Targets Save & Leave and blocks Save & Leave on validation failure', async () => {
+    let targetsState = makeTargetsState({
+      targets: [
+        {
+          id: 'tgt-1',
+          name: 'MacBook Pro',
+          inputs: [{ display_id: 'disp-1', scheme_id: 'dp-15' }],
+        },
+        {
+          id: 'tgt-2',
+          name: 'Windows PC',
+          inputs: [{ display_id: 'disp-1', scheme_id: 'dp-15' }],
+        },
+      ],
+    });
+    let saveCalls = 0;
+    let workbenchFetches = 0;
+    let latestWorkbench = makeWorkbench(
+      {
+        revision: 1,
+        targets: [{ id: 'tgt-1', name: 'Old Targets Snapshot' }],
+      },
+      {
+        groups: [
+          {
+            id: 'grp-1',
+            name: 'Desk Pair',
+            display_ids: ['disp-1'],
+            targets: [
+              {
+                target_id: 'tgt-1',
+                target_name: 'Old Targets Snapshot',
+                ready: true,
+                display_count: 1,
+              },
+            ],
+          },
+        ],
+        displays: [
+          {
+            id: 'disp-1',
+            name: 'Left Monitor',
+            available: true,
+            reason: '',
+            selected: false,
+            targets: [],
+          },
+        ],
+      },
+    );
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') {
+        return jsonResponse(makeBootstrap({ workbench: latestWorkbench }));
+      }
+      if (url === '/api/v1/targets' && method === 'GET') {
+        return jsonResponse(targetsState);
+      }
+      if (url === '/api/v1/targets/save' && method === 'POST') {
+        saveCalls += 1;
+        const body = JSON.parse(String(init?.body)) as { targets: TargetsStateResponse['targets'] };
+        targetsState = {
+          ...targetsState,
+          revision: targetsState.revision + 1,
+          targets: body.targets,
+        };
+        latestWorkbench = makeWorkbench(
+          {
+            revision: 9,
+            canSwitch: true,
+            targets: body.targets.map((item) => ({ id: item.id, name: item.name })),
+          },
+          {
+            groups: [
+              {
+                id: 'grp-1',
+                name: 'Desk Pair',
+                display_ids: ['disp-1'],
+                targets: body.targets.map((item) => ({
+                  target_id: item.id,
+                  target_name: item.name,
+                  ready: true,
+                  display_count: 1,
+                })),
+              },
+            ],
+            displays: [
+              {
+                id: 'disp-1',
+                name: 'Left Monitor',
+                available: true,
+                reason: '',
+                selected: false,
+                targets: [],
+              },
+            ],
+          },
+        );
+        return jsonResponse(targetsState);
+      }
+      if (url === '/api/v1/workbench' && method === 'GET') {
+        workbenchFetches += 1;
+        return jsonResponse(latestWorkbench);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { container } = render(<App initialPage="targets" />);
+
+    const secondInput = (await screen.findByDisplayValue('Windows PC')) as HTMLInputElement;
+
+    // 1. 重名校验失败 -> 点击 Save & Leave 阻断切页、留在原页并保留脏草稿与内联告警
+    fireEvent.change(secondInput, { target: { value: 'MacBook Pro' } });
+    blurActiveElement();
+
+    fireEvent.click(navButton('workbench'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unsaved-draft-guard-modal')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('draft-guard-save'));
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('alert').length).toBeGreaterThan(0);
+    });
+    expect(saveCalls).toBe(0);
+    expect(container.querySelector('[data-page="targets"]')).not.toBeNull();
+    expect(screen.getAllByDisplayValue('MacBook Pro').length).toBe(2);
+
+    // 2. 修正为唯一名称后再次 Save & Leave -> 成功切页且卸载后刷新顶层工作台
+    const inputs = screen.getAllByDisplayValue('MacBook Pro') as HTMLInputElement[];
+    fireEvent.change(inputs[1], { target: { value: 'Linux Workstation' } });
+    blurActiveElement();
+
+    fireEvent.click(navButton('workbench'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unsaved-draft-guard-modal')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('draft-guard-save'));
+
+    await waitFor(() => {
+      expect(saveCalls).toBe(1);
+      expect(container.querySelector('[data-page="workbench"]')).not.toBeNull();
+      expect(workbenchFetches).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText('Linux Workstation')).toBeTruthy();
+      expect(screen.queryByText('Old Targets Snapshot')).toBeNull();
+    });
+  });
+
+  it('blocks Hotkeys Save & Leave when displays scope has zero selected displays', async () => {
+    const hotkeysState = makeHotkeysResponse();
+    let saveCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/hotkeys' && method === 'GET') return jsonResponse(hotkeysState);
+      if (url === '/api/v1/hotkeys' && method === 'PUT') {
+        saveCalls += 1;
+        return jsonResponse(hotkeysState);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { container } = render(<App initialPage="hotkeys" />);
+
+    await waitFor(() => {
+      const addBtn = screen.getByRole('button', { name: 'Add Hotkey' }) as HTMLButtonElement;
+      expect(addBtn.disabled).toBe(false);
+    });
+
+    // 切换作用域至 displays，再取消唯一自动选中的显示器，形成 0 屏脏草稿
+    fireEvent.click(screen.getByRole('radio', { name: 'Displays' }));
+    const dispChip = await screen.findByRole('button', { name: 'Left Monitor' });
+    expect(dispChip.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(dispChip);
+    await waitFor(() => {
+      expect(screen.getByText('Select at least one display before saving.')).toBeTruthy();
+    });
+
+    fireEvent.click(navButton('workbench'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unsaved-draft-guard-modal')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('draft-guard-save'));
+
+    await waitFor(() => {
+      expect(screen.getByText('Select at least one display for hk-work.')).toBeTruthy();
+    });
+    expect(saveCalls).toBe(0);
+    expect(container.querySelector('[data-page="hotkeys"]')).not.toBeNull();
+    expect(screen.getByText('Select at least one display before saving.')).toBeTruthy();
+  });
+
+  describe('Cross-platform 800px narrow window bilingual layout matrix', () => {
+    const longHardwarePath = `dev-${'pci0000:00-i2c-14-edid-0x50-'.repeat(5)}`.slice(0, 120);
+    const originalInnerWidth = window.innerWidth;
+
+    const matrix = [
+      { platform: 'darwin', locale: 'en', ddcLabel: 'DDC Error' },
+      { platform: 'darwin', locale: 'zh-CN', ddcLabel: 'DDC 错误' },
+      { platform: 'windows', locale: 'en', ddcLabel: 'DDC Error' },
+      { platform: 'windows', locale: 'zh-CN', ddcLabel: 'DDC 错误' },
+      { platform: 'linux', locale: 'en', ddcLabel: 'DDC Error' },
+      { platform: 'linux', locale: 'zh-CN', ddcLabel: 'DDC 错误' },
+    ] as const;
+
+    afterEach(() => {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: originalInnerWidth,
+      });
+    });
+
+    it.each(matrix)(
+      'renders responsive wrap and break-all classes for $platform / $locale at 800px with unsupported hotkeys and DDC error',
+      async ({ platform, locale, ddcLabel }) => {
+        Object.defineProperty(window, 'innerWidth', {
+          configurable: true,
+          writable: true,
+          value: 800,
+        });
+        expect(longHardwarePath.length).toBe(120);
+        expect(longHardwarePath.includes(' ')).toBe(false);
+
+        const messages: Record<string, string> =
+          locale === 'zh-CN'
+            ? {
+                'displays.ddc.error': 'DDC 错误',
+                'displays.configured': '已配置显示器',
+                'hotkeys.status.unsupported': '不支持',
+              }
+            : {
+                'displays.ddc.error': 'DDC Error',
+                'displays.configured': 'Configured Displays',
+                'hotkeys.status.unsupported': 'Unsupported',
+              };
+
+        const displaysState = makeDisplaysState({
+          displays: [
+            {
+              id: 'disp-err',
+              name: 'Studio Monitor',
+              identity: { manufacturer: 'DEL', serial: 'SN-ERR', path: longHardwarePath },
+              binding: { path: longHardwarePath },
+              match_status: 'matched',
+              ddc_status: 'error',
+              ddc_message: 'I2C timeout',
+              mapped_targets: ['tgt-1'],
+              calibrations: [],
+            },
+          ],
+          candidates: [],
+        });
+
+        const targetsState = makeTargetsState();
+        const hotkeysState: HotkeysResponse = {
+          ...makeHotkeysResponse(),
+          supported: false,
+          statuses: [
+            {
+              id: 'hk-work',
+              accelerator: 'Cmd+Shift+1',
+              enabled: true,
+              state: 'unsupported',
+              reason: 'Global hotkeys unavailable on this session',
+            },
+          ],
+        };
+
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          const method = init?.method || 'GET';
+          if (url === '/api/v1/bootstrap') {
+            return jsonResponse(makeBootstrap({ platform, locale, messages }));
+          }
+          if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(displaysState);
+          if (url === '/api/v1/displays/probe-all' && method === 'POST') {
+            return jsonResponse(displaysState);
+          }
+          if (url === '/api/v1/targets' && method === 'GET') return jsonResponse(targetsState);
+          if (url === '/api/v1/hotkeys' && method === 'GET') return jsonResponse(hotkeysState);
+          return jsonResponse({});
+        }) as typeof fetch;
+
+        const { container } = render(<App initialPage="displays" />);
+
+        // DisplaysPage: DDC error 徽标 + 120 字符硬件路径胶囊 max-w-full break-all + 顶部操作组 flex-wrap
+        const badge = await screen.findByTestId('display-ddc-badge');
+        expect(document.documentElement.dataset.platform).toBe(platform);
+        expect(container.querySelector('[data-platform]')?.getAttribute('data-platform')).toBe(
+          platform,
+        );
+        expect(badge.textContent).toContain(ddcLabel);
+        const pathChip = await screen.findByText(longHardwarePath);
+        expect(pathChip.className).toContain('max-w-full');
+        expect(pathChip.className).toContain('break-all');
+        const displaysPage = container.querySelector('[data-page="displays"]');
+        expect(displaysPage?.querySelector('h1')?.closest('.flex-wrap')).not.toBeNull();
+        expect(displaysPage?.querySelector('.flex-wrap.items-center.gap-2')).not.toBeNull();
+
+        // TargetsPage: 顶部操作组与 GroupsCard 操作区 flex-wrap
+        fireEvent.click(navButton('targets'));
+        await waitFor(() => {
+          expect(container.querySelector('[data-page="targets"]')).not.toBeNull();
+        });
+        const targetsPage = container.querySelector('[data-page="targets"]');
+        expect(targetsPage?.querySelector('h1')?.closest('.flex-wrap')).not.toBeNull();
+        expect(targetsPage?.querySelector('.flex-wrap.items-center.gap-2')).not.toBeNull();
+
+        // HotkeysPage: supported: false 状态正常展示并保留告警与 flex-wrap 布局
+        fireEvent.click(navButton('hotkeys'));
+        await waitFor(() => {
+          expect(container.querySelector('[data-page="hotkeys"]')).not.toBeNull();
+          expect(screen.getByText('Global hotkeys unavailable on this session')).toBeTruthy();
+        });
+        const hotkeysPage = container.querySelector('[data-page="hotkeys"]');
+        expect(hotkeysPage?.querySelector('h1')?.closest('.flex-wrap')).not.toBeNull();
+        expect(hotkeysPage?.querySelector('.flex-wrap')).not.toBeNull();
+      },
+    );
   });
 });
