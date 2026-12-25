@@ -10,10 +10,78 @@
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOKit/usb/IOUSBHostFamilyDefinitions.h>
 #include <errno.h>
+#include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/* 进程级高水位单调棘轮：跟进正向校时，免疫NTP墙钟回拨。不改动bridge_darwin.h结构体ABI。 */
+static pthread_mutex_t dk_clock_mu = PTHREAD_MUTEX_INITIALIZER;
+static int dk_clock_init = 0;
+static struct timespec dk_last_wall;
+static struct timespec dk_last_mono;
+
+static int dk_ts_cmp(struct timespec a, struct timespec b) {
+    if (a.tv_sec != b.tv_sec) return a.tv_sec < b.tv_sec ? -1 : 1;
+    if (a.tv_nsec != b.tv_nsec) return a.tv_nsec < b.tv_nsec ? -1 : 1;
+    return 0;
+}
+
+static struct timespec dk_ts_add_ns(struct timespec base, int64_t delta_ns) {
+    struct timespec out = base;
+    int64_t sec = delta_ns / 1000000000LL;
+    int64_t nsec = delta_ns % 1000000000LL;
+    out.tv_sec += sec;
+    out.tv_nsec += (long)nsec;
+    if (out.tv_nsec >= 1000000000L) {
+        out.tv_sec += 1;
+        out.tv_nsec -= 1000000000L;
+    } else if (out.tv_nsec < 0) {
+        out.tv_sec -= 1;
+        out.tv_nsec += 1000000000L;
+    }
+    return out;
+}
+
+static int64_t dk_ts_delta_mono_ns(struct timespec now, struct timespec prev) {
+    if (dk_ts_cmp(now, prev) <= 0) return 1;
+    int64_t sec_diff = (int64_t)(now.tv_sec - prev.tv_sec);
+    int64_t nsec_diff = (int64_t)(now.tv_nsec - prev.tv_nsec);
+    if (nsec_diff < 0) {
+        sec_diff -= 1;
+        nsec_diff += 1000000000LL;
+    }
+    if (sec_diff > (INT64_MAX - nsec_diff) / 1000000000LL) {
+        return INT64_MAX;
+    }
+    int64_t total = sec_diff * 1000000000LL + nsec_diff;
+    return total > 0 ? total : 1;
+}
+
+static int dk_next_observed(struct timespec *observed) {
+    struct timespec wall;
+    struct timespec mono;
+    if (clock_gettime(CLOCK_REALTIME, &wall) != 0) return -1;
+    if (clock_gettime(CLOCK_MONOTONIC, &mono) != 0) return -1;
+    pthread_mutex_lock(&dk_clock_mu);
+    if (!dk_clock_init) {
+        dk_clock_init = 1;
+        dk_last_wall = wall;
+        dk_last_mono = mono;
+        *observed = wall;
+    } else {
+        int64_t delta_m = dk_ts_delta_mono_ns(mono, dk_last_mono);
+        struct timespec floor = dk_ts_add_ns(dk_last_wall, delta_m);
+        struct timespec next = dk_ts_cmp(wall, floor) >= 0 ? wall : floor;
+        dk_last_wall = next;
+        dk_last_mono = mono;
+        *observed = next;
+    }
+    pthread_mutex_unlock(&dk_clock_mu);
+    return 0;
+}
 
 struct DKSource {
     CFRunLoopRef loop;
@@ -40,8 +108,12 @@ static void dk_set_error(DKError *error, int code, int native_code, const char *
     snprintf(error->message, sizeof(error->message), "%s", message);
 }
 
+static int dk_is_permission_error(IOReturn result) {
+    return result == kIOReturnNotPrivileged || result == kIOReturnNotPermitted;
+}
+
 static void dk_set_io_error(DKError *error, IOReturn result, const char *message) {
-    int code = (result == kIOReturnNotPrivileged || result == kIOReturnNotPermitted)
+    int code = dk_is_permission_error(result)
         ? DK_ERROR_PERMISSION : DK_ERROR_IO;
     dk_set_error(error, code, (int)result, message);
 }
@@ -52,33 +124,36 @@ static void dk_release_object(io_object_t object, DKError *error) {
     if (result != kIOReturnSuccess) dk_set_io_error(error, result, "释放IOKit对象失败");
 }
 
-static int dk_number(io_registry_entry_t entry, CFStringRef key, uint16_t *out, DKError *error) {
+static int dk_number(io_registry_entry_t entry, CFStringRef key, uint16_t *out) {
     CFTypeRef property = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
     int64_t value = 0;
     int valid = property != NULL && CFGetTypeID(property) == CFNumberGetTypeID()
         && CFNumberGetValue((CFNumberRef)property, kCFNumberSInt64Type, &value)
         && value >= 0 && value <= UINT16_MAX;
     if (property != NULL) CFRelease(property);
-    if (!valid) {
-        dk_set_error(error, DK_ERROR_IO, 0, "USB设备缺少有效的厂商或产品编号");
-        return -1;
-    }
+    if (!valid) return 1;
     *out = (uint16_t)value;
     return 0;
 }
 
+/* 返回0成功，1表示单设备瞬时脱离或缺少VID/PID已跳过（不写error），-1表示权限等致命错误。 */
 static int dk_read_device(io_registry_entry_t entry, DKDevice *device, DKError *error) {
     memset(device, 0, sizeof(*device));
     IOReturn result = IORegistryEntryGetRegistryEntryID(entry, &device->registry_id);
     if (result != kIOReturnSuccess) {
-        dk_set_io_error(error, result, "读取USB注册表实例编号失败");
-        return -1;
+        if (dk_is_permission_error(result)) {
+            dk_set_io_error(error, result, "读取USB注册表实例编号失败");
+            return -1;
+        }
+        return 1;
     }
-    if (dk_number(entry, CFSTR(kUSBHostMatchingPropertyVendorID), &device->vendor_id, error) != 0
-        || dk_number(entry, CFSTR(kUSBHostMatchingPropertyProductID), &device->product_id, error) != 0) return -1;
+    if (dk_number(entry, CFSTR(kUSBHostMatchingPropertyVendorID), &device->vendor_id) != 0
+        || dk_number(entry, CFSTR(kUSBHostMatchingPropertyProductID), &device->product_id) != 0) {
+        return 1;
+    }
 
     /* 序列号允许缺失或重复，不能代替本轮注册表实例编号。不能截断后伪装成另一个
-     * 有效序列号；异常类型或超长值明确失败，避免规则匹配获得错误身份。 */
+     * 有效序列号；异常类型或超长值清空为未知，避免错误身份或因单设备连坐整机监听。 */
     CFTypeRef serial = IORegistryEntryCreateCFProperty(entry,
         CFSTR(kUSBHostDevicePropertySerialNumberString), kCFAllocatorDefault, 0);
     if (serial != NULL) {
@@ -86,15 +161,17 @@ static int dk_read_device(io_registry_entry_t entry, DKDevice *device, DKError *
             && CFStringGetCString((CFStringRef)serial, device->serial, sizeof(device->serial), kCFStringEncodingUTF8);
         CFRelease(serial);
         if (!valid) {
-            dk_set_error(error, DK_ERROR_IO, 0, "USB序列号不是可完整读取的字符串");
-            return -1;
+            device->serial[0] = '\0';
         }
     }
     io_string_t path;
     result = IORegistryEntryGetPath(entry, kIOServicePlane, path);
     if (result != kIOReturnSuccess) {
-        dk_set_io_error(error, result, "读取USB注册表路径失败");
-        return -1;
+        if (dk_is_permission_error(result)) {
+            dk_set_io_error(error, result, "读取USB注册表路径失败");
+            return -1;
+        }
+        return 1;
     }
     snprintf(device->path, sizeof(device->path), "%s", path);
     return 0;
@@ -109,7 +186,7 @@ static void dk_enqueue(DKSource *source, int kind, const DKDevice *device) {
         return;
     }
     struct timespec observed;
-    if (clock_gettime(CLOCK_REALTIME, &observed) != 0) {
+    if (dk_next_observed(&observed) != 0) {
         dk_set_error(&source->fatal, DK_ERROR_IO, errno, "读取原生通知观测时间失败");
         return;
     }
@@ -131,7 +208,10 @@ static void dk_usb_added(void *context, io_iterator_t iterator) {
     while ((entry = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
         if (!source->initialising && source->fatal.code == 0) {
             DKDevice device;
-            if (dk_read_device(entry, &device, &source->fatal) == 0) dk_enqueue(source, DK_USB_ADDED, &device);
+            /* 返回1表示单设备瞬时异常已跳过；仅-1会写入source->fatal中止监听。 */
+            if (dk_read_device(entry, &device, &source->fatal) == 0) {
+                dk_enqueue(source, DK_USB_ADDED, &device);
+            }
         }
         dk_release_object(entry, &source->fatal);
     }
@@ -151,6 +231,8 @@ static void dk_usb_removed(void *context, io_iterator_t iterator) {
                 /* 终止对象的属性可能已撤销，Go侧按实例编号读取本轮缓存，不能再读设备身份。 */
                 dk_enqueue(source, DK_USB_REMOVED, &device);
             } else {
+                /* 无法取得registry_id时Go侧无法从devices中剔除对应条目；保持致命以触发重订阅补扫，
+                 * 避免静默吞错导致devices泄漏已拔出设备（权限码亦须致命）。 */
                 dk_set_io_error(&source->fatal, result, "读取已移除USB实例编号失败");
             }
         }
@@ -348,27 +430,36 @@ int dk_scan(DKSource *source, DKDevice **devices, size_t *count, DKError *error)
      * 返回后Go对账并固定本轮基线，不把IOIterator当作硬件事务快照。 */
     dk_pump_pending(source);
     while ((entry = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
+        if (error->code != 0 || source->fatal.code != 0) {
+            /* 即使已发生致命错误，也耗尽迭代器并释放每个取出的对象。 */
+            dk_release_object(entry, error);
+            continue;
+        }
         DKDevice device;
         int read_result = dk_read_device(entry, &device, error);
         dk_release_object(entry, error);
-        if (read_result != 0 || error->code != 0) break;
+        if (read_result < 0 || error->code != 0) continue;
+        if (read_result > 0) {
+            /* 单设备瞬时脱离或缺少VID/PID仅跳过该条目，不中止整机初扫。 */
+            dk_pump_pending(source);
+            continue;
+        }
         if (length == DK_MAX_DEVICES) {
             dk_set_error(error, DK_ERROR_OVERFLOW, 0, "USB初扫设备数量超过有限容量");
-            break;
+            continue;
         }
         if (length == capacity) {
             size_t next = capacity == 0 ? 16 : capacity * 2;
             DKDevice *resized = realloc(list, next * sizeof(*list));
             if (resized == NULL) {
                 dk_set_error(error, DK_ERROR_IO, errno, "分配USB初扫列表失败");
-                break;
+                continue;
             }
             list = resized;
             capacity = next;
         }
         list[length++] = device;
         dk_pump_pending(source);
-        if (source->fatal.code != 0) break;
     }
     /* IOIteratorNext返回零也可能表示失效，不能误判成完整的空枚举。
      * 扫描不完整时明确失败，由调用者重启这一轮，而不是返回USBKnown=true。 */

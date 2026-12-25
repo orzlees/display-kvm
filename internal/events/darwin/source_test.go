@@ -3,11 +3,14 @@ package darwin
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/orzlee/displayKvm/internal/automation"
+	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -421,5 +424,261 @@ func TestNativePollFailureInvalidatesCurrentSnapshot(t *testing.T) {
 	}
 	if _, err := s.Snapshot(context.Background()); !errors.Is(err, failure) {
 		t.Fatalf("原生故障后仍泄漏旧基线: %v", err)
+	}
+}
+
+func withProcessClock(t *testing.T, wallFn, monoFn func() time.Time) {
+	t.Helper()
+	processClock.mu.Lock()
+	savedInit := processClock.init
+	savedWall := processClock.lastWall
+	savedMono := processClock.lastMono
+	savedWallFn := processClock.wallNow
+	savedMonoFn := processClock.monoNow
+	processClock.init = false
+	processClock.lastWall = time.Time{}
+	processClock.lastMono = time.Time{}
+	processClock.wallNow = wallFn
+	processClock.monoNow = monoFn
+	processClock.mu.Unlock()
+	t.Cleanup(func() {
+		processClock.mu.Lock()
+		processClock.init = savedInit
+		processClock.lastWall = savedWall
+		processClock.lastMono = savedMono
+		processClock.wallNow = savedWallFn
+		processClock.monoNow = savedMonoFn
+		processClock.mu.Unlock()
+	})
+}
+
+func TestMonotonicClampingOnWallClockRollback(t *testing.T) {
+	baseWall := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	withProcessClock(t, func() time.Time { return baseWall }, nil)
+
+	f := newFakeSubscription()
+	initialResumeAt := baseWall.Add(-5 * time.Second)
+	f.initial = []notification{{Kind: model.EventResume, ObservedAt: initialResumeAt}}
+	s := fakeSource(f)
+	out := make(chan model.Event, 8)
+	cancel, result := startRun(t, s, out)
+	baseline := getSnapshot(t, s)
+
+	// 初扫首条唤醒保留原观测时间。
+	firstResume := getEvent(t, out)
+	if firstResume.Kind != model.EventResume || !firstResume.ObservedAt.Equal(initialResumeAt) {
+		t.Fatalf("初扫首条唤醒未保留原观测时间: got=%v want=%v", firstResume.ObservedAt, initialResumeAt)
+	}
+
+	// 同路径回拨与连续回拨：USB事件严格>baseline.ObservedAt且递增；后续EventResume严格递增。
+	dev := usbDevice(42, "rollback-sn")
+	f.changes <- []notification{
+		{Kind: model.EventResume, ObservedAt: initialResumeAt.Add(-time.Second)},
+		{Kind: model.EventResume, ObservedAt: initialResumeAt},
+		{Kind: model.EventUSBAdded, Device: dev, ObservedAt: baseline.ObservedAt.Add(-2 * time.Second)},
+		{Kind: model.EventUSBRemoved, Device: nativeDevice{ID: 42}, ObservedAt: baseline.ObservedAt},
+		{Kind: model.EventUSBAdded, Device: dev, ObservedAt: baseline.ObservedAt.Add(-time.Millisecond)},
+	}
+	r2, r3 := getEvent(t, out), getEvent(t, out)
+	if !r2.ObservedAt.After(firstResume.ObservedAt) || !r3.ObservedAt.After(r2.ObservedAt) {
+		t.Fatalf("连续回拨EventResume未严格递增: r1=%v r2=%v r3=%v", firstResume.ObservedAt, r2.ObservedAt, r3.ObservedAt)
+	}
+	u1, u2, u3 := getEvent(t, out), getEvent(t, out), getEvent(t, out)
+	if !u1.ObservedAt.After(baseline.ObservedAt) || !u2.ObservedAt.After(u1.ObservedAt) || !u3.ObservedAt.After(u2.ObservedAt) {
+		t.Fatalf("连续回拨USB事件未严格大于基线且递增: baseline=%v u1=%v u2=%v u3=%v",
+			baseline.ObservedAt, u1.ObservedAt, u2.ObservedAt, u3.ObservedAt)
+	}
+	cancel()
+	runResult(t, result)
+}
+
+func TestWallClockRollbackAcrossSourcesAndForwardJump(t *testing.T) {
+	baseWall := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	baseMono := time.Now()
+	var currentWall atomic.Int64
+	var currentMono atomic.Int64
+	currentWall.Store(baseWall.UnixNano())
+	currentMono.Store(0)
+	withProcessClock(t,
+		func() time.Time { return time.Unix(0, currentWall.Load()).UTC() },
+		func() time.Time { return baseMono.Add(time.Duration(currentMono.Load())) },
+	)
+
+	s1 := fakeSource(newFakeSubscription())
+	c1, r1 := startRun(t, s1, make(chan model.Event, 4))
+	prevBaseline := getSnapshot(t, s1)
+	c1()
+	runResult(t, r1)
+
+	// 模拟NTP回拨10秒后重建第二个Source（模拟Rescan）。
+	currentWall.Store(baseWall.Add(-10 * time.Second).UnixNano())
+	currentMono.Store(int64(5 * time.Millisecond))
+	s2 := fakeSource(newFakeSubscription())
+	c2, r2 := startRun(t, s2, make(chan model.Event, 4))
+	nextBaseline := getSnapshot(t, s2)
+	if !nextBaseline.ObservedAt.After(prevBaseline.ObservedAt) {
+		t.Fatalf("墙钟回拨后新Source基线倒退: prev=%v next=%v", prevBaseline.ObservedAt, nextBaseline.ObservedAt)
+	}
+	c2()
+	runResult(t, r2)
+
+	// 正向校时1小时应当跟进。
+	forwardWall := baseWall.Add(time.Hour)
+	currentWall.Store(forwardWall.UnixNano())
+	currentMono.Store(int64(10 * time.Millisecond))
+	s3 := fakeSource(newFakeSubscription())
+	c3, r3 := startRun(t, s3, make(chan model.Event, 4))
+	forwardBaseline := getSnapshot(t, s3)
+	if !forwardBaseline.ObservedAt.Equal(forwardWall) {
+		t.Fatalf("正向校时未跟进: got=%v want=%v", forwardBaseline.ObservedAt, forwardWall)
+	}
+	c3()
+	runResult(t, r3)
+}
+
+func TestMonotonicClockObservePreservesBatchIntervalsAndLiftsRollback(t *testing.T) {
+	var c monotonicClock
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	monoBase := time.Now()
+	offset := int64(0)
+	c.monoNow = func() time.Time { return monoBase.Add(time.Duration(offset)) }
+
+	// 零值原样返回，保留缺时间戳校验。
+	if !c.observe(time.Time{}).IsZero() {
+		t.Fatal("零时间戳不应被伪造")
+	}
+
+	// 50ms批内递增事件必须原样保留时间间隔，不得压缩至poll返回时刻。
+	t1 := base
+	t2 := base.Add(20 * time.Millisecond)
+	t3 := base.Add(45 * time.Millisecond)
+	offset = int64(50 * time.Millisecond)
+	if got := c.observe(t1); !got.Equal(t1) {
+		t.Fatalf("批内首条被偏移: got=%v want=%v", got, t1)
+	}
+	if got := c.observe(t2); !got.Equal(t2) {
+		t.Fatalf("批内第二条被压缩: got=%v want=%v", got, t2)
+	}
+	if got := c.observe(t3); !got.Equal(t3) {
+		t.Fatalf("批内第三条被压缩: got=%v want=%v", got, t3)
+	}
+
+	// 跨源回拨（tc < lastWall）应当抬升并严格递增。
+	offset = int64(60 * time.Millisecond)
+	lifted1 := c.observe(base.Add(-time.Second))
+	if !lifted1.After(t3) {
+		t.Fatalf("跨源回拨未抬升: got=%v last=%v", lifted1, t3)
+	}
+	offset = int64(60 * time.Millisecond) // 相同mono时刻仍须至少+1ns
+	lifted2 := c.observe(base.Add(-2 * time.Second))
+	if !lifted2.After(lifted1) {
+		t.Fatalf("连续跨源回拨未严格递增: lifted1=%v lifted2=%v", lifted1, lifted2)
+	}
+}
+
+func TestCapabilitiesFilterFieldsAlignWithRuleValidation(t *testing.T) {
+	caps := eventCapabilities(true, true, "", "")
+	byKind := make(map[model.EventKind]model.EventCapability, len(caps))
+	for _, c := range caps {
+		if err := c.Validate(); err != nil {
+			t.Fatalf("能力声明违反公共契约: %+v %v", c, err)
+		}
+		byKind[c.Kind] = c
+	}
+	wantFields := map[model.EventKind][]string{
+		model.EventUSBAdded:   {"source", "usb.vendor_id", "usb.product_id", "usb.serial", "usb.path"},
+		model.EventUSBRemoved: {"source", "usb.vendor_id", "usb.product_id", "usb.serial", "usb.path"},
+		model.EventResume:     {"source"},
+	}
+	for kind, want := range wantFields {
+		got, ok := byKind[kind]
+		if !ok || !got.Available || !reflect.DeepEqual(got.FilterFields, want) {
+			t.Fatalf("事件 %s 筛选字段与跨包契约不一致: got=%+v want=%v", kind, got, want)
+		}
+	}
+	if session := byKind[model.EventSessionStarted]; session.Available || session.Reason == "" {
+		t.Fatalf("SessionStarted能力声明异常: %+v", session)
+	}
+	// 确认返回的FilterFields为独立拷贝（使用单独调用，不污染byKind）。
+	mutated := eventCapabilities(true, true, "", "")
+	mutated[0].FilterFields[0] = "mutated"
+	again := eventCapabilities(true, true, "", "")
+	if again[0].FilterFields[0] != "source" {
+		t.Fatalf("FilterFields切片被共享修改: %v", again[0].FilterFields)
+	}
+
+	cfg := config.Config{
+		Version:      config.CurrentVersion,
+		Displays:     []model.Display{{ID: "main", Name: "主屏"}},
+		InputSchemes: []model.InputScheme{{ID: "dp", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 15}},
+		Targets:      []model.Target{{ID: "pc", Inputs: []model.TargetInput{{DisplayID: "main", SchemeID: "dp"}}}},
+	}
+	vid, pid := uint16(0x1234), uint16(0x5678)
+	rules := []automation.Rule{
+		{
+			ID: "usb-add", Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventUSBAdded,
+				Source: "darwin",
+				USB:    &automation.USBMatch{VendorID: &vid, ProductID: &pid, Serial: "SN1", Path: "IOService:/AppleUSB"},
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+		{
+			ID: "usb-rm", Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventUSBRemoved,
+				Source: "darwin",
+				USB:    &automation.USBMatch{VendorID: &vid, ProductID: &pid, Serial: "SN1", Path: "IOService:/AppleUSB"},
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+		{
+			ID: "resume", Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventResume,
+				Source: "darwin",
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+	}
+	if err := automation.ValidateRules(cfg, rules); err != nil {
+		t.Fatalf("按Darwin FilterFields构造的规则未通过automation.ValidateRules: %v", err)
+	}
+	for _, rule := range rules {
+		cap := byKind[rule.When.Kind]
+		allowed := make(map[string]bool, len(cap.FilterFields))
+		for _, field := range cap.FilterFields {
+			allowed[field] = true
+		}
+		used := make([]string, 0, len(cap.FilterFields))
+		if rule.When.Source != "" {
+			used = append(used, "source")
+		}
+		if rule.When.Name != "" {
+			used = append(used, "name")
+		}
+		if usb := rule.When.USB; usb != nil {
+			if usb.VendorID != nil {
+				used = append(used, "usb.vendor_id")
+			}
+			if usb.ProductID != nil {
+				used = append(used, "usb.product_id")
+			}
+			if usb.Serial != "" {
+				used = append(used, "usb.serial")
+			}
+			if usb.Path != "" {
+				used = append(used, "usb.path")
+			}
+		}
+		for _, field := range used {
+			if !allowed[field] {
+				t.Fatalf("规则 %s 使用字段 %s 未包含在能力 FilterFields=%v 中", rule.ID, field, cap.FilterFields)
+			}
+		}
+		if len(used) != len(cap.FilterFields) {
+			t.Fatalf("规则 %s 未覆盖全部 FilterFields: used=%v cap=%v", rule.ID, used, cap.FilterFields)
+		}
 	}
 }

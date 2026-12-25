@@ -98,9 +98,10 @@ func (n *nativeSubscription) poll(ctx context.Context, wait time.Duration) ([]no
 		default:
 			return nil, model.NewError(model.CodeTransport, "IOKit桥接返回未知通知", nil)
 		}
+		observed := processClock.observe(time.Unix(int64(value.observed_seconds), int64(value.observed_nanoseconds)).UTC())
 		result = append(result, notification{
 			Kind: kind, Device: copyNativeDevice(value.device),
-			ObservedAt: time.Unix(int64(value.observed_seconds), int64(value.observed_nanoseconds)).UTC(),
+			ObservedAt: observed,
 		})
 	}
 	return result, nil

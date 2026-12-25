@@ -27,6 +27,85 @@ type Snapshot = struct {
 
 const deliveryCapacity = 64
 
+// monotonicClock维护进程级高水位单调棘轮：
+//   - now()主动取时（ΔM=max(1,M-M_last), T=max(W,W_last+ΔM)），供baseline.ObservedAt使用，跟进正向校时且免疫NTP回拨；
+//   - observe(tc)对齐外部采样时间戳：tc>=W_last时原样保留tc并推进水位，避免50ms批内早先事件被压缩到poll返回时刻或偏移初扫首条EventResume。
+type monotonicClock struct {
+	mu       sync.Mutex
+	init     bool
+	lastWall time.Time
+	lastMono time.Time
+	wallNow  func() time.Time
+	monoNow  func() time.Time
+}
+
+var processClock monotonicClock
+
+func (c *monotonicClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var wall, mono time.Time
+	if c.wallNow == nil && c.monoNow == nil {
+		t := time.Now()
+		wall, mono = t.UTC(), t
+	} else {
+		wallFn, monoFn := c.wallNow, c.monoNow
+		if wallFn == nil {
+			wallFn = time.Now
+		}
+		if monoFn == nil {
+			monoFn = time.Now
+		}
+		wall, mono = wallFn().UTC(), monoFn()
+	}
+	if !c.init {
+		c.init = true
+		c.lastWall = wall
+		c.lastMono = mono
+		return wall
+	}
+	deltaM := mono.Sub(c.lastMono)
+	if deltaM < time.Nanosecond {
+		deltaM = time.Nanosecond
+	}
+	floor := c.lastWall.Add(deltaM)
+	next := wall
+	if next.Before(floor) {
+		next = floor
+	}
+	c.lastWall = next
+	c.lastMono = mono
+	return next
+}
+
+func (c *monotonicClock) observe(tc time.Time) time.Time {
+	if tc.IsZero() {
+		return tc
+	}
+	tc = tc.UTC()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	monoFn := c.monoNow
+	if monoFn == nil {
+		monoFn = time.Now
+	}
+	mono := monoFn()
+	if !c.init || !tc.Before(c.lastWall) {
+		c.init = true
+		c.lastWall = tc
+		c.lastMono = mono
+		return tc
+	}
+	deltaM := mono.Sub(c.lastMono)
+	if deltaM < time.Nanosecond {
+		deltaM = time.Nanosecond
+	}
+	next := c.lastWall.Add(deltaM)
+	c.lastWall = next
+	c.lastMono = mono
+	return next
+}
+
 type nativeDevice struct {
 	ID  uint64
 	USB model.USBDevice
@@ -260,7 +339,7 @@ func (s *Source) listen(ctx context.Context, state *runState, out chan<- model.E
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	baseline := Snapshot{ObservedAt: time.Now().UTC(), USBKnown: usb}
+	baseline := Snapshot{ObservedAt: processClock.now(), USBKnown: usb}
 	ids := make([]uint64, 0, len(devices))
 	for id := range devices {
 		ids = append(ids, id)
@@ -279,6 +358,8 @@ func (s *Source) listen(ctx context.Context, state *runState, out chan<- model.E
 		"usb_devices", len(baseline.USBDevices),
 		"resume_available", resume,
 	)
+	var lastResumeAt time.Time
+	var lastUSBAt time.Time
 	changes := resumes
 	for {
 		for _, change := range changes {
@@ -288,6 +369,24 @@ func (s *Source) listen(ctx context.Context, state *runState, out chan<- model.E
 			}
 			if !publish {
 				continue
+			}
+			if event.Kind == model.EventResume {
+				// 初扫首条唤醒保留原生观测时间以守护既有一致性契约；后续唤醒严格递增防回拨倒退。
+				if !lastResumeAt.IsZero() && !event.ObservedAt.After(lastResumeAt) {
+					event.ObservedAt = lastResumeAt.Add(time.Nanosecond)
+				}
+				lastResumeAt = event.ObservedAt
+			} else if event.Kind == model.EventUSBAdded || event.Kind == model.EventUSBRemoved {
+				// 基线后USB事件下界取max(baseline.ObservedAt, lastUSBAt)并严格大于下界，
+				// 避免命中automation/state.go:78 stale或:104-109同刻rescan_required。
+				floor := baseline.ObservedAt
+				if lastUSBAt.After(floor) {
+					floor = lastUSBAt
+				}
+				if !event.ObservedAt.After(floor) {
+					event.ObservedAt = floor.Add(time.Nanosecond)
+				}
+				lastUSBAt = event.ObservedAt
 			}
 			slog.Debug("macOS事件来源投递系统事件",
 				"source", s.Name(),
