@@ -3,18 +3,20 @@ package automation
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
-func (e *Engine) decision(index int, event *model.Event, reason string) Decision {
+func decisionFromSnapshot(ruleID string, action model.SwitchRequest, scope []model.DisplayID, event *model.Event, reason string) Decision {
 	decision := Decision{
-		RuleID:     e.rules[index].ID,
+		RuleID:     ruleID,
 		Reason:     reason,
-		Request:    cloneRequest(e.rules[index].Action),
-		DisplayIDs: append([]model.DisplayID(nil), e.scopes[index]...),
+		Request:    cloneRequest(action),
+		DisplayIDs: append([]model.DisplayID(nil), scope...),
 	}
 	if event != nil {
 		decision.EventID = event.ID
@@ -22,8 +24,16 @@ func (e *Engine) decision(index int, event *model.Event, reason string) Decision
 	return decision
 }
 
+func (e *Engine) decision(ruleID string, event *model.Event, reason string) Decision {
+	idx, ok := e.ruleIndex[ruleID]
+	if !ok {
+		return decisionFromSnapshot(ruleID, model.SwitchRequest{}, nil, event, reason)
+	}
+	return decisionFromSnapshot(ruleID, e.rules[idx].Action, e.scopes[ruleID], event, reason)
+}
+
 func (e *Engine) recordCandidate(pending candidate, reason string, request model.SwitchRequest, result *model.SwitchResult, err error) {
-	decision := e.decision(pending.index, pending.event, reason)
+	decision := e.decision(pending.ruleID, pending.event, reason)
 	if request.ID != "" {
 		decision.Request = cloneRequest(request)
 	}
@@ -36,55 +46,83 @@ func (e *Engine) recordCandidate(pending candidate, reason string, request model
 	})
 }
 
+func (e *Engine) recordJob(job switchJob, reason string, result *model.SwitchResult, err error) {
+	action := job.action
+	if job.request.ID != "" {
+		action = job.request
+	}
+	decision := decisionFromSnapshot(job.ruleID, action, job.scope, job.candidate.event, reason)
+	e.addRecord(Record{
+		Trigger:  job.candidate.trigger,
+		Event:    job.candidate.event,
+		Decision: decision,
+		Result:   result,
+		Error:    operationError(err, "自动化动作失败"),
+	})
+}
+
 func operationError(err error, message string) *model.Error {
 	if err == nil {
 		return nil
 	}
-	return model.NewError(model.CodeOf(err), message, err)
+	detail := message
+	var classified *model.Error
+	// 仅拼接通过 Validate() 的公开 *model.Error.Message；普通错误仍只输出固定文案防泄密。
+	if errors.As(err, &classified) && classified != nil && classified.Validate() == nil {
+		detail = message + ": " + strings.TrimSpace(classified.Message)
+	}
+	return model.NewError(model.CodeOf(err), detail, err)
 }
 
 func (e *Engine) addRecord(record Record) {
 	record.At = e.clock.Now()
 	record = cloneRecord(record)
-	if len(e.records) == recordLimit {
-		copy(e.records, e.records[1:])
-		e.records[len(e.records)-1] = record
-	} else {
-		e.records = append(e.records, record)
+	if e.records == nil {
+		e.records = make([]Record, recordLimit)
 	}
+	if e.recordLen == recordLimit {
+		// 显式清零淘汰位释放指针引用，避免环形槽长期滞留旧证据对象。
+		e.records[e.recordHead] = Record{}
+		e.records[e.recordHead] = record
+		e.recordHead = (e.recordHead + 1) % recordLimit
+		return
+	}
+	idx := (e.recordHead + e.recordLen) % recordLimit
+	e.records[idx] = record
+	e.recordLen++
 }
 
 // adjudicate 由真实分发和只读预览共用，只输出判定、不改变任何候选。
 // 即使高优先级正在冷却或防抖，也保留本轮声明，禁止旁落到低优先级相反动作。
-func (e *Engine) adjudicate(pendingByRule map[int]candidate, state usbState, now time.Time) []adjudication {
+func (e *Engine) adjudicate(pendingByRule map[string]candidate, state usbState, now time.Time) []adjudication {
 	claimed := make(map[model.DisplayID]bool)
 	var results []adjudication
-	for index := range e.rules {
-		pending, exists := pendingByRule[index]
+	for _, rule := range e.rules {
+		pending, exists := pendingByRule[rule.ID]
 		if !exists {
 			continue
 		}
-		if !candidateValid(state, e.rules[index], pending.event) {
+		if !candidateValid(state, rule, pending.event) {
 			results = append(results, adjudication{pending, "state_changed"})
 			continue
 		}
 		conflict := false
-		for _, id := range e.scopes[index] {
+		for _, id := range e.scopes[rule.ID] {
 			conflict = conflict || claimed[id]
 		}
 		if conflict {
 			results = append(results, adjudication{pending, "conflict"})
 			continue
 		}
-		for _, id := range e.scopes[index] {
+		for _, id := range e.scopes[rule.ID] {
 			claimed[id] = true
 		}
-		reason := e.blocked(index, now)
-		if reason == "" {
-			reason = "ready"
-			if pending.wait.remaining(now) > 0 {
-				reason = "pending"
-			}
+		// 先判 pending.wait 再判 blocked，防止防抖未结束时被冷却或 in_flight 提前丢弃或错报。
+		reason := "ready"
+		if pending.wait.remaining(now) > 0 {
+			reason = "pending"
+		} else if blocked := e.blocked(rule.ID, now); blocked != "" {
+			reason = blocked
 		}
 		results = append(results, adjudication{pending, reason})
 	}
@@ -96,17 +134,43 @@ func (e *Engine) ready(now time.Time) ([]switchJob, time.Duration) {
 	next := time.Duration(-1)
 	for _, result := range e.adjudicate(e.pending, e.state, now) {
 		pending, reason := result.candidate, result.reason
-		index := pending.index
+		ruleID := pending.ruleID
 		if reason == "pending" {
 			if remaining := pending.wait.remaining(now); next < 0 || remaining < next {
 				next = remaining
 			}
 			continue
 		}
-		delete(e.pending, index)
+		idx, exists := e.ruleIndex[ruleID]
+		if !exists {
+			delete(e.pending, ruleID)
+			continue
+		}
+		rule := e.rules[idx]
+		if (reason == "in_flight" || reason == "cooldown") && rule.When.USBPresent != nil {
+			// 状态规则阻塞期保留候选：in_flight 依赖 <-completed 唤醒（禁设 0ms 定时），
+			// cooldown 仅对正剩余时长取跨规则最小值设定时。
+			if reason == "cooldown" {
+				if rem := e.cooldownRemaining(ruleID, now); rem > 0 && (next < 0 || rem < next) {
+					next = rem
+				}
+			}
+			if pending.lastBlocked != reason {
+				pending.lastBlocked = reason
+				e.pending[ruleID] = pending
+				slog.Debug("自动化规则裁决暂被阻塞，保留状态候选",
+					"rule_id", ruleID,
+					"reason", reason,
+					"trigger", pending.trigger,
+				)
+				e.recordCandidate(pending, reason, model.SwitchRequest{}, nil, nil)
+			}
+			continue
+		}
+		delete(e.pending, ruleID)
 		if reason != "ready" {
 			slog.Debug("自动化规则裁决未触发",
-				"rule_id", e.rules[index].ID,
+				"rule_id", ruleID,
 				"reason", reason,
 				"trigger", pending.trigger,
 			)
@@ -115,15 +179,17 @@ func (e *Engine) ready(now time.Time) ([]switchJob, time.Duration) {
 		}
 		var randomID [16]byte
 		if _, err := rand.Read(randomID[:]); err != nil {
-			slog.Error("生成自动化切屏请求ID失败", "rule_id", e.rules[index].ID, "error", err)
+			slog.Error("生成自动化切屏请求ID失败", "rule_id", ruleID, "error", err)
 			e.recordCandidate(pending, "rejected", model.SwitchRequest{}, nil, model.NewError(model.CodeInternal, "生成自动化请求ID失败", err))
 			continue
 		}
-		request := cloneRequest(e.rules[index].Action)
+		scope := append([]model.DisplayID(nil), e.scopes[ruleID]...)
+		action := cloneRequest(rule.Action)
+		request := cloneRequest(rule.Action)
 		request.ID = model.RequestID("automation-" + hex.EncodeToString(randomID[:]))
-		until := localDelay{now, time.Duration(e.rules[index].CooldownMillis) * time.Millisecond}
-		e.ruleUntil[index], e.inFlight[index] = until, true
-		for _, id := range e.scopes[index] {
+		until := localDelay{now, time.Duration(rule.CooldownMillis) * time.Millisecond}
+		e.ruleUntil[ruleID], e.inFlight[ruleID] = until, true
+		for _, id := range scope {
 			e.displayUntil[id], e.busy[id] = until, true
 		}
 		eventID := ""
@@ -131,35 +197,48 @@ func (e *Engine) ready(now time.Time) ([]switchJob, time.Duration) {
 			eventID = pending.event.ID
 		}
 		slog.Info("自动化规则触发并提交切屏请求",
-			"rule_id", e.rules[index].ID,
+			"rule_id", ruleID,
 			"event_id", eventID,
 			"request_id", request.ID,
 			"target_id", request.TargetID,
-			"displays", len(e.scopes[index]),
+			"displays", len(scope),
 			"trigger", pending.trigger,
 		)
-		e.recordCandidate(pending, "submitted", request, nil, nil)
-		jobs = append(jobs, switchJob{candidate: pending, request: request})
+		job := switchJob{
+			candidate: pending,
+			request:   request,
+			ruleID:    ruleID,
+			action:    action,
+			scope:     scope,
+		}
+		e.recordJob(job, "submitted", nil, nil)
+		jobs = append(jobs, job)
 	}
 	return jobs, next
 }
 
-func (e *Engine) blocked(index int, now time.Time) string {
-	if e.inFlight[index] {
+// cooldownRemaining 取规则自身与作用域内各屏冷却剩余的正时长最大值。
+func (e *Engine) cooldownRemaining(ruleID string, now time.Time) time.Duration {
+	maxRem := e.ruleUntil[ruleID].remaining(now)
+	for _, id := range e.scopes[ruleID] {
+		if rem := e.displayUntil[id].remaining(now); rem > maxRem {
+			maxRem = rem
+		}
+	}
+	return maxRem
+}
+
+func (e *Engine) blocked(ruleID string, now time.Time) string {
+	if e.inFlight[ruleID] {
 		return "in_flight"
 	}
-	for _, id := range e.scopes[index] {
+	for _, id := range e.scopes[ruleID] {
 		if e.busy[id] {
 			return "in_flight"
 		}
 	}
-	if e.ruleUntil[index].remaining(now) > 0 {
+	if e.cooldownRemaining(ruleID, now) > 0 {
 		return "cooldown"
-	}
-	for _, id := range e.scopes[index] {
-		if e.displayUntil[id].remaining(now) > 0 {
-			return "cooldown"
-		}
 	}
 	return ""
 }
@@ -182,7 +261,7 @@ func (e *Engine) Preview(event model.Event) ([]Decision, error) {
 		if !changed {
 			rejected = reason
 		}
-	} else {
+	} else if event.Kind != model.EventCustom {
 		key := event.Source + "\x00" + string(event.Kind) + "\x00" + event.Name
 		if at, exists := e.namedAt[key]; exists && !event.ObservedAt.After(at) {
 			rejected = "stale"
@@ -192,17 +271,19 @@ func (e *Engine) Preview(event model.Event) ([]Decision, error) {
 		state.known = false
 	}
 	now := e.clock.Now()
-	trial := make(map[int]candidate, len(e.pending))
-	for index, pending := range e.pending {
-		trial[index] = pending
+	trial := make(map[string]candidate, len(e.pending))
+	for ruleID, pending := range e.pending {
+		trial[ruleID] = pending
 	}
+	posByID := make(map[string]int, len(e.rules))
 	decisions := make([]Decision, 0, len(e.rules))
 	for index, rule := range e.rules {
+		posByID[rule.ID] = index
 		reason := "no_match"
 		matches := eventMatches(rule.When, &event)
 		if rule.When.USBPresent != nil {
 			matches = isUSB(&event) && state.condition(rule.When)
-			if matches && e.stateMatches[index] {
+			if matches && e.stateMatches[rule.ID] {
 				matches, reason = false, "unchanged_state"
 			}
 			if !state.known {
@@ -214,14 +295,17 @@ func (e *Engine) Preview(event model.Event) ([]Decision, error) {
 		} else if rejected != "" {
 			reason = rejected
 		} else if matches {
-			trial[index] = candidate{index: index, event: &event, trigger: "preview", wait: localDelay{now, time.Duration(rule.DebounceMillis) * time.Millisecond}}
+			trial[rule.ID] = candidate{ruleID: rule.ID, event: &event, trigger: "preview", wait: localDelay{now, time.Duration(rule.DebounceMillis) * time.Millisecond}}
 		}
-		decisions = append(decisions, e.decision(index, &event, reason))
+		decisions = append(decisions, e.decision(rule.ID, &event, reason))
 	}
 	if rejected == "" {
 		for _, result := range e.adjudicate(trial, state, now) {
-			index := result.candidate.index
-			decisions[index] = e.decision(index, result.candidate.event, result.reason)
+			pos, ok := posByID[result.candidate.ruleID]
+			if !ok {
+				continue
+			}
+			decisions[pos] = e.decision(result.candidate.ruleID, result.candidate.event, result.reason)
 		}
 	}
 	return decisions, nil

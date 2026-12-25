@@ -2,6 +2,7 @@ package automation
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sort"
 	"sync"
@@ -56,10 +57,33 @@ func (t localTimer) C() <-chan time.Time                { return t.timer.C }
 func (t localTimer) Stop()                              { t.timer.Stop() }
 
 type candidate struct {
-	index   int
-	event   *model.Event
-	trigger string
-	wait    localDelay
+	ruleID      string
+	event       *model.Event
+	trigger     string
+	wait        localDelay
+	lastBlocked string
+}
+
+type stringRing struct {
+	items []string
+	head  int
+	count int
+}
+
+func (r *stringRing) push(limit int, key string) (string, bool) {
+	if r.items == nil {
+		r.items = make([]string, limit)
+	}
+	if r.count == limit {
+		evicted := r.items[r.head]
+		r.items[r.head] = key
+		r.head = (r.head + 1) % limit
+		return evicted, true
+	}
+	idx := (r.head + r.count) % limit
+	r.items[idx] = key
+	r.count++
+	return "", false
 }
 
 // 时长始终与本地起点比较，不构造未来墙钟时间。time.Time.Add 在极长合法时长下
@@ -86,6 +110,9 @@ func (d localDelay) remaining(now time.Time) time.Duration {
 type switchJob struct {
 	candidate candidate
 	request   model.SwitchRequest
+	ruleID    string
+	action    model.SwitchRequest
+	scope     []model.DisplayID
 }
 
 type adjudication struct {
@@ -94,6 +121,7 @@ type adjudication struct {
 }
 
 type scanOutcome struct {
+	seq      uint64
 	baseline daemon.Baseline
 	err      error
 }
@@ -105,24 +133,27 @@ type Engine struct {
 	runtime      daemon.AutomationRuntime
 	config       config.Config
 	rules        []Rule
-	scopes       [][]model.DisplayID
+	ruleIndex    map[string]int
+	scopes       map[string][]model.DisplayID
 	clock        engineClock
 	started      bool
 	state        usbState
-	pending      map[int]candidate
-	inFlight     map[int]bool
+	pending      map[string]candidate
+	inFlight     map[string]bool
 	busy         map[model.DisplayID]bool
-	ruleUntil    map[int]localDelay
+	ruleUntil    map[string]localDelay
 	displayUntil map[model.DisplayID]localDelay
-	stateMatches map[int]bool
+	stateMatches map[string]bool
 	seen         map[string]bool
-	seenOrder    []string
+	seenOrder    stringRing
 	namedAt      map[string]time.Time
-	namedOrder   []string
+	namedOrder   stringRing
 	scanning     bool
 	scanAgain    bool
 	buffered     []model.Event
 	records      []Record
+	recordHead   int
+	recordLen    int
 }
 
 func New(rt daemon.AutomationRuntime, cfg config.Config, rules []Rule) (*Engine, error) {
@@ -130,37 +161,101 @@ func New(rt daemon.AutomationRuntime, cfg config.Config, rules []Rule) (*Engine,
 		return nil, model.NewError(model.CodeInvalidConfig, "自动化需要后台事件、切换和新轮次补扫钩子", nil)
 	}
 	cfg, rules = cloneConfig(cfg), cloneRules(rules)
-	if err := ValidateRules(cfg, rules); err != nil {
+	if err := validateRulesWithLimit(cfg, rules, maxEffectiveRules); err != nil {
 		return nil, err
 	}
-	sort.Slice(rules, func(i, j int) bool {
-		if rules[i].Priority != rules[j].Priority {
-			return rules[i].Priority > rules[j].Priority
-		}
-		return rules[i].ID < rules[j].ID
-	})
 	e := &Engine{
 		runtime:      rt,
 		config:       cfg,
 		rules:        rules,
+		ruleIndex:    make(map[string]int, len(rules)),
+		scopes:       make(map[string][]model.DisplayID, len(rules)),
 		clock:        localClock{},
-		pending:      make(map[int]candidate),
-		inFlight:     make(map[int]bool),
+		pending:      make(map[string]candidate),
+		inFlight:     make(map[string]bool),
 		busy:         make(map[model.DisplayID]bool),
-		ruleUntil:    make(map[int]localDelay),
+		ruleUntil:    make(map[string]localDelay),
 		displayUntil: make(map[model.DisplayID]localDelay),
-		stateMatches: make(map[int]bool),
+		stateMatches: make(map[string]bool),
 		seen:         make(map[string]bool),
 		namedAt:      make(map[string]time.Time),
 	}
 	for _, rule := range rules {
-		scope, err := resolveScope(cfg, rule.Action)
+		scope, err := ResolveActionScope(cfg, rule.Action)
 		if err != nil {
 			return nil, err
 		}
-		e.scopes = append(e.scopes, scope)
+		e.scopes[rule.ID] = scope
 	}
+	e.sortRulesLocked()
 	return e, nil
+}
+
+func (e *Engine) sortRulesLocked() {
+	sort.Slice(e.rules, func(i, j int) bool {
+		if e.rules[i].Priority != e.rules[j].Priority {
+			return e.rules[i].Priority > e.rules[j].Priority
+		}
+		return e.rules[i].ID < e.rules[j].ID
+	})
+	clear(e.ruleIndex)
+	for i, rule := range e.rules {
+		e.ruleIndex[rule.ID] = i
+	}
+}
+
+// UpsertRule 在运行期动态新增或覆盖规则（上限为 maxEffectiveRules）。
+// 更新同 ID 规则会先记录并清理旧候选与状态匹配标记，保留在途占位与冷却以防绕过。
+func (e *Engine) UpsertRule(rule Rule) error {
+	cloned := cloneRules([]Rule{rule})[0]
+	if err := validateRule("rule", cloned); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	scope, err := ResolveActionScope(e.config, cloned.Action)
+	if err != nil {
+		return ruleError("rule.action", "规则动作引用或显示器选择无效", err)
+	}
+	idx, exists := e.ruleIndex[cloned.ID]
+	if !exists && len(e.rules) >= maxEffectiveRules {
+		return ruleError("rules", fmt.Sprintf("规则数量超过上限 %d", maxEffectiveRules), nil)
+	}
+	if exists {
+		if prev, ok := e.pending[cloned.ID]; ok {
+			e.recordCandidate(prev, "canceled", model.SwitchRequest{}, nil, nil)
+			delete(e.pending, cloned.ID)
+		}
+		delete(e.stateMatches, cloned.ID)
+		e.rules[idx] = cloned
+	} else {
+		e.rules = append(e.rules, cloned)
+	}
+	e.scopes[cloned.ID] = scope
+	e.sortRulesLocked()
+	return nil
+}
+
+// RemoveRule 移除规则及其候选、状态匹配与作用域快照。
+// 保留 inFlight 与 ruleUntil（以及 busy 与 displayUntil），防止移除后重添绕过冷却或并发双发。
+func (e *Engine) RemoveRule(id string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	idx, exists := e.ruleIndex[id]
+	if !exists {
+		return
+	}
+	if prev, ok := e.pending[id]; ok {
+		e.recordCandidate(prev, "canceled", model.SwitchRequest{}, nil, nil)
+		delete(e.pending, id)
+	}
+	delete(e.stateMatches, id)
+	delete(e.scopes, id)
+	last := len(e.rules) - 1
+	e.rules[idx] = e.rules[last]
+	e.rules[last] = Rule{}
+	e.rules = e.rules[:last]
+	e.sortRulesLocked()
 }
 
 // Run 只运行一次，返回前取消并等待自己创建的全部工作，不关闭后台拥有的通道。
@@ -186,15 +281,20 @@ func (e *Engine) Run(ctx context.Context) error {
 			e.recordCandidate(pending, "canceled", model.SwitchRequest{}, nil, nil)
 		}
 		clear(e.pending)
+		clear(e.buffered)
 		e.scanning, e.buffered = false, nil
 		e.mu.Unlock()
 		slog.Info("自动化规则引擎已停止", "rules", ruleCount)
 	}()
 	scanned := make(chan scanOutcome, 1)
 	completed := make(chan struct{}, 1)
+	sourceSignals := e.runtime.SourceSignals
+	var scanSeq uint64
+	var sourceDegraded bool
 	// 此闭包仅在主循环持锁时调用。外部补扫在独立工作中执行，期间继续消费长期
 	// 来源；有界缓存溢出或再次唤醒时废弃该轮结果，再取新基线，不能重播旧快照。
 	startScan := func() {
+		seq := scanSeq
 		e.scanning = true
 		e.invalidateUSB()
 		e.addRecord(Record{Trigger: "rescan", Decision: Decision{Reason: "rescan_started"}})
@@ -216,7 +316,7 @@ func (e *Engine) Run(ctx context.Context) error {
 				present := *baseline.SessionPresent
 				baseline.SessionPresent = &present
 			}
-			scanned <- scanOutcome{baseline: baseline, err: err}
+			scanned <- scanOutcome{seq: seq, baseline: baseline, err: err}
 		}()
 	}
 	e.mu.Lock()
@@ -255,6 +355,32 @@ func (e *Engine) Run(ctx context.Context) error {
 			result = life.Err()
 		case <-timerC:
 		case <-completed:
+		case sig, ok := <-sourceSignals:
+			if !ok {
+				// 通道关闭后置 nil，防止 select 空转。
+				sourceSignals = nil
+				break
+			}
+			e.mu.Lock()
+			switch sig {
+			case daemon.SourceDegraded:
+				sourceDegraded = true
+				scanSeq++
+				e.scanAgain = false
+				clear(e.buffered)
+				e.buffered = nil
+				e.invalidateUSB()
+				slog.Info("自动化规则引擎收到事件源降级信号，已失效USB状态并等待恢复", "scan_seq", scanSeq)
+			case daemon.SourceRecovered:
+				sourceDegraded = false
+				slog.Info("自动化规则引擎收到事件源恢复信号，准备重新补扫USB基线", "scanning", e.scanning)
+				if e.scanning {
+					e.scanAgain = true
+				} else {
+					startScan()
+				}
+			}
+			e.mu.Unlock()
 		case event, open := <-e.runtime.Events:
 			if !open {
 				result = model.NewError(model.CodeBackendUnavailable, "后台事件通道已关闭", nil)
@@ -266,7 +392,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 			e.mu.Lock()
 			needScan := e.observe(*cloneEvent(&event), true)
-			if needScan {
+			if needScan && !sourceDegraded {
 				if e.scanning {
 					e.scanAgain = true
 				} else {
@@ -279,15 +405,31 @@ func (e *Engine) Run(ctx context.Context) error {
 			e.scanning = false
 			if e.scanAgain {
 				e.scanAgain = false
-				slog.Debug("自动化基线补扫结果被新一轮补扫取代")
-				e.addRecord(Record{Trigger: "rescan", Decision: Decision{Reason: "rescan_superseded"}, Error: operationError(outcome.err, "被新补扫取代的轮次失败")})
-				startScan()
+				if sourceDegraded {
+					clear(e.buffered)
+					e.buffered = nil
+					e.invalidateUSB()
+					slog.Info("自动化基线补扫结果因事件源降级被丢弃，等待恢复后补扫", "outcome_seq", outcome.seq, "scan_seq", scanSeq)
+					e.addRecord(Record{Trigger: "rescan", Decision: Decision{Reason: "rescan_superseded"}, Error: operationError(outcome.err, "事件源降级前补扫轮次已丢弃")})
+				} else {
+					slog.Debug("自动化基线补扫结果被新一轮补扫取代")
+					e.addRecord(Record{Trigger: "rescan", Decision: Decision{Reason: "rescan_superseded"}, Error: operationError(outcome.err, "被新补扫取代的轮次失败")})
+					startScan()
+				}
+			} else if sourceDegraded || outcome.seq != scanSeq {
+				// 降级或序号过期时严禁调 e.state.baseline，防止旧基线覆写 known=true 或重播脏缓冲。
+				clear(e.buffered)
+				e.buffered = nil
+				e.invalidateUSB()
+				slog.Info("自动化基线补扫结果因事件源降级或序号过期被丢弃", "outcome_seq", outcome.seq, "scan_seq", scanSeq, "source_degraded", sourceDegraded)
+				e.addRecord(Record{Trigger: "rescan", Decision: Decision{Reason: "rescan_superseded"}, Error: operationError(outcome.err, "事件源降级前的过期补扫轮次已丢弃")})
 			} else {
 				if outcome.err == nil {
 					outcome.err = e.state.baseline(outcome.baseline)
 				}
 				if outcome.err != nil {
 					e.invalidateUSB()
+					clear(e.buffered)
 					e.buffered = nil
 					slog.Warn("自动化USB基线补扫失败，状态保持未知", "code", model.CodeOf(outcome.err), "error", outcome.err)
 					e.addRecord(Record{Trigger: "rescan", Decision: Decision{Reason: "rescan_failed"}, Error: operationError(outcome.err, "新轮次补扫失败，USB状态保持未知")})
@@ -338,17 +480,16 @@ func (e *Engine) observe(event model.Event, remember bool) bool {
 			e.addRecord(Record{Trigger: "event", Event: &event, Decision: Decision{EventID: event.ID, Reason: "duplicate"}})
 			return false
 		}
-		if len(e.seenOrder) == replayLimit {
-			delete(e.seen, e.seenOrder[0])
-			e.seenOrder = e.seenOrder[1:]
+		if evicted, ok := e.seenOrder.push(replayLimit, key); ok {
+			delete(e.seen, evicted)
 		}
 		e.seen[key] = true
-		e.seenOrder = append(e.seenOrder, key)
 	}
 	if isUSB(&event) {
 		if e.scanning {
 			if len(e.buffered) == scanBufferLimit {
 				slog.Warn("自动化补扫期间USB事件缓存溢出，将重新触发补扫", "limit", scanBufferLimit)
+				clear(e.buffered)
 				e.buffered = nil
 				e.scanAgain = true
 			}
@@ -369,22 +510,23 @@ func (e *Engine) observe(event model.Event, remember bool) bool {
 		e.evaluate(&event, "event", true)
 		return false
 	}
-	// 命名事件按来源/种类/名称维护有界观测水位；同刻重投不延长防抖。
-	// 不同来源的时钟不能互相排序，所以不使用全局最后事件时间。
-	key := event.Source + "\x00" + string(event.Kind) + "\x00" + event.Name
-	if at, exists := e.namedAt[key]; exists && !event.ObservedAt.After(at) {
-		slog.Debug("自动化引擎跳过过期命名事件", "event_id", event.ID, "kind", event.Kind, "source", event.Source)
-		e.addRecord(Record{Trigger: "event", Event: &event, Decision: Decision{EventID: event.ID, Reason: "stale"}})
-		return false
-	}
-	if _, exists := e.namedAt[key]; !exists {
-		if len(e.namedOrder) == replayLimit {
-			delete(e.namedAt, e.namedOrder[0])
-			e.namedOrder = e.namedOrder[1:]
+	// EventCustom 免进 namedAt 墙钟水位，避免 NTP 回拨或同秒不同 ID 被误丢；重复 (Source, ID) 仍由 e.seen 拦截。
+	if event.Kind != model.EventCustom {
+		// 命名事件按来源/种类/名称维护有界观测水位；同刻重投不延长防抖。
+		// 不同来源的时钟不能互相排序，所以不使用全局最后事件时间。
+		key := event.Source + "\x00" + string(event.Kind) + "\x00" + event.Name
+		if at, exists := e.namedAt[key]; exists && !event.ObservedAt.After(at) {
+			slog.Debug("自动化引擎跳过过期命名事件", "event_id", event.ID, "kind", event.Kind, "source", event.Source)
+			e.addRecord(Record{Trigger: "event", Event: &event, Decision: Decision{EventID: event.ID, Reason: "stale"}})
+			return false
 		}
-		e.namedOrder = append(e.namedOrder, key)
+		if _, exists := e.namedAt[key]; !exists {
+			if evicted, ok := e.namedOrder.push(replayLimit, key); ok {
+				delete(e.namedAt, evicted)
+			}
+		}
+		e.namedAt[key] = event.ObservedAt
 	}
-	e.namedAt[key] = event.ObservedAt
 	if event.Kind == model.EventResume {
 		e.invalidateUSB()
 	}
@@ -395,24 +537,25 @@ func (e *Engine) observe(event model.Event, remember bool) bool {
 func (e *Engine) invalidateUSB() {
 	e.state.known = false
 	clear(e.stateMatches)
-	for index, pending := range e.pending {
-		if e.rules[index].When.USB != nil {
+	for ruleID, pending := range e.pending {
+		if idx, ok := e.ruleIndex[ruleID]; ok && e.rules[idx].When.USB != nil {
 			e.recordCandidate(pending, "state_unknown", model.SwitchRequest{}, nil, nil)
-			delete(e.pending, index)
+			delete(e.pending, ruleID)
 		}
 	}
 }
 
 func (e *Engine) evaluate(event *model.Event, trigger string, stateChanged bool) {
 	now := e.clock.Now()
-	for index, pending := range e.pending {
-		if !candidateValid(e.state, e.rules[index], pending.event) {
+	for ruleID, pending := range e.pending {
+		idx, ok := e.ruleIndex[ruleID]
+		if !ok || !candidateValid(e.state, e.rules[idx], pending.event) {
 			e.recordCandidate(pending, "state_changed", model.SwitchRequest{}, nil, nil)
-			delete(e.pending, index)
+			delete(e.pending, ruleID)
 		}
 	}
-	for index, rule := range e.rules {
-		pending := candidate{index: index, event: cloneEvent(event), trigger: trigger, wait: localDelay{now, time.Duration(rule.DebounceMillis) * time.Millisecond}}
+	for _, rule := range e.rules {
+		pending := candidate{ruleID: rule.ID, event: event, trigger: trigger, wait: localDelay{now, time.Duration(rule.DebounceMillis) * time.Millisecond}}
 		if !rule.Enabled {
 			e.recordCandidate(pending, "disabled", model.SwitchRequest{}, nil, nil)
 			continue
@@ -423,8 +566,8 @@ func (e *Engine) evaluate(event *model.Event, trigger string, stateChanged bool)
 				continue
 			}
 			matches = e.state.condition(rule.When)
-			wasMatching := e.stateMatches[index]
-			e.stateMatches[index] = matches
+			wasMatching := e.stateMatches[rule.ID]
+			e.stateMatches[rule.ID] = matches
 			// 状态规则表达条件从不满足/未知变为满足，而不是任意 USB 事件。
 			// 例如扩展坞一直存在时插入键盘，不能延长扩展坞的防抖或再次切换。
 			if matches && wasMatching {
@@ -438,16 +581,17 @@ func (e *Engine) evaluate(event *model.Event, trigger string, stateChanged bool)
 			e.recordCandidate(pending, "no_match", model.SwitchRequest{}, nil, nil)
 			continue
 		}
-		if previous, exists := e.pending[index]; exists {
+		if previous, exists := e.pending[rule.ID]; exists {
 			e.recordCandidate(previous, "replaced", model.SwitchRequest{}, nil, nil)
 		}
-		e.pending[index] = pending
+		pending.event = cloneEvent(event)
+		e.pending[rule.ID] = pending
 		e.recordCandidate(pending, "pending", model.SwitchRequest{}, nil, nil)
 	}
 }
 
 func (e *Engine) switchOne(ctx context.Context, job switchJob) {
-	ruleID := e.rules[job.candidate.index].ID
+	ruleID := job.ruleID
 	operation, cancel := context.WithTimeout(ctx, job.request.EffectiveTimeout())
 	defer cancel()
 	var result model.SwitchResult
@@ -464,11 +608,11 @@ func (e *Engine) switchOne(ctx context.Context, job switchJob) {
 	// Runtime 是唯一执行入口。错误或 unknown 都不能证明未发送，所以无论结果如何
 	// 仅释放在途占位，绝不清除冷却、不重试、不反向切换，也不修改 switcher 队列的逐屏事实。
 	e.mu.Lock()
-	delete(e.inFlight, job.candidate.index)
-	for _, id := range e.scopes[job.candidate.index] {
+	delete(e.inFlight, ruleID)
+	for _, id := range job.scope {
 		delete(e.busy, id)
 	}
-	e.recordCandidate(job.candidate, "completed", job.request, &result, err)
+	e.recordJob(job, "completed", &result, err)
 	e.mu.Unlock()
 
 	if err != nil {
@@ -493,9 +637,10 @@ func (e *Engine) switchOne(ctx context.Context, job switchJob) {
 func (e *Engine) Records() []Record {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	records := make([]Record, len(e.records))
-	for i, record := range e.records {
-		records[i] = cloneRecord(record)
+	records := make([]Record, e.recordLen)
+	for i := 0; i < e.recordLen; i++ {
+		idx := (e.recordHead + i) % recordLimit
+		records[i] = cloneRecord(e.records[idx])
 	}
 	return records
 }

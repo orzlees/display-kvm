@@ -24,6 +24,25 @@ func cloneConfig(cfg config.Config) config.Config {
 	for i := range cfg.Groups {
 		cfg.Groups[i].DisplayIDs = append([]model.DisplayID(nil), cfg.Groups[i].DisplayIDs...)
 	}
+	cfg.Calibrations = append([]config.CalibrationMetadata(nil), cfg.Calibrations...)
+	for i := range cfg.Calibrations {
+		item := &cfg.Calibrations[i]
+		if item.Observation != nil {
+			obs := *item.Observation
+			if obs.Value != nil {
+				value := *obs.Value
+				obs.Value = &value
+			}
+			item.Observation = &obs
+		}
+		if item.ObservationIssue != nil {
+			item.ObservationIssue = cloneError(item.ObservationIssue)
+		}
+		if item.ConfirmedAt != nil {
+			at := *item.ConfirmedAt
+			item.ConfirmedAt = &at
+		}
+	}
 	return cfg
 }
 

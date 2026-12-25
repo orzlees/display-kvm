@@ -1,11 +1,28 @@
 package automation
 
 import (
+	"strings"
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/daemon"
 	"github.com/orzlee/displayKvm/internal/model"
 )
+
+// Windows 下 USB 设备路径大小写不敏感，统一以小写键归一化比较与映射；Serial 保持大小写敏感。
+func usbPathKey(path string) string {
+	return strings.ToLower(path)
+}
+
+func sameUSBPath(a, b string) bool {
+	return usbPathKey(a) == usbPathKey(b)
+}
+
+func sameUSBDevice(a, b model.USBDevice) bool {
+	return a.VendorID == b.VendorID &&
+		a.ProductID == b.ProductID &&
+		a.Serial == b.Serial &&
+		sameUSBPath(a.Path, b.Path)
+}
 
 type usbMark struct {
 	at     time.Time
@@ -43,8 +60,8 @@ func (s *usbState) baseline(value daemon.Baseline) error {
 			// 返回先后决定真伪，否则旧移除可能覆盖已经观察到的新插入。
 			present := false
 			for _, device := range value.USBDevices {
-				if device.Path == mark.device.Path {
-					if device != mark.device {
+				if sameUSBPath(device.Path, mark.device.Path) {
+					if !sameUSBDevice(device, mark.device) {
 						return model.NewError(model.CodeIdentityAmbiguous, "同刻补扫的USB身份与事件矛盾", nil)
 					}
 					present = true
@@ -60,10 +77,11 @@ func (s *usbState) baseline(value daemon.Baseline) error {
 	paths := make(map[string]bool, len(value.USBDevices))
 	for _, device := range value.USBDevices {
 		if device.Path != "" {
-			if paths[device.Path] {
+			key := usbPathKey(device.Path)
+			if paths[key] {
 				return model.NewError(model.CodeIdentityAmbiguous, "补扫包含重复USB路径，保持未知", nil)
 			}
-			paths[device.Path] = true
+			paths[key] = true
 		}
 	}
 	s.known, s.baselineAt = value.USBKnown, value.ObservedAt
@@ -82,13 +100,14 @@ func (s *usbState) apply(event model.Event) (reason string, changed bool) {
 		return "rescan_required", false
 	}
 	device := *event.USB
-	previous, marked := s.marks[device.Path]
+	pathKey := usbPathKey(device.Path)
+	previous, marked := s.marks[pathKey]
 	if marked {
 		if event.ObservedAt.Before(previous.at) {
 			return "stale", false
 		}
 		if event.ObservedAt.Equal(previous.at) {
-			if event.Kind == previous.kind && device == previous.device {
+			if event.Kind == previous.kind && sameUSBDevice(device, previous.device) {
 				return "duplicate_state", false
 			}
 			return "rescan_required", false
@@ -96,13 +115,13 @@ func (s *usbState) apply(event model.Event) (reason string, changed bool) {
 	}
 	index := -1
 	for i, known := range s.devices {
-		if known.Path == device.Path {
+		if sameUSBPath(known.Path, device.Path) {
 			index = i
 			break
 		}
 	}
 	if event.ObservedAt.Equal(s.baselineAt) {
-		if event.Kind == model.EventUSBAdded && index >= 0 && s.devices[index] == device || event.Kind == model.EventUSBRemoved && index < 0 {
+		if event.Kind == model.EventUSBAdded && index >= 0 && sameUSBDevice(s.devices[index], device) || event.Kind == model.EventUSBRemoved && index < 0 {
 			return "stale", false
 		}
 		return "rescan_required", false
@@ -115,10 +134,10 @@ func (s *usbState) apply(event model.Event) (reason string, changed bool) {
 	if s.marks == nil {
 		s.marks = make(map[string]usbMark)
 	}
-	if index >= 0 && s.devices[index] != device {
+	if index >= 0 && !sameUSBDevice(s.devices[index], device) {
 		return "rescan_required", false
 	}
-	s.marks[device.Path] = usbMark{at: event.ObservedAt, kind: event.Kind, device: device}
+	s.marks[pathKey] = usbMark{at: event.ObservedAt, kind: event.Kind, device: device}
 	if event.Kind == model.EventUSBAdded {
 		if index >= 0 {
 			return "duplicate_state", false
@@ -181,8 +200,8 @@ func candidateValid(state usbState, rule Rule, event *model.Event) bool {
 	}
 	present := false
 	for _, device := range state.devices {
-		if device.Path == event.USB.Path {
-			present = device == *event.USB
+		if sameUSBPath(device.Path, event.USB.Path) {
+			present = sameUSBDevice(device, *event.USB)
 			if !present {
 				return false
 			}

@@ -105,20 +105,7 @@ func TestEngineTriggerLoggingLevels(t *testing.T) {
 			cancel()
 			t.Fatal("timed out waiting for rule switch")
 		}
-		deadline := time.Now().Add(time.Second)
-		for time.Now().Before(deadline) {
-			found := false
-			for _, rec := range engine.Records() {
-				if rec.Decision.Reason == "completed" {
-					found = true
-					break
-				}
-			}
-			if found {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		awaitRecord(t, engine, func(rec Record) bool { return rec.Decision.Reason == "completed" })
 		cancel()
 		<-done
 		return buf.String()
