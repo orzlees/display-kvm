@@ -102,9 +102,8 @@ func (s *Server) canRecordLocalHistory(path string) bool {
 	return err == nil
 }
 
-// saveDocumentWithHistory 在离线/桌面本地原子保存前自动写入旧文档历史快照；
-// 快照失败仅记录 slog.Warn 绝不破坏原配置保存，确认未保存时自动清理预存快照，
-// 保存成功后若 history_max_steps 变化则立即裁剪历史。
+// saveDocumentWithHistory 统一先执行本地原子保存，确认落盘成功后再写入历史快照与执行裁剪；
+// 撞锁或版本冲突等确认未保存场景零触碰 HistoryStore，避免提前驱逐最旧快照。
 func (m *settingsModule) saveDocumentWithHistory(
 	ctx context.Context,
 	backend startup.Backend,
@@ -114,28 +113,24 @@ func (m *settingsModule) saveDocumentWithHistory(
 	source string,
 	recordSnapshot bool,
 ) (settings.SaveResult, error) {
-	s := m.server
-	var preSnapshotID string
-	if recordSnapshot && s != nil && s.canRecordLocalHistory(savePath) {
-		entry, recorded, histErr := s.historyStore.Record(ctx, savePath, beforeDoc, candidateDoc, source, beforeDoc.EffectiveHistoryMaxSteps())
-		if histErr != nil {
-			slog.Warn("桌面本地保存前自动记录配置历史快照失败，继续执行原子保存",
-				"source", source,
-				"path", savePath,
-				"error", histErr,
-			)
-		} else if recorded && entry != nil {
-			preSnapshotID = entry.ID
-		}
-	}
-
 	res, err := backend.SaveDocument(ctx, savePath, candidateDoc, docRev)
-	if res.Saved != nil && !*res.Saved && preSnapshotID != "" && s != nil && s.historyStore != nil {
-		if delErr := s.historyStore.Delete(ctx, savePath, preSnapshotID); delErr != nil {
-			slog.Warn("桌面本地保存失败后清理预存历史快照失败", "snapshot_id", preSnapshotID, "error", delErr)
-		}
+	if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
+		return res, err
 	}
-	if res.Saved != nil && *res.Saved && s != nil && s.canRecordLocalHistory(savePath) {
+	if err != nil || !*res.Saved {
+		return res, err
+	}
+	s := m.server
+	if s != nil && s.canRecordLocalHistory(savePath) {
+		if recordSnapshot {
+			if _, _, histErr := s.historyStore.Record(ctx, savePath, beforeDoc, candidateDoc, source, beforeDoc.EffectiveHistoryMaxSteps()); histErr != nil {
+				slog.Warn("桌面本地保存成功后记录配置历史快照失败",
+					"source", source,
+					"path", savePath,
+					"error", histErr,
+				)
+			}
+		}
 		if candidateDoc.EffectiveHistoryMaxSteps() != beforeDoc.EffectiveHistoryMaxSteps() {
 			if _, pruneErr := s.historyStore.Prune(ctx, savePath, candidateDoc.EffectiveHistoryMaxSteps()); pruneErr != nil {
 				slog.Warn("桌面本地保存后按新步数裁剪配置历史失败", "max_steps", candidateDoc.EffectiveHistoryMaxSteps(), "error", pruneErr)
@@ -326,6 +321,30 @@ func (s *Server) handleSettingsHistoryConfigPut(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// 离线修改历史步数前在锁外静默刷新写基线（不递增 revision），再复核版本与未知写状态。
+	m.mu.Unlock()
+	m.refreshWriteBaseline(r.Context())
+
+	m.mu.Lock()
+	if req.Revision != nil && *req.Revision != m.revision {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeInvalidRequest,
+			field:   "revision",
+			message: "配置历史设置版本已过期，请刷新后重试",
+		})
+		return
+	}
+	if m.fileUnknown != "" {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeInvalidRequest,
+			message: "配置文件上次写入结果未知，请先重新读取核对",
+		})
+		return
+	}
 	beforeDoc := m.document
 	candidateDoc := beforeDoc
 	candidateDoc.SetHistoryMaxSteps(maxSteps)
@@ -467,6 +486,37 @@ func (s *Server) executeSettingsHistoryRollback(
 		})
 		return
 	}
+	if s.daemonConnected() {
+		backend := m.backend
+		cfgPath := m.path
+		m.mu.Unlock()
+		s.executeOnlineHistoryRollback(w, r, action, snapshotID, backend, cfgPath)
+		return
+	}
+	m.mu.Unlock()
+
+	// 离线回退前在锁外静默刷新写基线（不递增 revision），避免外部改盘后触发假 409 或拿旧文档作基线。
+	m.refreshWriteBaseline(r.Context())
+	m.mu.Lock()
+	if expectedRevision != nil && *expectedRevision != m.revision {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeInvalidRequest,
+			field:   "revision",
+			message: "设置页面版本已过期，请刷新后重试",
+		})
+		return
+	}
+	if m.fileUnknown != "" {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeInvalidRequest,
+			message: "配置文件上次写入结果未知，请先重新读取核对",
+		})
+		return
+	}
 	backend := m.backend
 	cfgPath := m.path
 	unsaved := m.unsavedDocument
@@ -474,10 +524,6 @@ func (s *Server) executeSettingsHistoryRollback(
 	currentDoc := m.document
 	m.mu.Unlock()
 
-	if s.daemonConnected() {
-		s.executeOnlineHistoryRollback(w, r, action, snapshotID, backend, cfgPath)
-		return
-	}
 	s.executeOfflineHistoryRollback(w, r, action, snapshotID, backend, cfgPath, unsaved, docRev, currentDoc)
 }
 
@@ -519,7 +565,16 @@ func (s *Server) executeOnlineHistoryRollback(
 			})
 			return
 		}
-		if settled.Commit != nil && settled.Commit.EffectiveGeneration != "" {
+		if settled.Commit == nil || settled.Commit.Phase != model.CommitApplied {
+			s.writeError(w, http.StatusGatewayTimeout, &apiError{
+				status:    http.StatusGatewayTimeout,
+				code:      model.CodeTimeout,
+				message:   "后台配置历史回退仍在生效中，请稍后刷新核对",
+				retryable: true,
+			})
+			return
+		}
+		if settled.Commit.EffectiveGeneration != "" {
 			actionRes.Generation = settled.Commit.EffectiveGeneration
 		} else if gen := s.service.ManagementGeneration(); gen != "" {
 			actionRes.Generation = gen
@@ -663,23 +718,6 @@ func (s *Server) executeOfflineHistoryRollback(
 		return
 	}
 
-	var backupID string
-	if !isUndo {
-		backupEntry, recorded, recErr := s.historyStore.Record(
-			r.Context(),
-			cfgPath,
-			currentDoc,
-			snap.Document,
-			"history_restore",
-			currentDoc.EffectiveHistoryMaxSteps(),
-		)
-		if recErr != nil {
-			slog.Warn("离线回退前备份当前配置失败，继续执行回退保存", "path", cfgPath, "error", recErr)
-		} else if recorded && backupEntry != nil {
-			backupID = backupEntry.ID
-		}
-	}
-
 	var (
 		prevDesktopLogCfg logging.Config
 		logSwitched       bool
@@ -687,25 +725,41 @@ func (s *Server) executeOfflineHistoryRollback(
 	if s.logging != nil && currentDoc.Logging.Effective() != snap.Document.Logging.Effective() {
 		prevDesktopLogCfg = s.logging.Config()
 		if err := s.logging.Reconfigure(snap.Document.Logging.ToLoggingConfig("desktop")); err != nil {
-			if backupID != "" {
-				_ = s.historyStore.Delete(r.Context(), cfgPath, backupID)
-			}
-			s.writeError(w, http.StatusBadRequest, &apiError{
-				status:  http.StatusBadRequest,
-				code:    model.CodeIO,
-				message: "回退切换桌面日志目录或参数失败",
-				cause:   err,
-			})
+			s.writeError(w, 0, classifyDesktopLoggingError("回退切换桌面日志目录或参数失败", "dir", err, http.StatusBadRequest))
 			return
 		}
 		logSwitched = true
 	}
 
+	// 严格先落盘再记录/消费历史，避免撞锁或版本冲突时提前驱逐最旧快照。
 	res, saveErr := backend.SaveDocument(r.Context(), cfgPath, snap.Document, docRev)
 	if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
 		if logSwitched {
 			_ = s.logging.Reconfigure(prevDesktopLogCfg)
 		}
+		var unknownBackupID string
+		if !isUndo && s.canRecordLocalHistory(cfgPath) {
+			backupEntry, recorded, recErr := s.historyStore.Record(
+				r.Context(),
+				cfgPath,
+				currentDoc,
+				snap.Document,
+				"history_restore_unknown",
+				currentDoc.EffectiveHistoryMaxSteps(),
+			)
+			if recErr != nil {
+				slog.Warn("离线回退落盘结果未知后补录备份快照失败", "path", cfgPath, "error", recErr)
+			} else if recorded && backupEntry != nil {
+				unknownBackupID = backupEntry.ID
+			}
+		}
+		slog.Warn("离线配置历史回退落盘结果未知",
+			"action", action,
+			"path", cfgPath,
+			"snapshot_id", snapshotID,
+			"backup_snapshot_id", unknownBackupID,
+			"error", saveErr,
+		)
 		s.settingsMod.mu.Lock()
 		s.settingsMod.fileUnknown = cfgPath
 		s.settingsMod.revision++
@@ -722,9 +776,6 @@ func (s *Server) executeOfflineHistoryRollback(
 		if logSwitched {
 			_ = s.logging.Reconfigure(prevDesktopLogCfg)
 		}
-		if backupID != "" {
-			_ = s.historyStore.Delete(r.Context(), cfgPath, backupID)
-		}
 		s.writeError(w, http.StatusConflict, &apiError{
 			status:  http.StatusConflict,
 			code:    model.CodeOf(saveErr),
@@ -734,7 +785,22 @@ func (s *Server) executeOfflineHistoryRollback(
 		return
 	}
 
-	if isUndo {
+	var backupID string
+	if !isUndo {
+		backupEntry, recorded, recErr := s.historyStore.Record(
+			r.Context(),
+			cfgPath,
+			currentDoc,
+			snap.Document,
+			"history_restore",
+			currentDoc.EffectiveHistoryMaxSteps(),
+		)
+		if recErr != nil {
+			slog.Warn("离线回退成功后备份当前配置失败", "path", cfgPath, "error", recErr)
+		} else if recorded && backupEntry != nil {
+			backupID = backupEntry.ID
+		}
+	} else {
 		if delErr := s.historyStore.Delete(r.Context(), cfgPath, snap.Entry.ID); delErr != nil {
 			slog.Warn("离线撤销成功后消费历史条目失败", "snapshot_id", snap.Entry.ID, "error", delErr)
 		}

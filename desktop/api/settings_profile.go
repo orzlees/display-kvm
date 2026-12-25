@@ -34,6 +34,10 @@ func (s *Server) handleSettingsProfileSave(w http.ResponseWriter, r *http.Reques
 	if err := m.ensureLoaded(r.Context()); err != nil {
 		slog.Warn("保存配置档案前初始化加载失败", "error", err)
 	}
+	if !replacingDraft {
+		// 另存前先只读同步磁盘最新文档，避免导出 t=0 陈旧配置丢失在线变更。
+		m.reloadPersistedDocument(r.Context())
+	}
 
 	m.mu.Lock()
 	backend := m.backend
@@ -97,6 +101,20 @@ func (s *Server) handleSettingsProfileSave(w http.ResponseWriter, r *http.Reques
 	}
 	if err := validateAbsoluteSettingsPath(targetPath); err != nil {
 		s.writeError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	isActive, activeErr := m.isDaemonActivePath(r.Context(), targetPath)
+	if activeErr != nil {
+		s.writeError(w, 0, activeErr)
+		return
+	}
+	if isActive {
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeBackendUnavailable,
+			message: "后台服务正在运行并持有当前活动配置文件，请先停止后台服务或另存为其他路径",
+		})
 		return
 	}
 
@@ -218,6 +236,34 @@ func (s *Server) handleSettingsProfileConfirmOverwrite(w http.ResponseWriter, r 
 	if m.pendingPath == "" || m.pendingDocument == nil {
 		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "当前没有待确认覆盖的目标文件"})
+		return
+	}
+	targetPath := m.pendingPath
+	m.mu.Unlock()
+
+	// 在锁外校验目标是否为后台活动路径；遇忙/超时等错误保留 m.pending* 供用户重试。
+	isActive, activeErr := m.isDaemonActivePath(r.Context(), targetPath)
+	if activeErr != nil {
+		s.writeError(w, 0, activeErr)
+		return
+	}
+
+	m.mu.Lock()
+	// 重获锁后必须复核 pending 状态未被并发 cancel/confirm 修改或清空，防止 nil 解引用。
+	if m.pendingPath != targetPath || m.pendingDocument == nil {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "待确认覆盖的目标文件已变更或已取消"})
+		return
+	}
+	if isActive {
+		m.pendingPath, m.pendingRevision, m.pendingDocument, m.pendingExistingDoc = "", "", nil, nil
+		m.revision++
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeBackendUnavailable,
+			message: "后台服务正在运行并持有当前活动配置文件，请先停止后台服务或另存为其他路径",
+		})
 		return
 	}
 	backend := m.backend

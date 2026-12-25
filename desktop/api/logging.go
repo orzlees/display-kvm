@@ -206,6 +206,40 @@ func (s *Server) handleLoggingGet(w http.ResponseWriter, r *http.Request) {
 	))
 }
 
+// classifyDesktopLoggingError 将 internal/logging 哨兵错误映射为精确 HTTP 状态与模型错误码：
+// 路径安全或权限错误映射为 403 CodePermissionDenied，配置参数错误映射为 400 CodeInvalidConfig。
+func classifyDesktopLoggingError(msg, field string, err error, defaultStatus int) *apiError {
+	if defaultStatus == 0 {
+		defaultStatus = http.StatusBadRequest
+	}
+	switch {
+	case errors.Is(err, logging.ErrUnsafePath), errors.Is(err, os.ErrPermission):
+		return &apiError{
+			status:  http.StatusForbidden,
+			code:    model.CodePermissionDenied,
+			field:   field,
+			message: msg,
+			cause:   err,
+		}
+	case errors.Is(err, logging.ErrInvalidConfig):
+		return &apiError{
+			status:  http.StatusBadRequest,
+			code:    model.CodeInvalidConfig,
+			field:   field,
+			message: msg,
+			cause:   err,
+		}
+	default:
+		return &apiError{
+			status:  defaultStatus,
+			code:    model.CodeIO,
+			field:   field,
+			message: msg,
+			cause:   err,
+		}
+	}
+}
+
 func (s *Server) handleLoggingPut(w http.ResponseWriter, r *http.Request) {
 	var req loggingUpdateRequest
 	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
@@ -224,6 +258,12 @@ func (s *Server) handleLoggingPut(w http.ResponseWriter, r *http.Request) {
 			}
 			baseCfg = fromModelLoggingConfig(st.Config)
 		} else {
+			if s.settingsMod != nil {
+				if err := s.settingsMod.ensureLoaded(r.Context()); err != nil {
+					slog.Warn("局部更新日志配置前初始化设置失败", "error", err)
+				}
+				s.settingsMod.refreshWriteBaseline(r.Context())
+			}
 			baseCfg, _, _, _, _ = s.localLoggingSnapshot(r.Context())
 		}
 	}
@@ -257,9 +297,9 @@ func (s *Server) handleLoggingReset(w http.ResponseWriter, r *http.Request) {
 }
 
 // applyLoggingUpdate 统一处理日志策略更新与恢复默认，按后台在线/离线采取不同落盘协同路径：
-// - 后台在线：通过 IPC 交由 displaykvmd 在唯一 settings.json 排他锁内原子落盘并热切换 displaykvmd.log，
-//   随后同步热切换桌面端 desktop.log 并以无锁只读重读刷新本地 Revision，彻底规避跨进程写锁冲突；
-// - 后台离线：先热切换桌面端 desktop.log 验证目录可写，再直接原子落盘 settings.json，落盘失败则回滚热切换。
+//   - 后台在线：通过 IPC 交由 displaykvmd 在唯一 settings.json 排他锁内原子落盘并热切换 displaykvmd.log，
+//     随后同步热切换桌面端 desktop.log 并以无锁只读重读刷新本地 Revision，彻底规避跨进程写锁冲突；
+//   - 后台离线：先热切换桌面端 desktop.log 验证目录可写，再直接原子落盘 settings.json，落盘失败则回滚热切换。
 func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, candidate settings.LoggingSettings, expectedRevision *uint64) {
 	if err := candidate.Validate(); err != nil {
 		s.writeError(w, http.StatusBadRequest, err)
@@ -328,12 +368,7 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 		desktopSynced := false
 		if s.logging != nil {
 			if err := s.logging.Reconfigure(candidate.ToLoggingConfig("desktop")); err != nil {
-				s.writeError(w, http.StatusInternalServerError, &apiError{
-					status:  http.StatusInternalServerError,
-					code:    model.CodeIO,
-					message: "后台日志配置已保存并热生效，但桌面端日志热切换失败",
-					cause:   err,
-				})
+				s.writeError(w, 0, classifyDesktopLoggingError("后台日志配置已保存并热生效，但桌面端日志热切换失败", "dir", err, http.StatusInternalServerError))
 				return
 			}
 			desktopSynced = true
@@ -345,7 +380,32 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 		return
 	}
 
-	// 离线模式：仅在锁内快照文档与版本，随后释放 mu 在锁外执行日志目录热切换与磁盘原子保存。
+	// 离线模式：先释放 mu 在锁外静默刷新写前基线（不递增 revision），再复核版本与未知写状态。
+	m.mu.Unlock()
+	m.refreshWriteBaseline(r.Context())
+
+	m.mu.Lock()
+	if expectedRevision != nil && *expectedRevision != m.revision {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeInvalidRequest,
+			field:   "revision",
+			message: "日志设置版本已过期，请刷新后重试",
+		})
+		return
+	}
+	if m.fileUnknown != "" {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeInvalidRequest,
+			message: "配置文件上次写入结果未知，请先重新读取核对",
+		})
+		return
+	}
+
+	// 仅在锁内快照文档与版本，随后释放 mu 在锁外执行日志目录热切换与磁盘原子保存。
 	beforeDoc := m.document
 	candidateDoc := beforeDoc
 	candidateDoc.Logging = candidate
@@ -367,13 +427,7 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 	if s.logging != nil {
 		prevDesktopCfg = s.logging.Config()
 		if err := s.logging.Reconfigure(candidate.ToLoggingConfig("desktop")); err != nil {
-			s.writeError(w, http.StatusBadRequest, &apiError{
-				status:  http.StatusBadRequest,
-				code:    model.CodeIO,
-				field:   "dir",
-				message: "切换桌面端日志目录或参数失败",
-				cause:   err,
-			})
+			s.writeError(w, 0, classifyDesktopLoggingError("切换桌面端日志目录或参数失败", "dir", err, http.StatusBadRequest))
 			return
 		}
 		desktopSynced = true
@@ -485,16 +539,30 @@ func (s *Server) handleLoggingOpenDir(w http.ResponseWriter, r *http.Request) {
 		targetDir = s.currentEffectiveLogDir(r.Context())
 		usingEffectiveDir = true
 	}
-	if targetDir == "" || !filepath.IsAbs(targetDir) || strings.ContainsAny(targetDir, "\x00\r\n") {
+	// 拒绝 UNC 网络路径与含控制字符/非绝对路径，避免在 Windows 下触发 SMB 外联探测。
+	if targetDir == "" ||
+		strings.HasPrefix(targetDir, `\\`) ||
+		strings.HasPrefix(targetDir, "//") ||
+		!filepath.IsAbs(targetDir) ||
+		strings.ContainsAny(targetDir, "\x00\r\n\t") {
 		s.writeError(w, http.StatusBadRequest, &apiError{
 			status:  http.StatusBadRequest,
 			code:    model.CodeInvalidRequest,
 			field:   "dir",
-			message: "日志目录必须为有效绝对路径",
+			message: "日志目录必须为有效的本地绝对路径",
 		})
 		return
 	}
 	targetDir = filepath.Clean(targetDir)
+	if !usingEffectiveDir && !s.isAllowedLogOpenDir(r.Context(), targetDir) {
+		s.writeError(w, http.StatusBadRequest, &apiError{
+			status:  http.StatusBadRequest,
+			code:    model.CodeInvalidRequest,
+			field:   "dir",
+			message: "只允许打开当前生效、已配置或默认的日志目录",
+		})
+		return
+	}
 	info, statErr := os.Lstat(targetDir)
 	if errors.Is(statErr, os.ErrNotExist) && usingEffectiveDir {
 		// 首次打开尚未产生日志的默认/生效目录时先安全创建目录，提升一键打开体验。
@@ -574,6 +642,8 @@ func (s *Server) handleLoggingClean(w http.ResponseWriter, r *http.Request) {
 					if extra, extraErr := logging.CleanDir(desktopEff.Dir, desktopManagedLogFileBases, retention); extraErr == nil {
 						removed += extra.RemovedFiles
 						freed += extra.FreedBytes
+					} else {
+						slog.Warn("在线清理日志后补清异目录桌面端归档失败", "dir", desktopEff.Dir, "error", extraErr)
 					}
 				}
 			}
@@ -606,12 +676,7 @@ func (s *Server) handleLoggingClean(w http.ResponseWriter, r *http.Request) {
 	}
 	cleanRes, err := logging.CleanDir(dir, desktopManagedLogFileBases, retentionDays)
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, &apiError{
-			status:  http.StatusInternalServerError,
-			code:    model.CodeIO,
-			message: "清理历史日志归档失败",
-			cause:   err,
-		})
+		s.writeError(w, 0, classifyDesktopLoggingError("清理历史日志归档失败", "dir", err, http.StatusInternalServerError))
 		return
 	}
 	s.writeJSON(w, http.StatusOK, loggingCleanResponse{
@@ -620,6 +685,38 @@ func (s *Server) handleLoggingClean(w http.ResponseWriter, r *http.Request) {
 		FreedBytes:   cleanRes.FreedBytes,
 		Source:       "local",
 	})
+}
+
+func (s *Server) isAllowedLogOpenDir(ctx context.Context, targetDir string) bool {
+	candidates := []string{logging.DefaultDir()}
+	if s.logging != nil {
+		if eff := s.logging.EffectiveConfig().Dir; eff != "" {
+			candidates = append(candidates, eff)
+		}
+	}
+	if s.daemonConnected() {
+		if st, err := s.service.LoggingState(ctx); err == nil {
+			if st.EffectiveDir != "" {
+				candidates = append(candidates, st.EffectiveDir)
+			}
+			if st.Config.Dir != "" {
+				candidates = append(candidates, st.Config.Dir)
+			}
+		}
+	}
+	cfg, _, _, _, _ := s.localLoggingSnapshot(ctx)
+	if cfg.Dir != "" {
+		candidates = append(candidates, cfg.Dir)
+	}
+	if effDir := cfg.ToLoggingConfig("desktop").EffectiveDir(); effDir != "" {
+		candidates = append(candidates, effDir)
+	}
+	for _, allowed := range candidates {
+		if sameSettingsFilePath(targetDir, allowed) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) currentEffectiveLogDir(ctx context.Context) string {

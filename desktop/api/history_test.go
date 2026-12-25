@@ -3,15 +3,18 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/orzlee/displayKvm/desktop/api"
 	"github.com/orzlee/displayKvm/desktop/app"
+	"github.com/orzlee/displayKvm/desktop/views/startup"
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/logging"
 	"github.com/orzlee/displayKvm/internal/model"
@@ -30,9 +33,9 @@ func (h *historyHostStub) SetTheme(theme string) error {
 	return nil
 }
 
-func (h *historyHostStub) EmitEvent(string, any)                      {}
-func (h *historyHostStub) StartDaemon(context.Context) error          { return nil }
-func (h *historyHostStub) StopDaemon(context.Context) (bool, error)   { return true, nil }
+func (h *historyHostStub) EmitEvent(string, any)                    {}
+func (h *historyHostStub) StartDaemon(context.Context) error        { return nil }
+func (h *historyHostStub) StopDaemon(context.Context) (bool, error) { return true, nil }
 func (h *historyHostStub) lastTheme() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -534,4 +537,370 @@ func TestDesktopHistoryAPIOnlineIPCCollaboration(t *testing.T) {
 	if hostStub.lastTheme() != "light" {
 		t.Fatalf("在线撤销后桌面宿主主题未同步热生效: %q", hostStub.lastTheme())
 	}
+}
+
+type unknownSaveStartupBackend struct {
+	inner startup.Backend
+	force bool
+}
+
+func (b *unknownSaveStartupBackend) Read(ctx context.Context) (startup.State, error) {
+	return b.inner.Read(ctx)
+}
+
+func (b *unknownSaveStartupBackend) Save(ctx context.Context, req startup.SaveRequest) (startup.SaveResult, error) {
+	return b.inner.Save(ctx, req)
+}
+
+func (b *unknownSaveStartupBackend) ReadDocument(ctx context.Context, path string) (settings.Snapshot, error) {
+	return b.inner.ReadDocument(ctx, path)
+}
+
+func (b *unknownSaveStartupBackend) SaveDocument(ctx context.Context, path string, doc settings.Document, expected settings.Revision) (settings.SaveResult, error) {
+	if b.force {
+		return settings.SaveResult{Saved: nil}, errors.New("simulated unknown disk write")
+	}
+	return b.inner.SaveDocument(ctx, path, doc, expected)
+}
+
+type applyingTimeoutDaemonClient struct {
+	mu       sync.Mutex
+	gen      model.RuntimeGeneration
+	snapshot settings.Snapshot
+}
+
+func (c *applyingTimeoutDaemonClient) Configuration() (config.Config, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.snapshot.Document.Configuration, nil
+}
+func (c *applyingTimeoutDaemonClient) Enumerate(context.Context) ([]model.Device, error) {
+	return []model.Device{}, nil
+}
+func (c *applyingTimeoutDaemonClient) Switch(context.Context, model.SwitchRequest) (model.SwitchResult, error) {
+	return model.SwitchResult{}, nil
+}
+func (c *applyingTimeoutDaemonClient) Management(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	resp := model.ManagementResponse{Generation: c.gen}
+	switch req.Action {
+	case model.ManagementHistoryUndo:
+		data, err := json.Marshal(model.ManagementHistoryActionResult{
+			Action:   model.ManagementHistoryUndo,
+			Changed:  true,
+			MaxSteps: c.snapshot.Document.EffectiveHistoryMaxSteps(),
+			CommitID: "slow-undo-commit",
+		})
+		if err != nil {
+			return resp, err
+		}
+		resp.Commit = &model.CommitStatus{
+			ID:    "slow-undo-commit",
+			Kind:  model.ManagementHistoryUndo,
+			Phase: model.CommitApplying,
+		}
+		resp.Data = data
+		return resp, nil
+	case model.ManagementCommitStatus:
+		resp.Commit = &model.CommitStatus{
+			ID:    req.CommitID,
+			Kind:  model.ManagementHistoryUndo,
+			Phase: model.CommitApplying,
+		}
+		return resp, nil
+	case model.ManagementHistoryList:
+		data, err := json.Marshal(model.ManagementHistoryListResponse{
+			MaxSteps:     c.snapshot.Document.EffectiveHistoryMaxSteps(),
+			Enabled:      true,
+			SettingsPath: c.snapshot.Path,
+			Items:        []model.ManagementHistoryEntry{},
+		})
+		if err != nil {
+			return resp, err
+		}
+		resp.Data = data
+		return resp, nil
+	default:
+		return resp, model.NewError(model.CodeUnsupportedOperation, "unsupported", nil)
+	}
+}
+
+func TestDesktopHistoryOfflineLockedSaveZeroEviction(t *testing.T) {
+	ctx := context.Background()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := settings.NewStore(settings.Options{
+		Environment: func() (settings.Environment, error) {
+			return settings.Environment{ConfigDir: filepath.Join(root, "env"), UID: os.Getuid()}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	histStore, err := settings.NewHistoryStore(settings.HistoryStoreOptions{ConfigDir: filepath.Join(root, "history")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(root, "settings.json")
+	doc := settings.NewDocument()
+	doc.SetHistoryMaxSteps(3)
+	doc.Desktop.Theme = "light"
+	w, err := store.OpenWriter(ctx, settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 预填 3 条快照至上限 maxSteps=3（确保 oldest 快照与当前磁盘主题 "dark" 不同，触发真实写盘撞锁）。
+	doc.Desktop.Theme = "dark"
+	if _, err := w.Save(ctx, doc, ""); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	prev := doc
+	prev.Desktop.Theme = "light"
+	for _, theme := range []string{"system", "dark", "light"} {
+		next := prev
+		next.Desktop.Theme = theme
+		if _, recorded, recErr := histStore.Record(ctx, settingsPath, prev, next, "desktop", 3); recErr != nil || !recorded {
+			w.Close()
+			t.Fatalf("预填历史快照失败: recorded=%v err=%v", recorded, recErr)
+		}
+		prev = next
+	}
+	beforeEntries, err := histStore.List(settingsPath)
+	if err != nil || len(beforeEntries) != 3 {
+		w.Close()
+		t.Fatalf("预期 3 条初始快照: len=%d err=%v", len(beforeEntries), err)
+	}
+	oldestID := beforeEntries[len(beforeEntries)-1].ID
+
+	// 保持 w 排他写锁打开，模拟离线保存撞锁。
+	defer w.Close()
+
+	srv, err := api.NewServer(api.Options{
+		Settings:     &realFileStartupBackend{store: store, settingsPath: settingsPath},
+		HistoryStore: histStore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// 1. 离线 PUT /settings 撞锁返回 409，原 3 条快照无驱逐。
+	rec := doJSON(t, srv, http.MethodPut, "/api/v1/settings", srv.Token(), map[string]any{"theme": "system"})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("撞锁保存应返回 409: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	afterSaveEntries, err := histStore.List(settingsPath)
+	if err != nil || len(afterSaveEntries) != 3 {
+		t.Fatalf("撞锁保存后历史条数应保持 3: got=%d err=%v", len(afterSaveEntries), err)
+	}
+	for i := range beforeEntries {
+		if afterSaveEntries[i].ID != beforeEntries[i].ID {
+			t.Fatalf("撞锁保存误改动了历史栈: before=%+v after=%+v", beforeEntries, afterSaveEntries)
+		}
+	}
+
+	// 2. 离线 POST /history/restore 撞锁返回 409，原 3 条快照无驱逐。
+	rec = doJSON(t, srv, http.MethodPost, "/api/v1/settings/history/restore", srv.Token(), map[string]any{"snapshot_id": oldestID})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("撞锁 restore 应返回 409: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	afterRestoreEntries, err := histStore.List(settingsPath)
+	if err != nil || len(afterRestoreEntries) != 3 {
+		t.Fatalf("撞锁 restore 后历史条数应保持 3: got=%d err=%v", len(afterRestoreEntries), err)
+	}
+	for i := range beforeEntries {
+		if afterRestoreEntries[i].ID != beforeEntries[i].ID {
+			t.Fatalf("撞锁 restore 误改动了历史栈: before=%+v after=%+v", beforeEntries, afterRestoreEntries)
+		}
+	}
+}
+
+func TestDesktopHistoryOfflineRestoreUnknownBackupAndFileUnknown(t *testing.T) {
+	ctx := context.Background()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := settings.NewStore(settings.Options{
+		Environment: func() (settings.Environment, error) {
+			return settings.Environment{ConfigDir: filepath.Join(root, "env"), UID: os.Getuid()}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	histStore, err := settings.NewHistoryStore(settings.HistoryStoreOptions{ConfigDir: filepath.Join(root, "history")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(root, "settings.json")
+	doc0 := settings.NewDocument()
+	doc0.Desktop.Theme = "light"
+	doc1 := doc0
+	doc1.Desktop.Theme = "dark"
+	w, err := store.OpenWriter(ctx, settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Save(ctx, doc1, ""); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	w.Close()
+
+	entry0, recorded, err := histStore.Record(ctx, settingsPath, doc0, doc1, "desktop", 10)
+	if err != nil || !recorded {
+		t.Fatalf("记录初始快照失败: %v", err)
+	}
+
+	wrapped := &unknownSaveStartupBackend{
+		inner: &realFileStartupBackend{store: store, settingsPath: settingsPath},
+		force: true,
+	}
+	srv, err := api.NewServer(api.Options{
+		Settings:     wrapped,
+		HistoryStore: histStore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	rec := doJSON(t, srv, http.MethodPost, "/api/v1/settings/history/restore", srv.Token(), map[string]any{"snapshot_id": entry0.ID})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("未知落盘 restore 应返回 503: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	entries, err := histStore.List(settingsPath)
+	if err != nil || len(entries) < 2 {
+		t.Fatalf("未知落盘 restore 后应补录备份快照: len=%d err=%v", len(entries), err)
+	}
+	if entries[0].Source != "history_restore_unknown" {
+		t.Fatalf("预期栈顶备份快照 source=history_restore_unknown，实际 %q", entries[0].Source)
+	}
+
+	getSet := doJSON(t, srv, http.MethodGet, "/api/v1/settings", "", nil)
+	if getSet.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/settings 失败: %d %s", getSet.Code, getSet.Body.String())
+	}
+	var setResp struct {
+		FileUnknown bool `json:"file_unknown"`
+	}
+	if err := json.Unmarshal(getSet.Body.Bytes(), &setResp); err != nil || !setResp.FileUnknown {
+		t.Fatalf("未知落盘 restore 后 file_unknown 应为 true: resp=%+v err=%v", setResp, err)
+	}
+}
+
+func TestDesktopHistoryOnlineRollbackTimeoutApplying(t *testing.T) {
+	ctx := context.Background()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := settings.NewStore(settings.Options{
+		Environment: func() (settings.Environment, error) {
+			return settings.Environment{ConfigDir: filepath.Join(root, "env"), UID: os.Getuid()}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	histStore, err := settings.NewHistoryStore(settings.HistoryStoreOptions{ConfigDir: filepath.Join(root, "history")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(root, "settings.json")
+	doc := settings.NewDocument()
+	doc.Desktop.Theme = "dark"
+	w, err := store.OpenWriter(ctx, settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := w.Save(ctx, doc, "")
+	w.Close()
+	if err != nil || saved.Snapshot == nil {
+		t.Fatalf("写入初始配置失败: %v", err)
+	}
+
+	daemonCli := &applyingTimeoutDaemonClient{gen: "gen-slow", snapshot: *saved.Snapshot}
+	svc := app.New(func() (app.Client, error) { return daemonCli, nil })
+	defer svc.Close()
+	if err := svc.Reconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := api.NewServer(api.Options{
+		Service:      svc,
+		Settings:     &realFileStartupBackend{store: store, settingsPath: settingsPath},
+		HistoryStore: histStore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// 先读取初始设置快照并记录 revision。
+	getBefore := doJSON(t, srv, http.MethodGet, "/api/v1/settings", "", nil)
+	var before struct {
+		Revision uint64 `json:"revision"`
+		Theme    string `json:"theme"`
+	}
+	if err := json.Unmarshal(getBefore.Body.Bytes(), &before); err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 180*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "/api/v1/settings/history/undo", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-DisplayKVM-Token", srv.Token())
+	rec := &responseRecorderAdapter{}
+	srv.ServeHTTP(rec, req)
+	if rec.code != http.StatusGatewayTimeout {
+		t.Fatalf("CommitApplying 未终态应返回 504: got=%d body=%s", rec.code, string(rec.body))
+	}
+	var errResp struct {
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+	}
+	if err := json.Unmarshal(rec.body, &errResp); err != nil || errResp.Code != string(model.CodeTimeout) || !errResp.Retryable {
+		t.Fatalf("期望 timeout 且 retryable=true: got=%+v err=%v", errResp, err)
+	}
+	getAfter := doJSON(t, srv, http.MethodGet, "/api/v1/settings", "", nil)
+	var after struct {
+		Revision uint64 `json:"revision"`
+		Theme    string `json:"theme"`
+	}
+	if err := json.Unmarshal(getAfter.Body.Bytes(), &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Theme != before.Theme || after.Revision != before.Revision {
+		t.Fatalf("慢回退未生效时不得覆盖本地快照: before=%+v after=%+v", before, after)
+	}
+}
+
+type responseRecorderAdapter struct {
+	header http.Header
+	code   int
+	body   []byte
+}
+
+func (r *responseRecorderAdapter) Header() http.Header {
+	if r.header == nil {
+		r.header = make(http.Header)
+	}
+	return r.header
+}
+func (r *responseRecorderAdapter) WriteHeader(statusCode int) { r.code = statusCode }
+func (r *responseRecorderAdapter) Write(p []byte) (int, error) {
+	if r.code == 0 {
+		r.code = http.StatusOK
+	}
+	r.body = append(r.body, p...)
+	return len(p), nil
 }

@@ -94,21 +94,27 @@ func (s *Server) resolveHotkeyCatalogConfig(docCfg config.Config) config.Config 
 	return docCfg
 }
 
-func (s *Server) handleHotkeysGet(w http.ResponseWriter, r *http.Request) {
-	bindings, docCfg, persisted := s.settingsMod.hotkeysSnapshot(r.Context())
+func buildHotkeysResponse(
+	bindings []settings.HotkeyBinding,
+	statuses []HotkeyStatus,
+	cfg config.Config,
+	paused, supported, persisted bool,
+) hotkeysResponse {
 	if bindings == nil {
 		bindings = []settings.HotkeyBinding{}
 	}
-	cfg := s.resolveHotkeyCatalogConfig(docCfg)
+	if statuses == nil {
+		statuses = []HotkeyStatus{}
+	}
 	resp := hotkeysResponse{
 		Bindings:  bindings,
-		Statuses:  s.mergeHotkeyStatuses(bindings),
-		Paused:    s.hotkeys != nil && s.hotkeys.Paused(),
-		Supported: s.hotkeys != nil,
+		Statuses:  statuses,
+		Paused:    paused,
+		Supported: supported,
 		Persisted: persisted,
-		Targets:   []ruleOption{},
-		Groups:    []ruleOption{},
-		Displays:  []ruleOption{},
+		Targets:   make([]ruleOption, 0, len(cfg.Targets)),
+		Groups:    make([]ruleOption, 0, len(cfg.Groups)),
+		Displays:  make([]ruleOption, 0, len(cfg.Displays)),
 	}
 	for _, t := range cfg.Targets {
 		resp.Targets = append(resp.Targets, ruleOption{ID: string(t.ID), Name: t.Name})
@@ -119,7 +125,23 @@ func (s *Server) handleHotkeysGet(w http.ResponseWriter, r *http.Request) {
 	for _, d := range cfg.Displays {
 		resp.Displays = append(resp.Displays, ruleOption{ID: string(d.ID), Name: d.Name})
 	}
-	s.writeJSON(w, http.StatusOK, resp)
+	return resp
+}
+
+func (s *Server) handleHotkeysGet(w http.ResponseWriter, r *http.Request) {
+	bindings, docCfg, persisted := s.settingsMod.hotkeysSnapshot(r.Context())
+	if bindings == nil {
+		bindings = []settings.HotkeyBinding{}
+	}
+	cfg := s.resolveHotkeyCatalogConfig(docCfg)
+	s.writeJSON(w, http.StatusOK, buildHotkeysResponse(
+		bindings,
+		s.mergeHotkeyStatuses(bindings),
+		cfg,
+		s.hotkeys != nil && s.hotkeys.Paused(),
+		s.hotkeys != nil,
+		persisted,
+	))
 }
 
 func (s *Server) handleHotkeysPut(w http.ResponseWriter, r *http.Request) {
@@ -152,26 +174,14 @@ func (s *Server) handleHotkeysPut(w http.ResponseWriter, r *http.Request) {
 	s.Broadcast("desktop:hotkeys", statuses)
 
 	cfg := s.resolveHotkeyCatalogConfig(docCfg)
-	resp := hotkeysResponse{
-		Bindings:  saved,
-		Statuses:  statuses,
-		Paused:    s.hotkeys != nil && s.hotkeys.Paused(),
-		Supported: s.hotkeys != nil,
-		Persisted: persisted,
-		Targets:   []ruleOption{},
-		Groups:    []ruleOption{},
-		Displays:  []ruleOption{},
-	}
-	for _, t := range cfg.Targets {
-		resp.Targets = append(resp.Targets, ruleOption{ID: string(t.ID), Name: t.Name})
-	}
-	for _, g := range cfg.Groups {
-		resp.Groups = append(resp.Groups, ruleOption{ID: string(g.ID), Name: g.Name})
-	}
-	for _, d := range cfg.Displays {
-		resp.Displays = append(resp.Displays, ruleOption{ID: string(d.ID), Name: d.Name})
-	}
-	s.writeJSON(w, http.StatusOK, resp)
+	s.writeJSON(w, http.StatusOK, buildHotkeysResponse(
+		saved,
+		statuses,
+		cfg,
+		s.hotkeys != nil && s.hotkeys.Paused(),
+		s.hotkeys != nil,
+		persisted,
+	))
 }
 
 func (s *Server) handleHotkeysPause(w http.ResponseWriter, r *http.Request) {
@@ -190,9 +200,12 @@ func (s *Server) handleHotkeysPause(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	statuses := s.currentHotkeyStatuses()
+	s.Broadcast("desktop:hotkeys", statuses)
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"paused":    true,
 		"supported": s.hotkeys != nil,
+		"statuses":  statuses,
 	})
 }
 

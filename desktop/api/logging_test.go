@@ -668,7 +668,8 @@ func TestLoggingAPIOnlineReconfigureFailureStillRefreshesRevision(t *testing.T) 
 	dir1 := filepath.Join(root, "logs-initial")
 	dir2 := filepath.Join(root, "logs-desktop-conflict")
 	// 预先将 dir2/desktop.log 创建为目录，使后台 displaykvmd.log 与 settings.json 成功落盘，
-	// 但桌面端 desktop.log 热切换必定失败，用于验证本地快照与 Revision 仍被及时刷新。
+	// 但桌面端 desktop.log 热切换触发 EISDIR -> ErrUnsafePath（映射为 403 CodePermissionDenied），
+	// 用于验证本地快照与 Revision 仍被及时刷新。
 	if err := os.MkdirAll(filepath.Join(dir2, "desktop.log"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -741,7 +742,7 @@ func TestLoggingAPIOnlineReconfigureFailureStillRefreshesRevision(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// 在线 PUT：后台落盘成功，但桌面端 desktop.log Reconfigure 失败返回 500。
+	// 在线 PUT：后台落盘成功，但桌面端 desktop.log 碰撞目录触发 ErrUnsafePath -> 403 CodePermissionDenied。
 	rec = doJSON(t, srv, http.MethodPut, "/api/v1/logging", srv.Token(), map[string]any{
 		"revision":       before.Revision,
 		"dir":            dir2,
@@ -750,8 +751,14 @@ func TestLoggingAPIOnlineReconfigureFailureStillRefreshesRevision(t *testing.T) 
 		"auto_clean":     false,
 		"retention_days": 5,
 	})
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("桌面端热切换失败应返回 500: got=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("桌面端热切换命中 ErrUnsafePath 应返回 403: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var errResp struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Code != string(model.CodePermissionDenied) {
+		t.Fatalf("桌面端热切换命中 ErrUnsafePath 应返回 permission_denied: got=%+v err=%v body=%s", errResp, err, rec.Body.String())
 	}
 
 	// 验证磁盘已落盘为 dir2，且 GET /api/v1/logging 返回的本地 revision 已推进（未重读前即已同步）。
@@ -790,5 +797,122 @@ func TestLoggingAPIOnlineReconfigureFailureStillRefreshesRevision(t *testing.T) 
 	}
 	if finalSnap.Document.Desktop.Theme != "dark" || finalSnap.Document.Logging.Dir != dir2 {
 		t.Fatalf("后续偏好写入后配置不完整: desktop=%+v logging=%+v", finalSnap.Document.Desktop, finalSnap.Document.Logging)
+	}
+}
+
+func TestLoggingAPISentinelErrorsAndOpenDirWhitelist(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := settings.NewStore(settings.Options{
+		Environment: func() (settings.Environment, error) {
+			return settings.Environment{ConfigDir: filepath.Join(root, "env"), UID: os.Getuid()}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(root, "settings.json")
+	validDir := filepath.Join(root, "logs-valid")
+	initDoc := settings.NewDocument()
+	initDoc.Logging = settings.LoggingSettings{
+		Dir:           validDir,
+		Level:         logging.LevelWarn,
+		MaxSizeMB:     10,
+		AutoClean:     true,
+		RetentionDays: 7,
+	}
+	w, err := store.OpenWriter(context.Background(), settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Save(context.Background(), initDoc, ""); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	w.Close()
+
+	logMgr, err := logging.New(initDoc.Logging.ToLoggingConfig("desktop"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logMgr.Close()
+	dialogs := &dirDialogStub{}
+	srv, err := api.NewServer(api.Options{
+		Settings: &realFileStartupBackend{store: store, settingsPath: settingsPath},
+		Dialogs:  dialogs,
+		Logging:  logMgr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// 1. 符号链接日志目录 -> 403 permission_denied。
+	realTarget := filepath.Join(root, "sym-target")
+	if err := os.MkdirAll(realTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(root, "logs-sym")
+	if err := os.Symlink(realTarget, symDir); err != nil {
+		t.Skipf("当前环境不支持创建软链: %v", err)
+	}
+	rec := doJSON(t, srv, http.MethodPut, "/api/v1/logging", srv.Token(), map[string]any{"dir": symDir})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("软链日志目录应返回 403: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var errResp struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Code != string(model.CodePermissionDenied) {
+		t.Fatalf("软链日志目录错误码应为 permission_denied: got=%+v", errResp)
+	}
+
+	// 2. 0777 弱权限日志目录 -> 403 permission_denied。
+	weakDir := filepath.Join(root, "logs-weak")
+	if err := os.MkdirAll(weakDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(weakDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	rec = doJSON(t, srv, http.MethodPut, "/api/v1/logging", srv.Token(), map[string]any{"dir": weakDir})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("0777 日志目录应返回 403: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Code != string(model.CodePermissionDenied) {
+		t.Fatalf("0777 日志目录错误码应为 permission_denied: got=%+v", errResp)
+	}
+
+	// 3. 非法配置参数 -> 400 invalid_config。
+	rec = doJSON(t, srv, http.MethodPut, "/api/v1/logging", srv.Token(), map[string]any{"max_size_mb": 0})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法 max_size_mb 应返回 400: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Code != string(model.CodeInvalidConfig) {
+		t.Fatalf("非法 max_size_mb 错误码应为 invalid_config: got=%+v", errResp)
+	}
+
+	// 4. open-dir 拒绝 UNC 路径、白名单外目录与软链目录（均不调用 OpenDirectory）。
+	uncRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": `\\127.0.0.1\share\logs`})
+	if uncRec.Code != http.StatusBadRequest || dialogs.openDirCalls != 0 {
+		t.Fatalf("UNC 路径应返回 400 且零调用打开器: code=%d calls=%d body=%s", uncRec.Code, dialogs.openDirCalls, uncRec.Body.String())
+	}
+	otherDir := filepath.Join(root, "unrelated-dir")
+	if err := os.MkdirAll(otherDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	otherRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": otherDir})
+	if otherRec.Code != http.StatusBadRequest || dialogs.openDirCalls != 0 {
+		t.Fatalf("非白名单目录应返回 400 且零调用打开器: code=%d calls=%d body=%s", otherRec.Code, dialogs.openDirCalls, otherRec.Body.String())
+	}
+	symOpenRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": symDir})
+	if symOpenRec.Code != http.StatusBadRequest || dialogs.openDirCalls != 0 {
+		t.Fatalf("软链目录应返回 400 且零调用打开器: code=%d calls=%d body=%s", symOpenRec.Code, dialogs.openDirCalls, symOpenRec.Body.String())
+	}
+	okRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": validDir})
+	if okRec.Code != http.StatusOK || dialogs.openDirCalls != 1 {
+		t.Fatalf("当前生效目录应允许打开: code=%d calls=%d body=%s", okRec.Code, dialogs.openDirCalls, okRec.Body.String())
 	}
 }
