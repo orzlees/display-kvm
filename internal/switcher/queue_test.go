@@ -1359,3 +1359,94 @@ func TestReadAndSwitchCancelTimeoutMessagesDecoupled(t *testing.T) {
 		}
 	})
 }
+
+func TestSingleOpErrorDoesNotSelfNestSameCode(t *testing.T) {
+	countModelErrLayers := func(err error) int {
+		layers := 0
+		for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+			if _, ok := cur.(*model.Error); ok {
+				layers++
+			}
+		}
+		return layers
+	}
+
+	root := errors.New("i2c bus busy")
+	makeRetryable := func(msg string) *model.Error {
+		err := model.NewError(model.CodeTransport, msg, root)
+		err.Field = "vcp"
+		err.Retryable = true
+		return err
+	}
+
+	t.Run("setvcp_single_layer_and_preserves_contract", func(t *testing.T) {
+		orig := makeRetryable("写失败")
+		base := &fakeBackend{}
+		f := &fakeVCPBackend{fakeBackend: base}
+		f.vcpSetHook = func(context.Context, model.Device, uint8, uint16) error { return orig }
+		q := newVCPTestQueue(t, f, switchConfig())
+		_, err := q.SetVCP(context.Background(), model.VCPWriteRequest{DisplayID: "left", Code: model.VCPBrightness, Value: 40})
+		var me *model.Error
+		if !errors.As(err, &me) {
+			t.Fatalf("期望 *model.Error: %v", err)
+		}
+		if layers := countModelErrLayers(err); layers != 1 {
+			t.Fatalf("SetVCP 错误存在多余 *model.Error 自嵌套: layers=%d err=%#v unwrap=%#v", layers, err, errors.Unwrap(err))
+		}
+		if me.Code != model.CodeTransport || me.Message != "写失败" || me.Field != "vcp" || me.Retryable || !errors.Is(err, root) {
+			t.Fatalf("SetVCP 错误契约异常: %#v", me)
+		}
+		if !orig.Retryable {
+			t.Fatal("不应原地修改后端返回的原 *model.Error")
+		}
+	})
+
+	t.Run("test_input_single_layer_and_preserves_contract", func(t *testing.T) {
+		orig := makeRetryable("切源失败")
+		f := &fakeBackend{}
+		f.writeHook = func(context.Context, model.Device, model.InputScheme) (model.WriteReceipt, error) {
+			return model.WriteReceipt{}, orig
+		}
+		q := newTestQueue(t, f, switchConfig())
+		_, err := q.TestInput(context.Background(), "left", switchConfig().InputSchemes[0])
+		var me *model.Error
+		if !errors.As(err, &me) {
+			t.Fatalf("期望 *model.Error: %v", err)
+		}
+		if layers := countModelErrLayers(err); layers != 1 {
+			t.Fatalf("TestInput 错误存在多余 *model.Error 自嵌套: layers=%d err=%#v unwrap=%#v", layers, err, errors.Unwrap(err))
+		}
+		if me.Code != model.CodeTransport || me.Message != "切源失败" || me.Field != "vcp" || me.Retryable || !errors.Is(err, root) {
+			t.Fatalf("TestInput 错误契约异常: %#v", me)
+		}
+		if !orig.Retryable {
+			t.Fatal("不应原地修改后端返回的原 *model.Error")
+		}
+	})
+
+	t.Run("join_with_canceled_preserves_chain_and_single_wrapper", func(t *testing.T) {
+		orig := makeRetryable("写失败")
+		ctx, cancel := context.WithCancel(context.Background())
+		base := &fakeBackend{}
+		f := &fakeVCPBackend{fakeBackend: base}
+		f.vcpSetHook = func(context.Context, model.Device, uint8, uint16) error {
+			cancel()
+			return orig
+		}
+		q := newVCPTestQueue(t, f, switchConfig())
+		_, err := q.SetVCP(ctx, model.VCPWriteRequest{DisplayID: "left", Code: model.VCPBrightness, Value: 40})
+		var me *model.Error
+		if !errors.As(err, &me) || me.Code != model.CodeCanceled || me.Retryable {
+			t.Fatalf("SetVCP 复合取消错误契约异常: %#v", err)
+		}
+		if me.Message != singleCanceledMsg {
+			t.Fatalf("取消文案应为 singleCanceledMsg，实际=%q", me.Message)
+		}
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, root) {
+			t.Fatalf("复合错误丢失原因链: %v", err)
+		}
+		if layers := countModelErrLayers(err); layers != 1 {
+			t.Fatalf("复合错误外层应仅有 1 层 *model.Error: layers=%d", layers)
+		}
+	})
+}

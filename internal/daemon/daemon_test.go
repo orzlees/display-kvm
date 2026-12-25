@@ -875,3 +875,78 @@ func TestScanRoundBacksOffOnUnavailable(t *testing.T) {
 		t.Fatalf("scanRound 退避总耗时过短(%v)，疑似仍为固定1ms自旋", total)
 	}
 }
+
+func TestEmitEventConcurrentNonDrainingShutdownNoPanic(t *testing.T) {
+	for round := 0; round < 30; round++ {
+		d, err := New(&fakeQueue{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RegisterAutomation(func(rt AutomationRuntime) (Automation, error) {
+			return automationFunc(func(ctx context.Context) error {
+				for {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case _, ok := <-rt.Events:
+						if !ok {
+							return nil
+						}
+					}
+				}
+			}), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- d.RunEmbedded(ctx) }()
+		<-d.Ready()
+
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				seq := 0
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					seq++
+					ev := model.Event{
+						ID:         "emit-race",
+						Kind:       model.EventCustom,
+						Source:     "cli",
+						Name:       "burst",
+						ObservedAt: time.Now(),
+					}
+					_ = d.handle(context.Background(), model.Request{
+						Version:   model.ProtocolVersion,
+						ID:        model.RequestID("req"),
+						Operation: model.OperationEmitEvent,
+						Event:     &ev,
+					})
+					if seq%16 == 0 {
+						runtime := time.Millisecond / 10
+						time.Sleep(runtime)
+					}
+				}
+			}(g)
+		}
+		time.Sleep(time.Millisecond)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			close(stop)
+			wg.Wait()
+			t.Fatalf("round %d RunEmbedded 未在取消后退出", round)
+		}
+		close(stop)
+		wg.Wait()
+	}
+}

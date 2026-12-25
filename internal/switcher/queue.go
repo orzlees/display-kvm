@@ -623,6 +623,11 @@ func retryRead[T any](ctx context.Context, waits [readAttempts - 1]time.Duration
 }
 
 func operationError(err error) *model.Error {
+	// 顶层已是同码 *model.Error 时浅拷贝返回，避免经多个内部辅助函数反复自嵌套；复合错误仍走下分支保链。
+	if classified, ok := err.(*model.Error); ok && classified != nil && classified.Code == model.CodeOf(err) {
+		copy := *classified
+		return &copy
+	}
 	var classified *model.Error
 	if errors.As(err, &classified) && classified != nil && classified.Code == model.CodeOf(err) {
 		copy := model.NewError(classified.Code, classified.Message, err)

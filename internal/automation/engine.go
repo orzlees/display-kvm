@@ -137,6 +137,7 @@ type Engine struct {
 	scopes       map[string][]model.DisplayID
 	clock        engineClock
 	started      bool
+	wake         chan struct{}
 	state        usbState
 	pending      map[string]candidate
 	inFlight     map[string]bool
@@ -171,6 +172,7 @@ func New(rt daemon.AutomationRuntime, cfg config.Config, rules []Rule) (*Engine,
 		ruleIndex:    make(map[string]int, len(rules)),
 		scopes:       make(map[string][]model.DisplayID, len(rules)),
 		clock:        localClock{},
+		wake:         make(chan struct{}, 1),
 		pending:      make(map[string]candidate),
 		inFlight:     make(map[string]bool),
 		busy:         make(map[model.DisplayID]bool),
@@ -206,6 +208,7 @@ func (e *Engine) sortRulesLocked() {
 
 // UpsertRule 在运行期动态新增或覆盖规则（上限为 maxEffectiveRules）。
 // 更新同 ID 规则会先记录并清理旧候选与状态匹配标记，保留在途占位与冷却以防绕过。
+// 运行期且 USB 状态已知时，插入或启用 USBPresent 状态规则会即时重评并唤醒主循环。
 func (e *Engine) UpsertRule(rule Rule) error {
 	cloned := cloneRules([]Rule{rule})[0]
 	if err := validateRule("rule", cloned); err != nil {
@@ -233,6 +236,15 @@ func (e *Engine) UpsertRule(rule Rule) error {
 	}
 	e.scopes[cloned.ID] = scope
 	e.sortRulesLocked()
+	// 仅重评当前动态写入的 USBPresent 规则，避免触发其他无关规则的记录；严守纯内存操作不引入跨锁调用。
+	if e.started && e.state.known && cloned.Enabled && cloned.When.USBPresent != nil {
+		if e.evaluateRuleLocked(cloned, nil, "upsert", true, e.clock.Now()) {
+			select {
+			case e.wake <- struct{}{}:
+			default:
+			}
+		}
+	}
 	return nil
 }
 
@@ -355,6 +367,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			result = life.Err()
 		case <-timerC:
 		case <-completed:
+		case <-e.wake:
 		case sig, ok := <-sourceSignals:
 			if !ok {
 				// 通道关闭后置 nil，防止 select 空转。
@@ -555,39 +568,44 @@ func (e *Engine) evaluate(event *model.Event, trigger string, stateChanged bool)
 		}
 	}
 	for _, rule := range e.rules {
-		pending := candidate{ruleID: rule.ID, event: event, trigger: trigger, wait: localDelay{now, time.Duration(rule.DebounceMillis) * time.Millisecond}}
-		if !rule.Enabled {
-			e.recordCandidate(pending, "disabled", model.SwitchRequest{}, nil, nil)
-			continue
-		}
-		matches := false
-		if rule.When.USBPresent != nil {
-			if !stateChanged {
-				continue
-			}
-			matches = e.state.condition(rule.When)
-			wasMatching := e.stateMatches[rule.ID]
-			e.stateMatches[rule.ID] = matches
-			// 状态规则表达条件从不满足/未知变为满足，而不是任意 USB 事件。
-			// 例如扩展坞一直存在时插入键盘，不能延长扩展坞的防抖或再次切换。
-			if matches && wasMatching {
-				e.recordCandidate(pending, "unchanged_state", model.SwitchRequest{}, nil, nil)
-				continue
-			}
-		} else {
-			matches = eventMatches(rule.When, event)
-		}
-		if !matches {
-			e.recordCandidate(pending, "no_match", model.SwitchRequest{}, nil, nil)
-			continue
-		}
-		if previous, exists := e.pending[rule.ID]; exists {
-			e.recordCandidate(previous, "replaced", model.SwitchRequest{}, nil, nil)
-		}
-		pending.event = cloneEvent(event)
-		e.pending[rule.ID] = pending
-		e.recordCandidate(pending, "pending", model.SwitchRequest{}, nil, nil)
+		e.evaluateRuleLocked(rule, event, trigger, stateChanged, now)
 	}
+}
+
+func (e *Engine) evaluateRuleLocked(rule Rule, event *model.Event, trigger string, stateChanged bool, now time.Time) bool {
+	pending := candidate{ruleID: rule.ID, event: event, trigger: trigger, wait: localDelay{now, time.Duration(rule.DebounceMillis) * time.Millisecond}}
+	if !rule.Enabled {
+		e.recordCandidate(pending, "disabled", model.SwitchRequest{}, nil, nil)
+		return false
+	}
+	matches := false
+	if rule.When.USBPresent != nil {
+		if !stateChanged {
+			return false
+		}
+		matches = e.state.condition(rule.When)
+		wasMatching := e.stateMatches[rule.ID]
+		e.stateMatches[rule.ID] = matches
+		// 状态规则表达条件从不满足/未知变为满足，而不是任意 USB 事件。
+		// 例如扩展坞一直存在时插入键盘，不能延长扩展坞的防抖或再次切换。
+		if matches && wasMatching {
+			e.recordCandidate(pending, "unchanged_state", model.SwitchRequest{}, nil, nil)
+			return false
+		}
+	} else {
+		matches = eventMatches(rule.When, event)
+	}
+	if !matches {
+		e.recordCandidate(pending, "no_match", model.SwitchRequest{}, nil, nil)
+		return false
+	}
+	if previous, exists := e.pending[rule.ID]; exists {
+		e.recordCandidate(previous, "replaced", model.SwitchRequest{}, nil, nil)
+	}
+	pending.event = cloneEvent(event)
+	e.pending[rule.ID] = pending
+	e.recordCandidate(pending, "pending", model.SwitchRequest{}, nil, nil)
+	return true
 }
 
 func (e *Engine) switchOne(ctx context.Context, job switchJob) {

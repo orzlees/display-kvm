@@ -976,3 +976,62 @@ func TestOperationErrorPreservesValidModelErrorMessageOnly(t *testing.T) {
 		t.Fatalf("普通错误应仅输出固定文案并保链: %#v", plain)
 	}
 }
+
+func TestUpsertRuleRuntimeUSBPresentEvaluatesAndWakes(t *testing.T) {
+	present := true
+	absent := false
+	h := startHarness(t, nil, nil)
+	h.baseline(t)
+
+	// 先插入已存在的 USB 设备建立 known=true 的状态基线。
+	add := event("dock-in", model.EventUSBAdded, 200)
+	add.USB = &model.USBDevice{Path: "dock"}
+	h.emit(t, add)
+	awaitRecord(t, h.e, func(r Record) bool {
+		return r.Event != nil && r.Event.ID == "dock-in" && r.Decision.Reason == "observed"
+	})
+
+	// 运行期动态插入匹配的 USBPresent=true 规则，应即时重评并唤醒主循环触发切换。
+	matchRule := customRule("dyn-present")
+	matchRule.When = Condition{USBPresent: &present, USB: &USBMatch{Path: "dock"}}
+	if err := h.e.UpsertRule(matchRule); err != nil {
+		t.Fatal(err)
+	}
+	req := receive(t, h.calls)
+	if req.TargetID != "self" {
+		t.Fatalf("动态插入匹配 USBPresent 规则应触发切屏: %#v", req)
+	}
+	awaitRecord(t, h.e, func(r Record) bool {
+		return r.Decision.RuleID == "dyn-present" && r.Trigger == "upsert" && r.Decision.Reason == "pending"
+	})
+
+	// 插入当前不匹配的 USBPresent=false 规则不应触发切换。
+	unmatched := customRule("dyn-absent")
+	unmatched.When = Condition{USBPresent: &absent, USB: &USBMatch{Path: "dock"}}
+	if err := h.e.UpsertRule(unmatched); err != nil {
+		t.Fatal(err)
+	}
+	noCall(t, h)
+	awaitRecord(t, h.e, func(r Record) bool {
+		return r.Decision.RuleID == "dyn-absent" && r.Trigger == "upsert" && r.Decision.Reason == "no_match"
+	})
+
+	// 插入禁用状态的匹配规则不应触发切换。
+	disabledRule := customRule("dyn-disabled")
+	disabledRule.Enabled = false
+	disabledRule.When = Condition{USBPresent: &present, USB: &USBMatch{Path: "dock"}}
+	if err := h.e.UpsertRule(disabledRule); err != nil {
+		t.Fatal(err)
+	}
+	noCall(t, h)
+
+	// 启用该规则应即时重评并触发切换。
+	disabledRule.Enabled = true
+	if err := h.e.UpsertRule(disabledRule); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, h.calls)
+	awaitRecord(t, h.e, func(r Record) bool {
+		return r.Decision.RuleID == "dyn-disabled" && r.Trigger == "upsert" && r.Decision.Reason == "pending"
+	})
+}

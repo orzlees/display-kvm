@@ -601,10 +601,14 @@ func (d *Daemon) stopRuntime(cancel context.CancelFunc) {
 func (d *Daemon) emit(ctx context.Context, event model.Event) error {
 	d.mu.Lock()
 	life, input, consumers, draining := d.life, d.input, d.consumers, d.draining
-	d.mu.Unlock()
 	if life == nil || consumers == 0 || life.Err() != nil || draining {
+		d.mu.Unlock()
 		return model.NewError(model.CodeBackendUnavailable, "后台尚未接入自动化消费者，未接受自定义事件", nil)
 	}
+	// 与 switchRequest/rescan 对称登记 active，确保 stopRuntime 在 close(d.input) 前排空在途 emit。
+	d.active.Add(1)
+	d.mu.Unlock()
+	defer d.active.Done()
 	if event.Kind != model.EventCustom {
 		return model.NewError(model.CodeInvalidRequest, "外部入口只接受自定义事件", nil)
 	}
