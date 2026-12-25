@@ -110,6 +110,10 @@ func TestControlToolsInvalidPaths(t *testing.T) {
 	}{
 		{"relative", "relative", model.CodeInvalidConfig},
 		{"nul", "nul", model.CodeInvalidConfig},
+		{"leading-space", "leading-space", model.CodeInvalidConfig},
+		{"trailing-space", "trailing-space", model.CodeInvalidConfig},
+		{"cr", "cr", model.CodeInvalidConfig},
+		{"lf", "lf", model.CodeInvalidConfig},
 		{"symlink", "symlink", model.CodeInvalidConfig},
 		{"directory", "directory", model.CodeInvalidConfig},
 		{"not-executable", "not-executable", model.CodePermissionDenied},
@@ -125,6 +129,14 @@ func TestControlToolsInvalidPaths(t *testing.T) {
 					path = "relative-tool"
 				case "nul":
 					path += "\x00tool"
+				case "leading-space":
+					path = " " + path
+				case "trailing-space":
+					path += " "
+				case "cr":
+					path += "\rtool"
+				case "lf":
+					path += "\ntool"
 				case "symlink":
 					if err := os.Symlink(input.ToolPath, path); err != nil {
 						t.Fatal(err)
@@ -245,7 +257,7 @@ func TestControlToolsApplicationMove(t *testing.T) {
 }
 
 func TestControlToolsExecutableValidation(t *testing.T) {
-	for _, kind := range []string{"empty", "relative", "nul", "missing", "directory", "not-executable"} {
+	for _, kind := range []string{"empty", "relative", "nul", "leading-space", "trailing-space", "cr", "lf", "missing", "directory", "not-executable"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := controlToolsDirectory(t)
 			executable := filepath.Join(dir, "displaykvmd")
@@ -257,6 +269,14 @@ func TestControlToolsExecutableValidation(t *testing.T) {
 				executable = "displaykvmd"
 			case "nul":
 				executable += "\x00"
+			case "leading-space":
+				executable = " " + executable
+			case "trailing-space":
+				executable += " "
+			case "cr":
+				executable += "\r"
+			case "lf":
+				executable += "\n"
 			case "missing":
 				code = model.CodeBackendUnavailable
 			case "directory":

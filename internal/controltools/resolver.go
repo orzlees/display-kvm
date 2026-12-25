@@ -110,7 +110,8 @@ func (r Resolver) Resolve(paths Paths) (Paths, error) {
 
 // actualExecutable同时供当前进程与待启用的服务入口使用，消除启动别名造成的安装目录歧义。
 func actualExecutable(path string) (string, error) {
-	if !filepath.IsAbs(path) || strings.IndexByte(path, 0) >= 0 {
+	// 首尾空白与CR/LF均视为非法配置而非文件系统缺失，避免后续EvalSymlinks误报为CodeBackendUnavailable。
+	if !filepath.IsAbs(path) || strings.TrimSpace(path) != path || strings.ContainsAny(path, "\x00\r\n") {
 		err := model.NewError(model.CodeInvalidConfig, "程序位置必须是有效的绝对路径", nil)
 		err.Field = "executable"
 		return "", err
@@ -134,7 +135,8 @@ func actualExecutable(path string) (string, error) {
 // 元信息检查不能证明ACL、动态库或宿主设施可用，也不能消除检查到执行之间的文件替换风险；
 // 后端仍须保留实际执行失败的错误，不能把此检查当成工具运行成功的证明。
 func checkExecutable(path, name, field string) error {
-	if !filepath.IsAbs(path) || strings.IndexByte(path, 0) >= 0 {
+	// 首尾空白与CR/LF均视为非法配置而非文件系统缺失，避免后续Lstat误报为CodeBackendUnavailable。
+	if !filepath.IsAbs(path) || strings.TrimSpace(path) != path || strings.ContainsAny(path, "\x00\r\n") {
 		err := model.NewError(model.CodeInvalidConfig, name+"必须使用有效的绝对路径", nil)
 		err.Field = field
 		return err
