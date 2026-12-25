@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/backend"
+	"github.com/orzlee/displayKvm/internal/backend/cmdrun"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -404,9 +405,9 @@ func TestCommandFailureSummaryPropagatesAndRedactsPaths(t *testing.T) {
 		if !strings.Contains(classified.Message, "...") {
 			t.Fatalf("超长错误摘要应被截断：%q", classified.Message)
 		}
-		summary := summarizeCommandError(CommandOutput{Stdout: longDetail}, testToolPath())
-		if len([]rune(summary)) > maxPublicErrorSummaryRunes {
-			t.Fatalf("错误摘要超过上限：%d > %d", len([]rune(summary)), maxPublicErrorSummaryRunes)
+		summary := cmdrun.SummarizeCommandError(longDetail, "", testToolPath(), "m1ddc", cmdrun.DarwinSummaryOptions)
+		if len([]rune(summary)) > cmdrun.MaxPublicErrorSummaryRunes {
+			t.Fatalf("错误摘要超过上限：%d > %d", len([]rune(summary)), cmdrun.MaxPublicErrorSummaryRunes)
 		}
 	})
 }
@@ -538,10 +539,10 @@ func TestVCPControllerMappingZeroAndUnsupported(t *testing.T) {
 		}
 		muteObs, err := b.GetVCP(context.Background(), testDevice(), model.VCPMute)
 		if err != nil || muteObs.Code != model.VCPMute || muteObs.Value != 1 || muteObs.MaxValue != nil {
-			t.Fatalf("静音读回失败（max=0时MaxValue应为nil）：%+v err=%v", muteObs, err)
+			t.Fatalf("静音读回失败（非连续特性应跳过max并保持MaxValue=nil）：%+v err=%v", muteObs, err)
 		}
-		if len(calls) != 6 {
-			t.Fatalf("预期2次(list+get+max)共6次命令调用，得到%d: %v", len(calls), calls)
+		if len(calls) != 5 {
+			t.Fatalf("预期连续码(list+get+max)与非连续码(list+get)共5次命令调用，得到%d: %v", len(calls), calls)
 		}
 	})
 
@@ -611,6 +612,264 @@ func TestVCPControllerMappingZeroAndUnsupported(t *testing.T) {
 		obs, err := b.GetVCP(context.Background(), testDevice(), model.VCPVolume)
 		if err != nil || obs.Value != 42 || obs.MaxValue != nil {
 			t.Fatalf("max失败在未取消时应保留已读值并降级MaxValue=nil：%+v %v", obs, err)
+		}
+	})
+}
+
+func TestEnumerateNormalizesEmptyAndNullNames(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{"empty name", "[1]  (" + firstUUID + ")\n"},
+		{"whitespace name", "[1]   (" + firstUUID + ")\n"},
+		{"null name", "[1] (null) (" + firstUUID + ")\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testBackend(runnerFunc(func(context.Context, string, ...string) (CommandOutput, error) {
+				return CommandOutput{Stdout: tc.line}, nil
+			}))
+			devices, err := b.Enumerate(context.Background())
+			if err != nil || len(devices) != 1 {
+				t.Fatalf("应兼容空名或(null)显示名称：%+v err=%v", devices, err)
+			}
+			if devices[0].Name != "Unknown Display" || devices[0].BackendID != "uuid="+firstUUID {
+				t.Fatalf("空名或(null)应规范化为Unknown Display：%+v", devices[0])
+			}
+		})
+	}
+}
+
+func TestInjectedOutputCtxPriorityOverLimit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	b := testBackend(runnerFunc(func(context.Context, string, ...string) (CommandOutput, error) {
+		cancel()
+		return CommandOutput{Stdout: strings.Repeat("x", MaxCommandOutputBytes+1)}, nil
+	}))
+	_, err := b.Enumerate(ctx)
+	if model.CodeOf(err) != model.CodeCanceled || !errors.Is(err, context.Canceled) {
+		t.Fatalf("ctx.Err()应严格优先于输出超限：err=%v", err)
+	}
+}
+
+func TestGetVCPZeroValueGuardsAndNegativeCases(t *testing.T) {
+	t.Run("reserved zero discrete codes are rejected without calling max", func(t *testing.T) {
+		for _, code := range []uint8{vcpInput, model.VCPMute, vcpStandby, vcpASUSKVM} {
+			var calls [][]string
+			b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+				calls = append(calls, append([]string(nil), args...))
+				if reflect.DeepEqual(args, []string{"display", "list"}) {
+					return CommandOutput{Stdout: firstList}, nil
+				}
+				return CommandOutput{Stdout: "0\n"}, nil
+			}))
+			obs, err := b.GetVCP(context.Background(), testDevice(), code)
+			var classified *model.Error
+			if !errors.As(err, &classified) || classified.Code != model.CodeTransport || classified.Retryable {
+				t.Fatalf("保留零值离散码0x%02X返回0应拒为不可重试CodeTransport：obs=%+v err=%v", code, obs, err)
+			}
+			if len(calls) != 2 {
+				t.Fatalf("离散码0x%02X不应查询max：calls=%v", code, calls)
+			}
+		}
+	})
+
+	t.Run("PBP 0xE9 zero is allowed and skips max", func(t *testing.T) {
+		var calls [][]string
+		b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			calls = append(calls, append([]string(nil), args...))
+			if reflect.DeepEqual(args, []string{"display", "list"}) {
+				return CommandOutput{Stdout: firstList}, nil
+			}
+			return CommandOutput{Stdout: "0\n"}, nil
+		}))
+		obs, err := b.GetVCP(context.Background(), testDevice(), vcpPBP)
+		if err != nil || obs.Value != 0 || obs.MaxValue != nil || len(calls) != 2 {
+			t.Fatalf("0xE9 PBP=0应合法放行且跳过max：obs=%+v err=%v calls=%v", obs, err, calls)
+		}
+	})
+
+	t.Run("continuous codes reject get=0 and max=0", func(t *testing.T) {
+		for _, code := range []uint8{model.VCPBrightness, model.VCPContrast, vcpRedGain, vcpGreenGain, vcpBlueGain, model.VCPVolume} {
+			b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+				if reflect.DeepEqual(args, []string{"display", "list"}) {
+					return CommandOutput{Stdout: firstList}, nil
+				}
+				return CommandOutput{Stdout: "0\n"}, nil
+			}))
+			obs, err := b.GetVCP(context.Background(), testDevice(), code)
+			var classified *model.Error
+			if !errors.As(err, &classified) || classified.Code != model.CodeTransport || classified.Retryable {
+				t.Fatalf("连续码0x%02X返回0/0应拒为不可重试CodeTransport：obs=%+v err=%v", code, obs, err)
+			}
+		}
+	})
+
+	t.Run("GetVCP max cancellation preserves canceled error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			switch {
+			case reflect.DeepEqual(args, []string{"display", "list"}):
+				return CommandOutput{Stdout: firstList}, nil
+			case args[2] == "get":
+				return CommandOutput{Stdout: "50\n"}, nil
+			case args[2] == "max":
+				cancel()
+				return CommandOutput{}, context.Canceled
+			default:
+				return CommandOutput{}, fmt.Errorf("unexpected args: %v", args)
+			}
+		}))
+		_, err := b.GetVCP(ctx, testDevice(), model.VCPBrightness)
+		var classified *model.Error
+		if !errors.As(err, &classified) || classified.Code != model.CodeCanceled || classified.Retryable || !errors.Is(err, context.Canceled) {
+			t.Fatalf("GetVCP查询max取消应返回不可重试CodeCanceled：err=%v", err)
+		}
+	})
+
+	t.Run("SetVCP receipt mismatch is rejected without retry", func(t *testing.T) {
+		for _, stdout := range []string{"", "Writing 51\n", "unexpected\n"} {
+			b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+				if reflect.DeepEqual(args, []string{"display", "list"}) {
+					return CommandOutput{Stdout: firstList}, nil
+				}
+				return CommandOutput{Stdout: stdout}, nil
+			}))
+			err := b.SetVCP(context.Background(), testDevice(), model.VCPBrightness, 50)
+			var classified *model.Error
+			if !errors.As(err, &classified) || classified.Code != model.CodeTransport || classified.Retryable {
+				t.Fatalf("SetVCP回执不匹配%q应拒为不可重试CodeTransport：err=%v", stdout, err)
+			}
+		}
+	})
+}
+
+func TestRetryableAndReadWriteErrorPrompts(t *testing.T) {
+	transient := errors.New("transient DDC bus busy")
+	const writeUncertainty = "不能证明输入切换未发送"
+
+	t.Run("transient display list failure is retryable only for read operations", func(t *testing.T) {
+		b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			if !reflect.DeepEqual(args, []string{"display", "list"}) {
+				t.Fatalf("枚举失败时不应继续执行后续命令：%v", args)
+			}
+			return CommandOutput{Stdout: "DDC communication failure: busy\n"}, transient
+		}))
+		_, enumErr := b.Enumerate(context.Background())
+		_, capErr := b.Capabilities(context.Background(), testDevice())
+		_, readErr := b.ReadInput(context.Background(), testDevice(), testScheme(model.ProtocolVCP, 17))
+		_, getVCPErr := b.GetVCP(context.Background(), testDevice(), model.VCPBrightness)
+		_, setInputErr := b.SetInput(context.Background(), testDevice(), testScheme(model.ProtocolVCP, 17))
+		setVCPErr := b.SetVCP(context.Background(), testDevice(), model.VCPBrightness, 50)
+
+		for name, err := range map[string]error{
+			"Enumerate":    enumErr,
+			"Capabilities": capErr,
+			"ReadInput":    readErr,
+			"GetVCP":       getVCPErr,
+		} {
+			var classified *model.Error
+			if !errors.As(err, &classified) || classified.Code != model.CodeTransport || !classified.Retryable || !errors.Is(err, transient) {
+				t.Fatalf("%s瞬时传输失败应为Retryable=true且保留errors.Is链：%v", name, err)
+			}
+			if strings.Contains(classified.Message, writeUncertainty) {
+				t.Fatalf("只读操作%s不应附带写不确定提示：%q", name, classified.Message)
+			}
+		}
+
+		for name, err := range map[string]error{
+			"SetInput": setInputErr,
+			"SetVCP":   setVCPErr,
+		} {
+			var classified *model.Error
+			if !errors.As(err, &classified) || classified.Code != model.CodeTransport || classified.Retryable || !errors.Is(err, transient) {
+				t.Fatalf("%s写前枚举失败必须经withoutRetry置Retryable=false且保留errors.Is链：%v", name, err)
+			}
+		}
+	})
+
+	t.Run("read vs write command failure prompt and retryable", func(t *testing.T) {
+		b := testBackend(runnerFunc(func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
+			if reflect.DeepEqual(args, []string{"display", "list"}) {
+				return CommandOutput{Stdout: firstList}, nil
+			}
+			return CommandOutput{Stdout: "DDC communication failure: timeout\n"}, transient
+		}))
+		_, readErr := b.ReadInput(context.Background(), testDevice(), testScheme(model.ProtocolVCP, 17))
+		_, getVCPErr := b.GetVCP(context.Background(), testDevice(), model.VCPBrightness)
+		_, setInputErr := b.SetInput(context.Background(), testDevice(), testScheme(model.ProtocolVCP, 17))
+		setVCPErr := b.SetVCP(context.Background(), testDevice(), model.VCPBrightness, 50)
+
+		for name, err := range map[string]error{"ReadInput": readErr, "GetVCP": getVCPErr} {
+			var classified *model.Error
+			if !errors.As(err, &classified) || !classified.Retryable || strings.Contains(classified.Message, writeUncertainty) {
+				t.Fatalf("%s应Retryable=true且不含写不确定提示：%+v", name, classified)
+			}
+		}
+		for name, err := range map[string]error{"SetInput": setInputErr, "SetVCP": setVCPErr} {
+			var classified *model.Error
+			if !errors.As(err, &classified) || classified.Retryable || !strings.Contains(classified.Message, writeUncertainty) {
+				t.Fatalf("%s应Retryable=false且含写不确定提示：%+v", name, classified)
+			}
+		}
+	})
+
+	t.Run("withoutRetry preserves field and unwrap chain", func(t *testing.T) {
+		root := errors.New("root io")
+		orig := model.NewError(model.CodeTransport, "msg", root)
+		orig.Field = "display_id"
+		orig.Retryable = true
+
+		got := withoutRetry(orig)
+		var classified *model.Error
+		if !errors.As(got, &classified) || classified.Retryable || classified.Field != "display_id" || !errors.Is(got, root) {
+			t.Fatalf("withoutRetry应保留Field/Unwrap并清零Retryable：%+v", classified)
+		}
+		if !orig.Retryable {
+			t.Fatal("withoutRetry应克隆而不是原地修改原错误")
+		}
+	})
+
+	t.Run("non-transient errors remain non-retryable on read", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			stdout string
+			err    error
+			code   model.ErrorCode
+		}{
+			{"missing", "", os.ErrNotExist, model.CodeBackendUnavailable},
+			{"permission", "", os.ErrPermission, model.CodePermissionDenied},
+			{"unreachable", "Could not find a suitable external display.\n", transient, model.CodeUnreachable},
+			{"not found", "The specified display does not exist.\n", transient, model.CodeNotFound},
+			{"canceled", "", context.Canceled, model.CodeCanceled},
+			{"timeout", "", context.DeadlineExceeded, model.CodeTimeout},
+			{"too large", strings.Repeat("x", MaxCommandOutputBytes+1), nil, model.CodeMessageTooLarge},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := testBackend(runnerFunc(func(context.Context, string, ...string) (CommandOutput, error) {
+					return CommandOutput{Stdout: tc.stdout}, tc.err
+				}))
+				_, err := b.Enumerate(context.Background())
+				var classified *model.Error
+				if !errors.As(err, &classified) || classified.Code != tc.code || classified.Retryable {
+					t.Fatalf("非瞬时错误%s不得标为Retryable：%+v", tc.name, classified)
+				}
+			})
+		}
+	})
+
+	t.Run("oversized stdout is truncated in cause without breaking errors.Is", func(t *testing.T) {
+		sentinel := errors.New("sentinel failure")
+		b := testBackend(runnerFunc(func(context.Context, string, ...string) (CommandOutput, error) {
+			return CommandOutput{Stdout: strings.Repeat("a", 8192)}, sentinel
+		}))
+		_, err := b.Enumerate(context.Background())
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("截断双流不应破坏%%w错误链：%v", err)
+		}
+		if got := len(errors.Unwrap(err).Error()); got > cmdrun.MaxDiagBytes+256 {
+			t.Fatalf("cause应受4096B截断限制，实际len=%d", got)
 		}
 	})
 }

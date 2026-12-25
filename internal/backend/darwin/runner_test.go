@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orzlee/displayKvm/internal/backend/cmdrun"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -89,9 +90,24 @@ func TestExecRunnerCapturesOutputAndExitCause(t *testing.T) {
 
 func TestExecRunnerNeverSearchesPATH(t *testing.T) {
 	for _, path := range []string{"", "m1ddc", "./m1ddc"} {
-		if _, err := (ExecRunner{}).Run(context.Background(), path); model.CodeOf(err) != model.CodeBackendUnavailable {
-			t.Fatalf("相对名称不得交给PATH解析：path=%q err=%v", path, err)
+		_, err := (ExecRunner{}).Run(context.Background(), path)
+		if model.CodeOf(err) != model.CodeBackendUnavailable || !strings.Contains(err.Error(), "m1ddc") {
+			t.Fatalf("相对名称不得交给PATH解析且应保留工具标签：path=%q err=%v", path, err)
 		}
+	}
+}
+
+func TestExecRunnerWrapsCmdrunContract(t *testing.T) {
+	if MaxCommandOutputBytes != cmdrun.MaxOutputBytes {
+		t.Fatalf("MaxCommandOutputBytes应与cmdrun.MaxOutputBytes一致：%d != %d", MaxCommandOutputBytes, cmdrun.MaxOutputBytes)
+	}
+	if defaultExecRunner.Options.ToolLabel != "m1ddc" || defaultExecRunner.Options.ForceCLocale {
+		t.Fatalf("darwin执行器配置不符：%+v", defaultExecRunner.Options)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := (ExecRunner{}).Run(ctx, "/bin/echo", "ok"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("预取消ctx应直接返回context.Canceled：%v", err)
 	}
 }
 
