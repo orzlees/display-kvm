@@ -1,8 +1,15 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { api } from '../../lib/api';
 import type { AppResultView, DisplayID, WorkbenchDisplay, WorkbenchGroup } from '../../types/api';
-import { copyToClipboard, extractErrorMessage, fallbackStartCommand } from '../core/format';
+import {
+  buildErrorCopyText,
+  copyToClipboard,
+  extractErrorMessage,
+  fallbackStartCommand,
+  isGenerationConflict,
+  isWorkbenchViewStale,
+} from '../core/format';
 
 export function useWorkbenchState() {
   const {
@@ -25,8 +32,31 @@ export function useWorkbenchState() {
   const [reconnecting, setReconnecting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedDiagnostic, setCopiedDiagnostic] = useState(false);
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
   const [confirmingDisplayId, setConfirmingDisplayId] = useState<DisplayID | null>(null);
+
+  const mountedRef = useRef(true);
+  const copyTimerRef = useRef<number | null>(null);
+  const diagnosticCopyTimerRef = useRef<number | null>(null);
+  const switchLockRef = useRef(false);
+  const confirmLockRef = useRef(false);
+  const actionSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      if (diagnosticCopyTimerRef.current !== null) {
+        window.clearTimeout(diagnosticCopyTimerRef.current);
+        diagnosticCopyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const view = workbench?.view;
   const groups = workbench?.groups ?? [];
@@ -69,15 +99,62 @@ export function useWorkbenchState() {
     }
   }, [refresh]);
 
+  const diagnosticCopyText = useMemo(() => {
+    if (!daemon.diagnostic) return '';
+    const lines: string[] = [];
+    if (daemon.message) lines.push(`Message: ${daemon.message}`);
+    lines.push(`Code: ${daemon.diagnostic.code}`);
+    if (daemon.diagnostic.field) lines.push(`Field: ${daemon.diagnostic.field}`);
+    lines.push(`Retryable: ${String(Boolean(daemon.diagnostic.retryable))}`);
+    if (daemon.diagnostic.detail) lines.push(`Detail: ${daemon.diagnostic.detail}`);
+    return lines.join('\n');
+  }, [daemon.diagnostic, daemon.message]);
+
   const handleCopyCommand = useCallback(
     async (cmd: string) => {
+      if (!cmd) return;
       const ok = await copyToClipboard(cmd);
+      if (!mountedRef.current) return;
       if (ok) {
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+          copyTimerRef.current = null;
+        }
         setCopiedCmd(true);
         toast({ title: t('common.copied', 'Copied'), tone: 'success', duration: 2200 });
-        window.setTimeout(() => setCopiedCmd(false), 2000);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          if (mountedRef.current) {
+            setCopiedCmd(false);
+          }
+        }, 2000);
       } else {
-        toast({ title: t('common.copy', 'Copy failed'), tone: 'warning' });
+        toast({ title: t('common.copy_failed', 'Copy failed'), tone: 'warning' });
+      }
+    },
+    [t, toast],
+  );
+
+  const handleCopyDiagnostic = useCallback(
+    async (text: string) => {
+      if (!text) return;
+      const ok = await copyToClipboard(text);
+      if (!mountedRef.current) return;
+      if (ok) {
+        if (diagnosticCopyTimerRef.current !== null) {
+          window.clearTimeout(diagnosticCopyTimerRef.current);
+          diagnosticCopyTimerRef.current = null;
+        }
+        setCopiedDiagnostic(true);
+        toast({ title: t('common.copied', 'Copied'), tone: 'success', duration: 2200 });
+        diagnosticCopyTimerRef.current = window.setTimeout(() => {
+          diagnosticCopyTimerRef.current = null;
+          if (mountedRef.current) {
+            setCopiedDiagnostic(false);
+          }
+        }, 2000);
+      } else {
+        toast({ title: t('common.copy_failed', 'Copy failed'), tone: 'warning' });
       }
     },
     [t, toast],
@@ -93,45 +170,77 @@ export function useWorkbenchState() {
         target_id: string;
       },
     ) => {
-      if (!view) return;
+      if (!view || switchLockRef.current) return;
+      switchLockRef.current = true;
+      const reqSeq = ++actionSeqRef.current;
       setSubmittingKey(key);
       try {
         const next = await api.switchInput({
           ...payload,
           generation: view.generation,
         });
-        setWorkbench(next);
+        if (reqSeq === actionSeqRef.current) {
+          setWorkbench((prev) =>
+            prev && isWorkbenchViewStale(next.view, prev.view) ? prev : next,
+          );
+        }
       } catch (err) {
-        toast({ title: extractErrorMessage(err), tone: 'danger' });
+        toast({
+          title: extractErrorMessage(err),
+          tone: 'danger',
+          copyText: buildErrorCopyText(err, 'workbench.switch'),
+        });
+        if (isGenerationConflict(err)) {
+          void refresh().catch(() => {});
+        }
       } finally {
-        setSubmittingKey(null);
+        switchLockRef.current = false;
+        if (mountedRef.current) {
+          setSubmittingKey(null);
+        }
       }
     },
-    [view, setWorkbench, toast],
+    [view, setWorkbench, toast, refresh],
   );
 
   const handleConfirmPicture = useCallback(
     async (displayId: DisplayID) => {
-      if (!view?.requestID) return;
+      if (!view?.requestID || confirmLockRef.current) return;
+      confirmLockRef.current = true;
+      const reqSeq = ++actionSeqRef.current;
       setConfirmingDisplayId(displayId);
       try {
         const next = await api.confirmSwitch({
           request_id: view.requestID,
           display_id: displayId,
         });
-        setWorkbench(next);
+        if (reqSeq === actionSeqRef.current) {
+          setWorkbench((prev) =>
+            prev && isWorkbenchViewStale(next.view, prev.view) ? prev : next,
+          );
+        }
         toast({
           title: t('workbench.picture_confirmed', 'Picture Confirmed'),
           tone: 'success',
           duration: 2400,
         });
       } catch (err) {
-        toast({ title: extractErrorMessage(err), tone: 'danger' });
+        toast({
+          title: extractErrorMessage(err),
+          tone: 'danger',
+          copyText: buildErrorCopyText(err, 'workbench.confirm'),
+        });
+        if (isGenerationConflict(err)) {
+          void refresh().catch(() => {});
+        }
       } finally {
-        setConfirmingDisplayId(null);
+        confirmLockRef.current = false;
+        if (mountedRef.current) {
+          setConfirmingDisplayId(null);
+        }
       }
     },
-    [view?.requestID, setWorkbench, toast, t],
+    [view?.requestID, setWorkbench, toast, t, refresh],
   );
 
   const displayNameMap = useMemo(() => {
@@ -194,6 +303,8 @@ export function useWorkbenchState() {
     reconnecting,
     refreshing,
     copiedCmd,
+    copiedDiagnostic,
+    diagnosticCopyText,
     submittingKey,
     confirmingDisplayId,
     displayNameMap,
@@ -206,6 +317,7 @@ export function useWorkbenchState() {
     handleReconnect,
     handleRefresh,
     handleCopyCommand,
+    handleCopyDiagnostic,
     handleSwitch,
     handleConfirmPicture,
   };

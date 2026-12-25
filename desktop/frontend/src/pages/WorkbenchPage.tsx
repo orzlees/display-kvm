@@ -2,6 +2,7 @@ import { AlertTriangle, Layers, Monitor, Play, RefreshCw } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
 import { Badge, Button, Card, ErrorState, PageSkeleton } from '../components/ui';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
+import { buildErrorCopyText } from './core/format';
 import { DaemonOfflineCard } from './workbench/DaemonOfflineCard';
 import { FallbackResultsCard } from './workbench/FallbackResultsCard';
 import { OnboardingCard } from './workbench/OnboardingCard';
@@ -24,6 +25,8 @@ export function WorkbenchPage() {
     reconnecting,
     refreshing,
     copiedCmd,
+    copiedDiagnostic,
+    diagnosticCopyText,
     submittingKey,
     confirmingDisplayId,
     displayNameMap,
@@ -36,6 +39,7 @@ export function WorkbenchPage() {
     handleReconnect,
     handleRefresh,
     handleCopyCommand,
+    handleCopyDiagnostic,
     handleSwitch,
     handleConfirmPicture,
   } = useWorkbenchState();
@@ -90,6 +94,10 @@ export function WorkbenchPage() {
           description={error.message}
           retryLabel={t('common.retry', 'Retry')}
           onRetry={() => void reloadBootstrap()}
+          copyText={buildErrorCopyText(error, 'workbench.load')}
+          copyLabel={t('common.copy_details', 'Copy details')}
+          copiedLabel={t('common.copied', 'Copied')}
+          copyFailedLabel={t('common.copy_failed', 'Copy failed')}
         />
       ) : !daemon.connected ? (
         /* 守护进程离线一键启动与恢复卡片（终端命令折叠至高级区） */
@@ -98,11 +106,14 @@ export function WorkbenchPage() {
           startingDaemon={startingDaemon}
           reconnecting={reconnecting}
           copiedCmd={copiedCmd}
+          copiedDiagnostic={copiedDiagnostic}
           startCommands={startCommands}
+          diagnosticCopyText={diagnosticCopyText}
           onStartDaemon={() => void handleStartDaemon()}
           onReconnect={() => void handleReconnect()}
           onOpenSettings={() => navigate('settings')}
           onCopyCommand={(cmd) => void handleCopyCommand(cmd)}
+          onCopyDiagnostic={(text) => void handleCopyDiagnostic(text)}
           t={t}
         />
       ) : (

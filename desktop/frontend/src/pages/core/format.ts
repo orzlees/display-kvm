@@ -1,5 +1,5 @@
 import { ApiError } from '../../lib/api';
-import type { InputProtocol, InputScheme, PresentationDiagnostic } from '../../types/api';
+import type { AppView, InputProtocol, InputScheme, PresentationDiagnostic } from '../../types/api';
 
 export interface QuickPortPreset {
   id: string;
@@ -196,35 +196,48 @@ export function formatInputPortValue(
 }
 
 /**
- * 解析十进制或 0x 十六进制 VCP 特性码（合法范围 1..255）。
+ * 解析无符号整数输入（支持十进制及 0x/0X 十六进制），先 trim 并执行整串词法校验与安全整数边界检查。
+ * 拒绝空白串、纯空格、负数、浮点数及非法后缀（如 "0x10zz"）。
  */
-export function parseVcpCodeInput(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const isHex = /^0x[0-9a-fA-F]+$/.test(trimmed);
-  const isDec = /^[0-9]+$/.test(trimmed);
-  if (!isHex && !isDec) return null;
-  const parsed = isHex ? Number.parseInt(trimmed.slice(2), 16) : Number.parseInt(trimmed, 10);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 255) return null;
-  return parsed;
+export function parseBoundedUint(raw: string, min: number, max: number): number | null {
+  const s = raw.trim();
+  if (!/^(?:0[xX][0-9a-fA-F]+|\d+)$/.test(s)) return null;
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n < min || n > max) return null;
+  return n;
 }
 
 /**
- * 解析十进制或 0x 十六进制输入源数值（合法范围 1..65535）。
+ * 解析十进制或 0x/0X 十六进制 VCP 特性码（合法范围 1..255）。
+ */
+export function parseVcpCodeInput(raw: string): number | null {
+  return parseBoundedUint(raw, 1, 255);
+}
+
+/**
+ * 解析十进制或 0x/0X 十六进制输入源数值（合法范围 1..65535）。
  */
 export function parseInputValue(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const isHex = /^0x[0-9a-fA-F]+$/.test(trimmed);
-  const isDec = /^[0-9]+$/.test(trimmed);
-  if (!isHex && !isDec) return null;
-  const parsed = isHex ? Number.parseInt(trimmed.slice(2), 16) : Number.parseInt(trimmed, 10);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) return null;
-  return parsed;
+  return parseBoundedUint(raw, 1, 65535);
 }
 
 export function formatHexByte(code: number): string {
   return `0x${code.toString(16).toUpperCase().padStart(2, '0')}`;
+}
+
+/**
+ * 格式化输入方案可读标题（不含 scheme.id），统一 LG 专用前缀与 fallback。
+ */
+export function formatInputSchemeTitle(scheme: InputScheme, t?: FormatTranslateFn): string {
+  if (scheme.protocol === 'lg_input_alt') {
+    const lgPrefix = t ? t('displays.scheme_lg_prefix', 'LG Native') : 'LG Native';
+    return `${lgPrefix} · ${formatInputPortValue(scheme.value, 'lg_input_alt', t)}`;
+  }
+  const code = typeof scheme.vcp_code === 'number' && scheme.vcp_code > 0 ? scheme.vcp_code : 0x60;
+  if (code === 0x60) {
+    return formatInputPortValue(scheme.value, 'vcp', t);
+  }
+  return `VCP ${formatHexByte(code)} = ${scheme.value}`;
 }
 
 export function formatSchemeLabel(scheme: InputScheme, t?: FormatTranslateFn): string {
@@ -260,9 +273,89 @@ export function extractDiagnostic(err: unknown): PresentationDiagnostic | undefi
   return undefined;
 }
 
+/**
+ * 构造供 ErrorState / Toast 一键复制的排障摘要文本，不含会话令牌或密钥。
+ */
+export function buildErrorCopyText(err: unknown, context?: string): string {
+  const lines: string[] = [];
+  if (context) lines.push(`Context: ${context}`);
+  const msg = extractErrorMessage(err);
+  lines.push(`Message: ${msg}`);
+  if (err instanceof ApiError) {
+    lines.push(`Status: ${err.status}`);
+    lines.push(`Code: ${err.code}`);
+    if (err.field) lines.push(`Field: ${err.field}`);
+    lines.push(`Retryable: ${String(err.retryable)}`);
+    if (err.diagnostic?.detail && err.diagnostic.detail !== msg) {
+      lines.push(`Detail: ${err.diagnostic.detail}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export interface ErrorPresentation {
+  message: string;
+  diagnostic?: PresentationDiagnostic;
+  copyText: string;
+}
+
+/**
+ * 统一提取错误文案、诊断对象与复制排障摘要。
+ */
+export function extractErrorPresentation(
+  err: unknown,
+  fallback = 'Operation failed',
+  context?: string,
+): ErrorPresentation {
+  return {
+    message: extractErrorMessage(err, fallback),
+    diagnostic: extractDiagnostic(err),
+    copyText: buildErrorCopyText(err, context),
+  };
+}
+
+/**
+ * 精确判定服务端代际乐观锁冲突：仅匹配 409 + invalid_request + field ∈ {generation, expected_generation}，
+ * 避免将忙碌或预览占用等其他 409 误判为代际过期而触发自动刷新。
+ */
+export function isGenerationConflict(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 409 &&
+    err.code === 'invalid_request' &&
+    (err.field === 'generation' || err.field === 'expected_generation')
+  );
+}
+
+/**
+ * 比较工作台视图代际与修订号，与 DaemonContext.tsx 保持一致。
+ */
+export function isWorkbenchViewStale(
+  nextView: Pick<AppView, 'generation' | 'revision'> | undefined,
+  prevView: Pick<AppView, 'generation' | 'revision'> | undefined,
+): boolean {
+  if (!nextView || !prevView) return false;
+  if (typeof nextView.generation === 'number' && typeof prevView.generation === 'number') {
+    if (nextView.generation < prevView.generation) {
+      return true;
+    }
+    if (
+      nextView.generation === prevView.generation &&
+      typeof nextView.revision === 'number' &&
+      typeof prevView.revision === 'number' &&
+      nextView.revision < prevView.revision
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function fallbackStartCommand(platform: string): string {
   switch (platform) {
     case 'windows':
+      // 保持 -settings 与 %USERPROFILE% 默认路径格式以兼容 cmd.exe 与既有契约测试；
+      // 若用户通过 PowerShell 执行，可将 %USERPROFILE% 替换为 $env:USERPROFILE。
       return 'displaykvmd.exe -settings "%USERPROFILE%\\.config\\displaykvm\\settings.json"';
     default:
       // macOS 与 Linux 统一默认配置路径与 -settings 绝对路径参数

@@ -34,9 +34,14 @@ export function SwitchTargetCard({
   const disabled = !card.ready || busy || isSending;
   const hasResults = isActive && results.length > 0;
   const allConfirmed =
-    hasResults && results.every((r) => r.manualConfirmed || r.state === 'confirmed');
+    hasResults &&
+    results.length >= card.display_count &&
+    results.every((r) => r.manualConfirmed || r.state === 'confirmed');
   const anyFailed = hasResults && results.some((r) => r.state === 'failed');
-  const anySent = hasResults && results.some((r) => r.state === 'sent' || r.state === 'unknown');
+  const anyUnknown = hasResults && results.some((r) => r.state === 'unknown');
+  const anyWaiting = hasResults && results.some((r) => r.state === 'waiting');
+  const anyAccepted = hasResults && results.some((r) => r.state === 'accepted');
+  const anySent = hasResults && results.some((r) => r.state === 'sent');
 
   const statusBadge = isSending ? (
     <Badge tone="accent" dot pulse size="sm">
@@ -50,9 +55,21 @@ export function SwitchTargetCard({
     <Badge tone="danger" dot size="sm">
       {t('app.result.failed', 'Failed')}
     </Badge>
+  ) : anyUnknown ? (
+    <Badge tone="warning" dot size="sm">
+      {t('app.result.unknown', 'Result unknown')}
+    </Badge>
   ) : allConfirmed ? (
     <Badge tone="success" dot size="sm">
       {t('app.result.confirmed', 'Confirmed')}
+    </Badge>
+  ) : anyWaiting ? (
+    <Badge tone="warning" dot size="sm">
+      {t('app.result.waiting', 'Waiting')}
+    </Badge>
+  ) : anyAccepted ? (
+    <Badge tone="warning" dot size="sm">
+      {t('app.result.accepted', 'Accepted')}
     </Badge>
   ) : anySent ? (
     <Badge tone="accent" dot size="sm">

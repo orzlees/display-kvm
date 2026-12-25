@@ -47,11 +47,53 @@ const FEATURE_SPECS: Array<{ key: FeatureKey; code: number; defaultMax: number }
   { key: 'mute', code: VCP_CODE.MUTE, defaultMax: 2 },
 ];
 
-// 客户端进程内缓存：按 display_id 保留已读取的 VCP 状态，切回标签页或重访显示器页时不重复轮询 DDC 总线。
+const FEATURE_CODE_MAP: Record<FeatureKey, number> = {
+  brightness: VCP_CODE.BRIGHTNESS,
+  contrast: VCP_CODE.CONTRAST,
+  volume: VCP_CODE.VOLUME,
+  mute: VCP_CODE.MUTE,
+};
+
+interface DisplayWriteQueue {
+  inFlight: boolean;
+  // 按特性分槽存储待写尾帧（同特性覆盖、异特性按插入顺序 FIFO 串行发送）
+  pending: Map<FeatureKey, number>;
+  // 记录各特性最近一次经硬件读回或成功写入确认的值，用于失败回滚
+  confirmed: Partial<Record<FeatureKey, number>>;
+}
+
+interface PendingTimerEntry {
+  timer: number;
+  displayId: DisplayID;
+  key: FeatureKey;
+  value: number;
+}
+
+// 客户端进程内缓存与世代号：按 display_id 保留已读取的 VCP 状态，切回标签页或重访显示器页时不重复轮询 DDC 总线；
+// 调用 clearDisplayVcpCache() 时递增 vcpCacheEpoch，阻断重绑前旧屏在途慢写倒灌新缓存。
 const vcpClientCache = new Map<DisplayID, DisplayVcpState>();
+const writeQueues = new Map<DisplayID, DisplayWriteQueue>();
+let vcpCacheEpoch = 0;
+
+function getWriteQueue(displayId: DisplayID): DisplayWriteQueue {
+  let q = writeQueues.get(displayId);
+  if (!q) {
+    q = { inFlight: false, pending: new Map(), confirmed: {} };
+    writeQueues.set(displayId, q);
+  }
+  return q;
+}
 
 export function clearDisplayVcpCache(): void {
+  vcpCacheEpoch += 1;
   vcpClientCache.clear();
+  for (const [id, q] of writeQueues.entries()) {
+    q.pending.clear();
+    q.confirmed = {};
+    if (!q.inFlight) {
+      writeQueues.delete(id);
+    }
+  }
 }
 
 export interface DisplayVcpPanelProps {
@@ -69,27 +111,210 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
   const [state, setState] = useState<DisplayVcpState>(
     () => vcpClientCache.get(displayId) ?? initialDisplayVcpState(),
   );
-  const timersRef = useRef<Map<string, number>>(new Map());
+  const timersRef = useRef<Map<string, PendingTimerEntry>>(new Map());
+  const readAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const activeDisplayRef = useRef<DisplayID>(displayId);
   activeDisplayRef.current = displayId;
+
+  const syncCacheAndView = useCallback(
+    (
+      targetDisplayId: DisplayID,
+      capturedEpoch: number,
+      updater: (prev: DisplayVcpState) => DisplayVcpState,
+    ) => {
+      // 世代匹配前提下无条件写入/回滚 vcpClientCache[originId]，仅 React setState 守卫 mountedRef && activeDisplayRef
+      if (capturedEpoch !== vcpCacheEpoch) {
+        return;
+      }
+      const existingCache = vcpClientCache.get(targetDisplayId);
+      if (existingCache && !existingCache.loading) {
+        const nextCache = updater(existingCache);
+        if (!nextCache.loading) {
+          vcpClientCache.set(targetDisplayId, nextCache);
+        }
+      }
+      if (mountedRef.current && activeDisplayRef.current === targetDisplayId) {
+        setState((prev) => {
+          if (prev.loading) return prev;
+          const nextView = updater(prev);
+          if (!nextView.loading && capturedEpoch === vcpCacheEpoch) {
+            vcpClientCache.set(targetDisplayId, nextView);
+          }
+          return nextView;
+        });
+      }
+    },
+    [],
+  );
+
+  const drainWriteQueue = useCallback(
+    (targetDisplayId: DisplayID) => {
+      const queue = writeQueues.get(targetDisplayId);
+      if (!queue || queue.inFlight) return;
+      const iter = queue.pending.entries().next();
+      if (iter.done) {
+        return;
+      }
+
+      const [key, value] = iter.value;
+      queue.pending.delete(key);
+      const code = FEATURE_CODE_MAP[key];
+      const capturedEpoch = vcpCacheEpoch;
+      queue.inFlight = true;
+
+      // 发起当前活跃屏的写入前取消在途读取，防止慢读回覆写乐观状态或争抢 DDC 总线
+      if (activeDisplayRef.current === targetDisplayId) {
+        readAbortRef.current?.abort();
+      }
+
+      void (async () => {
+        try {
+          const resp = await api.setDisplayVCP(targetDisplayId, { code, value });
+          if (capturedEpoch !== vcpCacheEpoch) return;
+
+          if (resp.result.error) {
+            if (resp.result.error.code === 'unsupported_operation') {
+              syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
+                ...cur,
+                [key]: { ...cur[key], supported: false, saving: queue.pending.has(key) },
+              }));
+              return;
+            }
+            if (mountedRef.current) {
+              toast({ title: resp.result.error.message, tone: 'danger' });
+            }
+            if (!queue.pending.has(key)) {
+              const rollbackVal = queue.confirmed[key];
+              syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
+                ...cur,
+                [key]: {
+                  ...cur[key],
+                  value: typeof rollbackVal === 'number' ? rollbackVal : cur[key].value,
+                  saving: false,
+                },
+              }));
+            }
+            return;
+          }
+
+          const confirmedVal =
+            resp.result.observation !== undefined
+              ? resp.result.observation.value
+              : typeof resp.result.value === 'number'
+                ? resp.result.value
+                : value;
+
+          queue.confirmed[key] = confirmedVal;
+
+          if (!queue.pending.has(key)) {
+            syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
+              ...cur,
+              [key]: { ...cur[key], value: confirmedVal, saving: false },
+            }));
+          }
+        } catch (err) {
+          if (capturedEpoch !== vcpCacheEpoch) return;
+          if (err instanceof ApiError && err.code === 'unsupported_operation') {
+            syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
+              ...cur,
+              [key]: { ...cur[key], supported: false, saving: queue.pending.has(key) },
+            }));
+            return;
+          }
+          if (mountedRef.current) {
+            toast({ title: extractErrorMessage(err), tone: 'danger' });
+          }
+          if (!queue.pending.has(key)) {
+            const rollbackVal = queue.confirmed[key];
+            syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
+              ...cur,
+              [key]: {
+                ...cur[key],
+                value: typeof rollbackVal === 'number' ? rollbackVal : cur[key].value,
+                saving: false,
+              },
+            }));
+          }
+        } finally {
+          queue.inFlight = false;
+          if (queue.pending.size > 0) {
+            drainWriteQueue(targetDisplayId);
+          }
+        }
+      })();
+    },
+    [syncCacheAndView, toast],
+  );
+
+  const enqueueVcpWrite = useCallback(
+    (targetDisplayId: DisplayID, key: FeatureKey, nextValue: number) => {
+      const capturedEpoch = vcpCacheEpoch;
+      const queue = getWriteQueue(targetDisplayId);
+      // 首次写入若尚无 confirmed 记录，先从当前缓存/状态快照补齐回滚基线
+      if (queue.confirmed[key] === undefined) {
+        const baselineSource =
+          vcpClientCache.get(targetDisplayId) ??
+          (activeDisplayRef.current === targetDisplayId ? state : undefined);
+        if (baselineSource && !baselineSource.loading && baselineSource[key].supported) {
+          queue.confirmed[key] = baselineSource[key].value;
+        }
+      }
+      if (activeDisplayRef.current === targetDisplayId) {
+        readAbortRef.current?.abort();
+      }
+      queue.pending.set(key, nextValue);
+      syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
+        ...cur,
+        [key]: { ...cur[key], value: nextValue, saving: true },
+      }));
+      drainWriteQueue(targetDisplayId);
+    },
+    [drainWriteQueue, state, syncCacheAndView],
+  );
+
+  const enqueueVcpWriteRef = useRef(enqueueVcpWrite);
+  enqueueVcpWriteRef.current = enqueueVcpWrite;
+
+  const flushTimers = useCallback((onlyDisplayId?: DisplayID) => {
+    for (const [timerKey, entry] of Array.from(timersRef.current.entries())) {
+      if (onlyDisplayId !== undefined && entry.displayId !== onlyDisplayId) {
+        continue;
+      }
+      window.clearTimeout(entry.timer);
+      timersRef.current.delete(timerKey);
+      enqueueVcpWriteRef.current(entry.displayId, entry.key, entry.value);
+    }
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      for (const timer of timersRef.current.values()) {
-        window.clearTimeout(timer);
-      }
-      timersRef.current.clear();
+      readAbortRef.current?.abort();
+      readAbortRef.current = null;
+      flushTimers();
     };
-  }, []);
+  }, [flushTimers]);
 
-  const readSerial = useCallback(
-    async (targetDisplayId: DisplayID, force: boolean, signal?: AbortSignal) => {
+  const readSerial = useCallback(async (targetDisplayId: DisplayID, force: boolean) => {
+    // 自动与手动重读共用 readAbortRef 单飞取消
+    readAbortRef.current?.abort();
+    const controller = new AbortController();
+    readAbortRef.current = controller;
+    const signal = controller.signal;
+    const capturedEpoch = vcpCacheEpoch;
+
+    try {
       if (!force) {
         const cached = vcpClientCache.get(targetDisplayId);
         if (cached && !cached.loading) {
+          const q = getWriteQueue(targetDisplayId);
+          for (const spec of FEATURE_SPECS) {
+            if (cached[spec.key].supported && q.confirmed[spec.key] === undefined) {
+              q.confirmed[spec.key] = cached[spec.key].value;
+            }
+          }
           setState(cached);
           return;
         }
@@ -105,10 +330,13 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
         mute: { ...emptyFeature(2), loading: false },
       };
 
+      const readConfirmed: Partial<Record<FeatureKey, number>> = {};
+
       // 严格串行逐项读取，避免同一显示器 DDC/CI I2C 总线并发冲突
       for (const spec of FEATURE_SPECS) {
         if (
-          signal?.aborted ||
+          signal.aborted ||
+          capturedEpoch !== vcpCacheEpoch ||
           !mountedRef.current ||
           activeDisplayRef.current !== targetDisplayId
         ) {
@@ -117,7 +345,8 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
         try {
           const resp = await api.getDisplayVCP(targetDisplayId, spec.code, undefined, signal);
           if (
-            signal?.aborted ||
+            signal.aborted ||
+            capturedEpoch !== vcpCacheEpoch ||
             !mountedRef.current ||
             activeDisplayRef.current !== targetDisplayId
           ) {
@@ -144,9 +373,11 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
             max: maxVal,
             saving: false,
           };
+          readConfirmed[spec.key] = rawVal;
         } catch {
           if (
-            signal?.aborted ||
+            signal.aborted ||
+            capturedEpoch !== vcpCacheEpoch ||
             !mountedRef.current ||
             activeDisplayRef.current !== targetDisplayId
           ) {
@@ -156,122 +387,100 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
         }
       }
 
-      if (signal?.aborted || !mountedRef.current || activeDisplayRef.current !== targetDisplayId) {
+      if (
+        signal.aborted ||
+        capturedEpoch !== vcpCacheEpoch ||
+        !mountedRef.current ||
+        activeDisplayRef.current !== targetDisplayId
+      ) {
         return;
       }
 
+      const queue = getWriteQueue(targetDisplayId);
+      for (const spec of FEATURE_SPECS) {
+        if (typeof readConfirmed[spec.key] === 'number') {
+          queue.confirmed[spec.key] = readConfirmed[spec.key];
+        }
+      }
       vcpClientCache.set(targetDisplayId, next);
       setState(next);
-    },
-    [],
-  );
+    } finally {
+      if (readAbortRef.current === controller) {
+        readAbortRef.current = null;
+        // 若活跃屏的强制重读被并发写入 abort（未被新读取接管），立即从缓存恢复视图避免卡死骨架屏
+        if (
+          signal.aborted &&
+          mountedRef.current &&
+          activeDisplayRef.current === targetDisplayId &&
+          capturedEpoch === vcpCacheEpoch
+        ) {
+          const cached = vcpClientCache.get(targetDisplayId);
+          if (cached && !cached.loading) {
+            setState(cached);
+          }
+        }
+      }
+    }
+  }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void readSerial(displayId, false, controller.signal);
+    const originId = displayId;
+    void readSerial(originId, false);
     return () => {
-      controller.abort();
+      readAbortRef.current?.abort();
+      readAbortRef.current = null;
+      flushTimers(originId);
     };
-  }, [displayId, readSerial]);
-
-  const updateStateAndCache = useCallback(
-    (targetDisplayId: DisplayID, updater: (prev: DisplayVcpState) => DisplayVcpState) => {
-      setState((prev) => {
-        const updated = updater(prev);
-        if (activeDisplayRef.current === targetDisplayId && !updated.loading) {
-          vcpClientCache.set(targetDisplayId, updated);
-        }
-        return updated;
-      });
-    },
-    [],
-  );
-
-  const sendVcpWrite = useCallback(
-    async (targetDisplayId: DisplayID, key: FeatureKey, code: number, value: number) => {
-      updateStateAndCache(targetDisplayId, (cur) => ({
-        ...cur,
-        [key]: { ...cur[key], saving: true },
-      }));
-
-      try {
-        const resp = await api.setDisplayVCP(targetDisplayId, { code, value });
-        if (!mountedRef.current || activeDisplayRef.current !== targetDisplayId) return;
-
-        if (resp.result.error) {
-          if (resp.result.error.code === 'unsupported_operation') {
-            updateStateAndCache(targetDisplayId, (cur) => ({
-              ...cur,
-              [key]: { ...cur[key], supported: false, saving: false },
-            }));
-            return;
-          }
-          toast({ title: resp.result.error.message, tone: 'danger' });
-        }
-
-        const confirmedVal =
-          resp.result.observation !== undefined
-            ? resp.result.observation.value
-            : typeof resp.result.value === 'number'
-              ? resp.result.value
-              : value;
-
-        updateStateAndCache(targetDisplayId, (cur) => ({
-          ...cur,
-          [key]: { ...cur[key], value: confirmedVal, saving: false },
-        }));
-      } catch (err) {
-        if (!mountedRef.current || activeDisplayRef.current !== targetDisplayId) return;
-        if (err instanceof ApiError && err.code === 'unsupported_operation') {
-          updateStateAndCache(targetDisplayId, (cur) => ({
-            ...cur,
-            [key]: { ...cur[key], supported: false, saving: false },
-          }));
-          return;
-        }
-        toast({ title: extractErrorMessage(err), tone: 'danger' });
-        updateStateAndCache(targetDisplayId, (cur) => ({
-          ...cur,
-          [key]: { ...cur[key], saving: false },
-        }));
-      }
-    },
-    [toast, updateStateAndCache],
-  );
+  }, [displayId, flushTimers, readSerial]);
 
   const scheduleSliderWrite = useCallback(
     (key: FeatureKey, code: number, nextValue: number) => {
+      const originId = displayId;
+      const capturedEpoch = vcpCacheEpoch;
+      const queue = getWriteQueue(originId);
+      if (queue.confirmed[key] === undefined) {
+        const baselineSource =
+          vcpClientCache.get(originId) ??
+          (activeDisplayRef.current === originId ? state : undefined);
+        if (baselineSource && !baselineSource.loading && baselineSource[key].supported) {
+          queue.confirmed[key] = baselineSource[key].value;
+        }
+      }
+      // 开始拖动即中止在途读取，防止慢读回覆盖当前拖动值
+      readAbortRef.current?.abort();
       // 立即更新本地滑块视觉值（严格支持 0 值）
-      updateStateAndCache(displayId, (cur) => ({
+      syncCacheAndView(originId, capturedEpoch, (cur) => ({
         ...cur,
         [key]: { ...cur[key], value: nextValue },
       }));
 
-      const timerKey = `${displayId}:${code}`;
+      const timerKey = `${originId}:${code}`;
       const existing = timersRef.current.get(timerKey);
       if (existing !== undefined) {
-        window.clearTimeout(existing);
+        window.clearTimeout(existing.timer);
       }
       const timer = window.setTimeout(() => {
         timersRef.current.delete(timerKey);
-        void sendVcpWrite(displayId, key, code, nextValue);
+        enqueueVcpWriteRef.current(originId, key, nextValue);
       }, VCP_DEBOUNCE_MS);
-      timersRef.current.set(timerKey, timer);
+      timersRef.current.set(timerKey, { timer, displayId: originId, key, value: nextValue });
     },
-    [displayId, sendVcpWrite, updateStateAndCache],
+    [displayId, state, syncCacheAndView],
   );
 
   const commitSliderWrite = useCallback(
     (key: FeatureKey, code: number, nextValue: number) => {
-      const timerKey = `${displayId}:${code}`;
+      const originId = displayId;
+      const timerKey = `${originId}:${code}`;
       const existing = timersRef.current.get(timerKey);
+      // 仅当存在挂起的防抖定时器时提交，确保 onPointerUp 后紧随 onPointerCancel 幂等不重发
       if (existing !== undefined) {
-        window.clearTimeout(existing);
+        window.clearTimeout(existing.timer);
         timersRef.current.delete(timerKey);
-        void sendVcpWrite(displayId, key, code, nextValue);
+        enqueueVcpWriteRef.current(originId, key, nextValue);
       }
     },
-    [displayId, sendVcpWrite],
+    [displayId],
   );
 
   const hasAnySlider =
@@ -404,7 +613,7 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
                     <span>{t('workbench.vcp.mute', 'Mute')}</span>
                     {isMuted && (
                       <Badge tone="warning" size="sm">
-                        {t('workbench.vcp.mute', 'Muted')}
+                        {t('workbench.vcp.muted', 'Muted')}
                       </Badge>
                     )}
                   </span>
@@ -412,11 +621,7 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
                 onChange={(checked) => {
                   // MCCS 0x8D 规范：1 表示静音，2 表示取消静音
                   const nextVal = checked ? 1 : 2;
-                  updateStateAndCache(displayId, (cur) => ({
-                    ...cur,
-                    mute: { ...cur.mute, value: nextVal },
-                  }));
-                  void sendVcpWrite(displayId, 'mute', VCP_CODE.MUTE, nextVal);
+                  enqueueVcpWrite(displayId, 'mute', nextVal);
                 }}
               />
             </div>

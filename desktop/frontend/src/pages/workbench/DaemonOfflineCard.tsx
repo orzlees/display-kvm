@@ -7,11 +7,14 @@ export interface DaemonOfflineCardProps {
   startingDaemon: boolean;
   reconnecting: boolean;
   copiedCmd: boolean;
+  copiedDiagnostic?: boolean;
   startCommands: string[];
+  diagnosticCopyText?: string;
   onStartDaemon: () => void;
   onReconnect: () => void;
   onOpenSettings: () => void;
   onCopyCommand: (cmd: string) => void;
+  onCopyDiagnostic?: (text: string) => void;
   t: (k: string, fb?: string) => string;
 }
 
@@ -20,13 +23,20 @@ export function DaemonOfflineCard({
   startingDaemon,
   reconnecting,
   copiedCmd,
+  copiedDiagnostic = false,
   startCommands,
+  diagnosticCopyText,
   onStartDaemon,
   onReconnect,
   onOpenSettings,
   onCopyCommand,
+  onCopyDiagnostic,
   t,
 }: DaemonOfflineCardProps) {
+  const hasStartCommands = startCommands.length > 0;
+  const combinedStartCommands = startCommands.join('\n');
+  const resolvedDiagnosticCopy = diagnosticCopyText || daemon.diagnostic?.detail || '';
+  const handleCopyDetail = onCopyDiagnostic ?? onCopyCommand;
   return (
     <Card padding="lg" data-testid="daemon-offline-card" className="space-y-5">
       <div className="flex items-start gap-4">
@@ -50,12 +60,33 @@ export function DaemonOfflineCard({
               )}
           </p>
           {daemon.diagnostic?.detail && (
-            <p
-              data-selectable="true"
-              className="text-[12px] font-mono text-[var(--text-tertiary)] pt-0.5 break-all"
-            >
-              {daemon.diagnostic.detail}
-            </p>
+            <div className="flex flex-wrap items-start gap-2 pt-0.5">
+              <p
+                data-selectable="true"
+                className="min-w-0 flex-1 text-[12px] font-mono text-[var(--text-tertiary)] break-all"
+              >
+                {daemon.diagnostic.detail}
+              </p>
+              {resolvedDiagnosticCopy && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid="copy-diagnostic-btn"
+                  icon={
+                    copiedDiagnostic ? (
+                      <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )
+                  }
+                  onClick={() => handleCopyDetail(resolvedDiagnosticCopy)}
+                >
+                  {copiedDiagnostic
+                    ? t('common.copied', 'Copied')
+                    : t('common.copy_details', 'Copy details')}
+                </Button>
+              )}
+            </div>
           )}
         </div>
       </div>
@@ -103,6 +134,7 @@ export function DaemonOfflineCard({
             <Button
               variant="ghost"
               size="sm"
+              disabled={!hasStartCommands}
               icon={
                 copiedCmd ? (
                   <Check className="h-3.5 w-3.5 text-[var(--success)]" />
@@ -110,7 +142,11 @@ export function DaemonOfflineCard({
                   <Copy className="h-3.5 w-3.5" />
                 )
               }
-              onClick={() => onCopyCommand(startCommands[0])}
+              onClick={() => {
+                if (hasStartCommands) {
+                  onCopyCommand(combinedStartCommands);
+                }
+              }}
             >
               {copiedCmd ? t('common.copied', 'Copied') : t('common.copy', 'Copy')}
             </Button>

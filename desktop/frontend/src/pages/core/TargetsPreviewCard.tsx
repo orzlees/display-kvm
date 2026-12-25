@@ -7,6 +7,18 @@ import type { DisplayID, TargetID, TargetPreviewView } from '../../types/api';
 
 const PREVIEW_HOLD_SECONDS = 5;
 
+function resolvePreviewDeadlineMs(holdUntil?: string, startedAt?: string): number | null {
+  if (holdUntil) {
+    const holdUntilMs = new Date(holdUntil).getTime();
+    if (!Number.isNaN(holdUntilMs)) return holdUntilMs;
+  }
+  if (startedAt) {
+    const startMs = new Date(startedAt).getTime();
+    if (!Number.isNaN(startMs)) return startMs + PREVIEW_HOLD_SECONDS * 1000;
+  }
+  return null;
+}
+
 function previewStateTone(state?: string, unknown?: boolean): BadgeTone {
   if (unknown) return 'warning';
   switch (state) {
@@ -73,12 +85,22 @@ export function TargetsPreviewCard({
 
   useEffect(() => {
     if (!preview.active) return;
-    setNowMs(Date.now());
+    const now = Date.now();
+    setNowMs(now);
+    const deadlineMs = resolvePreviewDeadlineMs(status?.hold_until, status?.started_at);
+    // 无有效截止时间或已到期时直接跳过/停止 200ms 定时器，避免无效 5Hz 重绘
+    if (deadlineMs === null || now >= deadlineMs) {
+      return;
+    }
     const timer = window.setInterval(() => {
-      setNowMs(Date.now());
+      const tick = Date.now();
+      setNowMs(tick);
+      if (tick >= deadlineMs) {
+        window.clearInterval(timer);
+      }
     }, 200);
     return () => window.clearInterval(timer);
-  }, [preview.active]);
+  }, [preview.active, status?.hold_until, status?.started_at]);
 
   if (!preview.active && !status && !preview.unknown && !preview.error) {
     return null;
@@ -168,7 +190,12 @@ export function TargetsPreviewCard({
 
       {/* 可视化倒计时进度条 */}
       {(preview.active || status?.phase === 'holding' || status?.phase === 'restoring') && (
-        <div className="space-y-1.5" data-testid="preview-countdown">
+        <div
+          className="space-y-1.5"
+          data-testid="preview-countdown"
+          role="status"
+          aria-live="polite"
+        >
           <div className="flex items-center justify-between text-[12px]">
             <span className="text-[var(--text-secondary)]">
               {phaseLabel || t('targets.ui.preview_running', 'Preview in progress…')}
@@ -212,7 +239,7 @@ export function TargetsPreviewCard({
 
       {/* 逐屏切出与恢复状态反馈 */}
       {status && status.displays.length > 0 && (
-        <div className="space-y-2">
+        <div className="space-y-2" role="status" aria-live="polite">
           <div className="text-[12px] font-medium text-[var(--text-secondary)]">
             {t('targets.preview.results', 'Per-Display Switch & Restoration Evidence')}
           </div>
