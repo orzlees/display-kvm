@@ -5,74 +5,190 @@ package settings
 import (
 	"context"
 	"errors"
-	"io"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
-// ensurePrivateHistoryDir 在用户配置目录下逐级创建并核验 DisplayKVM/history/<hash> 私有目录（0700、非符号链接、归属当前用户）。
-// 不对外部已存在的系统父目录做 chmod，仅确保我们创建并持有的私有子树满足 0700 私有权限。
-func ensurePrivateHistoryDir(configDir, bucketHash string) (string, error) {
-	base := filepath.Clean(configDir)
-	if err := os.MkdirAll(base, 0o700); err != nil {
-		return "", model.NewError(model.CodeIO, "创建配置历史基础目录失败", err)
+func init() {
+	verifyPrivateHistoryDirFn = verifyPrivateHistoryDirUnix
+	canonicalHistoryPlatformPathFn = canonicalHistoryUnixPath
+}
+
+// canonicalHistoryUnixPath 对齐根模块零第三方依赖约束下的平台规范桶键边界：
+// Darwin APFS 默认大小写不敏感，这里在软链祖先展开后执行 strings.ToLower 大小写折叠；
+// 因 Go stdlib filepath.EvalSymlinks 仅对软链调用 os.Readlink 而不调用 macOS F_GETPATH，
+// 非软链段的 NFC/NFD 异形在零依赖边界内属于显式限制，不引入 golang.org/x/text。
+func canonicalHistoryUnixPath(canonical string) (string, error) {
+	if runtime.GOOS == "darwin" {
+		return strings.ToLower(canonical), nil
 	}
+	return canonical, nil
+}
+
+func checkHistoryUnixAncestorInfo(path string, info os.FileInfo, uid uint32, level int, requireBaseOwner bool) error {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	var statUID uint32
+	if ok {
+		statUID = stat.Uid
+	}
+	if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || (statUID != uid && statUID != 0) || (info.Mode().Perm()&0o022 != 0 && !(statUID == 0 && info.Mode()&os.ModeSticky != 0)) {
+		// 宿主路径与权限快照仅保留在进程内 cause，避免用户可见 Message 泄漏目录结构。
+		cause := fmt.Errorf("level=%d dir=%q ok=%t isDir=%t mode=%#o uid=%d expectedUID=%d", level, path, ok, info.IsDir(), info.Mode(), statUID, uid)
+		return model.NewError(model.CodePermissionDenied, "配置历史父路径的所有者、类型或写权限不安全", cause)
+	}
+	if requireBaseOwner && statUID != uid {
+		cause := fmt.Errorf("level=%d dir=%q uid=%d expectedUID=%d", level, path, statUID, uid)
+		return model.NewError(model.CodePermissionDenied, "配置历史根目录不属于当前用户", cause)
+	}
+	return nil
+}
+
+func checkHistoryUnixPrivateDir(path string, uid uint32, level int) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return wrapManagedError("核验私有配置历史目录失败", err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	var statUID uint32
+	if ok {
+		statUID = stat.Uid
+	}
+	if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || statUID != uid || info.Mode().Perm() != 0o700 {
+		cause := fmt.Errorf("level=%d dir=%q ok=%t isDir=%t mode=%#o uid=%d expectedUID=%d", level, path, ok, info.IsDir(), info.Mode(), statUID, uid)
+		return model.NewError(model.CodePermissionDenied, "配置历史目录必须属于当前用户、非符号链接且权限为0700", cause)
+	}
+	return nil
+}
+
+// verifyPrivateHistoryDirUnix 执行只读安全校验：缺失目录时返回 exists=false 且绝不创建目录；
+// 已有祖先或私有目录若不安全直接返回 CodePermissionDenied 且绝不 chmod 修复。
+func verifyPrivateHistoryDirUnix(configDir, bucketHash string) (string, bool, error) {
+	base := filepath.Clean(configDir)
 	uid := uint32(os.Getuid())
-	dir := base
-	for _, seg := range []string{"DisplayKVM", "history", bucketHash} {
-		dir = filepath.Join(dir, seg)
-		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			return "", model.NewError(model.CodeIO, "创建私有配置历史目录失败", err)
+	hasMissing := false
+	level := 0
+	for path := base; ; path = filepath.Dir(path) {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			hasMissing = true
+		} else if err != nil {
+			return "", false, wrapManagedError("检查配置历史父目录失败", err)
+		} else if checkErr := checkHistoryUnixAncestorInfo(path, info, uid, level, path == base); checkErr != nil {
+			return "", false, checkErr
 		}
+		if filepath.Dir(path) == path {
+			break
+		}
+		level++
+	}
+	if hasMissing {
+		return "", false, nil
+	}
+	dir := base
+	for i, seg := range []string{"DisplayKVM", "history", bucketHash} {
+		dir = filepath.Join(dir, seg)
 		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
 		if err != nil {
-			return "", model.NewError(model.CodeIO, "核验私有配置历史目录失败", err)
+			return "", false, wrapManagedError("核验私有配置历史目录失败", err)
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || stat.Uid != uid || info.Mode().Perm() != 0o700 {
-			return "", model.NewError(model.CodePermissionDenied, "配置历史目录必须属于当前用户、非符号链接且权限为0700", nil)
+		var statUID uint32
+		if ok {
+			statUID = stat.Uid
+		}
+		if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || statUID != uid || info.Mode().Perm() != 0o700 {
+			cause := fmt.Errorf("level=%d dir=%q ok=%t isDir=%t mode=%#o uid=%d expectedUID=%d", 2-i, dir, ok, info.IsDir(), info.Mode(), statUID, uid)
+			return "", false, model.NewError(model.CodePermissionDenied, "配置历史目录必须属于当前用户、非符号链接且权限为0700", cause)
+		}
+	}
+	return dir, true, nil
+}
+
+// ensurePrivateHistoryDir 对齐 settings-locks 安全基线：先核对全部已存在祖先，
+// 再从父到子创建缺失目录并校验 DisplayKVM/history/<hash> 为 0700、非符号链接、归属当前用户；
+// 对已有不安全目录绝不 chmod 修复。
+func ensurePrivateHistoryDir(configDir, bucketHash string) (string, error) {
+	base := filepath.Clean(configDir)
+	uid := uint32(os.Getuid())
+	var missing []string
+	level := 0
+	for path := base; ; path = filepath.Dir(path) {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, path)
+		} else if err != nil {
+			return "", wrapManagedError("检查配置历史父目录失败", err)
+		} else if checkErr := checkHistoryUnixAncestorInfo(path, info, uid, level, path == base); checkErr != nil {
+			return "", checkErr
+		}
+		if filepath.Dir(path) == path {
+			break
+		}
+		level++
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", wrapManagedError("创建配置历史基础目录失败", err)
+		}
+		if err := checkHistoryUnixPrivateDir(missing[i], uid, i); err != nil {
+			return "", err
+		}
+	}
+	dir := base
+	for i, seg := range []string{"DisplayKVM", "history", bucketHash} {
+		dir = filepath.Join(dir, seg)
+		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", wrapManagedError("创建私有配置历史目录失败", err)
+		}
+		if err := checkHistoryUnixPrivateDir(dir, uid, 2-i); err != nil {
+			return "", err
 		}
 	}
 	return dir, nil
 }
 
-// atomicWritePrivateFile 使用同目录 0600 临时文件 + fsync + 原子替换写入私有历史文件，拒绝符号链接目标。
+// atomicWritePrivateFile 薄封装复用共享 writeAtomicTempFile，在 Chmod 后、Write 前核验
+// 临时文件为当前用户所有、单链接、非符号链接且权限为 0600，同时复核 ctx.Err()。
 func atomicWritePrivateFile(ctx context.Context, path string, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, _, err := ReadManagedFile(path); err != nil {
-		return err
-	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".displaykvm-history-*")
-	if err != nil {
-		return model.NewError(model.CodeIO, "创建配置历史临时文件失败", err)
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	defer tmp.Close()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		return model.NewError(model.CodePermissionDenied, "设置配置历史临时文件0600权限失败", err)
-	}
-	if n, err := tmp.Write(data); err != nil || n != len(data) {
-		return model.NewError(model.CodeIO, "写入配置历史临时文件失败", errors.Join(err, io.ErrShortWrite))
-	}
-	if err := tmp.Sync(); err != nil {
-		return model.NewError(model.CodeIO, "同步配置历史临时文件失败", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return model.NewError(model.CodeIO, "关闭配置历史临时文件失败", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if _, _, err := ReadManagedFile(path); err != nil {
-		return err
-	}
-	return commitManagedTemporary(tmpPath, path)
+	uid := uint32(os.Getuid())
+	return writeAtomicTempFile(filepath.Dir(path), ".displaykvm-history-*", path, data, 0o600, func(tmp *os.File) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := tmp.Stat()
+		if err != nil {
+			return wrapManagedError("核验配置历史临时文件状态失败", err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		var statUID uint32
+		var nlink uint64
+		if ok {
+			statUID = stat.Uid
+			nlink = uint64(stat.Nlink)
+		}
+		if !ok || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 || statUID != uid || nlink != 1 {
+			cause := fmt.Errorf("ok=%t regular=%t mode=%#o uid=%d expectedUID=%d nlink=%d", ok, info.Mode().IsRegular(), info.Mode(), statUID, uid, nlink)
+			return model.NewError(model.CodePermissionDenied, "配置历史临时文件不符合私有安全基线", cause)
+		}
+		current, err := os.Lstat(tmp.Name())
+		if err != nil {
+			return wrapManagedError("复核配置历史临时文件身份失败", err)
+		}
+		if !os.SameFile(info, current) || !current.Mode().IsRegular() || current.Mode()&os.ModeSymlink != 0 || !singleLink(current) || current.Mode().Perm() != 0o600 {
+			return model.NewError(model.CodePermissionDenied, "配置历史临时文件在写入前已被替换", nil)
+		}
+		return nil
+	})
 }
