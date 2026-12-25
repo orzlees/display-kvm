@@ -1,7 +1,9 @@
 package scheduler
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -160,5 +162,82 @@ func TestValidateSchedulesWithConfig(t *testing.T) {
 	badCfg.Version = 99
 	if err := ValidateSchedulesWithConfig(badCfg, validCases); err == nil {
 		t.Fatal("非法配置快照未被ValidateSchedulesWithConfig拒绝")
+	}
+}
+
+func TestMaxSchedulesBoundaryAndCachedTimezones(t *testing.T) {
+	if MaxSchedules != 256 {
+		t.Fatalf("MaxSchedules 应为 256，实际 %d", MaxSchedules)
+	}
+	makeSchedules := func(count int) []Schedule {
+		list := make([]Schedule, count)
+		for i := range list {
+			list[i] = Schedule{
+				ID:       fmt.Sprintf("sched-%03d", i),
+				Enabled:  true,
+				Time:     "09:00",
+				Timezone: "Asia/Shanghai",
+			}
+		}
+		return list
+	}
+	encode := func(list []Schedule) string {
+		data, err := json.Marshal(struct {
+			Version   int        `json:"version"`
+			Schedules []Schedule `json:"schedules"`
+		}{Version: 1, Schedules: list})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	atMax := makeSchedules(MaxSchedules)
+	if err := ValidateSchedules(atMax); err != nil {
+		t.Fatalf("MaxSchedules 边界应通过 ValidateSchedules: %v", err)
+	}
+	if _, err := LoadSchedules(strings.NewReader(encode(atMax))); err != nil {
+		t.Fatalf("MaxSchedules 边界应通过 LoadSchedules: %v", err)
+	}
+
+	overMax := makeSchedules(MaxSchedules + 1)
+	err := ValidateSchedules(overMax)
+	var validation *model.Error
+	if !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig || validation.Field != "schedules" {
+		t.Fatalf("超过 MaxSchedules 应被 ValidateSchedules 拒绝并标记 schedules 字段: %v", err)
+	}
+	err = nil
+	_, err = LoadSchedules(strings.NewReader(encode(overMax)))
+	if !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig || validation.Field != "schedules" {
+		t.Fatalf("超过 MaxSchedules 应被 LoadSchedules 拒绝并标记 schedules 字段: %v", err)
+	}
+}
+
+func TestValidateSchedulesWithConfigWrapsActionScopeField(t *testing.T) {
+	cfg := config.Config{
+		Version:      config.CurrentVersion,
+		Displays:     []model.Display{{ID: "left"}, {ID: "right"}},
+		InputSchemes: []model.InputScheme{{ID: "hdmi", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17}},
+		Targets:      []model.Target{{ID: "work", Inputs: []model.TargetInput{{DisplayID: "left", SchemeID: "hdmi"}}}},
+		Groups:       []model.Group{{ID: "both", DisplayIDs: []model.DisplayID{"left", "right"}}},
+	}
+	valid := Schedule{ID: "ok", Enabled: true, Time: "08:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "work"}}
+	for name, bad := range map[string]Schedule{
+		"missing_target":         {ID: "bad", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "missing"}},
+		"missing_group":          {ID: "bad", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "work", GroupID: "missing"}},
+		"group_unmapped_display": {ID: "bad", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "work", GroupID: "both"}},
+		"unmapped_display":       {ID: "bad", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "work", DisplayIDs: []model.DisplayID{"right"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := ValidateSchedulesWithConfig(cfg, []Schedule{valid, bad})
+			var outer *model.Error
+			if !errors.As(err, &outer) || outer.Code != model.CodeInvalidConfig || outer.Field != "schedules[1].action" {
+				t.Fatalf("预期外层包装 schedules[1].action，实际: %v", err)
+			}
+			var inner *model.Error
+			if !errors.As(errors.Unwrap(outer), &inner) || inner.Code != model.CodeInvalidConfig {
+				t.Fatalf("预期保留 ResolveActionScope 错误链，实际: %v", errors.Unwrap(outer))
+			}
+		})
 	}
 }

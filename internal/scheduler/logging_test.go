@@ -60,7 +60,8 @@ func TestSchedulerTriggerAndResumeLogging(t *testing.T) {
 	runOnce := func(level slog.Level) string {
 		buf := installSchedulerLogCapture(t, level)
 		start := time.Date(2026, 12, 7, 8, 59, 0, 0, time.UTC)
-		clock := &fakeClock{now: start}
+		gate := &timerGate{entered: make(chan struct{}), release: make(chan struct{})}
+		clock := &fakeClock{now: start, gate: gate}
 		events := make(chan model.Event, 4)
 		switched := make(chan struct{}, 1)
 		rt := daemon.AutomationRuntime{
@@ -94,16 +95,13 @@ func TestSchedulerTriggerAndResumeLogging(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() { done <- sched.Run(ctx) }()
+		defer gate.open()
 
-		deadline := time.Now().Add(time.Second)
-		for time.Now().Before(deadline) {
-			clock.mu.Lock()
-			armed := len(clock.timers) > 0
-			clock.mu.Unlock()
-			if armed {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
+		select {
+		case <-gate.entered:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for schedule timer registration")
 		}
 		clock.mu.Lock()
 		clock.now = clock.now.Add(time.Minute)
@@ -114,6 +112,7 @@ func TestSchedulerTriggerAndResumeLogging(t *testing.T) {
 			}
 		}
 		clock.mu.Unlock()
+		gate.open()
 
 		select {
 		case <-switched:

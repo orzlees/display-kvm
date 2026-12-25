@@ -7,9 +7,13 @@ import (
 	"io"
 	"time"
 
+	"github.com/orzlee/displayKvm/internal/automation"
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/model"
 )
+
+// MaxSchedules 是单份日程文档或 ValidateSchedules 允许的最大日程数，对齐 config 与 automation 的 256 上限。
+const MaxSchedules = 256
 
 type Schedule struct {
 	ID       string               `json:"id"`
@@ -58,6 +62,13 @@ func LoadSchedules(reader io.Reader) ([]Schedule, error) {
 }
 
 func ValidateSchedules(schedules []Schedule) error {
+	return validateSchedules(schedules, make(map[string]*time.Location))
+}
+
+func validateSchedules(schedules []Schedule, locations map[string]*time.Location) error {
+	if len(schedules) > MaxSchedules {
+		return scheduleError("schedules", fmt.Sprintf("日程数量超过上限 %d", MaxSchedules), nil)
+	}
 	seen := make(map[string]bool, len(schedules))
 	for i, schedule := range schedules {
 		field := fmt.Sprintf("schedules[%d]", i)
@@ -75,8 +86,12 @@ func ValidateSchedules(schedules []Schedule) error {
 		if schedule.Timezone == "" || schedule.Timezone == "Local" {
 			return scheduleError(field+".timezone", "日程必须显式指定IANA时区或UTC", nil)
 		}
-		if _, err := time.LoadLocation(schedule.Timezone); err != nil {
-			return scheduleError(field+".timezone", "日程时区不可加载", err)
+		if _, cached := locations[schedule.Timezone]; !cached {
+			location, err := time.LoadLocation(schedule.Timezone)
+			if err != nil {
+				return scheduleError(field+".timezone", "日程时区不可加载", err)
+			}
+			locations[schedule.Timezone] = location
 		}
 		if schedule.Action != nil {
 			// 配置态日程动作与规则动作沿用同一契约：禁止预置运行时请求ID，每次真实触发由引擎生成新ID。
@@ -96,59 +111,22 @@ func ValidateSchedules(schedules []Schedule) error {
 // ValidateSchedulesWithConfig在基础日程校验之外，进一步核验非空直连动作在配置快照中的目标、
 // 分组及逐屏映射，避免非法引用留到定时触发时才失败；无action的旧日程保持100%兼容。
 func ValidateSchedulesWithConfig(cfg config.Config, schedules []Schedule) error {
+	return validateSchedulesWithConfig(cfg, schedules, make(map[string]*time.Location))
+}
+
+func validateSchedulesWithConfig(cfg config.Config, schedules []Schedule, locations map[string]*time.Location) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	if err := ValidateSchedules(schedules); err != nil {
+	if err := validateSchedules(schedules, locations); err != nil {
 		return err
 	}
 	for i, schedule := range schedules {
 		if schedule.Action == nil {
 			continue
 		}
-		if err := validateScheduleActionScope(cfg, *schedule.Action); err != nil {
+		if _, err := automation.ResolveActionScope(cfg, *schedule.Action); err != nil {
 			return scheduleError(fmt.Sprintf("schedules[%d].action", i), "日程动作引用或显示器选择无效", err)
-		}
-	}
-	return nil
-}
-
-func validateScheduleActionScope(cfg config.Config, action model.SwitchRequest) error {
-	var target *model.Target
-	for i := range cfg.Targets {
-		if cfg.Targets[i].ID == action.TargetID {
-			target = &cfg.Targets[i]
-			break
-		}
-	}
-	if target == nil {
-		return scheduleError("target_id", "目标不存在", nil)
-	}
-	scope := append([]model.DisplayID(nil), action.DisplayIDs...)
-	if action.GroupID != "" {
-		found := false
-		for _, group := range cfg.Groups {
-			if group.ID == action.GroupID {
-				scope, found = append([]model.DisplayID(nil), group.DisplayIDs...), true
-				break
-			}
-		}
-		if !found {
-			return scheduleError("group_id", "分组不存在", nil)
-		}
-	}
-	if len(scope) == 0 {
-		for _, input := range target.Inputs {
-			scope = append(scope, input.DisplayID)
-		}
-	}
-	mapped := make(map[model.DisplayID]bool, len(target.Inputs))
-	for _, input := range target.Inputs {
-		mapped[input.DisplayID] = true
-	}
-	for _, id := range scope {
-		if !mapped[id] {
-			return scheduleError("display_ids", "目标未映射所选显示器", nil)
 		}
 	}
 	return nil

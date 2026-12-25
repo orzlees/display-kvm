@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -825,4 +828,322 @@ func TestSchedulerNewRejectsInvalidDirectScheduleAction(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSetEnabledSyncsSyntheticRulesAndOmitsZeroNextTriggerLog(t *testing.T) {
+	buf := installSchedulerLogCapture(t, slog.LevelInfo)
+	clock := &fakeClock{now: instant(t, "2026-11-06T08:00:00Z")}
+	schedules := []Schedule{
+		{ID: "morning", Enabled: true, Time: "09:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "self"}},
+		{ID: "disabled", Enabled: false, Time: "11:00", Timezone: "UTC", Action: &model.SwitchRequest{TargetID: "self"}},
+	}
+	explicit := automation.Rule{
+		ID:       "schedule:morning",
+		Enabled:  true,
+		Priority: 10,
+		When:     automation.Condition{Kind: model.EventTimer, Source: "scheduler", Name: "morning"},
+		Action:   model.SwitchRequest{TargetID: "self"},
+	}
+	h := startHarness(t, clock, schedules, []automation.Rule{explicit})
+
+	preview := func(id, name string, at time.Time) []automation.Decision {
+		t.Helper()
+		decisions, err := h.s.Preview(model.Event{
+			ID: id, Kind: model.EventTimer, Source: "scheduler", Name: name, ObservedAt: at,
+		})
+		if err != nil {
+			t.Fatalf("Preview(%s) 失败: %v", name, err)
+		}
+		return decisions
+	}
+
+	// 初始 disabled 日程 Preview 全部为 no_match。
+	for _, d := range preview("p-dis-init", "disabled", instant(t, "2026-11-06T11:00:00Z")) {
+		if d.Reason != "no_match" {
+			t.Fatalf("初始停用日程不应命中规则: %#v", d)
+		}
+	}
+	// 初始 morning 命中显式高优先级规则 + 避让后的合成规则。
+	var origMorningSynthID string
+	for _, d := range preview("p-morn-init", "morning", instant(t, "2026-11-06T09:00:00Z")) {
+		if d.Reason == "conflict" {
+			origMorningSynthID = d.RuleID
+		}
+	}
+	if origMorningSynthID == "" || origMorningSynthID == "schedule:morning" {
+		t.Fatalf("未生成避让合成规则ID: %q", origMorningSynthID)
+	}
+
+	// 动态启用 disabled：应插入预绑定合成规则并可正常触发。
+	if err := h.s.SetEnabled(context.Background(), "disabled", true); err != nil {
+		t.Fatalf("启用 disabled 失败: %v", err)
+	}
+	var disReady []string
+	for _, d := range preview("p-dis-on", "disabled", instant(t, "2026-11-06T11:00:00Z")) {
+		if d.Reason == "ready" {
+			disReady = append(disReady, d.RuleID)
+		}
+	}
+	if len(disReady) != 1 || disReady[0] != "schedule:disabled" {
+		t.Fatalf("启用 disabled 后 Preview 应命中 schedule:disabled，实际: %#v", disReady)
+	}
+
+	// 动态停用 disabled：应移除合成规则且日志不含零值时间。
+	if err := h.s.SetEnabled(context.Background(), "disabled", false); err != nil {
+		t.Fatalf("停用 disabled 失败: %v", err)
+	}
+	for _, d := range preview("p-dis-off", "disabled", instant(t, "2026-11-06T11:00:00Z")) {
+		if d.Reason != "no_match" {
+			t.Fatalf("停用 disabled 后 Preview 应全为 no_match，实际: %#v", d)
+		}
+	}
+	if logs := buf.String(); strings.Contains(logs, "0001-01-01T00:00:00Z") {
+		t.Fatalf("停用日程日志不应输出零值时间: %s", logs)
+	}
+
+	// 校验停用日志确实省略了 next_trigger，而启用日志携带 next_trigger。
+	var sawDisableWithoutNext, sawEnableWithNext bool
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if !strings.Contains(line, `"schedule_id":"disabled"`) || !strings.Contains(line, "定时日程启用状态已变更") {
+			continue
+		}
+		if strings.Contains(line, `"enabled":false`) && !strings.Contains(line, `"next_trigger"`) {
+			sawDisableWithoutNext = true
+		}
+		if strings.Contains(line, `"enabled":true`) && strings.Contains(line, `"next_trigger":"2026-11-06T11:00:00Z"`) {
+			sawEnableWithNext = true
+		}
+	}
+	if !sawDisableWithoutNext || !sawEnableWithNext {
+		t.Fatalf("启停日志字段不符 (disable=%v enable=%v): %s", sawDisableWithoutNext, sawEnableWithNext, buf.String())
+	}
+
+	// 停用 morning 只移除合成规则，不误删显式规则 "schedule:morning"。
+	if err := h.s.SetEnabled(context.Background(), "morning", false); err != nil {
+		t.Fatalf("停用 morning 失败: %v", err)
+	}
+	var mornAfterOff []automation.Decision
+	for _, d := range preview("p-morn-off", "morning", instant(t, "2026-11-06T09:00:00Z")) {
+		if d.Reason != "no_match" {
+			mornAfterOff = append(mornAfterOff, d)
+		}
+	}
+	if len(mornAfterOff) != 1 || mornAfterOff[0].RuleID != "schedule:morning" || mornAfterOff[0].Reason != "ready" {
+		t.Fatalf("停用 morning 不应影响显式规则: %#v", mornAfterOff)
+	}
+
+	// 重新启用 morning 应复用同一确定性合成规则 ID。
+	if err := h.s.SetEnabled(context.Background(), "morning", true); err != nil {
+		t.Fatalf("重新启用 morning 失败: %v", err)
+	}
+	var readdedSynthID string
+	for _, d := range preview("p-morn-on", "morning", instant(t, "2026-11-06T09:00:00Z")) {
+		if d.Reason == "conflict" {
+			readdedSynthID = d.RuleID
+		}
+	}
+	if readdedSynthID != origMorningSynthID {
+		t.Fatalf("重新启用合成规则ID分叉: got %q want %q", readdedSynthID, origMorningSynthID)
+	}
+
+	// 再启用 disabled：先在 09:00Z 触发并完成 morning，再推进至 11:00Z 确认 disabled 动态合成规则正常执行。
+	if err := h.s.SetEnabled(context.Background(), "disabled", true); err != nil {
+		t.Fatalf("再次启用 disabled 失败: %v", err)
+	}
+	h.tick(instant(t, "2026-11-06T09:00:00Z"))
+	receive(t, h.calls)
+	awaitRecord(t, h.s, func(record automation.Record) bool {
+		return record.Decision.RuleID == "schedule:morning" && record.Decision.Reason == "completed"
+	})
+	h.tick(instant(t, "2026-11-06T11:00:00Z"))
+	receive(t, h.calls)
+	awaitRecord(t, h.s, func(record automation.Record) bool {
+		return record.Decision.RuleID == "schedule:disabled" && record.Decision.Reason == "completed"
+	})
+}
+
+func TestTimerClampsLongWaitAndHandlesForwardClockJumpWithoutSkipping(t *testing.T) {
+	start := instant(t, "2026-11-06T08:00:00Z")
+	gate := &timerGate{entered: make(chan struct{}), release: make(chan struct{})}
+	clock := &fakeClock{now: start, gate: gate}
+	h := startHarness(t, clock, []Schedule{daily("work")}, []automation.Rule{timerRule("switch", "work")})
+	receive(t, gate.entered)
+
+	clock.mu.Lock()
+	if len(clock.timers) != 1 {
+		clock.mu.Unlock()
+		t.Fatalf("预期注册1个定时器，实际 %d", len(clock.timers))
+	}
+	firstWait := clock.timers[0].at.Sub(start)
+	clock.mu.Unlock()
+	if firstWait != maxClockStep {
+		t.Fatalf("长跨度定时器应钳制为 %v，实际 %v", maxClockStep, firstWait)
+	}
+	gate.open()
+
+	// 分段唤醒（未到期）：只重核墙钟并重新注册 <= maxClockStep 的定时器，不触发动作。
+	step1 := start.Add(maxClockStep)
+	h.tick(step1)
+	await(t, func() bool {
+		clock.mu.Lock()
+		defer clock.mu.Unlock()
+		return len(clock.timers) >= 2 && clock.timers[len(clock.timers)-1].at.Equal(step1.Add(maxClockStep))
+	})
+	select {
+	case req := <-h.calls:
+		t.Fatalf("未到期分段唤醒不应触发动作: %#v", req)
+	default:
+	}
+
+	// 模拟无 Resume 的 NTP 正向校时跨过 09:00:00Z：下一次分段唤醒应立即触发且不跳过到期日程。
+	h.tick(instant(t, "2026-11-06T09:00:05Z"))
+	receive(t, h.calls)
+	rec := awaitRecord(t, h.s, func(record automation.Record) bool {
+		return record.Decision.Reason == "completed"
+	})
+	if rec.Event == nil || !rec.Event.ObservedAt.Equal(instant(t, "2026-11-06T09:00:00Z")) {
+		t.Fatalf("正向校时后应保留原计划时刻触发而不跳过: %#v", rec.Event)
+	}
+	h.next(t, instant(t, "2026-11-07T09:00:00Z"))
+}
+
+func TestClosedUpstreamEventsDrainsPendingThenReturnsBackendUnavailable(t *testing.T) {
+	t.Run("drain_then_error", func(t *testing.T) {
+		clock := &fakeClock{now: instant(t, "2026-11-06T08:00:00Z")}
+		h := makeHarness(t, clock, []Schedule{daily("work")}, []automation.Rule{timerRule("switch", "work")})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { h.finish <- h.s.Run(ctx) }()
+		awaitRecord(t, h.s, func(record automation.Record) bool { return record.Decision.Reason == "rescan_completed" })
+
+		h.events <- model.Event{
+			ID: "last-before-close", Kind: model.EventCustom, Source: "test", Name: "flush", ObservedAt: clock.Now(),
+		}
+		close(h.events)
+
+		err := receive(t, h.finish)
+		if model.CodeOf(err) != model.CodeBackendUnavailable {
+			t.Fatalf("上游关闭排空后应返回 CodeBackendUnavailable，实际: %v", err)
+		}
+		var sawLast bool
+		for _, rec := range h.s.Records() {
+			if rec.Event != nil && rec.Event.ID == "last-before-close" {
+				sawLast = true
+				break
+			}
+		}
+		if !sawLast {
+			t.Fatal("上游关闭前已入队的事件未被排空交付")
+		}
+	})
+
+	t.Run("empty_close_error", func(t *testing.T) {
+		clock := &fakeClock{now: instant(t, "2026-11-06T08:00:00Z")}
+		h := makeHarness(t, clock, []Schedule{daily("work")}, []automation.Rule{timerRule("switch", "work")})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { h.finish <- h.s.Run(ctx) }()
+		awaitRecord(t, h.s, func(record automation.Record) bool { return record.Decision.Reason == "rescan_completed" })
+
+		close(h.events)
+		if err := receive(t, h.finish); model.CodeOf(err) != model.CodeBackendUnavailable {
+			t.Fatalf("空队列上游关闭应返回 CodeBackendUnavailable，实际: %v", err)
+		}
+	})
+
+	t.Run("close_with_canceled_context", func(t *testing.T) {
+		clock := &fakeClock{now: instant(t, "2026-11-06T08:00:00Z")}
+		h := makeHarness(t, clock, []Schedule{daily("work")}, []automation.Rule{timerRule("switch", "work")})
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { h.finish <- h.s.Run(ctx) }()
+		awaitRecord(t, h.s, func(record automation.Record) bool { return record.Decision.Reason == "rescan_completed" })
+
+		cancel()
+		close(h.events)
+		if err := receive(t, h.finish); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ctx取消时关闭事件流应优先返回 context.Canceled，实际: %v", err)
+		}
+	})
+}
+
+func TestObserveResumeRingEvictsWithoutRetainingStaleEntries(t *testing.T) {
+	base := instant(t, "2026-11-06T08:00:00Z")
+	clock := &fakeClock{now: base}
+	h := makeHarness(t, clock, []Schedule{daily("work")}, nil)
+
+	evictedCount := 16
+	total := resumeReplayLimit + evictedCount
+	for i := 0; i < total; i++ {
+		at := base.Add(time.Duration(i+1) * time.Second)
+		clock.set(at)
+		h.s.observeResume(model.Event{
+			ID:         fmt.Sprintf("wake-%04d", i),
+			Kind:       model.EventResume,
+			Source:     fmt.Sprintf("src-%04d", i),
+			ObservedAt: at,
+		})
+	}
+
+	if len(h.s.resumeIDs) != resumeReplayLimit || len(h.s.resumeAt) != resumeReplayLimit {
+		t.Fatalf("有界映射容量不符: ids=%d sources=%d", len(h.s.resumeIDs), len(h.s.resumeAt))
+	}
+	if len(h.s.resumeOrder.items) != resumeReplayLimit || cap(h.s.resumeOrder.items) != resumeReplayLimit ||
+		len(h.s.sourceOrder.items) != resumeReplayLimit || cap(h.s.sourceOrder.items) != resumeReplayLimit {
+		t.Fatalf("环形槽切片应保持固定容量 %d", resumeReplayLimit)
+	}
+	for i := 0; i < evictedCount; i++ {
+		oldSrc := fmt.Sprintf("src-%04d", i)
+		oldID := fmt.Sprintf("wake-%04d", i)
+		oldKey := oldSrc + "\x00" + oldID
+		if h.s.resumeIDs[oldKey] {
+			t.Fatalf("旧唤醒键未被淘汰: %q", oldKey)
+		}
+		if _, exists := h.s.resumeAt[oldSrc]; exists {
+			t.Fatalf("旧来源水位未被淘汰: %q", oldSrc)
+		}
+		for _, item := range h.s.resumeOrder.items {
+			if item == oldKey {
+				t.Fatalf("resumeOrder 底层数组仍滞留旧引用: %q", oldKey)
+			}
+		}
+		for _, item := range h.s.sourceOrder.items {
+			if item == oldSrc {
+				t.Fatalf("sourceOrder 底层数组仍滞留旧引用: %q", oldSrc)
+			}
+		}
+	}
+}
+
+func TestSourceSignalsPassThroughToEngine(t *testing.T) {
+	clock := &fakeClock{now: instant(t, "2026-11-06T08:00:00Z")}
+	events := make(chan model.Event, 8)
+	signals := make(chan daemon.SourceSignal, 4)
+	var rescans atomic.Int32
+	rt := daemon.AutomationRuntime{
+		Events:        events,
+		SourceSignals: signals,
+		Switch: func(context.Context, model.SwitchRequest) (model.SwitchResult, error) {
+			return model.SwitchResult{}, nil
+		},
+		Rescan: func(context.Context) (daemon.Baseline, error) {
+			rescans.Add(1)
+			return daemon.Baseline{ObservedAt: clock.Now(), USBKnown: true}, nil
+		},
+	}
+	s, err := New(rt, schedulerConfig(), nil, []Schedule{daily("work")}, Options{Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	finish := make(chan error, 1)
+	go func() { finish <- s.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		receive(t, finish)
+	})
+
+	await(t, func() bool { return rescans.Load() >= 1 })
+	signals <- daemon.SourceDegraded
+	signals <- daemon.SourceRecovered
+	await(t, func() bool { return rescans.Load() >= 2 })
 }

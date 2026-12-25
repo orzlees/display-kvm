@@ -16,8 +16,39 @@ import (
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
-const eventBufferLimit = 64
-const resumeReplayLimit = 1024
+const (
+	eventBufferLimit  = 64
+	resumeReplayLimit = 1024
+	// 单调定时器按固定上限分段唤醒以重核墙钟，及时感知无唤醒事件的正向校时（如NTP前跳），
+	// 同时绝不猜测休眠跳过已经到期的日程。
+	maxClockStep = 30 * time.Second
+)
+
+// stringRing 用固定容量环形槽保存有界淘汰键，避免反复切片前进滞留旧字符串引用。
+type stringRing struct {
+	items []string
+	head  int
+	size  int
+}
+
+func newStringRing(limit int) stringRing {
+	return stringRing{items: make([]string, limit)}
+}
+
+// push 写入新键；若已满则返回并显式清零被淘汰槽位后再覆写。
+func (r *stringRing) push(key string) (evicted string, didEvict bool) {
+	if r.size == len(r.items) {
+		evicted = r.items[r.head]
+		r.items[r.head] = ""
+		r.items[r.head] = key
+		r.head = (r.head + 1) % len(r.items)
+		return evicted, true
+	}
+	slot := (r.head + r.size) % len(r.items)
+	r.items[slot] = key
+	r.size++
+	return "", false
+}
 
 type command struct {
 	ctx     context.Context
@@ -30,28 +61,30 @@ type command struct {
 // Scheduler只组合一台真实规则引擎，外部工厂须用本实例替换原引擎工厂。
 // Run独占日程变更和事件分发；锁仅用于运行状态及Status快照，不能持锁调用后台钩子。
 type Scheduler struct {
-	mu       sync.Mutex
-	engine   *automation.Engine
-	clock    Clock
-	input    <-chan model.Event
-	output   chan model.Event
-	commands chan command
-	done     chan struct{}
-	started  bool
-	running  bool
-	states   []scheduleState
+	mu             sync.Mutex
+	engine         *automation.Engine
+	clock          Clock
+	input          <-chan model.Event
+	output         chan model.Event
+	commands       chan command
+	done           chan struct{}
+	started        bool
+	running        bool
+	states         []scheduleState
+	syntheticRules map[string]*automation.Rule
 
 	resumeIDs   map[string]bool
-	resumeOrder []string
+	resumeOrder stringRing
 	resumeAt    map[string]time.Time
-	sourceOrder []string
+	sourceOrder stringRing
 }
 
 func New(runtime daemon.AutomationRuntime, cfg config.Config, rules []automation.Rule, schedules []Schedule, options Options) (*Scheduler, error) {
 	if runtime.Events == nil {
 		return nil, scheduleError("", "调度器需要后台事件流", nil)
 	}
-	if err := ValidateSchedulesWithConfig(cfg, schedules); err != nil {
+	locations := make(map[string]*time.Location)
+	if err := validateSchedulesWithConfig(cfg, schedules, locations); err != nil {
 		return nil, err
 	}
 	clock := options.Clock
@@ -61,23 +94,56 @@ func New(runtime daemon.AutomationRuntime, cfg config.Config, rules []automation
 	s := &Scheduler{
 		clock: clock, input: runtime.Events, output: make(chan model.Event),
 		commands: make(chan command, eventBufferLimit), done: make(chan struct{}),
-		resumeIDs: make(map[string]bool), resumeAt: make(map[string]time.Time),
+		syntheticRules: make(map[string]*automation.Rule),
+		resumeIDs:      make(map[string]bool),
+		resumeOrder:    newStringRing(resumeReplayLimit),
+		resumeAt:       make(map[string]time.Time),
+		sourceOrder:    newStringRing(resumeReplayLimit),
+	}
+	// 对全部携带直连动作的日程（无论初始Enabled）预生成确定性碰撞安全合成规则并存入syntheticRules，
+	// 但仅将初始Enabled项传入automation.New；后续SetEnabled直接复用预绑定Rule调UpsertRule/RemoveRule，
+	// 既保证停用日程Preview返回"no_match"，也避免动态启停时临时算ID产生分叉。
+	effectiveRules := append([]automation.Rule(nil), rules...)
+	usedIDs := make(map[string]bool, len(rules)+len(schedules))
+	for _, rule := range rules {
+		usedIDs[rule.ID] = true
 	}
 	for _, schedule := range schedules {
-		location, err := time.LoadLocation(schedule.Timezone)
-		if err != nil {
-			return nil, scheduleError("timezone", "日程时区不可加载", err)
+		location, ok := locations[schedule.Timezone]
+		if !ok {
+			var err error
+			location, err = time.LoadLocation(schedule.Timezone)
+			if err != nil {
+				return nil, scheduleError("timezone", "日程时区不可加载", err)
+			}
+			locations[schedule.Timezone] = location
 		}
-		s.states = append(s.states, scheduleState{
+		state := scheduleState{
 			schedule: cloneSchedule(schedule), location: location,
 			hour:   int(schedule.Time[0]-'0')*10 + int(schedule.Time[1]-'0'),
 			minute: int(schedule.Time[3]-'0')*10 + int(schedule.Time[4]-'0'),
-		})
+		}
+		if schedule.Action != nil {
+			action := *schedule.Action
+			action.DisplayIDs = append([]model.DisplayID(nil), action.DisplayIDs...)
+			rule := automation.Rule{
+				ID:      syntheticRuleID(schedule.ID, usedIDs),
+				Enabled: true,
+				When: automation.Condition{
+					Kind:   model.EventTimer,
+					Source: "scheduler",
+					Name:   schedule.ID,
+				},
+				Action: action,
+			}
+			s.syntheticRules[schedule.ID] = &rule
+			if schedule.Enabled {
+				effectiveRules = append(effectiveRules, rule)
+			}
+		}
+		s.states = append(s.states, state)
 	}
-	// 对已启用且携带直连动作的日程，仅在内存副本合成隐式定时规则，不修改持久化rules；
-	// 动作执行继续经由同一automation.Engine和后台唯一Switcher队列，完整复用防抖、冷却、冲突裁决与记录/预览。
-	effectiveRules := synthesizeScheduleRules(rules, schedules)
-	// 仅替换引擎输入流，动作和新轮次补扫仍使用同一后台Runtime；本包不建立第二队列。
+	// 仅替换引擎输入流，其余runtime字段（含SourceSignals、Switch、Rescan）按值透传至同一后台Runtime；本包不建立第二队列。
 	runtime.Events = s.output
 	engine, err := automation.New(runtime, cfg, effectiveRules)
 	if err != nil {
@@ -85,33 +151,6 @@ func New(runtime daemon.AutomationRuntime, cfg config.Config, rules []automation
 	}
 	s.engine = engine
 	return s, nil
-}
-
-// synthesizeScheduleRules仅在内存构造传给内部Engine的规则副本，不污染调用方持有的持久化rules。
-func synthesizeScheduleRules(rules []automation.Rule, schedules []Schedule) []automation.Rule {
-	effective := append([]automation.Rule(nil), rules...)
-	usedIDs := make(map[string]bool, len(rules)+len(schedules))
-	for _, rule := range rules {
-		usedIDs[rule.ID] = true
-	}
-	for _, schedule := range schedules {
-		if !schedule.Enabled || schedule.Action == nil {
-			continue
-		}
-		action := *schedule.Action
-		action.DisplayIDs = append([]model.DisplayID(nil), action.DisplayIDs...)
-		effective = append(effective, automation.Rule{
-			ID:      syntheticRuleID(schedule.ID, usedIDs),
-			Enabled: true,
-			When: automation.Condition{
-				Kind:   model.EventTimer,
-				Source: "scheduler",
-				Name:   schedule.ID,
-			},
-			Action: action,
-		})
-	}
-	return effective
 }
 
 // syntheticRuleID优先使用可读的"schedule:<id>"；若超出model.ValidID的128字节上限
@@ -189,6 +228,12 @@ func (s *Scheduler) loop(ctx context.Context, stopped <-chan struct{}) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// 上游事件流非预期关闭后先排空已接收的pending事件（含可能已就绪的Resume），
+		// 排空完毕立即报错退出，避免在失去事件源后静默继续运行或吞错。
+		if input == nil && len(pending) == 0 {
+			slog.Warn("上游事件流已关闭，调度器停止运行")
+			return model.NewError(model.CodeBackendUnavailable, "上游事件流已关闭", nil)
+		}
 		// 到期通知只唤醒状态机，不直接分发。先处理已排队的控制命令与后台事件，
 		// 使同一轮已就绪的Resume先使旧候选失效；尚未到达的通知无法撤回已交付事件。
 		select {
@@ -221,7 +266,11 @@ func (s *Scheduler) loop(ctx context.Context, stopped <-chan struct{}) error {
 		var timer Timer
 		var due <-chan time.Time
 		if !next.IsZero() && next.After(now) {
-			timer = s.clock.NewTimer(next.Sub(now))
+			wait := next.Sub(now)
+			if wait > maxClockStep {
+				wait = maxClockStep
+			}
+			timer = s.clock.NewTimer(wait)
 			due = timer.C()
 			// 校时或测试时钟可能在读取Now与建立相对计时器之间跨过目标；
 			// 建立后再核对墙钟，避免把已经到期的日程继续挂到一个未来计时器上。
@@ -279,6 +328,9 @@ func (s *Scheduler) loop(ctx context.Context, stopped <-chan struct{}) error {
 			} else {
 				pending[0] = model.Event{}
 				pending = pending[1:]
+				if len(pending) == 0 {
+					pending = pending[:0]
+				}
 			}
 		}
 		if timer != nil {
@@ -336,13 +388,31 @@ func (s *Scheduler) applyCommand(request command) {
 			}
 			found = true
 			if state.schedule.Enabled != request.enabled {
+				// 锁序固定为 s.mu -> e.mu 单向无环；UpsertRule 失败时不改写日程状态以防分叉。
+				if rule := s.syntheticRules[state.schedule.ID]; rule != nil {
+					if request.enabled {
+						if upsertErr := s.engine.UpsertRule(*rule); upsertErr != nil {
+							err = upsertErr
+							break
+						}
+					} else {
+						s.engine.RemoveRule(rule.ID)
+					}
+				}
 				state.schedule.Enabled = request.enabled
 				state.rebase(s.clock.Now())
-				slog.Info("定时日程启用状态已变更",
-					"schedule_id", state.schedule.ID,
-					"enabled", request.enabled,
-					"next_trigger", state.next.UTC().Format(time.RFC3339),
-				)
+				if !state.next.IsZero() {
+					slog.Info("定时日程启用状态已变更",
+						"schedule_id", state.schedule.ID,
+						"enabled", request.enabled,
+						"next_trigger", state.next.UTC().Format(time.RFC3339),
+					)
+				} else {
+					slog.Info("定时日程启用状态已变更",
+						"schedule_id", state.schedule.ID,
+						"enabled", request.enabled,
+					)
+				}
 			}
 			break
 		}
@@ -365,16 +435,12 @@ func (s *Scheduler) observeResume(event model.Event) {
 		return
 	}
 	s.resumeIDs[key] = true
-	s.resumeOrder = append(s.resumeOrder, key)
-	if len(s.resumeOrder) > resumeReplayLimit {
-		delete(s.resumeIDs, s.resumeOrder[0])
-		s.resumeOrder = s.resumeOrder[1:]
+	if evicted, didEvict := s.resumeOrder.push(key); didEvict {
+		delete(s.resumeIDs, evicted)
 	}
 	if _, exists := s.resumeAt[event.Source]; !exists {
-		s.sourceOrder = append(s.sourceOrder, event.Source)
-		if len(s.sourceOrder) > resumeReplayLimit {
-			delete(s.resumeAt, s.sourceOrder[0])
-			s.sourceOrder = s.sourceOrder[1:]
+		if evicted, didEvict := s.sourceOrder.push(event.Source); didEvict {
+			delete(s.resumeAt, evicted)
 		}
 	}
 	s.resumeAt[event.Source] = event.ObservedAt
