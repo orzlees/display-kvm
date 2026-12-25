@@ -1,6 +1,13 @@
-import { Layers, Play, Power, RefreshCw, Save } from 'lucide-react';
+import { AlertTriangle, Layers, Play, Power, RefreshCw, Save } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
-import { Button, ConfirmModal, EmptyState, ErrorState, PageSkeleton } from '../components/ui';
+import {
+  Button,
+  ConfirmModal,
+  EmptyState,
+  ErrorState,
+  PageSkeleton,
+  RemoteUpdateBanner,
+} from '../components/ui';
 import { useUnsavedDraftGuard } from '../context/AppContext';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { TargetsPreviewCard } from './core/TargetsPreviewCard';
@@ -20,24 +27,27 @@ export function TargetsPage() {
     state,
     loading,
     loadError,
+    loadErrorCopyText,
+    staleError,
     retryLoad,
     saving,
     reloading,
     saveError,
     startingPreviewId,
     queryingPreview,
+    pollHalted,
+    pollError,
     confirmAction,
     setConfirmAction,
     draftTargets,
     draftGroups,
     dirty,
-    newTargetName,
-    setNewTargetName,
-    newGroupName,
-    setNewGroupName,
+    remoteUpdated,
+    dismissRemoteUpdate,
     displayNames,
     targetNames,
     schemeOptions,
+    previewBlockedReasons,
     connected,
     handleReload,
     handleAddTarget,
@@ -70,6 +80,8 @@ export function TargetsPage() {
     onRefresh: connected && !saving ? () => void handleReload() : () => void retryLoad(),
   });
 
+  const previewActive = Boolean(state?.preview.active || state?.preview.pending);
+
   return (
     <section data-page="targets" className="space-y-5">
       <PageHeader
@@ -82,7 +94,7 @@ export function TargetsPage() {
         tooltipLabel={t('common.more_info', 'More information')}
         actions={
           connected ? (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="secondary"
                 size="sm"
@@ -140,6 +152,10 @@ export function TargetsPage() {
           description={loadError}
           retryLabel={t('common.retry', 'Retry')}
           onRetry={() => void retryLoad()}
+          copyText={loadErrorCopyText}
+          copyLabel={t('common.copy_details', 'Copy details')}
+          copiedLabel={t('common.copied', 'Copied')}
+          copyFailedLabel={t('common.copy_failed', 'Copy failed')}
         />
       ) : !state?.ready ? (
         <EmptyState
@@ -154,6 +170,52 @@ export function TargetsPage() {
         />
       ) : (
         <>
+          {/* 旧数据态静默刷新失败警示条 */}
+          {staleError && (
+            <div
+              role="status"
+              data-testid="targets-stale-banner"
+              className="flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--radius-md)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5"
+            >
+              <div className="flex items-center gap-2 min-w-0 flex-1 text-[12.5px] text-[var(--text-primary)]">
+                <AlertTriangle
+                  className="h-4 w-4 text-[var(--warning-dot)] shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="truncate">
+                  {t(
+                    'targets.stale_refresh_warning',
+                    'Failed to refresh targets; showing cached data.',
+                  )}
+                  {` (${staleError})`}
+                </span>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<RefreshCw className="h-3.5 w-3.5" />}
+                onClick={() => void retryLoad()}
+              >
+                {t('common.retry', 'Retry')}
+              </Button>
+            </div>
+          )}
+
+          {/* 远端配置更新提示（脏态下不覆盖本地草稿） */}
+          {remoteUpdated && (
+            <RemoteUpdateBanner
+              message={t(
+                'targets.remote_updated',
+                'Remote configuration has changed. Reload to apply the latest state or keep your draft.',
+              )}
+              reloadLabel={t('common.reload_latest', 'Reload latest')}
+              keepLabel={t('common.keep_draft', 'Keep draft')}
+              reloading={reloading}
+              onReload={() => void handleReload()}
+              onKeep={dismissRemoteUpdate}
+            />
+          )}
+
           {/* 未保存草稿浮条：一键保存生效（0 提交弹窗，0 勾选框） */}
           {(dirty || saveError) && (
             <TargetsDraftBar
@@ -174,18 +236,47 @@ export function TargetsPage() {
             onQuery={() => void handleQueryPreview()}
           />
 
+          {/* 预览轮询连续失败止损提示 */}
+          {pollHalted && previewActive && (
+            <div
+              role="status"
+              data-testid="preview-poll-halted-banner"
+              className="flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--radius-md)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5"
+            >
+              <div className="flex items-center gap-2 min-w-0 flex-1 text-[12.5px] text-[var(--text-primary)]">
+                <AlertTriangle
+                  className="h-4 w-4 text-[var(--warning-dot)] shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="truncate">
+                  {t(
+                    'targets.preview_poll_halted',
+                    'Preview status polling paused after repeated failures',
+                  )}
+                  {pollError ? ` (${pollError})` : ''}
+                </span>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={queryingPreview}
+                icon={<RefreshCw className="h-3.5 w-3.5" />}
+                onClick={() => void handleQueryPreview()}
+              >
+                {t('common.retry', 'Retry')}
+              </Button>
+            </div>
+          )}
+
           {/* 1. 目标主机 × 显示器输入映射矩阵（核心功能置顶） */}
           <TargetsMatrixCard
             displays={state.displays}
             presence={state.presence}
-            preview={state.preview}
             draftTargets={draftTargets}
-            newTargetName={newTargetName}
             schemeOptions={schemeOptions}
-            dirty={dirty}
+            previewBlockedReasons={previewBlockedReasons}
             saving={saving}
             startingPreviewId={startingPreviewId}
-            onNewTargetNameChange={setNewTargetName}
             onAddTarget={handleAddTarget}
             onUpdateTargetName={handleUpdateTargetName}
             onTargetInputChange={handleTargetInputChange}
@@ -200,9 +291,7 @@ export function TargetsPage() {
             displays={state.displays}
             presence={state.presence}
             draftGroups={draftGroups}
-            newGroupName={newGroupName}
             saving={saving}
-            onNewGroupNameChange={setNewGroupName}
             onAddGroup={handleAddGroup}
             onUpdateGroupName={handleUpdateGroupName}
             onToggleGroupMember={handleToggleGroupMember}

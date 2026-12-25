@@ -1,21 +1,24 @@
 import { Layers, Monitor, Play, Plus, Trash2 } from 'lucide-react';
+import { useState } from 'react';
 import type { SelectOption } from '../../components/ui';
 import { Badge, Button, Card, CardHeader, EmptyState, Select } from '../../components/ui';
 import type { DisplayID, TargetID, TargetsStateResponse } from '../../types/api';
-import type { DraftTarget, PendingConfirmAction } from './useTargetsState';
+import {
+  type DraftTarget,
+  MAX_TARGET_NAME_LENGTH,
+  type PendingConfirmAction,
+  resolvePresenceDisplay,
+} from './useTargetsState';
 
 export interface TargetsMatrixCardProps {
   displays: TargetsStateResponse['displays'];
   presence: TargetsStateResponse['presence'];
-  preview: TargetsStateResponse['preview'];
   draftTargets: DraftTarget[];
-  newTargetName: string;
   schemeOptions: SelectOption[];
-  dirty: boolean;
+  previewBlockedReasons: Map<string, string>;
   saving: boolean;
   startingPreviewId: TargetID | null;
-  onNewTargetNameChange: (val: string) => void;
-  onAddTarget: () => void;
+  onAddTarget: (rawName: string) => void;
   onUpdateTargetName: (index: number, nextName: string) => void;
   onTargetInputChange: (targetIndex: number, displayId: DisplayID, schemeId: string) => void;
   onStartPreview: (targetId: TargetID) => void;
@@ -27,14 +30,11 @@ export interface TargetsMatrixCardProps {
 export function TargetsMatrixCard({
   displays,
   presence,
-  preview,
   draftTargets,
-  newTargetName,
   schemeOptions,
-  dirty,
+  previewBlockedReasons,
   saving,
   startingPreviewId,
-  onNewTargetNameChange,
   onAddTarget,
   onUpdateTargetName,
   onTargetInputChange,
@@ -43,6 +43,14 @@ export function TargetsMatrixCard({
   onNavigateDisplays,
   t,
 }: TargetsMatrixCardProps) {
+  // 新建电脑名称草稿下沉至卡片局部 state，避免每次按键驱动根 Hook 与全页重渲染
+  const [newTargetName, setNewTargetName] = useState('');
+
+  const submitAddTarget = () => {
+    onAddTarget(newTargetName);
+    setNewTargetName('');
+  };
+
   return (
     <Card padding="md" className="space-y-4">
       <CardHeader
@@ -67,18 +75,19 @@ export function TargetsMatrixCard({
       <div className="flex flex-wrap items-center gap-2" data-testid="quick-add-target">
         <input
           type="text"
+          maxLength={MAX_TARGET_NAME_LENGTH}
           aria-label={t('targets.new_target_input', '新电脑名称')}
-          className="dk-input max-w-[280px]"
+          className="dk-input w-full sm:w-auto sm:max-w-[280px]"
           placeholder={t(
             'targets.new_target_placeholder',
             '输入电脑名称，如：MacBook / Windows PC',
           )}
           value={newTargetName}
-          onChange={(ev) => onNewTargetNameChange(ev.target.value)}
+          onChange={(ev) => setNewTargetName(ev.target.value)}
           onKeyDown={(ev) => {
             if (ev.key === 'Enter') {
               ev.preventDefault();
-              onAddTarget();
+              submitAddTarget();
             }
           }}
         />
@@ -87,7 +96,7 @@ export function TargetsMatrixCard({
           size="sm"
           disabled={saving}
           icon={<Plus className="h-3.5 w-3.5" />}
-          onClick={onAddTarget}
+          onClick={submitAddTarget}
         >
           {t('targets.ui.add_target', '添加电脑目标')}
         </Button>
@@ -122,12 +131,8 @@ export function TargetsMatrixCard({
         <div className="space-y-3" data-testid="targets-matrix">
           {draftTargets.map((target, targetIdx) => {
             const mappedCount = target.inputs.length;
-            const canPreview =
-              !dirty &&
-              Boolean(target.id) &&
-              mappedCount > 0 &&
-              !preview.active &&
-              !preview.pending;
+            const blockedReason = previewBlockedReasons.get(target._localKey);
+            const canPreview = Boolean(target.id) && !blockedReason;
 
             return (
               <div
@@ -136,11 +141,12 @@ export function TargetsMatrixCard({
                 className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface-subtle)] p-3.5 space-y-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                  <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[200px]">
                     <input
                       type="text"
+                      maxLength={MAX_TARGET_NAME_LENGTH}
                       aria-label={`${t('targets.target_name', 'Target Name')} ${target.id || target._localKey}`}
-                      className="dk-input max-w-[280px]"
+                      className="dk-input w-full sm:w-auto sm:max-w-[280px]"
                       value={target.name}
                       onChange={(ev) => onUpdateTargetName(targetIdx, ev.target.value)}
                     />
@@ -149,18 +155,14 @@ export function TargetsMatrixCard({
                     </Badge>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     {target.id && (
                       <Button
                         variant="secondary"
                         size="sm"
                         loading={startingPreviewId === target.id}
                         disabled={!canPreview}
-                        title={
-                          dirty
-                            ? t('targets.ui.preview_save_first', '请先保存生效后再发起预览')
-                            : undefined
-                        }
+                        title={blockedReason}
                         icon={<Play className="h-3.5 w-3.5" />}
                         onClick={() => onStartPreview(target.id)}
                       >
@@ -184,13 +186,21 @@ export function TargetsMatrixCard({
                   </div>
                 </div>
 
+                {target.id && blockedReason && (
+                  <p
+                    data-testid={`preview-blocked-reason-${target.id}`}
+                    className="text-[11.5px] text-[var(--text-tertiary)] leading-relaxed"
+                  >
+                    {blockedReason}
+                  </p>
+                )}
+
                 {/* 逐屏输入口下拉选择矩阵（始终包含内置常用接口快速预设） */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                   {displays.map((disp) => {
                     const mapping = target.inputs.find((i) => i.display_id === disp.id);
                     const currentSchemeId = mapping?.scheme_id ?? '';
-                    const pres = presence[disp.id];
-                    const isOnline = pres?.available ?? false;
+                    const presInfo = resolvePresenceDisplay(presence[disp.id], t);
 
                     const selectId = `target-${target._localKey}-display-${disp.id}`;
                     return (
@@ -207,15 +217,11 @@ export function TargetsMatrixCard({
                           </label>
                           <span
                             role="img"
-                            aria-label={isOnline ? 'online' : 'offline'}
-                            className={[
-                              'h-2 w-2 rounded-full shrink-0',
-                              isOnline
-                                ? 'bg-[var(--success-dot)]'
-                                : pres?.stale
-                                  ? 'bg-[var(--warning-dot)]'
-                                  : 'bg-[var(--text-tertiary)]',
-                            ].join(' ')}
+                            title={presInfo.label}
+                            aria-label={presInfo.label}
+                            className={['h-2 w-2 rounded-full shrink-0', presInfo.dotClass].join(
+                              ' ',
+                            )}
                           />
                         </div>
                         <Select

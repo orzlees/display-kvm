@@ -25,7 +25,10 @@ export function TargetsDraftBar({ saveError, saving, onDiscard, onSave, t }: Tar
             {t('targets.ui.unsaved_bar', '有未保存的更改，点击「保存生效」即可立即更新工作台。')}
           </div>
           {saveError && (
-            <div className="text-[12px] text-[var(--danger)] flex items-center gap-1 mt-0.5">
+            <div
+              role="alert"
+              className="text-[12px] text-[var(--danger)] flex items-center gap-1 mt-0.5"
+            >
               <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>{saveError}</span>
             </div>
