@@ -15,26 +15,35 @@ import (
 )
 
 const (
-	queueCapacity = 64
-	dedupCapacity = 256
-	dedupTTL      = 5 * time.Minute
-	readAttempts  = 3
-	readRetryWait = 10 * time.Millisecond
+	queueCapacity     = 64
+	dedupCapacity     = 256
+	dedupTTL          = 5 * time.Minute
+	readAttempts      = 3
+	switchCanceledMsg = "操作已取消，保留已发生的逐屏事实"
+	switchTimeoutMsg  = "操作总预算已到期，保留已发生的逐屏事实"
+	singleCanceledMsg = "操作已取消"
+	singleTimeoutMsg  = "操作总预算已到期"
 )
+
+// 默认读重试退避覆盖VESA DDC/CI常见40–50ms恢复窗口，避免过密重试在硬件未就绪前耗尽预算。
+var defaultReadRetryWaits = [readAttempts - 1]time.Duration{50 * time.Millisecond, 150 * time.Millisecond}
 
 // Queue在New时启动唯一工作协程。配置是独立、固定快照，不提供第二套更新入口；
 // 配置变更时须先Close旧队列，再用新快照构造，以免同一后端出现两个访问所有者。
 // 队列不跨进程或重启承诺幂等；Close须等待遵守context契约的后端完成资源清理。
 type Queue struct {
-	backend backend.Backend
-	cfg     config.Config
-	life    context.Context
-	cancel  context.CancelFunc
-	jobs    chan *job
-	done    chan struct{}
+	backend        backend.Backend
+	cfg            config.Config
+	life           context.Context
+	cancel         context.CancelFunc
+	wake           chan struct{}
+	done           chan struct{}
+	previewHold    time.Duration
+	readRetryWaits [readAttempts - 1]time.Duration
 
 	mu       sync.Mutex
 	closed   bool
+	jobs     []*job
 	switches map[model.RequestID]*job
 }
 
@@ -78,11 +87,21 @@ func New(b backend.Backend, cfg config.Config) (*Queue, error) {
 	life, cancel := context.WithCancel(context.Background())
 	q := &Queue{
 		backend: b, cfg: snapshot, life: life, cancel: cancel,
-		jobs: make(chan *job, queueCapacity), done: make(chan struct{}),
-		switches: make(map[model.RequestID]*job),
+		wake: make(chan struct{}, 1), done: make(chan struct{}),
+		previewHold:    previewHold,
+		readRetryWaits: defaultReadRetryWaits,
+		jobs:           make([]*job, 0, queueCapacity),
+		switches:       make(map[model.RequestID]*job),
 	}
 	go q.work()
 	return q, nil
+}
+
+func (q *Queue) effectivePreviewHold() time.Duration {
+	if q.previewHold > 0 {
+		return q.previewHold
+	}
+	return previewHold
 }
 
 // Close拒绝新操作，取消在途及排队操作，并等待唯一工作协程停止。不能通过另起
@@ -93,7 +112,7 @@ func (q *Queue) Close() error {
 	if !q.closed {
 		q.closed = true
 		q.cancel()
-		close(q.jobs)
+		q.signalLocked()
 	}
 	q.mu.Unlock()
 	<-q.done
@@ -146,7 +165,7 @@ func (q *Queue) Switch(ctx context.Context, request model.SwitchRequest) (model.
 // 允许再传回队列操作；后续能力读取及输入读取必须使用逻辑DisplayID重新解析。
 func (q *Queue) Enumerate(ctx context.Context) ([]model.Device, error) {
 	result, err := q.readJob(ctx, func(ctx context.Context) outcome {
-		devices, err := retryRead(ctx, q.backend.Enumerate)
+		devices, err := retryRead(ctx, q.readRetryWaits, q.backend.Enumerate)
 		return outcome{devices: append([]model.Device(nil), devices...), err: err}
 	})
 	return append([]model.Device(nil), result.devices...), err
@@ -161,7 +180,7 @@ func (q *Queue) Capabilities(ctx context.Context, id model.DisplayID) (model.Dev
 		if err != nil {
 			return outcome{err: err}
 		}
-		caps, err := retryRead(ctx, func(ctx context.Context) (model.DeviceCapabilities, error) {
+		caps, err := retryRead(ctx, q.readRetryWaits, func(ctx context.Context) (model.DeviceCapabilities, error) {
 			return q.backend.Capabilities(ctx, device)
 		})
 		caps.Protocols = append([]model.InputProtocol(nil), caps.Protocols...)
@@ -187,6 +206,9 @@ func (q *Queue) ReadInput(ctx context.Context, id model.DisplayID, scheme model.
 		observation, err := q.readObservation(ctx, device, scheme)
 		return outcome{observation: cloneObservation(observation), err: err}
 	})
+	if !validObservation(result.observation) {
+		return model.InputObservation{}, err
+	}
 	return cloneObservation(result.observation), err
 }
 
@@ -208,7 +230,7 @@ func (q *Queue) ReadVCP(ctx context.Context, req model.VCPReadRequest) (model.VC
 		if err != nil {
 			return outcome{err: err}
 		}
-		observation, err := retryRead(ctx, func(ctx context.Context) (model.VCPObservation, error) {
+		observation, err := retryRead(ctx, q.readRetryWaits, func(ctx context.Context) (model.VCPObservation, error) {
 			return controller.GetVCP(ctx, device, req.Code)
 		})
 		if err != nil {
@@ -252,11 +274,9 @@ func (q *Queue) SetVCP(ctx context.Context, req model.VCPWriteRequest) (model.VC
 			return outcome{err: operationError(ctx.Err())}
 		}
 		if err := controller.SetVCP(ctx, device, req.Code, req.Value); err != nil {
-			return outcome{err: operationError(errors.Join(err, ctx.Err()))}
+			return outcome{err: nonRetryableOperationError(errors.Join(err, ctx.Err()))}
 		}
-		if ctx.Err() != nil {
-			return outcome{err: operationError(ctx.Err())}
-		}
+		// 写入已返回nil表示硬件命令已生效，不再因随后ctx取消覆写结果而丢失SentAt。
 		sentAt := time.Now()
 		val := req.Value
 		return outcome{vcpResult: model.VCPResult{
@@ -267,7 +287,8 @@ func (q *Queue) SetVCP(ctx context.Context, req model.VCPWriteRequest) (model.VC
 		}}
 	})
 	if err != nil {
-		return model.VCPResult{}, err
+		// 统一兜底清零Retryable，覆盖resolveDevice及队列取消出口，避免写操作被误标记可重试。
+		return model.VCPResult{}, nonRetryableOperationError(err)
 	}
 	return result.vcpResult.Clone(), nil
 }
@@ -287,7 +308,7 @@ func (q *Queue) TestInput(ctx context.Context, displayID model.DisplayID, scheme
 		if err != nil {
 			return outcome{err: err}
 		}
-		caps, err := retryRead(ctx, func(ctx context.Context) (model.DeviceCapabilities, error) {
+		caps, err := retryRead(ctx, q.readRetryWaits, func(ctx context.Context) (model.DeviceCapabilities, error) {
 			return q.backend.Capabilities(ctx, device)
 		})
 		if err != nil {
@@ -323,7 +344,7 @@ func (q *Queue) TestInput(ctx context.Context, displayID model.DisplayID, scheme
 		}
 		receipt, err := q.backend.SetInput(ctx, device, scheme)
 		if err != nil {
-			return outcome{err: operationError(errors.Join(err, ctx.Err()))}
+			return outcome{err: nonRetryableOperationError(errors.Join(err, ctx.Err()))}
 		}
 		if receipt.SentAt.IsZero() {
 			return outcome{err: model.NewError(model.CodeTransport, "后端未提供有效发送回执，提交结果未知", nil)}
@@ -356,7 +377,8 @@ func (q *Queue) TestInput(ctx context.Context, displayID model.DisplayID, scheme
 		return outcome{inputTest: resp}
 	})
 	if err != nil {
-		return model.ManagementInputTestResponse{}, err
+		// 统一兜底清零Retryable，覆盖resolveDevice、能力读取及队列取消出口，避免写操作被误标记可重试。
+		return model.ManagementInputTestResponse{}, nonRetryableOperationError(err)
 	}
 	return result.inputTest.Clone(), nil
 }
@@ -369,10 +391,13 @@ func (q *Queue) readJob(ctx context.Context, run func(context.Context) outcome) 
 		abort: func(err error) outcome { return outcome{err: err} },
 	}
 	if _, _, err := q.enqueue(j); err != nil {
-		return outcome{}, err
+		return outcome{}, normalizeSingleOpError(err)
 	}
 	<-j.done
-	return j.result, j.result.err
+	if j.result.err != nil {
+		return j.result, normalizeSingleOpError(j.result.err)
+	}
+	return j.result, nil
 }
 
 func (q *Queue) enqueue(j *job) (*job, bool, error) {
@@ -382,7 +407,7 @@ func (q *Queue) enqueue(j *job) (*job, bool, error) {
 		return nil, false, model.NewError(model.CodeBackendUnavailable, "后端访问队列已关闭", nil)
 	}
 	if err := j.ctx.Err(); err != nil {
-		return nil, false, operationError(err)
+		return nil, false, operationErrorFor(j.request != nil, err)
 	}
 	if j.request != nil {
 		now := time.Now()
@@ -401,30 +426,77 @@ func (q *Queue) enqueue(j *job) (*job, bool, error) {
 			return nil, false, model.NewError(model.CodeBackendUnavailable, "请求去重记录已满，请等待保留窗口结束并核对设备状态", nil)
 		}
 	}
-	if len(q.jobs) >= cap(q.jobs) {
+	if len(q.jobs) >= queueCapacity {
 		return nil, false, model.NewError(model.CodeBackendUnavailable, "后端访问队列已满，未接收本次操作", nil)
 	}
 	j.stopShutdown = context.AfterFunc(q.life, j.cancel)
 	j.stopCanceled = context.AfterFunc(j.ctx, func() {
 		q.mu.Lock()
-		defer q.mu.Unlock()
+		finishedNow := false
 		if !j.started && !j.finished {
-			q.finishLocked(j, j.abort(operationError(j.ctx.Err())))
+			// 原地摘除已取消节点并释放队列槽位；须先解锁再调用stopShutdown/cancel，避免与context内部锁反转。
+			q.removeJobLocked(j)
+			q.finishLocked(j, j.abort(operationErrorFor(j.request != nil, j.ctx.Err())))
+			finishedNow = true
+		}
+		q.mu.Unlock()
+		if finishedNow {
+			j.cleanup()
 		}
 	})
 	if j.request != nil {
 		q.switches[j.request.ID] = j
 	}
-	// 所有发送及close均受同一锁保护。工作协程只会取走元素，因此容量检查后
-	// 发送不会阻塞，也不会与Close竞争而向已关闭通道发送。
-	q.jobs <- j
+	q.jobs = append(q.jobs, j)
+	q.signalLocked()
 	return j, true, nil
+}
+
+func (q *Queue) signalLocked() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (q *Queue) popJobLocked() *job {
+	if len(q.jobs) == 0 {
+		return nil
+	}
+	j := q.jobs[0]
+	// 原地左移并清空尾槽，防止底层数组容量随出队永久收缩或滞留已出队作业引用。
+	copy(q.jobs[0:], q.jobs[1:])
+	q.jobs[len(q.jobs)-1] = nil
+	q.jobs = q.jobs[:len(q.jobs)-1]
+	return j
+}
+
+func (q *Queue) removeJobLocked(target *job) bool {
+	for i, existing := range q.jobs {
+		if existing == target {
+			copy(q.jobs[i:], q.jobs[i+1:])
+			q.jobs[len(q.jobs)-1] = nil
+			q.jobs = q.jobs[:len(q.jobs)-1]
+			return true
+		}
+	}
+	return false
 }
 
 func (q *Queue) work() {
 	defer close(q.done)
-	for j := range q.jobs {
+	for {
 		q.mu.Lock()
+		if len(q.jobs) == 0 {
+			if q.closed {
+				q.mu.Unlock()
+				return
+			}
+			q.mu.Unlock()
+			<-q.wake
+			continue
+		}
+		j := q.popJobLocked()
 		if j.finished {
 			q.mu.Unlock()
 			j.cleanup()
@@ -437,7 +509,7 @@ func (q *Queue) work() {
 		}
 		var result outcome
 		if err := j.ctx.Err(); err != nil {
-			result = j.abort(operationError(err))
+			result = j.abort(operationErrorFor(j.request != nil, err))
 		} else {
 			result = j.run(j.ctx)
 		}
@@ -474,7 +546,7 @@ func (q *Queue) validateDisplayID(id model.DisplayID) error {
 }
 
 func (q *Queue) resolveDevice(ctx context.Context, id model.DisplayID) (model.Device, error) {
-	devices, err := retryRead(ctx, q.backend.Enumerate)
+	devices, err := retryRead(ctx, q.readRetryWaits, q.backend.Enumerate)
 	if err != nil {
 		return model.Device{}, err
 	}
@@ -499,7 +571,7 @@ func (q *Queue) resolveDevice(ctx context.Context, id model.DisplayID) (model.De
 
 func (q *Queue) readObservation(ctx context.Context, device model.Device, scheme model.InputScheme) (model.InputObservation, error) {
 	var latest model.InputObservation
-	observation, err := retryRead(ctx, func(ctx context.Context) (model.InputObservation, error) {
+	observation, err := retryRead(ctx, q.readRetryWaits, func(ctx context.Context) (model.InputObservation, error) {
 		value, err := q.backend.ReadInput(ctx, device, scheme)
 		// 后端可能已读到有效值，但在取消或清理时失败。后续安全重试若不再有
 		// 观测，仍须保留之前取得的值及原时间，不能用重试时刻重写历史事实。
@@ -514,13 +586,16 @@ func (q *Queue) readObservation(ctx context.Context, device model.Device, scheme
 	if err != nil && validObservation(latest) {
 		return latest, err
 	}
+	if !validObservation(observation) {
+		return model.InputObservation{}, err
+	}
 	return observation, err
 }
 
 // 只读操作最多初次加两次重试；仅接受后端明确标记可重试的通路/传输失败。
 // 总context在入队前已建立，不因重试刷新。此函数绝不用于SetInput，因为其
 // 错误或零回执不能证明尚未发送，按类别重试可能把已生效操作重复提交。
-func retryRead[T any](ctx context.Context, call func(context.Context) (T, error)) (T, error) {
+func retryRead[T any](ctx context.Context, waits [readAttempts - 1]time.Duration, call func(context.Context) (T, error)) (T, error) {
 	var value T
 	var err error
 	for attempt := 0; attempt < readAttempts; attempt++ {
@@ -536,7 +611,7 @@ func retryRead[T any](ctx context.Context, call func(context.Context) (T, error)
 		if err == nil || attempt == readAttempts-1 || !errors.As(err, &classified) || classified == nil || !classified.Retryable || (code != model.CodeUnreachable && code != model.CodeTransport) {
 			return value, err
 		}
-		timer := time.NewTimer(readRetryWait)
+		timer := time.NewTimer(waits[attempt])
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -557,11 +632,40 @@ func operationError(err error) *model.Error {
 	}
 	message := "后端操作失败"
 	if model.CodeOf(err) == model.CodeCanceled {
-		message = "操作已取消，保留已发生的逐屏事实"
+		message = switchCanceledMsg
 	} else if model.CodeOf(err) == model.CodeTimeout {
-		message = "操作总预算已到期，保留已发生的逐屏事实"
+		message = switchTimeoutMsg
 	}
 	return model.NewError(model.CodeOf(err), message, err)
+}
+
+func operationErrorFor(isSwitch bool, err error) *model.Error {
+	opErr := operationError(err)
+	if !isSwitch {
+		return normalizeSingleOpError(opErr)
+	}
+	return opErr
+}
+
+func normalizeSingleOpError(err error) *model.Error {
+	opErr := operationError(err)
+	switch opErr.Code {
+	case model.CodeCanceled:
+		if opErr.Message == switchCanceledMsg {
+			opErr.Message = singleCanceledMsg
+		}
+	case model.CodeTimeout:
+		if opErr.Message == switchTimeoutMsg {
+			opErr.Message = singleTimeoutMsg
+		}
+	}
+	return opErr
+}
+
+func nonRetryableOperationError(err error) *model.Error {
+	opErr := operationError(err)
+	opErr.Retryable = false
+	return opErr
 }
 
 func sameRequest(a, b model.SwitchRequest) bool {
@@ -593,6 +697,21 @@ func cloneConfig(cfg config.Config) config.Config {
 	copy.Groups = append([]model.Group(nil), cfg.Groups...)
 	for i := range copy.Groups {
 		copy.Groups[i].DisplayIDs = append([]model.DisplayID(nil), cfg.Groups[i].DisplayIDs...)
+	}
+	copy.Calibrations = append([]config.CalibrationMetadata(nil), cfg.Calibrations...)
+	for i := range copy.Calibrations {
+		if cfg.Calibrations[i].Observation != nil {
+			obs := cloneObservation(*cfg.Calibrations[i].Observation)
+			copy.Calibrations[i].Observation = &obs
+		}
+		if cfg.Calibrations[i].ObservationIssue != nil {
+			issue := *cfg.Calibrations[i].ObservationIssue
+			copy.Calibrations[i].ObservationIssue = &issue
+		}
+		if cfg.Calibrations[i].ConfirmedAt != nil {
+			confirmedAt := *cfg.Calibrations[i].ConfirmedAt
+			copy.Calibrations[i].ConfirmedAt = &confirmedAt
+		}
 	}
 	return copy
 }

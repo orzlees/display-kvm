@@ -126,7 +126,7 @@ func (q *Queue) previewDisplay(ctx context.Context, budget time.Duration, action
 	device, err := q.resolveDevice(control, action.id)
 	if err == nil {
 		var caps model.DeviceCapabilities
-		caps, err = retryRead(control, func(ctx context.Context) (model.DeviceCapabilities, error) {
+		caps, err = retryRead(control, q.readRetryWaits, func(ctx context.Context) (model.DeviceCapabilities, error) {
 			return q.backend.Capabilities(ctx, device)
 		})
 		if err == nil {
@@ -135,7 +135,11 @@ func (q *Queue) previewDisplay(ctx context.Context, budget time.Duration, action
 				supported = supported || protocol == action.scheme.Protocol
 			}
 			if caps.UnavailableReason != "" || !caps.CanReadInput || !supported {
-				err = model.NewError(model.CodeUnsupportedOperation, "预览需要可用且支持目标协议的真实输入读写能力："+caps.UnavailableReason, nil)
+				message := "预览需要可用且支持目标协议的真实输入读写能力"
+				if caps.UnavailableReason != "" {
+					message += "：" + caps.UnavailableReason
+				}
+				err = model.NewError(model.CodeUnsupportedOperation, message, nil)
 			}
 		}
 	}
@@ -172,25 +176,26 @@ func (q *Queue) previewDisplay(ctx context.Context, budget time.Duration, action
 	result.SwitchStatus = "unknown"
 	receipt, writeErr := q.backend.SetInput(control, device, action.scheme)
 	returned := time.Now()
-	holdUntil := returned.Add(previewHold)
+	holdUntil := returned.Add(q.effectivePreviewHold())
 	status.HoldUntil = &holdUntil
 	if writeErr != nil {
 		previewDetail(result, "测试写结果未知", writeErr)
 	} else if receipt.SentAt.IsZero() {
 		previewDetail(result, "测试写结果未知", model.NewError(model.CodeTransport, "后端未提供有效发送回执", nil))
-	} else if control.Err() != nil {
-		previewDetail(result, "测试写后控制已取消", control.Err())
+	} else if ctx.Err() != nil {
+		previewDetail(result, "测试写后控制已取消", ctx.Err())
 	} else {
-		// 验证读也受保持截止点约束，不能让一个遵守context的慢读把固定五秒
-		// 延长成完整控制预算。原生调用不可抢占时仍须等待其返回后在本worker恢复。
-		verification, stopVerification := context.WithDeadline(control, holdUntil)
+		// 写前control预算可能在SetInput返回有效SentAt时已耗尽；验证读改以父ctx
+		// 派生并受holdUntil约束，避免提前截断已发出写入后的读回确认，同时不超出保持期。
+		// 原生调用不可抢占时仍须等待其返回后在本worker恢复。
+		verification, stopVerification := context.WithDeadline(ctx, holdUntil)
 		observation, readErr := q.readObservation(verification, device, action.scheme)
 		stopVerification()
 		if validObservation(observation) {
 			observed := *observation.Value
 			result.ObservedInput = &observed
 		}
-		if readErr == nil && !observation.ObservedAt.Before(receipt.SentAt) && *observation.Value == action.scheme.Value {
+		if readErr == nil && validObservation(observation) && !observation.ObservedAt.Before(receipt.SentAt) && *observation.Value == action.scheme.Value {
 			result.SwitchStatus = "verified"
 		} else {
 			if readErr == nil {
@@ -255,19 +260,28 @@ func (q *Queue) previewRestore(ctx context.Context, action action, original uint
 		return
 	}
 	receipt, writeErr := q.backend.SetInput(ctx, device, restoreScheme)
-	returned := time.Now()
 	result.RestoreStatus = "unknown"
+	validReceipt := writeErr == nil && !receipt.SentAt.IsZero()
 	if writeErr != nil {
 		previewDetail(result, "恢复写结果未知", writeErr)
 	} else if receipt.SentAt.IsZero() {
 		previewDetail(result, "恢复写结果未知", model.NewError(model.CodeTransport, "后端未提供有效恢复回执", nil))
+	}
+	if err := ctx.Err(); err != nil {
+		previewDetail(result, "恢复写后预算已结束，跳过读回", err)
+		return
 	}
 	observation, readErr := q.readObservation(ctx, device, restoreScheme)
 	if validObservation(observation) {
 		value := *observation.Value
 		result.ObservedInput = &value
 	}
-	if readErr == nil && !observation.ObservedAt.Before(returned) && *observation.Value == original {
+	if !validReceipt {
+		// 恢复写报错或无有效回执时，即使读回原输入也不能确认本次恢复完成，仅记录观测并保持unknown。
+		return
+	}
+	// 新鲜度基准须使用后端发送回执SentAt而非同步返回时刻，避免时钟边界误判或掩盖旧观测。
+	if readErr == nil && validObservation(observation) && !observation.ObservedAt.Before(receipt.SentAt) && *observation.Value == original {
 		result.RestoreStatus = "restored"
 		return
 	}

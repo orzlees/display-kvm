@@ -966,3 +966,396 @@ func TestQueueTestInputProtocolsReadbackAndDegradation(t *testing.T) {
 		}
 	})
 }
+
+func TestReadInputZeroesIllegalZeroObservation(t *testing.T) {
+	t.Run("zero_with_nil_error", func(t *testing.T) {
+		f := &fakeBackend{}
+		f.readHook = func(context.Context, model.Device, model.InputScheme, int) (model.InputObservation, error) {
+			zero := uint16(0)
+			return model.InputObservation{Value: &zero, ObservedAt: time.Now()}, nil
+		}
+		q := newTestQueue(t, f, switchConfig())
+		q.readRetryWaits = [readAttempts - 1]time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+		obs, err := q.ReadInput(context.Background(), "left", switchConfig().InputSchemes[0])
+		if model.CodeOf(err) != model.CodeTransport || obs.Value != nil || !obs.ObservedAt.IsZero() {
+			t.Fatalf("非法0值观测未归零: obs=%+v err=%v", obs, err)
+		}
+	})
+
+	t.Run("zero_with_error", func(t *testing.T) {
+		f := &fakeBackend{}
+		f.readHook = func(context.Context, model.Device, model.InputScheme, int) (model.InputObservation, error) {
+			zero := uint16(0)
+			return model.InputObservation{Value: &zero, ObservedAt: time.Now()}, model.NewError(model.CodeUnreachable, "读取失败", nil)
+		}
+		q := newTestQueue(t, f, switchConfig())
+		q.readRetryWaits = [readAttempts - 1]time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+		obs, err := q.ReadInput(context.Background(), "left", switchConfig().InputSchemes[0])
+		if model.CodeOf(err) != model.CodeUnreachable || obs.Value != nil || !obs.ObservedAt.IsZero() {
+			t.Fatalf("带错误0值观测未归零: obs=%+v err=%v", obs, err)
+		}
+	})
+
+	t.Run("valid_latest_retained_over_later_zero", func(t *testing.T) {
+		f := &fakeBackend{}
+		t1 := time.Now().Add(-time.Second)
+		f.readHook = func(_ context.Context, _ model.Device, _ model.InputScheme, call int) (model.InputObservation, error) {
+			if call == 1 {
+				v := uint16(7)
+				err := model.NewError(model.CodeTransport, "瞬时异常", nil)
+				err.Retryable = true
+				return model.InputObservation{Value: &v, ObservedAt: t1}, err
+			}
+			zero := uint16(0)
+			return model.InputObservation{Value: &zero, ObservedAt: time.Now()}, nil
+		}
+		q := newTestQueue(t, f, switchConfig())
+		q.readRetryWaits = [readAttempts - 1]time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+		obs, err := q.ReadInput(context.Background(), "left", switchConfig().InputSchemes[0])
+		if model.CodeOf(err) != model.CodeTransport || obs.Value == nil || *obs.Value != 7 || !obs.ObservedAt.Equal(t1) {
+			t.Fatalf("后续0值应保留此前合法latest: obs=%+v err=%v", obs, err)
+		}
+	})
+}
+
+func TestWriteAndUnknownErrorsClearRetryable(t *testing.T) {
+	retryableTransport := func(msg string) *model.Error {
+		err := model.NewError(model.CodeTransport, msg, nil)
+		err.Retryable = true
+		return err
+	}
+
+	t.Run("switch_state_unknown_clears_retryable", func(t *testing.T) {
+		f := &fakeBackend{}
+		f.writeHook = func(context.Context, model.Device, model.InputScheme) (model.WriteReceipt, error) {
+			return model.WriteReceipt{}, retryableTransport("写结果未知")
+		}
+		q := newTestQueue(t, f, switchConfig())
+		q.readRetryWaits = [readAttempts - 1]time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+		res := checkedSwitch(t, q, onlyLeft("unknown-write-retryable"))
+		if res.Displays[0].State != model.StateUnknown || res.Displays[0].Error == nil || res.Displays[0].Error.Retryable {
+			t.Fatalf("StateUnknown写错误不得标记Retryable=true: %+v", res.Displays[0])
+		}
+	})
+
+	t.Run("switch_state_unknown_readback_clears_retryable", func(t *testing.T) {
+		f := &fakeBackend{}
+		f.readHook = func(_ context.Context, _ model.Device, _ model.InputScheme, call int) (model.InputObservation, error) {
+			if call == 1 {
+				v := uint16(18)
+				return model.InputObservation{Value: &v, ObservedAt: time.Now()}, nil
+			}
+			return model.InputObservation{}, retryableTransport("读回异常")
+		}
+		q := newTestQueue(t, f, switchConfig())
+		q.readRetryWaits = [readAttempts - 1]time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+		res := checkedSwitch(t, q, onlyLeft("unknown-readback-retryable"))
+		if res.Displays[0].State != model.StateUnknown || res.Displays[0].Error == nil || res.Displays[0].Error.Retryable {
+			t.Fatalf("StateUnknown读回错误不得标记Retryable=true: %+v", res.Displays[0])
+		}
+	})
+
+	t.Run("setvcp_clears_retryable_on_all_failures", func(t *testing.T) {
+		for _, mode := range []string{"resolve_device", "set_error"} {
+			t.Run(mode, func(t *testing.T) {
+				base := &fakeBackend{}
+				f := &fakeVCPBackend{fakeBackend: base}
+				if mode == "resolve_device" {
+					base.enumHook = func(context.Context, int) error { return retryableTransport("枚举暂败") }
+				} else {
+					f.vcpSetHook = func(context.Context, model.Device, uint8, uint16) error { return retryableTransport("写暂败") }
+				}
+				q := newVCPTestQueue(t, f, switchConfig())
+				q.readRetryWaits = [readAttempts - 1]time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+				_, err := q.SetVCP(context.Background(), model.VCPWriteRequest{DisplayID: "left", Code: model.VCPBrightness, Value: 50})
+				var me *model.Error
+				if !errors.As(err, &me) || me.Code != model.CodeTransport || me.Retryable {
+					t.Fatalf("SetVCP(%s)失败不得标记Retryable=true: %+v", mode, err)
+				}
+			})
+		}
+	})
+
+	t.Run("test_input_clears_retryable_on_all_failures", func(t *testing.T) {
+		for _, mode := range []string{"resolve_device", "caps_error", "set_error"} {
+			t.Run(mode, func(t *testing.T) {
+				f := &fakeBackend{}
+				switch mode {
+				case "resolve_device":
+					f.enumHook = func(context.Context, int) error { return retryableTransport("枚举暂败") }
+				case "caps_error":
+					f.capsHook = func(model.Device) (model.DeviceCapabilities, error) {
+						return model.DeviceCapabilities{}, retryableTransport("能力暂败")
+					}
+				case "set_error":
+					f.writeHook = func(context.Context, model.Device, model.InputScheme) (model.WriteReceipt, error) {
+						return model.WriteReceipt{}, retryableTransport("写暂败")
+					}
+				}
+				q := newTestQueue(t, f, switchConfig())
+				q.readRetryWaits = [readAttempts - 1]time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+				_, err := q.TestInput(context.Background(), "left", switchConfig().InputSchemes[0])
+				var me *model.Error
+				if !errors.As(err, &me) || me.Code != model.CodeTransport || me.Retryable {
+					t.Fatalf("TestInput(%s)失败不得标记Retryable=true: %+v", mode, err)
+				}
+			})
+		}
+	})
+
+	t.Run("read_only_preserves_retryable", func(t *testing.T) {
+		f := &fakeBackend{}
+		f.readHook = func(context.Context, model.Device, model.InputScheme, int) (model.InputObservation, error) {
+			return model.InputObservation{}, retryableTransport("只读暂败")
+		}
+		q := newTestQueue(t, f, switchConfig())
+		q.readRetryWaits = [readAttempts - 1]time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+		_, err := q.ReadInput(context.Background(), "left", switchConfig().InputSchemes[0])
+		var me *model.Error
+		if !errors.As(err, &me) || me.Code != model.CodeTransport || !me.Retryable {
+			t.Fatalf("纯只读失败应保留原Retryable=true语义: %+v", err)
+		}
+	})
+}
+
+func TestSetVCPIgnoresCancelAfterNilReturn(t *testing.T) {
+	base := &fakeBackend{}
+	f := &fakeVCPBackend{fakeBackend: base}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.vcpSetHook = func(context.Context, model.Device, uint8, uint16) error {
+		cancel()
+		return nil
+	}
+	q := newVCPTestQueue(t, f, switchConfig())
+	res, err := q.SetVCP(ctx, model.VCPWriteRequest{DisplayID: "left", Code: model.VCPBrightness, Value: 55})
+	if err != nil || res.SentAt == nil || res.SentAt.IsZero() || res.Value == nil || *res.Value != 55 {
+		t.Fatalf("SetVCP返回nil后不得因ctx取消覆写已生效写入: res=%+v err=%v", res, err)
+	}
+}
+
+func TestCanceledQueuedJobsFreeSlotsAndDoNotFalseFull(t *testing.T) {
+	f := &fakeBackend{}
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	var once sync.Once
+	f.enumHook = func(context.Context, int) error {
+		blocked := false
+		once.Do(func() {
+			blocked = true
+			entered <- struct{}{}
+		})
+		if blocked {
+			<-release
+		}
+		return nil
+	}
+	q := newTestQueue(t, f, switchConfig())
+	activeDone := make(chan error, 1)
+	go func() {
+		_, err := q.Enumerate(context.Background())
+		activeDone <- err
+	}()
+	await(t, entered)
+
+	cancels := make([]context.CancelFunc, 0, queueCapacity)
+	queuedDone := make([]chan error, 0, queueCapacity)
+	for i := 0; i < queueCapacity; i++ {
+		jctx, cancel := context.WithCancel(context.Background())
+		cancels = append(cancels, cancel)
+		ch := make(chan error, 1)
+		queuedDone = append(queuedDone, ch)
+		go func(ctx context.Context, out chan error) {
+			_, err := q.Enumerate(ctx)
+			out <- err
+		}(jctx, ch)
+	}
+	awaitQueued(t, q, queueCapacity)
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, ch := range queuedDone {
+		if err := await(t, ch); model.CodeOf(err) != model.CodeCanceled {
+			t.Fatalf("排队取消应返回canceled: %v", err)
+		}
+	}
+
+	q.mu.Lock()
+	remaining := len(q.jobs)
+	capacity := cap(q.jobs)
+	hasNonNilTail := false
+	backing := q.jobs[:capacity]
+	for i := range backing {
+		if backing[i] != nil {
+			hasNonNilTail = true
+			break
+		}
+	}
+	q.mu.Unlock()
+	if remaining != 0 || capacity != queueCapacity || hasNonNilTail {
+		t.Fatalf("取消摘除后队列状态异常: len=%d cap=%d nonNilTail=%v", remaining, capacity, hasNonNilTail)
+	}
+
+	// 第65个作业在释放前即可成功入队，且释放后正常完成。
+	nextDone := make(chan error, 1)
+	go func() {
+		_, err := q.Enumerate(context.Background())
+		nextDone <- err
+	}()
+	awaitQueued(t, q, 1)
+	close(release)
+	if err := await(t, activeDone); err != nil {
+		t.Fatal(err)
+	}
+	if err := await(t, nextDone); err != nil {
+		t.Fatalf("64个排队取消作业释放槽位后第65个请求应正常执行: %v", err)
+	}
+}
+
+func TestDefaultReadRetryWaitsAndBackoffTiming(t *testing.T) {
+	f := &fakeBackend{}
+	attempts := 0
+	f.enumHook = func(context.Context, int) error {
+		attempts++
+		err := model.NewError(model.CodeTransport, "枚举暂败", nil)
+		err.Retryable = true
+		return err
+	}
+	q := newTestQueue(t, f, switchConfig())
+	wantWaits := [readAttempts - 1]time.Duration{50 * time.Millisecond, 150 * time.Millisecond}
+	if q.readRetryWaits != wantWaits {
+		t.Fatalf("默认readRetryWaits不符: got=%v want=%v", q.readRetryWaits, wantWaits)
+	}
+	start := time.Now()
+	_, err := q.Enumerate(context.Background())
+	elapsed := time.Since(start)
+	if model.CodeOf(err) != model.CodeTransport || attempts != readAttempts {
+		t.Fatalf("重试次数或错误不符: attempts=%d err=%v", attempts, err)
+	}
+	if elapsed < 180*time.Millisecond {
+		t.Fatalf("默认DDC退避总时长过短: elapsed=%v", elapsed)
+	}
+}
+
+func TestCloneConfigDeepCopiesCalibrations(t *testing.T) {
+	val := uint16(17)
+	origConfirmedAt := time.Now().Round(time.Second)
+	confirmedAt := origConfirmedAt
+	cfg := switchConfig()
+	cfg.Calibrations = []config.CalibrationMetadata{{
+		DisplayID:        "left",
+		TargetID:         "work",
+		PortName:         "HDMI 1",
+		Scheme:           cfg.InputSchemes[0],
+		Basis:            "readback",
+		Observation:      &model.InputObservation{Value: &val, ObservedAt: origConfirmedAt},
+		ObservationIssue: model.NewError(model.CodeTransport, "原问题", nil),
+		ConfirmedAt:      &confirmedAt,
+	}}
+	cloned := cloneConfig(cfg)
+	cfg.Calibrations[0].PortName = "DP 2"
+	*cfg.Calibrations[0].Observation.Value = 99
+	cfg.Calibrations[0].ObservationIssue.Message = "已改问题"
+	*cfg.Calibrations[0].ConfirmedAt = origConfirmedAt.Add(time.Hour)
+
+	got := cloned.Calibrations[0]
+	if got.PortName != "HDMI 1" || got.Observation == nil || got.Observation.Value == nil || *got.Observation.Value != 17 || got.ObservationIssue == nil || got.ObservationIssue.Message != "原问题" || got.ConfirmedAt == nil || !got.ConfirmedAt.Equal(origConfirmedAt) {
+		t.Fatalf("cloneConfig未深拷贝Calibrations: %+v", got)
+	}
+}
+
+func TestReadAndSwitchCancelTimeoutMessagesDecoupled(t *testing.T) {
+	t.Run("read_canceled_before_enqueue", func(t *testing.T) {
+		q := newTestQueue(t, &fakeBackend{}, switchConfig())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := q.Enumerate(ctx)
+		if model.CodeOf(err) != model.CodeCanceled || err.Error() != "canceled: "+singleCanceledMsg {
+			t.Fatalf("只读入队前取消文案不符: %v", err)
+		}
+	})
+
+	t.Run("read_canceled_in_retry_read", func(t *testing.T) {
+		f := &fakeBackend{}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f.enumHook = func(context.Context, int) error {
+			cancel()
+			err := model.NewError(model.CodeTransport, "瞬时异常", nil)
+			err.Retryable = true
+			return err
+		}
+		q := newTestQueue(t, f, switchConfig())
+		_, err := q.Enumerate(ctx)
+		if model.CodeOf(err) != model.CodeCanceled || err.Error() != "canceled: "+singleCanceledMsg {
+			t.Fatalf("只读重试取消文案不应包含多屏逐屏事实: %v", err)
+		}
+	})
+
+	t.Run("read_timeout_in_retry_read", func(t *testing.T) {
+		f := &fakeBackend{}
+		f.enumHook = func(context.Context, int) error {
+			err := model.NewError(model.CodeTransport, "瞬时异常", nil)
+			err.Retryable = true
+			return err
+		}
+		q := newTestQueue(t, f, switchConfig())
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err := q.Enumerate(ctx)
+		if model.CodeOf(err) != model.CodeTimeout || err.Error() != "timeout: "+singleTimeoutMsg {
+			t.Fatalf("只读重试超时文案不应包含多屏逐屏事实: %v", err)
+		}
+	})
+
+	t.Run("switch_keeps_per_display_messages", func(t *testing.T) {
+		f := &fakeBackend{}
+		started := make(chan struct{}, 1)
+		f.writeHook = func(ctx context.Context, _ model.Device, _ model.InputScheme) (model.WriteReceipt, error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			return model.WriteReceipt{}, ctx.Err()
+		}
+		q := newTestQueue(t, f, switchConfig())
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan model.SwitchResult, 1)
+		go func() {
+			r, _ := q.Switch(ctx, model.SwitchRequest{ID: "switch-cancel-msg", TargetID: "work"})
+			done <- r
+		}()
+		await(t, started)
+		cancel()
+		r := await(t, done)
+		if r.Error == nil || r.Error.Message != switchCanceledMsg {
+			t.Fatalf("多屏Switch取消文案应保留逐屏事实: %+v", r.Error)
+		}
+		// 复用新队列验证排队超时保留逐屏事实文案
+		f2 := &fakeBackend{}
+		started2, release2 := make(chan struct{}, 1), make(chan struct{})
+		f2.writeHook = func(ctx context.Context, _ model.Device, _ model.InputScheme) (model.WriteReceipt, error) {
+			started2 <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return model.WriteReceipt{}, ctx.Err()
+			case <-release2:
+				return model.WriteReceipt{SentAt: time.Now()}, nil
+			}
+		}
+		q2 := newTestQueue(t, f2, switchConfig())
+		activeDone := make(chan model.SwitchResult, 1)
+		go func() {
+			r, _ := q2.Switch(context.Background(), onlyLeft("switch-timeout-active"))
+			activeDone <- r
+		}()
+		await(t, started2)
+		req := onlyLeft("switch-timeout-queued")
+		req.TimeoutMillis = 40
+		r2, _ := q2.Switch(context.Background(), req)
+		close(release2)
+		await(t, activeDone)
+		if r2.Error == nil || r2.Error.Message != switchTimeoutMsg {
+			t.Fatalf("多屏Switch超时文案应保留逐屏事实: %+v", r2.Error)
+		}
+	})
+}

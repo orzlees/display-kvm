@@ -65,7 +65,7 @@ func (q *Queue) plan(request model.SwitchRequest) ([]action, error) {
 }
 
 func (q *Queue) execute(ctx context.Context, requestID model.RequestID, plan []action) model.SwitchResult {
-	devices, err := retryRead(ctx, q.backend.Enumerate)
+	devices, err := retryRead(ctx, q.readRetryWaits, q.backend.Enumerate)
 	if err != nil {
 		return failedRequest(requestID, plan, err)
 	}
@@ -108,11 +108,11 @@ func (q *Queue) execute(ctx context.Context, requestID model.RequestID, plan []a
 
 func (q *Queue) executeDisplay(ctx context.Context, action action, device model.Device) model.DisplayResult {
 	result := model.DisplayResult{DisplayID: action.id, DesiredValue: action.scheme.Value, State: model.StateFailed}
-	caps, err := retryRead(ctx, func(ctx context.Context) (model.DeviceCapabilities, error) {
+	caps, err := retryRead(ctx, q.readRetryWaits, func(ctx context.Context) (model.DeviceCapabilities, error) {
 		return q.backend.Capabilities(ctx, device)
 	})
 	if err != nil {
-		result.Error = operationError(err)
+		result.Error = nonRetryableOperationError(err)
 		return result
 	}
 	if caps.UnavailableReason != "" {
@@ -150,7 +150,8 @@ func (q *Queue) executeDisplay(ctx context.Context, action action, device model.
 	if err != nil || receipt.SentAt.IsZero() {
 		result.State = model.StateUnknown
 		if err != nil {
-			result.Error = operationError(err)
+			// 已调用SetInput后结果未知，清零Retryable避免上层将未知写当作安全重试。
+			result.Error = nonRetryableOperationError(err)
 		} else {
 			result.Error = model.NewError(model.CodeTransport, "后端未提供有效发送回执，提交结果未知", nil)
 		}
@@ -160,7 +161,7 @@ func (q *Queue) executeDisplay(ctx context.Context, action action, device model.
 	result.SentAt = &sent
 	result.State = model.StateUnknown
 	if ctx.Err() != nil {
-		result.Error = operationError(ctx.Err())
+		result.Error = nonRetryableOperationError(ctx.Err())
 		return result
 	}
 	if !caps.CanReadInput {
@@ -179,7 +180,7 @@ func (q *Queue) executeDisplay(ctx context.Context, action action, device model.
 			result.Error = nil
 			return result
 		}
-		result.Error = operationError(err)
+		result.Error = nonRetryableOperationError(err)
 		return result
 	}
 	// 必须检查本次读回本身，而非retainObservation保存的历史观测。旧值即使
@@ -206,7 +207,8 @@ func failedRequest(id model.RequestID, plan []action, err error) model.SwitchRes
 }
 
 func validObservation(observation model.InputObservation) bool {
-	return observation.Value != nil && !observation.ObservedAt.IsZero()
+	// 输入源编号合法值均大于0，0值属于非法观测；通用VCP读回走VCPObservation，不受此校验影响。
+	return observation.Value != nil && *observation.Value > 0 && !observation.ObservedAt.IsZero()
 }
 
 func retainObservation(result *model.DisplayResult, observation model.InputObservation) {

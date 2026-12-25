@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -492,5 +493,163 @@ func TestPreviewCancelledBeforeAndAfterEnqueueNeverWrites(t *testing.T) {
 	close(release)
 	if err := await(t, readDone); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPreviewZeroPreReadRejected(t *testing.T) {
+	f := previewBackend()
+	f.readHook = func(context.Context, model.Device, model.InputScheme, int) (model.InputObservation, error) {
+		zero := uint16(0)
+		return model.InputObservation{Value: &zero, ObservedAt: time.Now()}, nil
+	}
+	q := newTestQueue(t, f, switchConfig())
+	q.previewHold = 50 * time.Millisecond
+	status, err := q.Preview(context.Background(), onlyLeft("zero-pre-read"), nil)
+	if err != nil || status.State != "failed" || status.Displays[0].SwitchStatus != "failed" || status.Displays[0].RestoreStatus != "not_needed" || status.Displays[0].OriginalInput != nil || writeCount(f) != 0 {
+		t.Fatalf("0值预读未拒绝或仍触发写入: %+v err=%v writes=%d", status, err, writeCount(f))
+	}
+}
+
+func TestPreviewRestoreFailureOrZeroReceiptNeverReportsRestored(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wantSubstr string
+		wantState  string
+	}{
+		{"write_error_with_original_readback", "恢复写结果未知", "unknown"},
+		{"zero_receipt_with_original_readback", "后端未提供有效恢复回执", "unknown"},
+		{"stale_before_sent_at", "恢复读回未知", "unknown"},
+		{"fresh_at_sent_at", "", "restored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := previewBackend()
+			read, write := f.readHook, f.writeHook
+			var restoreSentAt time.Time
+			f.writeHook = func(ctx context.Context, device model.Device, scheme model.InputScheme) (model.WriteReceipt, error) {
+				if scheme.Value == 18 {
+					switch tc.name {
+					case "write_error_with_original_readback":
+						_, _ = write(ctx, device, scheme)
+						return model.WriteReceipt{SentAt: time.Now()}, model.NewError(model.CodeTransport, "恢复写返回错误", nil)
+					case "zero_receipt_with_original_readback":
+						_, _ = write(ctx, device, scheme)
+						return model.WriteReceipt{}, nil
+					case "stale_before_sent_at":
+						_, _ = write(ctx, device, scheme)
+						restoreSentAt = time.Now().Add(20 * time.Millisecond)
+						return model.WriteReceipt{SentAt: restoreSentAt}, nil
+					case "fresh_at_sent_at":
+						_, _ = write(ctx, device, scheme)
+						// SentAt略早于同步返回时刻，读回时间等于SentAt时仍应判定新鲜并确认恢复。
+						restoreSentAt = time.Now().Add(-50 * time.Millisecond)
+						return model.WriteReceipt{SentAt: restoreSentAt}, nil
+					}
+				}
+				return write(ctx, device, scheme)
+			}
+			f.readHook = func(ctx context.Context, device model.Device, scheme model.InputScheme, call int) (model.InputObservation, error) {
+				if call == 4 && (tc.name == "stale_before_sent_at" || tc.name == "fresh_at_sent_at") {
+					v := uint16(18)
+					obsAt := restoreSentAt
+					if tc.name == "stale_before_sent_at" {
+						obsAt = restoreSentAt.Add(-time.Millisecond)
+					}
+					return model.InputObservation{Value: &v, ObservedAt: obsAt}, nil
+				}
+				return read(ctx, device, scheme, call)
+			}
+			q := newTestQueue(t, f, switchConfig())
+			q.previewHold = 50 * time.Millisecond
+			status, err := q.Preview(context.Background(), onlyLeft(model.RequestID("restore-"+tc.name)), nil)
+			if err != nil || status.Displays[0].RestoreStatus != tc.wantState {
+				t.Fatalf("恢复状态不符: want=%s got=%+v err=%v", tc.wantState, status, err)
+			}
+			if tc.wantState == "unknown" && (status.Displays[0].Detail == "" || !strings.Contains(status.Displays[0].Detail, tc.wantSubstr)) {
+				t.Fatalf("恢复失败详情缺失 %q: %+v", tc.wantSubstr, status.Displays[0])
+			}
+			if (tc.name == "write_error_with_original_readback" || tc.name == "zero_receipt_with_original_readback") && (status.Displays[0].ObservedInput == nil || *status.Displays[0].ObservedInput != 18) {
+				t.Fatalf("无有效回执时仍应记录ObservedInput: %+v", status.Displays[0])
+			}
+		})
+	}
+
+	t.Run("ctx_canceled_skips_post_write_readback", func(t *testing.T) {
+		f := previewBackend()
+		read, write := f.readHook, f.writeHook
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		readCalls := 0
+		f.readHook = func(rctx context.Context, device model.Device, scheme model.InputScheme, call int) (model.InputObservation, error) {
+			readCalls++
+			if call == 1 {
+				v := uint16(17)
+				return model.InputObservation{Value: &v, ObservedAt: time.Now()}, nil
+			}
+			return read(rctx, device, scheme, call)
+		}
+		f.writeHook = func(wctx context.Context, device model.Device, scheme model.InputScheme) (model.WriteReceipt, error) {
+			receipt, err := write(wctx, device, scheme)
+			cancel()
+			return receipt, err
+		}
+		q := newTestQueue(t, f, switchConfig())
+		res := model.InputPreviewDisplayResult{DisplayID: "left", TargetInput: 17, SwitchStatus: "verified", RestoreStatus: "pending"}
+		q.previewRestore(ctx, action{id: "left", scheme: switchConfig().InputSchemes[0]}, 18, &res)
+		if res.RestoreStatus != "unknown" || readCalls != 1 || !strings.Contains(res.Detail, "跳过读回") {
+			t.Fatalf("恢复写后ctx已取消应跳过读回并保持unknown: res=%+v readCalls=%d", res, readCalls)
+		}
+	})
+}
+
+func TestPreviewVerificationRunsAfterControlBudgetExpires(t *testing.T) {
+	f := previewBackend()
+	write := f.writeHook
+	f.writeHook = func(ctx context.Context, device model.Device, scheme model.InputScheme) (model.WriteReceipt, error) {
+		if scheme.Value == 17 {
+			<-ctx.Done()
+		}
+		return write(ctx, device, scheme)
+	}
+	q := newTestQueue(t, f, switchConfig())
+	if q.effectivePreviewHold() != previewHold {
+		t.Fatalf("默认previewHold应为5s，实际=%v", q.effectivePreviewHold())
+	}
+	q.previewHold = 0
+	if q.effectivePreviewHold() != 5*time.Second {
+		t.Fatalf("previewHold<=0时应回退5s，实际=%v", q.effectivePreviewHold())
+	}
+	q.previewHold = 100 * time.Millisecond
+	req := onlyLeft("control-expired-after-write")
+	req.TimeoutMillis = 50
+	status, err := q.Preview(context.Background(), req, nil)
+	if err != nil || status.State != "completed" || status.Displays[0].SwitchStatus != "verified" || status.Displays[0].RestoreStatus != "restored" {
+		t.Fatalf("写前control耗尽后不应误杀验证读: %+v err=%v", status, err)
+	}
+}
+
+func TestPreviewUnavailableCapabilityHasNoDanglingColon(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reason     string
+		wantSuffix string
+		noColonEnd bool
+	}{
+		{"empty_reason", "", "真实输入读写能力", true},
+		{"with_reason", "DDC总线忙", "真实输入读写能力：DDC总线忙", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := previewBackend()
+			f.capsHook = func(model.Device) (model.DeviceCapabilities, error) {
+				return model.DeviceCapabilities{Protocols: []model.InputProtocol{model.ProtocolVCP}, CanReadInput: false, UnavailableReason: tc.reason}, nil
+			}
+			q := newTestQueue(t, f, switchConfig())
+			status, err := q.Preview(context.Background(), onlyLeft(model.RequestID("caps-"+tc.name)), nil)
+			if err != nil || status.State != "failed" || !strings.Contains(status.Displays[0].Detail, tc.wantSuffix) {
+				t.Fatalf("不可用能力提示不符: %+v err=%v", status, err)
+			}
+			if tc.noColonEnd && strings.HasSuffix(status.Displays[0].Detail, "：") {
+				t.Fatalf("空UnavailableReason时存在悬空冒号: %q", status.Displays[0].Detail)
+			}
+		})
 	}
 }
