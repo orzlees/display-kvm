@@ -282,7 +282,7 @@ export function InfoTooltip({
         aria-label={label}
         data-testid="info-tooltip-trigger"
         className={[
-          'inline-flex h-[18px] w-[18px] items-center justify-center rounded-full shrink-0',
+          'inline-flex h-6 w-6 items-center justify-center rounded-full shrink-0',
           'text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]',
           'transition-colors duration-[var(--duration-fast)] ease-[var(--ease-standard)] cursor-help',
         ].join(' ')}

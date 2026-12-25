@@ -1,4 +1,5 @@
 import type React from 'react';
+import { useRef } from 'react';
 
 export interface SegmentedOption<T extends string> {
   value: T;
@@ -29,16 +30,30 @@ export function SegmentedControl<T extends string>({
   className = '',
 }: SegmentedControlProps<T>) {
   const enabledOptions = options.filter((o) => !o.disabled);
+  const buttonRefs = useRef<Map<T, HTMLButtonElement>>(new Map());
+  const tabbableValue = enabledOptions.some((o) => o.value === value)
+    ? value
+    : enabledOptions[0]?.value;
 
   const handleKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>, currentValue: T) => {
     if (disabled || enabledOptions.length < 2) return;
-    if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+    if (
+      ev.key !== 'ArrowRight' &&
+      ev.key !== 'ArrowLeft' &&
+      ev.key !== 'ArrowDown' &&
+      ev.key !== 'ArrowUp'
+    ) {
+      return;
+    }
     ev.preventDefault();
     const idx = enabledOptions.findIndex((o) => o.value === currentValue);
     if (idx < 0) return;
-    const delta = ev.key === 'ArrowRight' ? 1 : -1;
+    const delta = ev.key === 'ArrowRight' || ev.key === 'ArrowDown' ? 1 : -1;
     const next = enabledOptions[(idx + delta + enabledOptions.length) % enabledOptions.length];
-    if (next) onChange(next.value);
+    if (next) {
+      onChange(next.value);
+      buttonRefs.current.get(next.value)?.focus();
+    }
   };
 
   return (
@@ -58,13 +73,22 @@ export function SegmentedControl<T extends string>({
       {options.map((opt) => {
         const active = opt.value === value;
         const optDisabled = disabled || opt.disabled;
+        const isTabbable = !optDisabled && opt.value === tabbableValue;
         return (
           // biome-ignore lint/a11y/useSemanticElements: 自定义分段控件使用 button[role=radio] 以兼容键盘焦点与测试选择器
           <button
             key={opt.value}
+            ref={(el) => {
+              if (el) {
+                buttonRefs.current.set(opt.value, el);
+              } else {
+                buttonRefs.current.delete(opt.value);
+              }
+            }}
             type="button"
             role="radio"
             aria-checked={active}
+            tabIndex={isTabbable ? 0 : -1}
             disabled={optDisabled}
             onClick={() => !optDisabled && onChange(opt.value)}
             onKeyDown={(ev) => handleKeyDown(ev, opt.value)}

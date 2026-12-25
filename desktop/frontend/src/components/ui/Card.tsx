@@ -29,31 +29,54 @@ export const Card = React.forwardRef<HTMLDivElement, CardProps>(function Card(
   },
   ref,
 ) {
+  const classNames = [
+    'rounded-[var(--radius-lg)] border transition-all duration-[var(--duration-fast)] ease-[var(--ease-standard)]',
+    subtle
+      ? 'bg-[var(--bg-surface-subtle)] border-[var(--border-subtle)]'
+      : elevated
+        ? 'bg-[var(--bg-surface-elevated)] shadow-[var(--shadow-md)]'
+        : 'bg-[var(--bg-surface)] shadow-[var(--shadow-sm)]',
+    selected
+      ? 'border-[var(--accent)] ring-1 ring-[var(--accent-border)] bg-[var(--accent-soft)]/30'
+      : subtle
+        ? ''
+        : 'border-[var(--border-default)]',
+    interactive
+      ? 'cursor-pointer hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-md)] active:scale-[0.995]'
+      : '',
+    PADDING_CLASSES[padding],
+    className,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (interactive) {
+    const { role, tabIndex, onKeyDown, ...interactiveRest } = rest;
+    const handleKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
+      onKeyDown?.(ev);
+      if (ev.defaultPrevented || ev.target !== ev.currentTarget) return;
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        ev.currentTarget.click();
+      }
+    };
+    return (
+      // biome-ignore lint/a11y/noStaticElementInteractions: 交互卡片提供默认 role="button"、tabIndex=0 与 Enter/Space 键盘触发
+      <div
+        ref={ref}
+        role={role ?? 'button'}
+        tabIndex={tabIndex ?? 0}
+        onKeyDown={handleKeyDown}
+        className={classNames}
+        {...interactiveRest}
+      >
+        {children}
+      </div>
+    );
+  }
+
   return (
-    <div
-      ref={ref}
-      className={[
-        'rounded-[var(--radius-lg)] border transition-all duration-[var(--duration-fast)] ease-[var(--ease-standard)]',
-        subtle
-          ? 'bg-[var(--bg-surface-subtle)] border-[var(--border-subtle)]'
-          : elevated
-            ? 'bg-[var(--bg-surface-elevated)] shadow-[var(--shadow-md)]'
-            : 'bg-[var(--bg-surface)] shadow-[var(--shadow-sm)]',
-        selected
-          ? 'border-[var(--accent)] ring-1 ring-[var(--accent-border)] bg-[var(--accent-soft)]/30'
-          : subtle
-            ? ''
-            : 'border-[var(--border-default)]',
-        interactive
-          ? 'cursor-pointer hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-md)] active:scale-[0.995]'
-          : '',
-        PADDING_CLASSES[padding],
-        className,
-      ]
-        .filter(Boolean)
-        .join(' ')}
-      {...rest}
-    >
+    <div ref={ref} className={classNames} {...rest}>
       {children}
     </div>
   );
@@ -79,7 +102,7 @@ export function CardHeader({
 }: CardHeaderProps) {
   return (
     <div
-      className={['flex items-start justify-between gap-3 mb-3.5', className]
+      className={['flex flex-wrap items-start justify-between gap-3 mb-3.5', className]
         .filter(Boolean)
         .join(' ')}
       {...rest}
@@ -100,7 +123,7 @@ export function CardHeader({
         )}
         {children}
       </div>
-      {action && <div className="shrink-0 flex items-center gap-2">{action}</div>}
+      {action && <div className="flex flex-wrap items-center gap-2 max-w-full">{action}</div>}
     </div>
   );
 }

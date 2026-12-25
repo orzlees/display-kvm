@@ -28,6 +28,8 @@ export function Switch({
 }: SwitchProps) {
   const autoId = useId();
   const switchId = id || autoId;
+  const labelId = `${switchId}-label`;
+  const descriptionId = `${switchId}-desc`;
 
   const trackClass = size === 'sm' ? 'w-[32px] h-[18px]' : 'w-[38px] h-[22px]';
   const thumbClass = size === 'sm' ? 'w-[14px] h-[14px]' : 'w-[18px] h-[18px]';
@@ -45,6 +47,8 @@ export function Switch({
       id={switchId}
       data-testid={testId}
       aria-label={ariaLabel}
+      aria-labelledby={!ariaLabel && label ? labelId : undefined}
+      aria-describedby={description ? descriptionId : undefined}
       type="button"
       role="switch"
       aria-checked={checked}
@@ -86,18 +90,25 @@ export function Switch({
         .filter(Boolean)
         .join(' ')}
     >
-      <label htmlFor={switchId} className="min-w-0 flex-1 cursor-pointer select-none">
+      <div className="min-w-0 flex-1">
         {label && (
-          <div className="text-[13px] font-medium text-[var(--text-primary)] leading-snug">
+          <label
+            id={labelId}
+            htmlFor={switchId}
+            className="block cursor-pointer select-none text-[13px] font-medium text-[var(--text-primary)] leading-snug"
+          >
             {label}
-          </div>
+          </label>
         )}
         {description && (
-          <div className="mt-0.5 text-[12px] text-[var(--text-secondary)] leading-relaxed">
+          <div
+            id={descriptionId}
+            className="mt-0.5 text-[12px] text-[var(--text-secondary)] leading-relaxed"
+          >
             {description}
           </div>
         )}
-      </label>
+      </div>
       {control}
     </div>
   );

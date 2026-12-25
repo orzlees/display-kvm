@@ -58,6 +58,7 @@ export function Slider({
         disabled={disabled}
         onChange={(ev) => onChange(Number(ev.target.value))}
         onPointerUp={(ev) => onCommit?.(Number((ev.target as HTMLInputElement).value))}
+        onPointerCancel={(ev) => onCommit?.(Number((ev.target as HTMLInputElement).value))}
         onKeyUp={(ev) => {
           if (
             ev.key === 'ArrowLeft' ||
@@ -65,7 +66,9 @@ export function Slider({
             ev.key === 'ArrowUp' ||
             ev.key === 'ArrowDown' ||
             ev.key === 'Home' ||
-            ev.key === 'End'
+            ev.key === 'End' ||
+            ev.key === 'PageUp' ||
+            ev.key === 'PageDown'
           ) {
             onCommit?.(Number((ev.target as HTMLInputElement).value));
           }

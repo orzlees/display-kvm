@@ -13,6 +13,7 @@ export interface ModalProps {
   size?: 'sm' | 'md' | 'lg';
   closeOnBackdrop?: boolean;
   closeLabel?: string;
+  closeDisabled?: boolean;
 }
 
 const SIZE_CLASSES: Record<NonNullable<ModalProps['size']>, string> = {
@@ -53,10 +54,16 @@ export function Modal({
   size = 'md',
   closeOnBackdrop = true,
   closeLabel = 'Close',
+  closeDisabled = false,
 }: ModalProps) {
   const titleId = useId();
   const descId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  // 稳定关闭回调与禁用态引用，避免父组件内联回调触发 effect 重跑抢夺焦点并覆盖 prevFocused
+  const onCloseRef = useRef(onClose);
+  const closeDisabledRef = useRef(closeDisabled);
+  onCloseRef.current = onClose;
+  closeDisabledRef.current = closeDisabled;
 
   useEffect(() => {
     if (!open) return;
@@ -72,8 +79,11 @@ export function Modal({
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
+        if (ev.isComposing) return;
         ev.stopPropagation();
-        onClose();
+        if (!closeDisabledRef.current) {
+          onCloseRef.current();
+        }
         return;
       }
       if (ev.key === 'Tab' && dialog) {
@@ -106,7 +116,7 @@ export function Modal({
         prevFocused.focus?.();
       }
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -115,8 +125,8 @@ export function Modal({
     <div
       className="dk-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--bg-overlay)] backdrop-blur-[3px]"
       onMouseDown={(ev) => {
-        if (closeOnBackdrop && ev.target === ev.currentTarget) {
-          onClose();
+        if (closeOnBackdrop && !closeDisabledRef.current && ev.target === ev.currentTarget) {
+          onCloseRef.current();
         }
       }}
     >
@@ -152,9 +162,14 @@ export function Modal({
             </div>
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => {
+                if (!closeDisabledRef.current) {
+                  onCloseRef.current();
+                }
+              }}
+              disabled={closeDisabled}
               aria-label={closeLabel}
-              className="p-1 rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
+              className="p-1 rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -184,6 +199,7 @@ export interface ConfirmModalProps {
   closeLabel?: string;
   danger?: boolean;
   loading?: boolean;
+  closeDisabled?: boolean;
   children?: React.ReactNode;
 }
 
@@ -198,17 +214,21 @@ export function ConfirmModal({
   closeLabel,
   danger = false,
   loading = false,
+  closeDisabled = false,
   children,
 }: ConfirmModalProps) {
+  const effectiveCloseDisabled = loading || closeDisabled;
+
   return (
     <Modal
       open={open}
-      onClose={loading ? () => {} : onClose}
+      onClose={effectiveCloseDisabled ? () => {} : onClose}
       title={title}
       description={description}
       closeLabel={closeLabel ?? cancelLabel}
+      closeDisabled={effectiveCloseDisabled}
       size="sm"
-      closeOnBackdrop={!loading}
+      closeOnBackdrop={!effectiveCloseDisabled}
       footer={
         <>
           <Button variant="secondary" onClick={onClose} disabled={loading}>
