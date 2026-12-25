@@ -38,8 +38,8 @@ export interface DiagnosticsRunDisplayResponse {
 
 export type DiagnosticsRunResponse = DiagnosticsRunBackendResponse | DiagnosticsRunDisplayResponse;
 
+// 后端 handleDiagnosticsExportSave 强制通过原生保存对话框选路并拒绝请求直接传 path。
 export interface DiagnosticsExportSavePayload {
-  path?: string;
   filename?: string;
 }
 

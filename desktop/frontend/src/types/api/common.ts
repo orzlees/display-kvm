@@ -31,7 +31,7 @@ export type ErrorCode =
   | 'message_too_large'
   | 'daemon_unavailable'
   | 'internal'
-  | string;
+  | (string & {});
 
 export interface ModelError {
   code: ErrorCode;
@@ -57,15 +57,15 @@ export interface ApiErrorPayload {
 }
 
 export interface I18nCatalog {
-  preference: LanguagePreference | string;
-  locale: LocaleCode | string;
+  preference: LanguagePreference | (string & {});
+  locale: LocaleCode | (string & {});
   revision: number;
   messages: Record<string, string>;
 }
 
 export interface LanguageInfo {
-  preference: LanguagePreference | string;
-  locale: LocaleCode | string;
+  preference: LanguagePreference | (string & {});
+  locale: LocaleCode | (string & {});
   revision: number;
   supported: string[];
 }
@@ -265,3 +265,13 @@ export type PageId =
   | 'hotkeys'
   | 'diagnostics'
   | 'settings';
+
+export interface NavigateEventPayload {
+  route: string;
+}
+
+export interface SettingsHistoryEventPayload {
+  action?: string;
+  revision?: number;
+  [key: string]: unknown;
+}

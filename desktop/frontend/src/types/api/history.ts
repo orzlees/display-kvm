@@ -18,7 +18,7 @@ export interface HistoryListResponse {
   daemon_connected: boolean;
   config_path?: string;
   file_unknown: boolean;
-  source: 'daemon' | 'local' | string;
+  source: 'daemon' | 'local' | (string & {});
   items: HistoryEntry[];
 }
 

@@ -35,7 +35,7 @@ export type DisplayMatchStatus = 'matched' | 'ambiguous' | 'missing' | 'unconfir
 export interface DisplayDiagnosticSnapshot {
   display_id: DisplayID;
   probed_at: string;
-  ddc_status: DisplayDDCStatus | string;
+  ddc_status: DisplayDDCStatus | (string & {});
   ddc_message?: string;
   readable: boolean;
   protocols: string[];
@@ -51,7 +51,7 @@ export interface DisplayItemView {
   identity: IdentityHints;
   binding?: Binding;
   match_status: DisplayMatchStatus;
-  ddc_status?: DisplayDDCStatus | string;
+  ddc_status?: DisplayDDCStatus | (string & {});
   ddc_message?: string;
   current_input_value?: number;
   current_input_label?: string;
@@ -169,4 +169,16 @@ export interface DisplayInspectResponse {
 export interface DisplayVCPResponse {
   generation: RuntimeGeneration;
   result: VCPResult;
+}
+
+export interface DisplaysBindBatchItem {
+  display_id: DisplayID;
+  name?: string;
+  backend_id: string;
+}
+
+export interface DisplaysBindBatchPayload {
+  generation?: RuntimeGeneration;
+  confirmed: boolean;
+  bindings: DisplaysBindBatchItem[];
 }

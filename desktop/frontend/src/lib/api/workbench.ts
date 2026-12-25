@@ -5,11 +5,11 @@ import type {
   SwitchSelectionPayload,
   WorkbenchResponse,
 } from '../../types/api';
-import { bootstrapRequest, requestJSON } from './client';
+import { type BootstrapRequestOptions, bootstrapRequest, requestJSON } from './client';
 
 export const workbenchApi = {
-  bootstrap(signal?: AbortSignal): Promise<BootstrapResponse> {
-    return bootstrapRequest(signal);
+  bootstrap(opts?: BootstrapRequestOptions): Promise<BootstrapResponse> {
+    return bootstrapRequest(opts);
   },
 
   getWorkbench(signal?: AbortSignal): Promise<WorkbenchResponse> {

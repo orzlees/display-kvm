@@ -1,6 +1,7 @@
 import type {
   DisplayID,
   DisplayInspectResponse,
+  DisplaysBindBatchPayload,
   DisplaysStateResponse,
   DisplayTestInputResponse,
   DisplayVCPResponse,
@@ -89,6 +90,13 @@ export const displaysApi = {
     confirmed: boolean;
   }): Promise<DisplaysStateResponse> {
     return requestJSON<DisplaysStateResponse>('/api/v1/displays/bind', {
+      method: 'POST',
+      body: payload,
+    });
+  },
+
+  bindDisplaysBatch(payload: DisplaysBindBatchPayload): Promise<DisplaysStateResponse> {
+    return requestJSON<DisplaysStateResponse>('/api/v1/displays/bind-batch', {
       method: 'POST',
       body: payload,
     });

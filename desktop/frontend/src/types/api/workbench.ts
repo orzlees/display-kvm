@@ -14,7 +14,7 @@ import type {
 } from './common';
 
 export interface AppSelection {
-  kind: 'display' | 'group' | string;
+  kind: 'display' | 'group' | (string & {});
   displayID: DisplayID;
   groupID: GroupID;
   targetID: TargetID;
@@ -38,10 +38,10 @@ export interface AppDisplayView {
 export interface AppResultView {
   displayID: DisplayID;
   name: string;
-  state: ExecutionState | 'waiting' | string;
+  state: ExecutionState | 'waiting' | (string & {});
   label: string;
   detail: string;
-  tone: 'notice' | 'success' | 'error' | string;
+  tone: 'notice' | 'success' | 'error' | (string & {});
   manualConfirmed: boolean;
   sentAt?: string;
   observation?: InputObservation;
@@ -66,7 +66,7 @@ export interface AppView {
   requestID: RequestID;
   attemptTarget: string;
   summary: string;
-  appearance: ThemePreference | string;
+  appearance: ThemePreference | (string & {});
   trayMessage: string;
   unconfiguredCount: number;
   connectionDiagnostic?: PresentationDiagnostic;
@@ -97,7 +97,7 @@ export interface WorkbenchDisplay {
   available: boolean;
   reason: string;
   selected: boolean;
-  ddc_status?: DisplayDDCStatus | string;
+  ddc_status?: DisplayDDCStatus | (string & {});
   ddc_message?: string;
   current_input_value?: number;
   current_input_label?: string;
@@ -116,7 +116,7 @@ export interface WorkbenchResponse {
 export interface BootstrapResponse {
   token: string;
   platform: string;
-  theme: ThemePreference | string;
+  theme: ThemePreference | (string & {});
   language: LanguageInfo;
   i18n: I18nCatalog;
   daemon: DaemonStatus;

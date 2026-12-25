@@ -27,6 +27,7 @@ export interface StartupSaveResult {
   service: StartupOutcome;
   desktop: StartupOutcome;
   problems?: StartupProblem[];
+  warnings?: StartupProblem[];
 }
 
 export interface SettingsResponse {
@@ -35,8 +36,8 @@ export interface SettingsResponse {
   loaded: boolean;
   uncertain: boolean;
   file_unknown: boolean;
-  language: LanguagePreference | string;
-  theme: ThemePreference | string;
+  language: LanguagePreference | (string & {});
+  theme: ThemePreference | (string & {});
   history_max_steps?: number;
   config_path: string;
   active_config_path: string;

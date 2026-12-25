@@ -9,7 +9,16 @@ import { targetsApi } from './targets';
 import { workbenchApi } from './workbench';
 
 export { automationApi } from './automation';
-export { ApiError, getToken, setToken, TOKEN_HEADER } from './client';
+export {
+  ApiError,
+  type BootstrapRequestOptions,
+  bootstrapRequest,
+  getToken,
+  isRetryableBusyError,
+  setToken,
+  TOKEN_HEADER,
+  toApiError,
+} from './client';
 export { diagnosticsApi } from './diagnostics';
 export { displaysApi } from './displays';
 export { historyApi } from './history';

@@ -211,4 +211,96 @@ describe('reconcileAfterCommitApply', () => {
     expect(queryCommit).not.toHaveBeenCalled();
     expect(sleep).not.toHaveBeenCalled();
   });
+
+  it('continues polling through accepted/saving/saved until applied', async () => {
+    const phases: CommitStatus['phase'][] = ['saving', 'saved', 'applied'];
+    let idx = 0;
+    const sleep = vi.fn(async () => {});
+    const reconnect = vi.fn(async () => ({ view: { connected: true } }));
+    const queryCommit = vi.fn(async (id: string) => ({
+      commit: makeCommit({ id, phase: phases[idx++] ?? 'applied' }),
+    }));
+
+    const result = await reconcileAfterCommitApply({
+      commit: makeCommit({ phase: 'accepted' }),
+      alreadyConnected: true,
+      reconnect,
+      queryCommit,
+      sleep,
+    });
+
+    expect(result.reconnected).toBe(true);
+    expect(result.commitPhase).toBe('applied');
+    expect(queryCommit).toHaveBeenCalledTimes(3);
+  });
+
+  it('stops when queryCommit returns unknown and caps stuck non-terminal phases at maxAttempts', async () => {
+    const sleep = vi.fn(async () => {});
+    const reconnect = vi.fn(async () => ({ view: { connected: true } }));
+    const queryUnknown = vi.fn(async (id: string) => ({
+      commit: makeCommit({ id, phase: 'unknown' }),
+    }));
+
+    const unknownResult = await reconcileAfterCommitApply({
+      commit: makeCommit({ phase: 'saving' }),
+      alreadyConnected: true,
+      reconnect,
+      queryCommit: queryUnknown,
+      sleep,
+    });
+    expect(unknownResult.commitPhase).toBe('unknown');
+    expect(queryUnknown).toHaveBeenCalledTimes(1);
+
+    const queryStuck = vi.fn(async (id: string) => ({
+      commit: makeCommit({ id, phase: 'saved' }),
+    }));
+    const stuckResult = await reconcileAfterCommitApply({
+      commit: makeCommit({ phase: 'accepted' }),
+      alreadyConnected: true,
+      reconnect,
+      queryCommit: queryStuck,
+      sleep,
+    });
+    expect(stuckResult.commitPhase).toBe('saved');
+    expect(queryStuck).toHaveBeenCalledTimes(3);
+  });
+
+  it('aborts immediately when signal turns aborted during reconnect or queryCommit', async () => {
+    const sleep = vi.fn(async () => {});
+
+    const reconnectCtrl = new AbortController();
+    const reconnect = vi.fn(async () => {
+      reconnectCtrl.abort();
+      return { view: { connected: true } };
+    });
+    const queryAfterReconnect = vi.fn();
+
+    const r1 = await reconcileAfterCommitApply({
+      commit: makeCommit({ phase: 'applying' }),
+      reconnect,
+      queryCommit: queryAfterReconnect,
+      sleep,
+      signal: reconnectCtrl.signal,
+    });
+    expect(r1.reconnected).toBe(false);
+    expect(queryAfterReconnect).not.toHaveBeenCalled();
+
+    const queryCtrl = new AbortController();
+    const queryCommit = vi.fn(async (id: string) => {
+      queryCtrl.abort();
+      return { commit: makeCommit({ id, phase: 'applied', effective: true }) };
+    });
+
+    const r2 = await reconcileAfterCommitApply({
+      commit: makeCommit({ phase: 'saving' }),
+      alreadyConnected: true,
+      reconnect: vi.fn(),
+      queryCommit,
+      sleep,
+      signal: queryCtrl.signal,
+    });
+    expect(r2.latestState).toBeNull();
+    expect(r2.commitPhase).toBe('saving');
+    expect(queryCommit).toHaveBeenCalledTimes(1);
+  });
 });

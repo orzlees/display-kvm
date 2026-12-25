@@ -129,6 +129,9 @@ export async function reconcileAfterCommitApply<TState = unknown>(
       }
       try {
         const res = await reconnect();
+        if (signal?.aborted) {
+          break;
+        }
         if (isReconnectConnected(res)) {
           reconnected = true;
           lastError = undefined;
@@ -162,6 +165,9 @@ export async function reconcileAfterCommitApply<TState = unknown>(
       }
       try {
         const state = await queryCommit(latestCommit.id);
+        if (signal?.aborted) {
+          break;
+        }
         latestState = state;
         const extracted = extractCommit(state);
         if (extracted) {
@@ -169,7 +175,8 @@ export async function reconcileAfterCommitApply<TState = unknown>(
           commitPhase = extracted.phase;
         }
         lastError = undefined;
-        if (commitPhase !== 'applying') {
+        // 仅在终态（applied/failed）或 unknown 时提前结束，保留 maxAttempts 硬上限防无界轮询。
+        if (isTerminalCommitPhase(commitPhase) || commitPhase === 'unknown') {
           break;
         }
       } catch (err) {

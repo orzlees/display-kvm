@@ -1,6 +1,6 @@
 // 与 desktop/api/logging.go 与 internal/settings/document.go 对齐的日志策略类型定义。
 
-export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | string;
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | (string & {});
 
 export interface LoggingSettings {
   dir: string;
