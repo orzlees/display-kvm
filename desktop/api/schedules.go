@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +17,11 @@ import (
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/scheduler"
+)
+
+var (
+	localtimePath = "/etc/localtime"
+	timezonePath  = "/etc/timezone"
 )
 
 type schedulesModule struct {
@@ -104,18 +112,16 @@ func (m *schedulesModule) loadState(ctx context.Context) (model.ManagementSnapsh
 			message: "后台日程运行状态缺少有效 items 列表",
 		}
 	}
+	byID := make(map[string]scheduler.Schedule, len(items))
+	for _, item := range items {
+		byID[item.ID] = item
+	}
 	seen := make(map[string]bool, len(statusDoc.Items))
 	for _, st := range statusDoc.Items {
-		found := false
-		for _, item := range items {
-			// Schedule 含 Action *model.SwitchRequest 指针，必须使用 reflect.DeepEqual 核验同一日程文档，
-			// 不能直接用 == 比较结构体指针地址。
-			if reflect.DeepEqual(st.Schedule, item) {
-				found = true
-				break
-			}
-		}
-		if !found || seen[st.Schedule.ID] || st.MissedPolicy == "" ||
+		item, ok := byID[st.Schedule.ID]
+		// Schedule 含 Action *model.SwitchRequest 指针，必须使用 reflect.DeepEqual 核验同一日程文档，
+		// 不能直接用 == 比较结构体指针地址。
+		if !ok || !reflect.DeepEqual(st.Schedule, item) || seen[st.Schedule.ID] || st.MissedPolicy == "" ||
 			(st.NextTrigger != nil && (!st.Schedule.Enabled || st.NextTrigger.IsZero())) {
 			return snapshot, cfg, nil, nil, model.TimerRuntimeState{}, false, &apiError{
 				status:  http.StatusBadGateway,
@@ -232,6 +238,51 @@ func (s *Server) handleSchedulesPreview(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+type scheduleCivilDate struct {
+	year  int
+	month time.Month
+	day   int
+}
+
+func scheduleDateOf(at time.Time) scheduleCivilDate {
+	year, month, day := at.Date()
+	return scheduleCivilDate{year: year, month: month, day: day}
+}
+
+func (d scheduleCivilDate) add(days int) scheduleCivilDate {
+	return scheduleDateOf(time.Date(d.year, d.month, d.day, 0, 0, 0, 0, time.UTC).AddDate(0, 0, days))
+}
+
+// firstScheduleWallTime 对齐 internal/scheduler/time.go 的夏令时安全算法：
+// 枚举 nominal ± 48h 内的 ZoneBounds 真实偏移区间；不存在的夏令时缺失墙钟返回 ok=false，
+// 重复墙钟统一取最早的真实 UTC 时刻，避免 time.Date 归一化失配。
+func firstScheduleWallTime(date scheduleCivilDate, hour, minute int, loc *time.Location) (time.Time, bool) {
+	nominal := time.Date(date.year, date.month, date.day, hour, minute, 0, 0, time.UTC)
+	limit := nominal.Add(48 * time.Hour)
+	var first time.Time
+	consider := func(offset int) {
+		candidate := nominal.Add(-time.Duration(offset) * time.Second)
+		wall := candidate.In(loc)
+		if scheduleDateOf(wall) == date && wall.Hour() == hour && wall.Minute() == minute &&
+			wall.Second() == 0 && (first.IsZero() || candidate.Before(first)) {
+			first = candidate
+		}
+	}
+	_, guessedOffset := time.Date(date.year, date.month, date.day, hour, minute, 0, 0, loc).Zone()
+	consider(guessedOffset)
+	for cursor := nominal.Add(-48 * time.Hour); cursor.Before(limit); {
+		local := cursor.In(loc)
+		_, offset := local.Zone()
+		_, end := local.ZoneBounds()
+		consider(offset)
+		if end.IsZero() || !end.After(cursor) {
+			break
+		}
+		cursor = end
+	}
+	return first, !first.IsZero()
+}
+
 func previewNextScheduleFire(hhmm, tz string, now time.Time) (time.Time, error) {
 	candidate := scheduler.Schedule{ID: "preview", Enabled: true, Time: hhmm, Timezone: tz}
 	if err := scheduler.ValidateSchedules([]scheduler.Schedule{candidate}); err != nil {
@@ -243,23 +294,48 @@ func previewNextScheduleFire(hhmm, tz string, now time.Time) (time.Time, error) 
 	}
 	hour, _ := strconv.Atoi(hhmm[:2])
 	minute, _ := strconv.Atoi(hhmm[3:])
-	localNow := now.In(loc)
-	next := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), hour, minute, 0, 0, loc)
-	if !next.After(localNow) {
-		next = time.Date(localNow.Year(), localNow.Month(), localNow.Day()+1, hour, minute, 0, 0, loc)
+	date := scheduleDateOf(now.In(loc))
+	for i := 0; i < 3660; i++ {
+		if next, exists := firstScheduleWallTime(date, hour, minute, loc); exists && next.After(now) {
+			return next, nil
+		}
+		date = date.add(1)
 	}
-	return next, nil
+	return time.Time{}, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidConfig, field: "time", message: "无法计算下一次触发时间"}
 }
 
 func localIANATimezone() string {
-	name := time.Now().Location().String()
-	if name == "" || name == "Local" {
-		return "UTC"
+	// 优先读取 TZ（剥离可选前缀 ":"），TZ 未设置或不可解时再解析系统时区文件；
+	// 均不可解析时返回 "" 交前端 Intl 兜底，绝不伪造 "UTC"。
+	if raw := strings.TrimSpace(os.Getenv("TZ")); raw != "" {
+		name := strings.TrimPrefix(raw, ":")
+		if name != "" && name != "Local" {
+			if _, err := time.LoadLocation(name); err == nil {
+				return name
+			}
+		}
 	}
-	if _, err := time.LoadLocation(name); err != nil {
-		return "UTC"
+	if target, err := filepath.EvalSymlinks(localtimePath); err == nil {
+		slashed := filepath.ToSlash(target)
+		if idx := strings.Index(slashed, "/zoneinfo/"); idx >= 0 {
+			name := slashed[idx+len("/zoneinfo/"):]
+			if name != "" && name != "Local" {
+				if _, err := time.LoadLocation(name); err == nil {
+					return name
+				}
+			}
+		}
 	}
-	return name
+	if data, err := os.ReadFile(timezonePath); err == nil {
+		line, _, _ := strings.Cut(string(data), "\n")
+		name := strings.TrimSpace(line)
+		if name != "" && name != "Local" {
+			if _, err := time.LoadLocation(name); err == nil {
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 func (m *schedulesModule) validateDraft(ctx context.Context, generation model.RuntimeGeneration, schedules []scheduler.Schedule) ([]byte, model.ManagementSnapshot, error) {
@@ -267,7 +343,7 @@ func (m *schedulesModule) validateDraft(ctx context.Context, generation model.Ru
 	if err != nil {
 		return nil, model.ManagementSnapshot{}, err
 	}
-	if generation != snapshot.Generation {
+	if generation != "" && generation != snapshot.Generation {
 		return nil, snapshot, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "generation", message: "后台运行代已变化，请刷新日程后重试"}
 	}
 	if !writable {

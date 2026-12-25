@@ -18,7 +18,9 @@ import (
 )
 
 type targetsModule struct {
-	mu                sync.Mutex
+	mu                sync.Mutex // 仅保护内存字段，严禁持锁执行 IPC / Reconnect / HotReloadSync
+	opMu              sync.Mutex // 串行化草稿写、IPC 写与 preview/start；与 previewMu 严禁嵌套
+	previewMu         sync.Mutex // 串行化 pollPreviewStatus；与 opMu 严禁嵌套
 	service           *app.Service
 	commits           *commitPipeline
 	draft             *config.Config
@@ -35,6 +37,7 @@ type targetsModule struct {
 	previewUnknown    bool
 	previewChecked    bool
 	previewError      *presentation.Diagnostic
+	previewSeq        uint64
 }
 
 func newTargetsModule(service *app.Service, commits *commitPipeline) *targetsModule {
@@ -125,39 +128,83 @@ func cloneFullConfig(cfg config.Config) (config.Config, error) {
 	return copied, nil
 }
 
-func (m *targetsModule) loadLocked(ctx context.Context, reconnect bool) error {
+type targetsSnapshotData struct {
+	draft            config.Config
+	base             config.Config
+	generation       model.RuntimeGeneration
+	deviceGeneration uint64
+}
+
+func (m *targetsModule) loadSnapshotData(ctx context.Context, reconnect bool) (targetsSnapshotData, error) {
 	if m.service == nil {
-		return &apiError{status: http.StatusServiceUnavailable, code: model.CodeDaemonUnavailable, message: "共享后台服务不可用"}
+		return targetsSnapshotData{}, &apiError{status: http.StatusServiceUnavailable, code: model.CodeDaemonUnavailable, message: "共享后台服务不可用"}
 	}
 	if reconnect || !m.service.Snapshot().Connected {
 		if err := m.service.Reconnect(ctx); err != nil {
-			return err
+			return targetsSnapshotData{}, err
 		}
 	}
 	snapshot, err := m.service.ManagementSnapshot(ctx)
 	if err != nil {
-		return err
+		return targetsSnapshotData{}, err
 	}
 	cfg, err := config.Load(bytes.NewReader(snapshot.Configuration))
 	if err != nil {
-		return err
+		return targetsSnapshotData{}, err
 	}
 	draftCfg, err := cloneFullConfig(cfg)
 	if err != nil {
-		return err
+		return targetsSnapshotData{}, err
 	}
 	baseCfg, err := cloneFullConfig(cfg)
 	if err != nil {
-		return err
+		return targetsSnapshotData{}, err
 	}
+	return targetsSnapshotData{
+		draft:            draftCfg,
+		base:             baseCfg,
+		generation:       snapshot.Generation,
+		deviceGeneration: m.service.Snapshot().Generation,
+	}, nil
+}
+
+func (m *targetsModule) resetPreviewLocked() {
+	m.previewSeq++
+	m.previewID = ""
+	m.previewGeneration = ""
+	m.preview = nil
+	m.previewPending = false
+	m.previewUnknown = false
+	m.previewChecked = false
+	m.previewError = nil
+}
+
+func (m *targetsModule) applySnapshotLocked(data targetsSnapshotData) {
+	if (m.generation != "" && data.generation != "" && m.generation != data.generation) ||
+		(m.previewGeneration != "" && data.generation != "" && m.previewGeneration != data.generation) {
+		m.resetPreviewLocked()
+	}
+	draftCfg := data.draft
 	m.draft = &draftCfg
-	m.base = baseCfg
-	m.generation = snapshot.Generation
-	m.deviceGeneration = m.service.Snapshot().Generation
+	m.base = data.base
+	m.generation = data.generation
+	m.deviceGeneration = data.deviceGeneration
 	m.commit = nil
 	m.applySent = false
 	m.revision++
-	return nil
+}
+
+func (s *Server) tryLockTargetsOp(w http.ResponseWriter) bool {
+	if !s.targets.opMu.TryLock() {
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:    http.StatusConflict,
+			code:      model.CodeBackendUnavailable,
+			retryable: true,
+			message:   "目标配置正在处理其他操作，请稍后重试",
+		})
+		return false
+	}
+	return true
 }
 
 func (m *targetsModule) dirtyLocked() bool {
@@ -240,23 +287,57 @@ func (m *targetsModule) ensureDraftEditableLocked(expectedRevision *uint64) erro
 
 func (s *Server) handleTargetsGet(w http.ResponseWriter, r *http.Request) {
 	m := s.targets
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if s.service != nil && s.service.Snapshot().Connected {
-		// 首次读取、已确认生效的提交落盘后，或干净草稿已落后于新运行代时自动同步后台快照，
-		// 避免重连新代际后仍停留在旧 generation、stale presence 或 lockedByCommit 状态。
-		appliedDone := m.commit != nil && m.commit.Phase == model.CommitApplied &&
-			m.commit.Saved != nil && *m.commit.Saved &&
-			m.commit.Effective != nil && *m.commit.Effective
-		staleClean := m.draft != nil && !m.dirtyLocked() && m.commit == nil &&
-			s.service.Snapshot().Generation != m.deviceGeneration
-		if m.draft == nil || appliedDone || staleClean {
-			if err := m.loadLocked(r.Context(), false); err != nil {
-				slog.Debug("刷新目标与屏组快照失败，返回已有视图", "error", err)
+	shouldLoad := false
+	var startDraftNil, appliedDone, staleClean bool
+	var startRev uint64
+	var startCommitID model.RequestID
+	if s.service != nil {
+		state := s.service.Snapshot()
+		if state.Connected && !state.Busy {
+			m.mu.Lock()
+			// 首次读取、已确认生效的提交落盘后，或干净草稿已落后于新运行代时自动同步后台快照，
+			// 避免重连新代际后仍停留在旧 generation、stale presence 或 lockedByCommit 状态。
+			startDraftNil = m.draft == nil
+			appliedDone = m.commit != nil && m.commit.Phase == model.CommitApplied &&
+				m.commit.Saved != nil && *m.commit.Saved &&
+				m.commit.Effective != nil && *m.commit.Effective
+			if appliedDone {
+				startCommitID = m.commit.ID
 			}
+			staleClean = m.draft != nil && !m.dirtyLocked() && m.commit == nil &&
+				state.Generation != m.deviceGeneration
+			startRev = m.revision
+			shouldLoad = startDraftNil || appliedDone || staleClean
+			m.mu.Unlock()
 		}
 	}
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
+	if shouldLoad {
+		data, err := m.loadSnapshotData(r.Context(), false)
+		if err != nil {
+			slog.Debug("刷新目标与屏组快照失败，返回已有视图", "error", err)
+		} else {
+			m.mu.Lock()
+			// 写回前复核版本号与前置条件，防止慢首次加载覆盖并发 Reload、提交或草稿编辑。
+			canApply := false
+			switch {
+			case startDraftNil:
+				canApply = m.draft == nil && m.revision == startRev
+			case appliedDone:
+				canApply = m.commit != nil && m.commit.ID == startCommitID &&
+					m.commit.Phase == model.CommitApplied && m.revision == startRev
+			case staleClean:
+				canApply = m.draft != nil && !m.dirtyLocked() && m.commit == nil && m.revision == startRev
+			}
+			if canApply {
+				m.applySnapshotLocked(data)
+			}
+			m.mu.Unlock()
+		}
+	}
+	m.mu.Lock()
+	view := m.viewLocked()
+	m.mu.Unlock()
+	s.writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handleTargetsReload(w http.ResponseWriter, r *http.Request) {
@@ -265,17 +346,27 @@ func (s *Server) handleTargetsReload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.unresolvedLocked() {
+	unresolved := m.unresolvedLocked()
+	m.mu.Unlock()
+	if unresolved {
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未确认结果的提交，请先查询原提交编号"})
 		return
 	}
-	if err := m.loadLocked(r.Context(), true); err != nil {
+	data, err := m.loadSnapshotData(r.Context(), true)
+	if err != nil {
 		s.writeError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
+	m.mu.Lock()
+	m.applySnapshotLocked(data)
+	view := m.viewLocked()
+	m.mu.Unlock()
+	s.writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handleTargetsCreateGroup(w http.ResponseWriter, r *http.Request) {
@@ -288,6 +379,10 @@ func (s *Server) handleTargetsCreateGroup(w http.ResponseWriter, r *http.Request
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureDraftEditableLocked(req.Revision); err != nil {
@@ -330,6 +425,10 @@ func (s *Server) handleTargetsUpdateGroup(w http.ResponseWriter, r *http.Request
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureDraftEditableLocked(req.Revision); err != nil {
@@ -361,6 +460,10 @@ func (s *Server) handleTargetsDeleteGroup(w http.ResponseWriter, r *http.Request
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureDraftEditableLocked(req.Revision); err != nil {
@@ -388,6 +491,10 @@ func (s *Server) handleTargetsCreateTarget(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureDraftEditableLocked(req.Revision); err != nil {
@@ -431,6 +538,10 @@ func (s *Server) handleTargetsUpdateTarget(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureDraftEditableLocked(req.Revision); err != nil {
@@ -462,6 +573,10 @@ func (s *Server) handleTargetsDeleteTarget(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureDraftEditableLocked(req.Revision); err != nil {
@@ -504,6 +619,10 @@ func (s *Server) handleTargetsDiscard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.draft == nil {

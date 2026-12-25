@@ -18,16 +18,16 @@ func (s *Server) handleSchedulesSave(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSON(w, r, documentJSONMaxBytes, &req) {
 		return
 	}
-	snapshot, _, _, _, _, _, err := s.schedules.loadState(r.Context())
-	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
+	if s.targets.hasActivePreview(r.Context()) {
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:    http.StatusConflict,
+			code:      model.CodeBackendUnavailable,
+			retryable: true,
+			message:   "5 秒安全预览正在运行或状态未决，请等待恢复完成后再保存日程",
+		})
 		return
 	}
-	gen := req.Generation
-	if gen == "" {
-		gen = snapshot.Generation
-	}
-	doc, validatedSnap, err := s.schedules.validateDraft(r.Context(), gen, req.Schedules)
+	doc, validatedSnap, err := s.schedules.validateDraft(r.Context(), req.Generation, req.Schedules)
 	if err != nil {
 		s.writeError(w, 0, err)
 		return
@@ -36,7 +36,7 @@ func (s *Server) handleSchedulesSave(w http.ResponseWriter, r *http.Request) {
 	verify := func(resp model.ManagementResponse, id model.RequestID) error {
 		return verifyScheduleCommit(resp, id, validatedSnap.Generation)
 	}
-	if _, _, err := m.commits.executeOneClick(r.Context(), oneClickCommitOptions{
+	applyResp, _, err := m.commits.executeOneClick(r.Context(), oneClickCommitOptions{
 		Scope:             "schedules",
 		PrepareAction:     model.ManagementPrepareSchedules,
 		Generation:        validatedSnap.Generation,
@@ -62,15 +62,26 @@ func (s *Server) handleSchedulesSave(w http.ResponseWriter, r *http.Request) {
 			m.applySent = true
 			m.mu.Unlock()
 		},
+		OnRejected: func(commitID model.RequestID) {
+			m.mu.Lock()
+			if m.commit != nil && m.commit.ID == commitID {
+				m.commit = nil
+				m.applySent = false
+			}
+			m.mu.Unlock()
+		},
 		VerifyPrepare: verify,
 		VerifyApply:   verify,
-	}); err != nil {
+	})
+	if err != nil {
 		s.writeError(w, 0, err)
 		return
 	}
 	m.mu.Lock()
-	m.commit = nil
-	m.applySent = false
+	if applyResp.Commit == nil || (m.commit != nil && m.commit.ID == applyResp.Commit.ID) {
+		m.commit = nil
+		m.applySent = false
+	}
 	m.mu.Unlock()
 
 	state, err := s.buildSchedulesState(r.Context())
@@ -121,6 +132,14 @@ func (m *schedulesModule) prepare(ctx context.Context, generation model.RuntimeG
 			m.applySent = false
 			m.mu.Unlock()
 		},
+		OnRejected: func(id model.RequestID) {
+			m.mu.Lock()
+			if m.commit != nil && m.commit.ID == id {
+				m.commit = nil
+				m.applySent = false
+			}
+			m.mu.Unlock()
+		},
 		Verify: func(resp model.ManagementResponse, id model.RequestID) error {
 			return verifyScheduleCommit(resp, id, snapshot.Generation)
 		},
@@ -168,6 +187,19 @@ func (s *Server) handleSchedulesApply(w http.ResponseWriter, r *http.Request) {
 			}
 			m.mu.Unlock()
 		},
+		OnRejected: func() {
+			m.mu.Lock()
+			if m.commit != nil && m.commit.ID == req.CommitID {
+				m.applySent = false
+				m.commit = &model.CommitStatus{
+					ID:                 req.CommitID,
+					Kind:               model.ManagementPrepareSchedules,
+					Phase:              model.CommitAccepted,
+					PreparedGeneration: req.Generation,
+				}
+			}
+			m.mu.Unlock()
+		},
 		Verify: func(resp model.ManagementResponse, id model.RequestID) error {
 			return verifyScheduleCommit(resp, id, req.Generation)
 		},
@@ -194,14 +226,30 @@ func (s *Server) handleSchedulesCommitQuery(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	m := s.schedules
-	response, err := m.commits.query(r.Context(), "schedules", req.CommitID, model.ManagementPrepareSchedules, "后台未返回匹配的日程提交回执", nil)
+	response, err := m.commits.query(r.Context(), "schedules", req.CommitID, model.ManagementPrepareSchedules, "后台未返回匹配的日程提交回执", func(resp model.ManagementResponse, id model.RequestID) error {
+		return verifyScheduleCommit(resp, id, "")
+	})
 	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
+		s.writeError(w, 0, err)
 		return
 	}
+	commitCopy := *response.Commit
 	m.mu.Lock()
-	copyCommit := *response.Commit
-	m.commit = &copyCommit
+	if m.commit != nil && m.commit.ID == req.CommitID {
+		preparedGen := m.commit.PreparedGeneration
+		sameGen := (preparedGen != "" && response.Generation == preparedGen) || (preparedGen == "" && response.Generation == m.generation)
+		if commitCopy.Phase == model.CommitUnknown && commitCopy.Kind == "" && !m.applySent &&
+			m.service != nil && m.service.Snapshot().Connected && sameGen {
+			// 同代活连接确认未发 Apply 的预备单在后台无记录，安全解锁孤儿占位。
+			m.commit = nil
+			m.applySent = false
+		} else {
+			if commitCopy.Phase == model.CommitAccepted && sameGen {
+				m.applySent = false
+			}
+			m.commit = &commitCopy
+		}
+	}
 	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, response)
 }
@@ -304,12 +352,13 @@ func verifyScheduleCommit(response model.ManagementResponse, id model.RequestID,
 		return err
 	}
 	c := response.Commit
-	if c == nil || c.ID != id || (c.Kind != "" && c.Kind != model.ManagementPrepareSchedules) ||
+	// 仅在查询态（expectedGen == ""）放行后台未登记的孤儿未知提交（CommitUnknown && Kind == ""）；
+	// Prepare / Apply 正式回执及任何非空错配 Kind 仍严格返回 502。
+	validKind := c != nil && (c.Kind == model.ManagementPrepareSchedules ||
+		(expectedGen == "" && c.Phase == model.CommitUnknown && c.Kind == ""))
+	if c == nil || c.ID != id || !validKind ||
 		(expectedGen != "" && c.PreparedGeneration != "" && c.PreparedGeneration != expectedGen) {
 		return &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "后台未返回匹配的日程提交回执"}
-	}
-	if c.Phase != model.CommitUnknown && c.Kind != model.ManagementPrepareSchedules {
-		return &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "日程提交类型回执不匹配"}
 	}
 	return nil
 }

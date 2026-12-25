@@ -18,35 +18,45 @@ func (s *Server) handleTargetsPrepare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if err := m.ensureDraftEditableLocked(req.Revision); err != nil {
+		m.mu.Unlock()
 		s.writeError(w, 0, err)
 		return
 	}
 	if req.Generation != m.generation {
+		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "expected_generation", message: "后台运行代已变更，草稿保留但不能直接提交，请刷新后再核对"})
 		return
 	}
 	if err := m.draft.Validate(); err != nil {
+		m.mu.Unlock()
 		s.writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	var encoded bytes.Buffer
+	if err := config.Encode(&encoded, *m.draft); err != nil {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	gen := m.generation
+	m.mu.Unlock()
+
 	current, err := m.service.ManagementSnapshot(r.Context())
 	if err != nil {
 		s.writeError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	if current.Generation != m.generation {
+	if current.Generation != gen {
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "expected_generation", message: "后台配置在编辑期间已变更，草稿已保留"})
 		return
 	}
-	var encoded bytes.Buffer
-	if err := config.Encode(&encoded, *m.draft); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	gen := m.generation
 	response, err := m.commits.prepare(r.Context(), commitPrepareOptions{
 		Scope:             "targets",
 		Action:            model.ManagementPrepareConfig,
@@ -59,6 +69,7 @@ func (s *Server) handleTargetsPrepare(w http.ResponseWriter, r *http.Request) {
 		InvalidReceiptMsg: "后台未返回有效的 accepted 预备回执",
 		BeforeSend: func(commitID model.RequestID) {
 			// 发送 Prepare 前先登记原 CommitID，防应答丢失时重复创建第二次提交。
+			m.mu.Lock()
 			m.commit = &model.CommitStatus{
 				ID:                 commitID,
 				Kind:               model.ManagementPrepareConfig,
@@ -66,6 +77,15 @@ func (s *Server) handleTargetsPrepare(w http.ResponseWriter, r *http.Request) {
 				PreparedGeneration: gen,
 			}
 			m.applySent = false
+			m.mu.Unlock()
+		},
+		OnRejected: func(commitID model.RequestID) {
+			m.mu.Lock()
+			if m.commit != nil && m.commit.ID == commitID {
+				m.commit = nil
+				m.applySent = false
+			}
+			m.mu.Unlock()
 		},
 		Verify: func(resp model.ManagementResponse, commitID model.RequestID) error {
 			if resp.Commit == nil || resp.Commit.ID != commitID || resp.Commit.Kind != model.ManagementPrepareConfig ||
@@ -80,9 +100,12 @@ func (s *Server) handleTargetsPrepare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	commitCopy := *response.Commit
+	m.mu.Lock()
 	m.commit = &commitCopy
 	m.revision++
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
+	view := m.viewLocked()
+	m.mu.Unlock()
+	s.writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handleTargetsCommitCancel(w http.ResponseWriter, r *http.Request) {
@@ -91,6 +114,10 @@ func (s *Server) handleTargetsCommitCancel(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.commit == nil {
@@ -117,15 +144,22 @@ func (s *Server) handleTargetsApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !req.Confirmed || m.commit == nil || m.applySent || m.commit.Phase != model.CommitAccepted ||
 		m.commit.ID != req.CommitID || m.commit.PreparedGeneration != m.generation || req.Generation != m.generation {
+		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "当前没有可应用的有效预备提交，请核对提交编号与确认状态"})
 		return
 	}
 	commitID := m.commit.ID
 	gen := m.generation
+	m.mu.Unlock()
+
 	response, synced, err := m.commits.apply(r.Context(), commitApplyOptions{
 		Scope:             "targets",
 		ExpectedKind:      model.ManagementPrepareConfig,
@@ -135,6 +169,7 @@ func (s *Server) handleTargetsApply(w http.ResponseWriter, r *http.Request) {
 		UnknownErrorMsg:   "应用结果未知，请查询原提交编号而非重试",
 		InvalidReceiptMsg: "后台未返回匹配的提交回执",
 		BeforeSend: func() {
+			m.mu.Lock()
 			m.applySent = true
 			m.commit = &model.CommitStatus{
 				ID:                 commitID,
@@ -142,6 +177,20 @@ func (s *Server) handleTargetsApply(w http.ResponseWriter, r *http.Request) {
 				Phase:              model.CommitUnknown,
 				PreparedGeneration: gen,
 			}
+			m.mu.Unlock()
+		},
+		OnRejected: func() {
+			m.mu.Lock()
+			if m.commit != nil && m.commit.ID == commitID {
+				m.applySent = false
+				m.commit = &model.CommitStatus{
+					ID:                 commitID,
+					Kind:               model.ManagementPrepareConfig,
+					Phase:              model.CommitAccepted,
+					PreparedGeneration: gen,
+				}
+			}
+			m.mu.Unlock()
 		},
 	})
 	if err != nil {
@@ -149,12 +198,15 @@ func (s *Server) handleTargetsApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	commitCopy := *response.Commit
+	m.mu.Lock()
 	m.commit = &commitCopy
 	if synced {
 		m.syncTargetsFromServiceLocked(&commitCopy)
 	}
 	m.revision++
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
+	view := m.viewLocked()
+	m.mu.Unlock()
+	s.writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handleTargetsCommitQuery(w http.ResponseWriter, r *http.Request) {
@@ -165,25 +217,67 @@ func (s *Server) handleTargetsCommitQuery(w http.ResponseWriter, r *http.Request
 		return
 	}
 	m := s.targets
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.commit == nil || req.CommitID != m.commit.ID {
+		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "commit_id", message: "只能查询本页面登记的原提交编号"})
 		return
 	}
-	response, err := m.commits.query(r.Context(), "targets", m.commit.ID, model.ManagementPrepareConfig, "后台未返回匹配的提交状态", nil)
+	commitID := m.commit.ID
+	preparedGen := m.commit.PreparedGeneration
+	localGen := m.generation
+	hadApplySent := m.applySent
+	m.mu.Unlock()
+
+	response, err := m.commits.query(r.Context(), "targets", commitID, model.ManagementPrepareConfig, "后台未返回匹配的提交状态", nil)
 	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
+		s.writeError(w, 0, err)
 		return
 	}
 	commitCopy := *response.Commit
-	m.commit = &commitCopy
-	if commitCopy.Saved != nil && *commitCopy.Saved && commitCopy.Effective != nil && *commitCopy.Effective && m.draft != nil {
-		if cloned, err := cloneFullConfig(*m.draft); err == nil {
-			m.base = cloned
+	sameGen := (preparedGen != "" && response.Generation == preparedGen) || (preparedGen == "" && response.Generation == localGen)
+	appliedEffective := commitCopy.Phase == model.CommitApplied ||
+		(commitCopy.Saved != nil && *commitCopy.Saved && commitCopy.Effective != nil && *commitCopy.Effective)
+	synced := false
+	if appliedEffective && m.service != nil && m.service.Snapshot().Connected {
+		if syncErr := m.service.HotReloadSync(r.Context()); syncErr == nil {
+			synced = true
+		} else {
+			slog.Warn("目标提交查询确认生效后刷新桌面快照失败", "commit_id", commitID, "error", syncErr)
 		}
 	}
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
+
+	m.mu.Lock()
+	if m.commit != nil && m.commit.ID == commitID {
+		if commitCopy.Phase == model.CommitUnknown && commitCopy.Kind == "" && !hadApplySent &&
+			m.service != nil && m.service.Snapshot().Connected && sameGen {
+			// 同代活连接确认未发 Apply 的预备单在后台无记录，安全解锁孤儿占位。
+			m.commit = nil
+			m.applySent = false
+			m.revision++
+		} else {
+			if commitCopy.Phase == model.CommitAccepted && sameGen {
+				m.applySent = false
+			}
+			m.commit = &commitCopy
+			if synced {
+				m.syncTargetsFromServiceLocked(&commitCopy)
+				m.revision++
+			} else if appliedEffective && m.draft != nil {
+				if cloned, cloneErr := cloneFullConfig(*m.draft); cloneErr == nil {
+					m.base = cloned
+				}
+			}
+		}
+	}
+	view := m.viewLocked()
+	m.mu.Unlock()
+	s.writeJSON(w, http.StatusOK, view)
 }
 
 // handleTargetsSave 一键保存目标主机、屏组与按需自动补充的输入方案（auto_schemes）：
@@ -200,13 +294,39 @@ func (s *Server) handleTargetsSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := s.targets
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.service == nil {
 		s.writeError(w, http.StatusServiceUnavailable, &apiError{status: http.StatusServiceUnavailable, code: model.CodeDaemonUnavailable, message: "共享后台服务不可用"})
 		return
 	}
-	if m.unresolvedLocked() {
+	// 在 opMu.TryLock() 之前经 previewMu 实时对账活动预览，严守 opMu 与 previewMu 互不嵌套。
+	if m.hasActivePreview(r.Context()) {
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:    http.StatusConflict,
+			code:      model.CodeBackendUnavailable,
+			retryable: true,
+			message:   "5 秒安全预览正在运行或状态未决，请等待恢复完成后再保存目标配置",
+		})
+		return
+	}
+	if !s.tryLockTargetsOp(w) {
+		return
+	}
+	defer m.opMu.Unlock()
+
+	m.mu.Lock()
+	if m.hasActivePreviewLocked() {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:    http.StatusConflict,
+			code:      model.CodeBackendUnavailable,
+			retryable: true,
+			message:   "5 秒安全预览正在运行或状态未决，请等待恢复完成后再保存目标配置",
+		})
+		return
+	}
+	unresolved := m.unresolvedLocked()
+	m.mu.Unlock()
+	if unresolved {
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未确认结果的提交，请先查询原提交编号"})
 		return
 	}
@@ -309,20 +429,61 @@ func (s *Server) handleTargetsSave(w http.ResponseWriter, r *http.Request) {
 		PrepareInvalidMsg: "后台未返回有效的预备提交回执",
 		ApplyInvalidMsg:   "后台未返回匹配的应用提交回执",
 		FailedFallbackMsg: "保存目标与屏组配置失败",
+		BeforePrepare: func(commitID model.RequestID) {
+			m.mu.Lock()
+			m.generation = snapshot.Generation
+			m.commit = &model.CommitStatus{
+				ID:                 commitID,
+				Kind:               model.ManagementPrepareConfig,
+				Phase:              model.CommitUnknown,
+				PreparedGeneration: snapshot.Generation,
+			}
+			m.applySent = false
+			m.mu.Unlock()
+		},
+		BeforeApply: func(commitID model.RequestID) {
+			m.mu.Lock()
+			m.applySent = true
+			m.mu.Unlock()
+		},
+		OnRejected: func(commitID model.RequestID) {
+			m.mu.Lock()
+			if m.commit != nil && m.commit.ID == commitID {
+				m.commit = nil
+				m.applySent = false
+			}
+			m.mu.Unlock()
+		},
 	})
 	if err != nil {
 		s.writeError(w, 0, err)
 		return
 	}
 	if synced {
+		m.mu.Lock()
 		m.syncTargetsFromServiceLocked(applyResp.Commit)
-	} else if loadErr := m.loadLocked(r.Context(), false); loadErr != nil {
-		slog.Warn("保存目标配置后回退加载快照失败", "error", loadErr)
+		m.commit = nil
+		m.applySent = false
+		m.revision++
+		view := m.viewLocked()
+		m.mu.Unlock()
+		s.writeJSON(w, http.StatusOK, view)
+		return
 	}
-	m.commit = nil
-	m.applySent = false
-	m.revision++
-	s.writeJSON(w, http.StatusOK, m.viewLocked())
+	// !synced 回退分支严格在 m.mu 锁外（opMu 内）执行 loadSnapshotData，避免持锁 IPC。
+	snapData, loadErr := m.loadSnapshotData(r.Context(), false)
+	m.mu.Lock()
+	if loadErr == nil {
+		m.applySnapshotLocked(snapData)
+	} else {
+		slog.Warn("保存目标配置后回退加载快照失败", "error", loadErr)
+		m.commit = nil
+		m.applySent = false
+		m.revision++
+	}
+	view := m.viewLocked()
+	m.mu.Unlock()
+	s.writeJSON(w, http.StatusOK, view)
 }
 
 func (m *targetsModule) syncTargetsFromServiceLocked(commit *model.CommitStatus) {
@@ -336,10 +497,16 @@ func (m *targetsModule) syncTargetsFromServiceLocked(commit *model.CommitStatus)
 				m.base = clonedBase
 			}
 		}
-		if newGen := m.service.ManagementGeneration(); newGen != "" {
+		newGen := m.service.ManagementGeneration()
+		if newGen == "" && commit != nil {
+			newGen = commit.EffectiveGeneration
+		}
+		if newGen != "" {
+			if (m.generation != "" && newGen != m.generation) ||
+				(m.previewGeneration != "" && newGen != m.previewGeneration) {
+				m.resetPreviewLocked()
+			}
 			m.generation = newGen
-		} else if commit != nil && commit.EffectiveGeneration != "" {
-			m.generation = commit.EffectiveGeneration
 		}
 		m.deviceGeneration = devGen
 	}

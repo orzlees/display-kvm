@@ -16,19 +16,23 @@ func (s *Server) handleRulesSave(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSON(w, r, documentJSONMaxBytes, &req) {
 		return
 	}
-	snapshot, _, _, err := s.rules.loadSnapshot(r.Context())
+	if s.targets.hasActivePreview(r.Context()) {
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:    http.StatusConflict,
+			code:      model.CodeBackendUnavailable,
+			retryable: true,
+			message:   "5 秒安全预览正在运行或状态未决，请等待恢复完成后再保存规则",
+		})
+		return
+	}
+	doc, snapshot, err := s.rules.validateDraft(r.Context(), req.Generation, req.Rules)
 	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
+		s.writeError(w, 0, err)
 		return
 	}
 	gen := req.Generation
 	if gen == "" {
 		gen = snapshot.Generation
-	}
-	doc, _, err := s.rules.validateDraft(r.Context(), gen, req.Rules)
-	if err != nil {
-		s.writeError(w, 0, err)
-		return
 	}
 	if _, _, err := s.rules.commits.executeOneClick(r.Context(), oneClickCommitOptions{
 		Scope:             "rules",

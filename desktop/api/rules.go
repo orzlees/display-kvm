@@ -138,9 +138,9 @@ func usbStateCapability(capabilities []model.EventCapability) (available bool, r
 }
 
 // validateRuleCapabilities 核验新增或修改后的事件规则与 USB 状态规则均具备真实平台能力：
-// 1. 未改动的旧规则允许保留或停用，防止能力临时缺失时无法停用历史规则；
-// 2. 正式开放 usb_present（含 true/false 即 usb_present 与 usb_absent）状态规则，
-//    要求 EventUSBAdded 和 EventUSBRemoved 均可用且所有 USB 筛选字段落在二者 FilterFields 交集中。
+//  1. 未改动的旧规则允许保留或停用，防止能力临时缺失时无法停用历史规则；
+//  2. 正式开放 usb_present（含 true/false 即 usb_present 与 usb_absent）状态规则，
+//     要求 EventUSBAdded 和 EventUSBRemoved 均可用且所有 USB 筛选字段落在二者 FilterFields 交集中。
 func validateRuleCapabilities(capabilities []model.EventCapability, existing, rules []automation.Rule) error {
 	usbAvail, usbReason, usbFields := usbStateCapability(capabilities)
 	usbFieldSet := make(map[string]bool, len(usbFields))
@@ -266,7 +266,7 @@ func (m *rulesModule) validateDraft(ctx context.Context, generation model.Runtim
 	if err != nil {
 		return nil, model.ManagementSnapshot{}, err
 	}
-	if generation != snapshot.Generation {
+	if generation != "" && generation != snapshot.Generation {
 		return nil, snapshot, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "generation", message: "后台运行代已变化，请刷新规则列表后重试"}
 	}
 	if !snapshot.RulesWritable {
