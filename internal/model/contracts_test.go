@@ -730,6 +730,7 @@ func TestManagementRequestActionMatrix(t *testing.T) {
 		model.ManagementHistoryUndo,
 		model.ManagementHistoryRestore,
 		model.ManagementHistorySetConfig,
+		model.ManagementSettingsSet,
 	}
 
 	noDataActions := []model.ManagementAction{
@@ -918,6 +919,131 @@ func TestResultCapabilityAndCommitStatusSafetySubsets(t *testing.T) {
 	} {
 		if err := okResp(bad); model.CodeOf(err) != model.CodeInvalidRequest {
 			t.Fatalf("%s 应拒绝: %v", name, err)
+		}
+	}
+}
+
+func TestManagementSettingsSetContracts(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	intPtr := func(i int) *int { return &i }
+	absTool := filepath.Join(t.TempDir(), "m1ddc")
+
+	// 1. 合法组合与 4 字段热键 JSON 往返
+	hotkeys := []model.ManagementHotkeyBinding{{
+		ID:          "hk-work",
+		Enabled:     true,
+		Accelerator: "Ctrl+Alt+1",
+		Action:      model.SwitchRequest{TargetID: "work", DisplayIDs: []model.DisplayID{"left"}},
+	}}
+	hkRaw, err := json.Marshal(hotkeys[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hkFields map[string]json.RawMessage
+	if err := json.Unmarshal(hkRaw, &hkFields); err != nil {
+		t.Fatal(err)
+	}
+	if len(hkFields) != 4 {
+		t.Fatalf("ManagementHotkeyBinding 必须保持 4 字段 JSON 同形: got=%s", hkRaw)
+	}
+	for _, key := range []string{"id", "enabled", "accelerator", "action"} {
+		if _, ok := hkFields[key]; !ok {
+			t.Fatalf("ManagementHotkeyBinding 缺少字段 %q: %s", key, hkRaw)
+		}
+	}
+	var hkRoundTrip model.ManagementHotkeyBinding
+	if err := json.Unmarshal(hkRaw, &hkRoundTrip); err != nil || !reflect.DeepEqual(hkRoundTrip, hotkeys[0]) {
+		t.Fatalf("ManagementHotkeyBinding JSON 往返不一致: got=%+v err=%v", hkRoundTrip, err)
+	}
+
+	valid := model.ManagementSettingsUpdateRequest{
+		Language:        strPtr("zh-CN"),
+		Theme:           strPtr("dark"),
+		Hotkeys:         &hotkeys,
+		HistoryMaxSteps: intPtr(20),
+		ToolPath:        strPtr(absTool),
+		BusctlPath:      strPtr(""),
+		UdevadmPath:     strPtr(""),
+		Source:          "desktop_settings",
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("合法 settings_set 组合应放行: %v", err)
+	}
+
+	// 2. 边界值：empty hotkeys []、theme ""、history_max_steps 0/50
+	emptyHK := []model.ManagementHotkeyBinding{}
+	for name, okReq := range map[string]model.ManagementSettingsUpdateRequest{
+		"empty hotkeys": {Hotkeys: &emptyHK},
+		"empty theme":   {Theme: strPtr("")},
+		"steps zero":    {HistoryMaxSteps: intPtr(0)},
+		"steps max":     {HistoryMaxSteps: intPtr(50)},
+		"lang system":   {Language: strPtr("system")},
+	} {
+		if err := okReq.Validate(); err != nil {
+			t.Fatalf("合法边界 %s 应放行: %v", name, err)
+		}
+	}
+
+	// 3. 负向校验矩阵
+	tooManyHK := make([]model.ManagementHotkeyBinding, 257)
+	for i := range tooManyHK {
+		tooManyHK[i] = model.ManagementHotkeyBinding{
+			ID:          fmt.Sprintf("hk-%d", i),
+			Enabled:     true,
+			Accelerator: fmt.Sprintf("Ctrl+Alt+%d", i),
+			Action:      model.SwitchRequest{TargetID: "work"},
+		}
+	}
+	dupHK := []model.ManagementHotkeyBinding{
+		{ID: "hk-dup", Enabled: true, Accelerator: "Ctrl+1", Action: model.SwitchRequest{TargetID: "work"}},
+		{ID: "hk-dup", Enabled: true, Accelerator: "Ctrl+2", Action: model.SwitchRequest{TargetID: "work"}},
+	}
+	presetIDHK := []model.ManagementHotkeyBinding{
+		{ID: "hk-1", Enabled: true, Accelerator: "Ctrl+1", Action: model.SwitchRequest{ID: "req-1", TargetID: "work"}},
+	}
+	badAccelHK := []model.ManagementHotkeyBinding{
+		{ID: "hk-1", Enabled: true, Accelerator: "Ctrl+1\n", Action: model.SwitchRequest{TargetID: "work"}},
+	}
+	emptyAccelHK := []model.ManagementHotkeyBinding{
+		{ID: "hk-1", Enabled: true, Accelerator: "   ", Action: model.SwitchRequest{TargetID: "work"}},
+	}
+	badTargetHK := []model.ManagementHotkeyBinding{
+		{ID: "hk-1", Enabled: true, Accelerator: "Ctrl+1", Action: model.SwitchRequest{TargetID: "../bad"}},
+	}
+	for name, badReq := range map[string]model.ManagementSettingsUpdateRequest{
+		"empty patch":        {},
+		"empty language":     {Language: strPtr("")},
+		"invalid language":   {Language: strPtr("fr")},
+		"invalid theme":      {Theme: strPtr("blue")},
+		"steps negative":     {HistoryMaxSteps: intPtr(-1)},
+		"steps over max":     {HistoryMaxSteps: intPtr(51)},
+		"relative tool path": {ToolPath: strPtr("relative/m1ddc")},
+		"padded busctl path": {BusctlPath: strPtr(" " + absTool)},
+		"ctrl udevadm path":  {UdevadmPath: strPtr(absTool + "\x00")},
+		"ctrl source":        {Language: strPtr("en"), Source: "bad\nsource"},
+		"too many hotkeys":   {Hotkeys: &tooManyHK},
+		"dup hotkey id":      {Hotkeys: &dupHK},
+		"preset action id":   {Hotkeys: &presetIDHK},
+		"ctrl accelerator":   {Hotkeys: &badAccelHK},
+		"empty accelerator":  {Hotkeys: &emptyAccelHK},
+		"invalid target id":  {Hotkeys: &badTargetHK},
+	} {
+		if err := badReq.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("非法请求 %s 应拒绝: %v", name, err)
+		}
+	}
+
+	// 4. 结果校验
+	if err := (model.ManagementSettingsUpdateResult{SettingsPath: absTool, HistoryMaxSteps: 10}).Validate(); err != nil {
+		t.Fatalf("合法结果应放行: %v", err)
+	}
+	for name, badRes := range map[string]model.ManagementSettingsUpdateResult{
+		"ctrl path":  {SettingsPath: absTool + "\n", HistoryMaxSteps: 10},
+		"steps low":  {SettingsPath: absTool, HistoryMaxSteps: -1},
+		"steps high": {SettingsPath: absTool, HistoryMaxSteps: 51},
+	} {
+		if err := badRes.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("非法结果 %s 应拒绝: %v", name, err)
 		}
 	}
 }

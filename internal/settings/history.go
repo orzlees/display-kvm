@@ -24,8 +24,13 @@ import (
 )
 
 const (
-	historyIndexVersion = 1
-	historyIndexName    = "index.json"
+	historyIndexVersion       = 1
+	historyIndexName          = "index.json"
+	historyLockName           = ".history.lock"
+	historyLockTimeout        = 3 * time.Second
+	historyReadLockTimeout    = 2 * time.Second
+	historyLockInitialBackoff = 10 * time.Millisecond
+	historyLockMaxBackoff     = 50 * time.Millisecond
 )
 
 var (
@@ -37,7 +42,53 @@ var (
 	canonicalHistoryPlatformPathFn = func(canonical string) (string, error) {
 		return canonical, nil
 	}
+	tryLockHistoryFileFn = tryLockHistoryFile
 )
+
+// acquireBucketLock 对目标历史桶目录内的 .history.lock 执行非阻塞指数退避排他加锁（10ms→50ms）。
+// 写路径传 create=true（受 caller ctx 及 3s 上限约束）；只读路径传 create=false（2s 上限且零建文件）。
+func (s *HistoryStore) acquireBucketLock(ctx context.Context, bucketHash, bucketDir string, create bool) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	timeout := historyReadLockTimeout
+	if create {
+		timeout = historyLockTimeout
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	wait := historyLockInitialBackoff
+	for {
+		unlock, busy, err := tryLockHistoryFileFn(s.configDir, bucketHash, bucketDir, create)
+		if err != nil {
+			return nil, err
+		}
+		if !busy {
+			return unlock, nil
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-lockCtx.Done():
+			timer.Stop()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, model.NewError(model.CodeTimeout, "等待配置历史跨进程锁超时", lockCtx.Err())
+		case <-timer.C:
+		}
+		wait *= 2
+		if wait > historyLockMaxBackoff {
+			wait = historyLockMaxBackoff
+		}
+	}
+}
 
 // HistoryEntry 描述单条持久化配置历史快照的元数据（按最新在前排序）。
 type HistoryEntry struct {
@@ -174,10 +225,16 @@ func (s *HistoryStore) Record(ctx context.Context, targetPath string, beforeDoc,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	bucketDir, err := ensurePrivateHistoryDir(s.configDir, historyPathHash(canonical))
+	bucketHash := historyPathHash(canonical)
+	bucketDir, err := ensurePrivateHistoryDir(s.configDir, bucketHash)
 	if err != nil {
 		return nil, false, err
 	}
+	unlock, err := s.acquireBucketLock(ctx, bucketHash, bucketDir, true)
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlock()
 	// 先读取并校验现有索引，再落盘新快照：
 	// 1. 索引权限/超限/I/O 错误可直接中止，避免遗留孤儿快照；
 	// 2. 索引损坏清扫孤儿快照时不会误删本次待记录的新快照文件。
@@ -251,13 +308,19 @@ func (s *HistoryStore) List(targetPath string) ([]HistoryEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	bucketDir, exists, err := verifyPrivateHistoryDirFn(s.configDir, historyPathHash(canonical))
+	bucketHash := historyPathHash(canonical)
+	bucketDir, exists, err := verifyPrivateHistoryDirFn(s.configDir, bucketHash)
 	if err != nil {
 		return nil, err
 	}
 	if !exists {
 		return []HistoryEntry{}, nil
 	}
+	unlock, err := s.acquireBucketLock(context.Background(), bucketHash, bucketDir, false)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	idx, err := s.readIndexTolerantLocked(bucketDir, canonical)
 	if err != nil {
 		return nil, err
@@ -282,13 +345,19 @@ func (s *HistoryStore) Load(targetPath, snapshotID string) (HistorySnapshot, err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	bucketDir, exists, err := verifyPrivateHistoryDirFn(s.configDir, historyPathHash(canonical))
+	bucketHash := historyPathHash(canonical)
+	bucketDir, exists, err := verifyPrivateHistoryDirFn(s.configDir, bucketHash)
 	if err != nil {
 		return HistorySnapshot{}, err
 	}
 	if !exists {
 		return HistorySnapshot{}, model.NewError(model.CodeNotFound, "指定的配置历史快照不存在", nil)
 	}
+	unlock, err := s.acquireBucketLock(context.Background(), bucketHash, bucketDir, false)
+	if err != nil {
+		return HistorySnapshot{}, err
+	}
+	defer unlock()
 	idx, err := s.readIndexTolerantLocked(bucketDir, canonical)
 	if err != nil {
 		return HistorySnapshot{}, err
@@ -316,13 +385,19 @@ func (s *HistoryStore) Latest(targetPath string) (HistorySnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	bucketDir, exists, err := verifyPrivateHistoryDirFn(s.configDir, historyPathHash(canonical))
+	bucketHash := historyPathHash(canonical)
+	bucketDir, exists, err := verifyPrivateHistoryDirFn(s.configDir, bucketHash)
 	if err != nil {
 		return HistorySnapshot{}, err
 	}
 	if !exists {
 		return HistorySnapshot{}, model.NewError(model.CodeNotFound, "没有可撤销的配置历史记录", nil)
 	}
+	unlock, err := s.acquireBucketLock(context.Background(), bucketHash, bucketDir, false)
+	if err != nil {
+		return HistorySnapshot{}, err
+	}
+	defer unlock()
 	idx, err := s.readIndexTolerantLocked(bucketDir, canonical)
 	if err != nil {
 		return HistorySnapshot{}, err
@@ -376,13 +451,19 @@ func (s *HistoryStore) Delete(ctx context.Context, targetPath, snapshotID string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	bucketDir, exists, err := verifyPrivateHistoryDirFn(s.configDir, historyPathHash(canonical))
+	bucketHash := historyPathHash(canonical)
+	bucketDir, exists, err := verifyPrivateHistoryDirFn(s.configDir, bucketHash)
 	if err != nil {
 		return err
 	}
 	if !exists {
 		return nil
 	}
+	unlock, err := s.acquireBucketLock(ctx, bucketHash, bucketDir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := os.Lstat(filepath.Join(bucketDir, historyIndexName)); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
@@ -435,13 +516,19 @@ func (s *HistoryStore) pruneCanonical(ctx context.Context, canonical string, max
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	bucketDir, exists, err := verifyPrivateHistoryDirFn(s.configDir, historyPathHash(canonical))
+	bucketHash := historyPathHash(canonical)
+	bucketDir, exists, err := verifyPrivateHistoryDirFn(s.configDir, bucketHash)
 	if err != nil {
 		return 0, err
 	}
 	if !exists {
 		return 0, nil
 	}
+	unlock, err := s.acquireBucketLock(ctx, bucketHash, bucketDir, true)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	if _, err := os.Lstat(filepath.Join(bucketDir, historyIndexName)); errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	} else if err != nil {

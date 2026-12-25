@@ -194,3 +194,70 @@ func atomicWritePrivateFile(ctx context.Context, path string, data []byte) error
 		return nil
 	})
 }
+
+func checkHistoryLockFileUnix(file *os.File, uid uint32) error {
+	info, err := file.Stat()
+	if err != nil {
+		return wrapManagedError("检查配置历史锁文件状态失败", err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	var statUID uint32
+	var nlink uint64
+	if ok {
+		statUID = stat.Uid
+		nlink = uint64(stat.Nlink)
+	}
+	if !ok || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 || statUID != uid || nlink != 1 {
+		cause := fmt.Errorf("ok=%t regular=%t mode=%#o uid=%d expectedUID=%d nlink=%d", ok, info.Mode().IsRegular(), info.Mode(), statUID, uid, nlink)
+		return model.NewError(model.CodePermissionDenied, "配置历史锁文件必须属于当前用户、单链接且权限为0600", cause)
+	}
+	current, err := os.Lstat(file.Name())
+	if err != nil {
+		return wrapManagedError("复核配置历史锁文件身份失败", err)
+	}
+	if !os.SameFile(info, current) || !current.Mode().IsRegular() || current.Mode()&os.ModeSymlink != 0 || !singleLink(current) || current.Mode().Perm() != 0o600 {
+		return model.NewError(model.CodePermissionDenied, "配置历史锁文件在持有期间已被替换", nil)
+	}
+	return nil
+}
+
+// tryLockHistoryFile 对历史桶目录内的 .history.lock 执行非阻塞排他加锁。
+// create=false 且锁文件或目录不存在时返回 (noop, false, nil)，确保只读路径零创建文件。
+func tryLockHistoryFile(_, _, bucketDir string, create bool) (func(), bool, error) {
+	lockPath := filepath.Join(bucketDir, historyLockName)
+	uid := uint32(os.Getuid())
+	flags := syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_CLOEXEC | syscall.O_NONBLOCK
+	mode := uint32(0)
+	if create {
+		flags |= syscall.O_CREAT
+		mode = 0o600
+	}
+	fd, err := syscall.Open(lockPath, flags, mode)
+	if err != nil {
+		if !create && errors.Is(err, syscall.ENOENT) {
+			return func() {}, false, nil
+		}
+		return nil, false, model.NewError(model.CodePermissionDenied, "无法安全打开配置历史锁文件", err)
+	}
+	file := os.NewFile(uintptr(fd), lockPath)
+	if err := checkHistoryLockFileUnix(file, uid); err != nil {
+		return nil, false, errors.Join(err, file.Close())
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		closeErr := file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			if closeErr != nil {
+				return nil, false, wrapManagedError("关闭配置历史锁文件失败", closeErr)
+			}
+			return nil, true, nil
+		}
+		return nil, false, errors.Join(model.NewError(model.CodeIO, "获取配置历史跨进程锁失败", err), closeErr)
+	}
+	if err := checkHistoryLockFileUnix(file, uid); err != nil {
+		return nil, false, errors.Join(err, file.Close())
+	}
+	return func() {
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = file.Close()
+	}, false, nil
+}

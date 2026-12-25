@@ -224,3 +224,102 @@ func atomicWritePrivateFile(ctx context.Context, path string, data []byte) error
 		return nil
 	})
 }
+
+func checkHistoryWindowsLockHandle(file *os.File, sid string) error {
+	info, err := file.Stat()
+	if err != nil {
+		return wrapManagedError("检查Windows配置历史锁文件状态失败", err)
+	}
+	if !info.Mode().IsRegular() {
+		return model.NewError(model.CodePermissionDenied, "配置历史锁文件必须是普通文件", nil)
+	}
+	if _, err := windowsSettingsHandleInfo(file, false); err != nil {
+		return err
+	}
+	aclErr := winsec.CheckHandleSecurity(syscall.Handle(file.Fd()), historyWindowsTempFileACLPolicy(sid))
+	runtime.KeepAlive(file)
+	if aclErr != nil {
+		return model.NewError(model.CodePermissionDenied, "配置历史锁文件不符合私有安全基线", aclErr)
+	}
+	current, err := os.Lstat(file.Name())
+	if err != nil || !singleLink(current) || !os.SameFile(info, current) {
+		return model.NewError(model.CodePermissionDenied, "配置历史锁文件在持有期间已被替换", err)
+	}
+	return nil
+}
+
+// tryLockHistoryFile 在 Windows 上复用 pinWindowsHistoryDirectories + historyWindowsTempFileACLPolicy
+// + winsec.TryLockFileExclusive 锁定历史桶内 .history.lock；绝不调用 checkSettingsLock。
+func tryLockHistoryFile(configDir, bucketHash, _ string, create bool) (unlock func(), busy bool, result error) {
+	pinnedDir, files, exists, err := pinWindowsHistoryDirectories(configDir, bucketHash, create)
+	if err != nil {
+		return nil, false, err
+	}
+	if !exists {
+		return func() {}, false, nil
+	}
+	var opened *os.File
+	defer func() {
+		result = errors.Join(result, closeWindowsSettingsDirectories(files))
+		if (result != nil || busy) && opened != nil {
+			result = errors.Join(result, opened.Close())
+			opened = nil
+		}
+	}()
+
+	sid, err := windowsSettingsSID()
+	if err != nil {
+		return nil, false, model.NewError(model.CodePermissionDenied, "获取当前用户SID失败", err)
+	}
+	var (
+		attributes  *syscall.SecurityAttributes
+		disposition uint32 = syscall.OPEN_EXISTING
+	)
+	if create {
+		var release func() error
+		attributes, release, err = winsec.PrivateSecurityAttributes(sid, false)
+		if err != nil {
+			return nil, false, windowsSettingsFailure("PrivateSecurityAttributes", err)
+		}
+		defer func() { result = errors.Join(result, release()) }()
+		disposition = syscall.OPEN_ALWAYS
+	}
+	lockPath := filepath.Join(pinnedDir, historyLockName)
+	name, err := syscall.UTF16PtrFromString(lockPath)
+	if err != nil {
+		return nil, false, err
+	}
+	handle, err := syscall.CreateFile(
+		name,
+		syscall.GENERIC_READ|syscall.GENERIC_WRITE|windowsSettingsReadControl,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
+		attributes,
+		disposition,
+		syscall.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if !create && (errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) || errors.Is(err, syscall.ERROR_PATH_NOT_FOUND)) {
+			return func() {}, false, nil
+		}
+		return nil, false, model.NewError(model.CodePermissionDenied, "无法安全打开Windows配置历史锁文件", windowsSettingsFailure("CreateFileW(历史锁)", err))
+	}
+	opened = os.NewFile(uintptr(handle), lockPath)
+	if err := checkHistoryWindowsLockHandle(opened, sid); err != nil {
+		return nil, false, err
+	}
+	lockErr := winsec.TryLockFileExclusive(syscall.Handle(opened.Fd()))
+	runtime.KeepAlive(opened)
+	if errors.Is(lockErr, windowsSettingsLockError) {
+		return nil, true, nil
+	}
+	if lockErr != nil {
+		return nil, false, model.NewError(model.CodeIO, "获取Windows配置历史跨进程锁失败", windowsSettingsFailure("LockFileEx", lockErr))
+	}
+	if err := checkHistoryWindowsLockHandle(opened, sid); err != nil {
+		return nil, false, err
+	}
+	lockedFile := opened
+	opened = nil
+	return func() { _ = lockedFile.Close() }, false, nil
+}

@@ -47,7 +47,9 @@ func (m *runtimeManager) handlePreviewStart(round *runtimeRound, request model.M
 	m.expireSessions()
 	if round.activePreview != "" {
 		m.mu.Unlock()
-		return response, model.NewError(model.CodeBackendUnavailable, "已有目标预览尚未完成恢复，请查询当前会话", nil)
+		err := model.NewError(model.CodeBackendUnavailable, "已有目标预览尚未完成恢复，请查询当前会话", nil)
+		err.Retryable = true
+		return response, err
 	}
 	if len(m.sessions) >= 32 {
 		m.mu.Unlock()
@@ -159,7 +161,9 @@ func (m *runtimeManager) ensureNoActivePreview(round *runtimeRound) error {
 	active := round.activePreview != ""
 	m.mu.Unlock()
 	if active {
-		return model.NewError(model.CodeBackendUnavailable, "正在执行限时输入预览，请等待预览恢复后再操作", nil)
+		err := model.NewError(model.CodeBackendUnavailable, "正在执行限时输入预览，请等待预览恢复后再操作", nil)
+		err.Retryable = true
+		return err
 	}
 	return nil
 }

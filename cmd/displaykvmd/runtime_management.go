@@ -122,6 +122,7 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 		request.Action != model.ManagementHistoryUndo &&
 		request.Action != model.ManagementHistoryRestore &&
 		request.Action != model.ManagementHistorySetConfig &&
+		request.Action != model.ManagementSettingsSet &&
 		request.ExpectedGeneration != round.generation {
 		m.mu.Unlock()
 		return response, managementError("expected_generation", "草稿运行代已过期，请重新读取后编辑")
@@ -169,6 +170,16 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 		return m.handleHistoryList(request, response)
 	case model.ManagementHistorySetConfig:
 		return m.handleHistorySetConfig(ctx, request, response)
+	case model.ManagementSettingsSet:
+		if request.SessionID != "" || request.CommitID != "" || request.Confirmed {
+			return response, managementError("data", "更新设置仅接受设置补丁参数")
+		}
+		res, err := m.updateSettings(ctx, request.Data)
+		if err != nil {
+			return response, err
+		}
+		response.Data, err = json.Marshal(res)
+		return response, err
 	default:
 		return response, model.NewError(model.CodeUnsupportedOperation, "不支持的管理动作", nil)
 	}
@@ -197,7 +208,9 @@ func (m *runtimeManager) handleShutdownLocked(round *runtimeRound, request model
 	// 正在应用配置提交落盘时拒绝打断，避免磁盘原子替换与运行代重建处于半途状态。
 	if m.applying {
 		slog.Warn("拒绝管理停机：正在执行配置提交落盘", "generation", round.generation)
-		return response, model.NewError(model.CodeBackendUnavailable, "正在应用配置提交落盘，暂不可停止后台，请稍后重试", nil)
+		err := model.NewError(model.CodeBackendUnavailable, "正在应用配置提交落盘，暂不可停止后台，请稍后重试", nil)
+		err.Retryable = true
+		return response, err
 	}
 	if m.shuttingDown {
 		return response, nil

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/orzlee/displayKvm/internal/automation"
@@ -311,5 +312,144 @@ func (m *runtimeManager) cleanLogs(raw json.RawMessage) (model.ManagementLogging
 		Dir:          dir,
 		RemovedFiles: cleanRes.RemovedFiles,
 		FreedBytes:   cleanRes.FreedBytes,
+	}, nil
+}
+
+func hotkeyBindingEqual(a, b settings.HotkeyBinding) bool {
+	return a.ID == b.ID &&
+		a.Enabled == b.Enabled &&
+		a.Accelerator == b.Accelerator &&
+		a.Action.ID == b.Action.ID &&
+		a.Action.TargetID == b.Action.TargetID &&
+		a.Action.GroupID == b.Action.GroupID &&
+		a.Action.TimeoutMillis == b.Action.TimeoutMillis &&
+		slices.Equal(a.Action.DisplayIDs, b.Action.DisplayIDs)
+}
+
+// updateSettings 通过守护进程唯一持有的 settings.json 写锁协同更新桌面与运行工具设置：
+// 1. 在线改动 Runtime 且存在 toolResolver 时强校 ValidateForService == activeRuntime，拒绝异路径或缺失路径；
+// 2. 按显式业务字段与 EffectiveHistoryMaxSteps 区分真实内容变更与步数变更，幂等请求不写入重复快照；
+// 3. 仅改步数不写快照仅裁剪，真实内容变更先快照后落盘（确认未保存回滚预存快照）并在步数变化时于落盘后裁剪。
+func (m *runtimeManager) updateSettings(ctx context.Context, raw json.RawMessage) (model.ManagementSettingsUpdateResult, error) {
+	var req model.ManagementSettingsUpdateRequest
+	if err := managementData(raw, &req); err != nil {
+		return model.ManagementSettingsUpdateResult{}, err
+	}
+	if err := req.Validate(); err != nil {
+		return model.ManagementSettingsUpdateResult{}, err
+	}
+
+	m.settingsMu.Lock()
+	defer m.settingsMu.Unlock()
+	if m.saveSettings == nil {
+		return model.ManagementSettingsUpdateResult{}, model.NewError(model.CodeBackendUnavailable, "后台未绑定可写完整配置存储，无法保存设置", nil)
+	}
+	beforeDoc := m.settingsSnapshot.Document
+	candidateDoc := beforeDoc
+	if req.Language != nil {
+		candidateDoc.Desktop.Language = *req.Language
+	}
+	if req.Theme != nil {
+		candidateDoc.Desktop.Theme = *req.Theme
+	}
+	if req.Hotkeys != nil {
+		converted := make([]settings.HotkeyBinding, len(*req.Hotkeys))
+		for i, hk := range *req.Hotkeys {
+			var displayIDs []model.DisplayID
+			if len(hk.Action.DisplayIDs) > 0 {
+				displayIDs = append([]model.DisplayID(nil), hk.Action.DisplayIDs...)
+			}
+			action := hk.Action
+			action.DisplayIDs = displayIDs
+			converted[i] = settings.HotkeyBinding{
+				ID:          hk.ID,
+				Enabled:     hk.Enabled,
+				Accelerator: hk.Accelerator,
+				Action:      action,
+			}
+		}
+		candidateDoc.Desktop.Hotkeys = converted
+	}
+	if req.HistoryMaxSteps != nil {
+		candidateDoc.SetHistoryMaxSteps(*req.HistoryMaxSteps)
+	}
+	if req.ToolPath != nil {
+		candidateDoc.Runtime.ToolPath = *req.ToolPath
+	}
+	if req.BusctlPath != nil {
+		candidateDoc.Runtime.BusctlPath = *req.BusctlPath
+	}
+	if req.UdevadmPath != nil {
+		candidateDoc.Runtime.UdevadmPath = *req.UdevadmPath
+	}
+	if err := candidateDoc.Validate(); err != nil {
+		return model.ManagementSettingsUpdateResult{}, err
+	}
+
+	runtimeChanged := candidateDoc.Runtime != beforeDoc.Runtime
+	if runtimeChanged && m.opts.toolResolver != (controltools.Resolver{}) {
+		resolved, resErr := candidateDoc.ValidateForService(m.opts.toolResolver)
+		if resErr != nil {
+			return model.ManagementSettingsUpdateResult{}, model.NewError(
+				model.CodeInvalidConfig,
+				"在线运行中不能将工具路径改为不可用或与当前后台实例不同的路径，请先停止后台服务后再修改工具路径并重启",
+				resErr,
+			)
+		}
+		activeRuntime := controltools.Paths{
+			ToolPath:    m.opts.toolPath,
+			BusctlPath:  m.opts.busctlPath,
+			UdevadmPath: m.opts.udevadmPath,
+		}
+		if resolved != activeRuntime {
+			return model.ManagementSettingsUpdateResult{}, model.NewError(
+				model.CodeInvalidConfig,
+				"在线运行中不能将工具路径改为与当前后台实例不同的路径，请先停止后台服务后再修改工具路径并重启",
+				nil,
+			)
+		}
+	}
+
+	contentChanged := candidateDoc.Desktop.Language != beforeDoc.Desktop.Language ||
+		candidateDoc.Desktop.Theme != beforeDoc.Desktop.Theme ||
+		!slices.EqualFunc(candidateDoc.Desktop.Hotkeys, beforeDoc.Desktop.Hotkeys, hotkeyBindingEqual) ||
+		runtimeChanged
+	maxStepsChanged := candidateDoc.EffectiveHistoryMaxSteps() != beforeDoc.EffectiveHistoryMaxSteps()
+	if !contentChanged && !maxStepsChanged {
+		return model.ManagementSettingsUpdateResult{
+			SettingsPath:    m.settingsSnapshot.Path,
+			HistoryMaxSteps: beforeDoc.EffectiveHistoryMaxSteps(),
+		}, nil
+	}
+
+	var preSnapshotID string
+	if contentChanged {
+		source := strings.TrimSpace(req.Source)
+		if source == "" {
+			source = "settings"
+		}
+		preSnapshotID = m.recordPreSaveSnapshotLocked(ctx, beforeDoc, candidateDoc, source)
+	}
+	result, err := m.saveSettings(ctx, candidateDoc, m.settingsSnapshot.Revision)
+	if err != nil || result.Saved == nil || !*result.Saved || result.Snapshot == nil {
+		if result.Saved != nil && !*result.Saved {
+			m.rollbackPreSaveSnapshotLocked(ctx, preSnapshotID)
+		}
+		if err != nil {
+			return model.ManagementSettingsUpdateResult{}, err
+		}
+		return model.ManagementSettingsUpdateResult{}, model.NewError(model.CodeIO, "设置保存结果未知，请重新读取核对", nil)
+	}
+	m.settingsSnapshot = *result.Snapshot
+
+	nextMaxSteps := candidateDoc.EffectiveHistoryMaxSteps()
+	if maxStepsChanged && m.historyStore != nil && m.settingsSnapshot.Path != "" {
+		if _, pruneErr := m.historyStore.Prune(ctx, m.settingsSnapshot.Path, nextMaxSteps); pruneErr != nil {
+			slog.Warn("协同更新设置后按新保留步数裁剪历史快照失败", "max_steps", nextMaxSteps, "error", pruneErr)
+		}
+	}
+	return model.ManagementSettingsUpdateResult{
+		SettingsPath:    m.settingsSnapshot.Path,
+		HistoryMaxSteps: nextMaxSteps,
 	}, nil
 }

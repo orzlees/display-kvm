@@ -1143,3 +1143,154 @@ func TestHistoryStoreRecordZeroMaxStepsSingleCanonicalization(t *testing.T) {
 		t.Fatalf("Record(maxSteps=0) 后历史列表应已清空: items=%+v err=%v", items, err)
 	}
 }
+
+func TestHistoryStoreCrossProcessLockConcurrencyAndReadOnlyNoCreate(t *testing.T) {
+	ctx := context.Background()
+	configDir := historyRealTempDir(t)
+	settingsPath := filepath.Join(historyRealTempDir(t), "settings.json")
+
+	storeA, err := NewHistoryStore(HistoryStoreOptions{ConfigDir: configDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeB, err := NewHistoryStore(HistoryStoreOptions{ConfigDir: configDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseDoc := unifiedFixture(t)
+	// 1. 双 HistoryStore 实例并发 Record/List/Delete/Prune（-race 下零损坏、零丢失索引格式）。
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			store := storeA
+			if id%2 == 1 {
+				store = storeB
+			}
+			for i := 0; i < 6; i++ {
+				before := baseDoc
+				after := baseDoc
+				if (id+i)%2 == 0 {
+					after.Desktop.Theme = "dark"
+				} else {
+					after.Desktop.Language = "en"
+				}
+				entry, recorded, recErr := store.Record(ctx, settingsPath, before, after, fmt.Sprintf("worker-%d", id), 10)
+				if recErr != nil {
+					errCh <- recErr
+					return
+				}
+				if _, listErr := store.List(settingsPath); listErr != nil {
+					errCh <- listErr
+					return
+				}
+				if recorded && entry != nil && i == 2 {
+					if delErr := store.Delete(ctx, settingsPath, entry.ID); delErr != nil {
+						errCh <- delErr
+						return
+					}
+				}
+				if i == 5 {
+					if _, pruneErr := store.Prune(ctx, settingsPath, 5); pruneErr != nil {
+						errCh <- pruneErr
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("双实例并发操作历史仓库失败: %v", e)
+	}
+
+	bucketDir, err := storeA.HistoryDir(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(bucketDir, historyLockName)
+	if _, err := os.Lstat(lockPath); err != nil {
+		t.Fatalf("写操作后应存在跨进程锁文件 %s: %v", lockPath, err)
+	}
+
+	// 2. 移除 .history.lock 后模拟“已有只读桶无锁文件”，List/Load/Latest 成功且零创建 .history.lock。
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	items, err := storeA.List(settingsPath)
+	if err != nil || len(items) == 0 {
+		t.Fatalf("无锁文件只读 List 应成功: items=%+v err=%v", items, err)
+	}
+	if _, err := storeA.Load(settingsPath, items[0].ID); err != nil {
+		t.Fatalf("无锁文件只读 Load 应成功: %v", err)
+	}
+	if _, err := storeA.Latest(settingsPath); err != nil {
+		t.Fatalf("无锁文件只读 Latest 应成功: %v", err)
+	}
+	if _, err := os.Lstat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("只读方法 List/Load/Latest 不得创建 .history.lock: err=%v", err)
+	}
+
+	// 3. 索引损坏清扫孤儿快照时仅清 *.json，绝不误删 .history.lock。
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orphanPath := filepath.Join(bucketDir, "snap-1700000000000-abcdef123456.json")
+	if err := os.WriteFile(orphanPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bucketDir, historyIndexName), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if swept, err := storeA.List(settingsPath); err != nil || len(swept) != 0 {
+		t.Fatalf("损坏索引重建 List 应成功并返回空: items=%+v err=%v", swept, err)
+	}
+	if _, err := os.Lstat(orphanPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("孤儿 *.json 快照应已被清扫: err=%v", err)
+	}
+	if _, err := os.Lstat(lockPath); err != nil {
+		t.Fatalf(".history.lock 不得被孤儿清扫误删: %v", err)
+	}
+
+	// 4. 锁持续繁忙且 ctx 已取消时应在 <50ms 内快速返回 context.Canceled。
+	origTryLock := tryLockHistoryFileFn
+	t.Cleanup(func() { tryLockHistoryFileFn = origTryLock })
+	tryLockHistoryFileFn = func(_, _, _ string, _ bool) (func(), bool, error) {
+		return nil, true, nil
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	docDark := baseDoc
+	docDark.Desktop.Theme = "dark"
+	_, _, lockErr := storeA.Record(canceledCtx, settingsPath, baseDoc, docDark, "cancel-test", 10)
+	elapsed := time.Since(start)
+	if !errors.Is(lockErr, context.Canceled) {
+		t.Fatalf("已取消 ctx 应返回 context.Canceled: got=%v", lockErr)
+	}
+	if elapsed >= 50*time.Millisecond {
+		t.Fatalf("已取消 ctx 应在 <50ms 内返回，实际 %v", elapsed)
+	}
+
+	// 5. 持锁繁忙时通过退避等待，锁释放后可正常返回。
+	var attempts int
+	tryLockHistoryFileFn = func(c, h, b string, cr bool) (func(), bool, error) {
+		attempts++
+		if attempts < 3 {
+			return nil, true, nil
+		}
+		return origTryLock(c, h, b, cr)
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if _, recorded, err := storeA.Record(waitCtx, settingsPath, baseDoc, docDark, "retry-test", 10); err != nil || !recorded {
+		t.Fatalf("退避重试后应成功加锁并记录快照: recorded=%v attempts=%d err=%v", recorded, attempts, err)
+	}
+	if attempts < 3 {
+		t.Fatalf("应触发退避重试: attempts=%d", attempts)
+	}
+}

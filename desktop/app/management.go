@@ -233,6 +233,19 @@ func (s *Service) DevicesSnapshot() []model.Device {
 	return append([]model.Device(nil), s.devices...)
 }
 
+// DevicesSnapshotState 返回当前已连接设备枚举快照副本及连接状态，
+// 区分“未连接”(nil, false) 与“已连接但真实枚举为 0 台显示器”([], true)。
+func (s *Service) DevicesSnapshotState() ([]model.Device, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.connected {
+		return nil, false
+	}
+	out := make([]model.Device, len(s.devices))
+	copy(out, s.devices)
+	return out, true
+}
+
 // ConfigSnapshot 返回当前已连接配置快照的深拷贝及本地代际，供工作台投影屏组成员与目标映射，
 // 避免调用方持有内部切片引用导致数据竞争或误改服务状态。
 func (s *Service) ConfigSnapshot() (config.Config, uint64, bool) {
@@ -584,3 +597,28 @@ func (s *Service) HistoryRestore(ctx context.Context, snapshotID string) (model.
 	return response, out, nil
 }
 
+// UpdateSettings 经由在线后台唯一 settings.json 写锁协同更新桌面与运行工具设置。
+func (s *Service) UpdateSettings(ctx context.Context, req model.ManagementSettingsUpdateRequest) (model.ManagementSettingsUpdateResult, error) {
+	if err := req.Validate(); err != nil {
+		return model.ManagementSettingsUpdateResult{}, err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return model.ManagementSettingsUpdateResult{}, err
+	}
+	response, err := s.Management(ctx, model.ManagementRequest{
+		Action: model.ManagementSettingsSet,
+		Data:   data,
+	})
+	if err != nil {
+		return model.ManagementSettingsUpdateResult{}, err
+	}
+	var out model.ManagementSettingsUpdateResult
+	if err := model.DecodeJSON(response.Data, &out); err != nil {
+		return model.ManagementSettingsUpdateResult{}, model.NewError(model.CodeInvalidRequest, "后台设置更新响应格式无效", err)
+	}
+	if err := out.Validate(); err != nil {
+		return model.ManagementSettingsUpdateResult{}, err
+	}
+	return out, nil
+}

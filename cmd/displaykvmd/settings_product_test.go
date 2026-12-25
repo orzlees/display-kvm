@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +14,7 @@ import (
 	"github.com/orzlee/displayKvm/internal/controltools"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
+	"github.com/orzlee/displayKvm/internal/switcher"
 )
 
 // 这些文件只用于验证定位及权限，不会执行。解析器使用注入的程序位置，
@@ -457,5 +460,259 @@ func TestSettingsProductReloadComparesResolvedTools(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSettingsSetOnlineCoordinatorAndGuards(t *testing.T) {
+	ctx := context.Background()
+	m, _, _, root, _ := managementFixture(t)
+	hStore, err := settings.NewHistoryStore(settings.HistoryStoreOptions{ConfigDir: filepath.Join(root, "history-cfg")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.historyStore = hStore
+	resolver, active := settingsProductTools(t, runtime.GOOS, filepath.Join(root, "bundle"))
+	m.opts.toolResolver = resolver
+	m.opts.toolPath, m.opts.busctlPath, m.opts.udevadmPath = active.ToolPath, active.BusctlPath, active.UdevadmPath
+	initDoc := m.settingsSnapshot.Document
+	initDoc.Runtime = active
+	managementSetDocument(t, m, initDoc)
+
+	callSettingsSet := func(patch model.ManagementSettingsUpdateRequest) (model.ManagementSettingsUpdateResult, error) {
+		raw, mErr := json.Marshal(patch)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		res, uErr := m.updateSettings(ctx, raw)
+		return res, uErr
+	}
+
+	strPtr := func(s string) *string { return &s }
+	intPtr := func(i int) *int { return &i }
+
+	// 1. 初始 Hotkeys 为 nil 时提交空切片 [] 视为无真实内容变更，不写重复快照。
+	emptyHotkeys := []model.ManagementHotkeyBinding{}
+	if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{Hotkeys: &emptyHotkeys}); err != nil {
+		t.Fatalf("初始空热键提交 [] 应幂等放行: %v", err)
+	}
+	if entries, err := hStore.List(m.opts.settingsPath); err != nil || len(entries) != 0 {
+		t.Fatalf("空热键 [] 对 nil 不应写入重复快照: entries=%+v err=%v", entries, err)
+	}
+
+	// 2. 正向协同保存语言、主题与热键（真实 settings.Writer 排他锁持有期）。
+	hotkeys := []model.ManagementHotkeyBinding{{
+		ID:          "hk-1",
+		Enabled:     true,
+		Accelerator: "Ctrl+Alt+1",
+		Action:      model.SwitchRequest{TargetID: "work"},
+	}}
+	res, err := callSettingsSet(model.ManagementSettingsUpdateRequest{
+		Language: strPtr("en"),
+		Theme:    strPtr("dark"),
+		Hotkeys:  &hotkeys,
+		Source:   "desktop_test",
+	})
+	if err != nil {
+		t.Fatalf("在线协同保存语言/主题/热键失败: %v", err)
+	}
+	if res.SettingsPath != m.opts.settingsPath || res.HistoryMaxSteps != settings.DefaultHistoryMaxSteps {
+		t.Fatalf("返回结果不符: %+v", res)
+	}
+	entries, err := hStore.List(m.opts.settingsPath)
+	if err != nil || len(entries) != 1 || entries[0].Source != "desktop_test" {
+		t.Fatalf("真实内容变更应记录 1 条预存快照: entries=%+v err=%v", entries, err)
+	}
+
+	// 3. 幂等无差异请求不写重复快照。
+	if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{
+		Language: strPtr("en"),
+		Theme:    strPtr("dark"),
+		Hotkeys:  &hotkeys,
+	}); err != nil {
+		t.Fatalf("幂等无差异请求应放行: %v", err)
+	}
+	if entries, err := hStore.List(m.opts.settingsPath); err != nil || len(entries) != 1 {
+		t.Fatalf("幂等无差异请求不得写入重复快照: entries=%+v err=%v", entries, err)
+	}
+
+	// 4. 在线改动 Runtime 为等价 activeRuntime 放行且 m.reload() 健康。
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{
+			ToolPath: strPtr(""),
+		}); err != nil {
+			t.Fatalf("在线清空回退等价默认 activeRuntime 应放行: %v", err)
+		}
+		if _, _, _, err := m.reload(); err != nil {
+			t.Fatalf("等价默认 activeRuntime 后 m.reload() 应正常: %v", err)
+		}
+
+		// 5. 在线改动 Runtime 为异路径或不存在路径必须拒绝返 CodeInvalidConfig，磁盘与历史零污染。
+		_, diffPaths := settingsProductTools(t, runtime.GOOS, filepath.Join(root, "other-tools"))
+		beforeBytes, err := os.ReadFile(m.opts.settingsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeEntries, err := hStore.List(m.opts.settingsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, badTool := range map[string]string{
+			"different":   diffPaths.ToolPath,
+			"nonexistent": filepath.Join(root, "does-not-exist-tool"),
+		} {
+			if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{ToolPath: strPtr(badTool)}); model.CodeOf(err) != model.CodeInvalidConfig {
+				t.Fatalf("在线 %s Runtime 路径应拒绝返 CodeInvalidConfig: got=%v", name, err)
+			}
+		}
+		afterBytes, err := os.ReadFile(m.opts.settingsPath)
+		if err != nil || !bytes.Equal(beforeBytes, afterBytes) {
+			t.Fatal("拒绝异/缺失 Runtime 路径不得修改磁盘文件")
+		}
+		afterEntries, err := hStore.List(m.opts.settingsPath)
+		if err != nil || len(afterEntries) != len(beforeEntries) {
+			t.Fatalf("拒绝异/缺失 Runtime 路径不得污染历史: before=%d after=%d err=%v", len(beforeEntries), len(afterEntries), err)
+		}
+		// 复核后续 m.reload() 与 history/undo 候选项读取 100% 正常。
+		if _, _, _, err := m.reload(); err != nil {
+			t.Fatalf("拒绝异路径后 m.reload() 应正常: %v", err)
+		}
+		if _, _, _, err := m.loadRollbackCandidate(ctx, true, ""); err != nil {
+			t.Fatalf("拒绝异路径后 loadRollbackCandidate(undo) 应正常: %v", err)
+		}
+
+		// 还原显式 activeRuntime 供后续用例验证。
+		if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{ToolPath: strPtr(active.ToolPath)}); err != nil {
+			t.Fatalf("还原显式 activeRuntime 失败: %v", err)
+		}
+	}
+
+	// 6. 非法热键目标引用由 candidateDoc.Validate 拒绝，磁盘与历史零污染。
+	badHotkeys := []model.ManagementHotkeyBinding{{
+		ID:          "hk-bad",
+		Enabled:     true,
+		Accelerator: "Ctrl+Alt+2",
+		Action:      model.SwitchRequest{TargetID: "no-such-target"},
+	}}
+	beforeBad, err := hStore.List(m.opts.settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{Hotkeys: &badHotkeys}); model.CodeOf(err) != model.CodeInvalidConfig {
+		t.Fatalf("非法热键目标引用应返回 CodeInvalidConfig: got=%v", err)
+	}
+	if afterBad, err := hStore.List(m.opts.settingsPath); err != nil || len(afterBad) != len(beforeBad) {
+		t.Fatalf("非法热键拒绝后不得写入历史: before=%d after=%d err=%v", len(beforeBad), len(afterBad), err)
+	}
+
+	// 7. 仅修改 history_max_steps 不写新快照，仅落盘并裁剪已有历史。
+	beforePrune, err := hStore.List(m.opts.settingsPath)
+	if err != nil || len(beforePrune) < 2 {
+		t.Fatalf("裁剪前置历史应至少有 2 条: got=%d err=%v", len(beforePrune), err)
+	}
+	resPrune, err := callSettingsSet(model.ManagementSettingsUpdateRequest{HistoryMaxSteps: intPtr(1)})
+	if err != nil || resPrune.HistoryMaxSteps != 1 {
+		t.Fatalf("仅改 history_max_steps 应成功: res=%+v err=%v", resPrune, err)
+	}
+	afterPrune, err := hStore.List(m.opts.settingsPath)
+	if err != nil || len(afterPrune) != 1 || afterPrune[0].ID != beforePrune[0].ID {
+		t.Fatalf("仅改步数不应写新快照而应裁剪旧条目: before=%+v after=%+v err=%v", beforePrune, afterPrune, err)
+	}
+
+	// 8. 组合改写内容与步数：先记录预存快照，落盘后按新上限裁剪。
+	if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{
+		Theme:           strPtr("light"),
+		HistoryMaxSteps: intPtr(1),
+	}); err != nil {
+		t.Fatalf("组合改写内容与步数应成功: %v", err)
+	}
+	afterCombo, err := hStore.List(m.opts.settingsPath)
+	if err != nil || len(afterCombo) != 1 || afterCombo[0].ID == afterPrune[0].ID {
+		t.Fatalf("组合改写应记录新快照并裁剪至 1 条: prev=%+v cur=%+v err=%v", afterPrune, afterCombo, err)
+	}
+
+	// 9. 保存确定性失败 (saved=false) 时必须回滚预存快照（先放宽步数上限避免驱逐原有条目）。
+	if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{HistoryMaxSteps: intPtr(5)}); err != nil {
+		t.Fatalf("放宽 history_max_steps 失败: %v", err)
+	}
+	origSave := m.saveSettings
+	m.saveSettings = func(context.Context, settings.Document, settings.Revision) (settings.SaveResult, error) {
+		saved := false
+		return settings.SaveResult{Saved: &saved}, errors.New("模拟落盘失败")
+	}
+	beforeFail, err := hStore.List(m.opts.settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{Theme: strPtr("system")}); err == nil {
+		t.Fatal("保存失败应返回错误")
+	}
+	m.saveSettings = origSave
+	afterFail, err := hStore.List(m.opts.settingsPath)
+	if err != nil || len(afterFail) != len(beforeFail) || (len(beforeFail) > 0 && afterFail[0].ID != beforeFail[0].ID) {
+		t.Fatalf("保存失败后必须回滚预存快照: before=%+v after=%+v err=%v", beforeFail, afterFail, err)
+	}
+}
+
+func TestTransientBusyErrorsAreRetryable(t *testing.T) {
+	m, cfg, _, _, physical := managementFixture(t)
+	queue, err := switcher.New(physical, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	round := &runtimeRound{
+		generation:    "run-busy-test",
+		life:          context.Background(),
+		queue:         queue,
+		activePreview: "session-active",
+	}
+	m.current = round
+
+	// 1. ensureNoActivePreview 瞬态互斥应置 Retryable=true。
+	err = m.ensureNoActivePreview(round)
+	var me *model.Error
+	if !errors.As(err, &me) || me.Code != model.CodeBackendUnavailable || !me.Retryable {
+		t.Fatalf("ensureNoActivePreview 应返回 CodeBackendUnavailable 且 Retryable=true: %#v", err)
+	}
+
+	// 2. handlePreviewStart 已有活动预览应置 Retryable=true。
+	previewPayload, _ := json.Marshal(model.ManagementPreviewStartData{Request: model.SwitchRequest{ID: "preview-req-1", TargetID: "work"}})
+	_, err = m.handlePreviewStart(round, model.ManagementRequest{
+		Action:             model.ManagementPreviewStart,
+		ExpectedGeneration: round.generation,
+		Data:               previewPayload,
+	}, model.ManagementResponse{Generation: round.generation})
+	me = nil
+	if !errors.As(err, &me) || me.Code != model.CodeBackendUnavailable || !me.Retryable {
+		t.Fatalf("handlePreviewStart 活动预览冲突应返回 Retryable=true: %#v", err)
+	}
+
+	// 3. handleShutdownLocked 正在应用提交应置 Retryable=true。
+	m.applying = true
+	m.mu.Lock()
+	_, err = m.handleShutdownLocked(round, model.ManagementRequest{Action: model.ManagementActionShutdown}, model.ManagementResponse{Generation: round.generation})
+	m.applying = false
+	me = nil
+	if !errors.As(err, &me) || me.Code != model.CodeBackendUnavailable || !me.Retryable {
+		t.Fatalf("handleShutdownLocked applying 互斥应返回 Retryable=true: %#v", err)
+	}
+
+	// 4. 非瞬态关停/换代必须保持 Retryable=false。
+	round.closing = true
+	m.mu.Lock()
+	_, err = m.handleShutdownLocked(round, model.ManagementRequest{Action: model.ManagementActionShutdown}, model.ManagementResponse{Generation: round.generation})
+	me = nil
+	if !errors.As(err, &me) || me.Code != model.CodeBackendUnavailable || me.Retryable {
+		t.Fatalf("handleShutdownLocked closing 非瞬态应保持 Retryable=false: %#v", err)
+	}
+	round.closing = false
+	m.current = nil
+	_, err = m.handlePreviewStart(round, model.ManagementRequest{
+		Action:             model.ManagementPreviewStart,
+		ExpectedGeneration: round.generation,
+		Data:               previewPayload,
+	}, model.ManagementResponse{Generation: round.generation})
+	me = nil
+	if !errors.As(err, &me) || me.Code != model.CodeBackendUnavailable || me.Retryable {
+		t.Fatalf("handlePreviewStart 运行代更换非瞬态应保持 Retryable=false: %#v", err)
 	}
 }

@@ -40,6 +40,7 @@ const (
 	ManagementHistoryUndo        ManagementAction = "history_undo"
 	ManagementHistoryRestore     ManagementAction = "history_restore"
 	ManagementHistorySetConfig   ManagementAction = "history_set_config"
+	ManagementSettingsSet        ManagementAction = "settings_set"
 )
 
 // Data的唯一线格式如下，所有字段由对应操作严格解码，不接受其他包裹层：
@@ -84,6 +85,8 @@ const (
 // 响应Commit为Applying状态（可查询CommitStatus等待Applied），Data为ManagementHistoryActionResult。
 // history_restore: ManagementHistoryRestoreRequest（含snapshot_id），不强制校验ExpectedGeneration，
 // 校验目标快照并原子落盘且触发全量热重载，响应Commit与Data同history_undo。
+// settings_set: ManagementSettingsUpdateRequest（至少含一项待更新指针字段），不强制校验ExpectedGeneration，
+// 由后台持唯一settings.json写锁协同落盘桌面与运行工具设置（在线改动Runtime须匹配activeRuntime），响应Data为ManagementSettingsUpdateResult。
 type ManagementRequest struct {
 	Action             ManagementAction  `json:"action"`
 	ExpectedGeneration RuntimeGeneration `json:"expected_generation,omitempty"`
@@ -204,7 +207,122 @@ const (
 	HistoryMinMaxSteps     = 0
 	HistoryMaxMaxSteps     = 50
 	HistoryDefaultMaxSteps = 10
+	maxManagementHotkeys   = 256
 )
+
+// ManagementHotkeyBinding 描述经由管理 IPC 传递的单条桌面全局快捷键绑定。
+// 与 settings.HotkeyBinding 保持 JSON 4 字段同形，避免 model 反向依赖 settings 包。
+type ManagementHotkeyBinding struct {
+	ID          string        `json:"id"`
+	Enabled     bool          `json:"enabled"`
+	Accelerator string        `json:"accelerator"`
+	Action      SwitchRequest `json:"action"`
+}
+
+// ManagementSettingsUpdateRequest 描述经由管理 IPC 协同更新的桌面与运行工具设置补丁。
+// 全部业务字段均采用指针以区分“未提交”与“显式置空/置零”。
+type ManagementSettingsUpdateRequest struct {
+	Language        *string                    `json:"language,omitempty"`
+	Theme           *string                    `json:"theme,omitempty"`
+	Hotkeys         *[]ManagementHotkeyBinding `json:"hotkeys,omitempty"`
+	HistoryMaxSteps *int                       `json:"history_max_steps,omitempty"`
+	ToolPath        *string                    `json:"tool_path,omitempty"`
+	BusctlPath      *string                    `json:"busctl_path,omitempty"`
+	UdevadmPath     *string                    `json:"udevadm_path,omitempty"`
+	Source          string                     `json:"source,omitempty"`
+}
+
+func (r ManagementSettingsUpdateRequest) Validate() error {
+	if r.Language == nil &&
+		r.Theme == nil &&
+		r.Hotkeys == nil &&
+		r.HistoryMaxSteps == nil &&
+		r.ToolPath == nil &&
+		r.BusctlPath == nil &&
+		r.UdevadmPath == nil {
+		return invalid("", "至少需要指定一项待更新的设置字段")
+	}
+	if r.Language != nil {
+		switch *r.Language {
+		case "system", "zh-CN", "en":
+		default:
+			return invalid("language", "桌面语言只接受system、zh-CN或en")
+		}
+	}
+	if r.Theme != nil {
+		switch *r.Theme {
+		case "", "system", "light", "dark":
+		default:
+			return invalid("theme", "桌面主题只接受system、light或dark")
+		}
+	}
+	if r.HistoryMaxSteps != nil {
+		if *r.HistoryMaxSteps < HistoryMinMaxSteps || *r.HistoryMaxSteps > HistoryMaxMaxSteps {
+			return invalid("history_max_steps", "配置历史保存步数必须在0至50之间")
+		}
+	}
+	if r.Hotkeys != nil {
+		hotkeys := *r.Hotkeys
+		if len(hotkeys) > maxManagementHotkeys {
+			return invalid("hotkeys", "快捷键绑定数量不能超过256")
+		}
+		seenIDs := make(map[string]bool, len(hotkeys))
+		for _, hk := range hotkeys {
+			if !ValidID(hk.ID) || seenIDs[hk.ID] {
+				return invalid("hotkeys.id", "快捷键绑定ID无效或重复")
+			}
+			seenIDs[hk.ID] = true
+			if strings.TrimSpace(hk.Accelerator) == "" || strings.ContainsAny(hk.Accelerator, "\x00\r\n\t") {
+				return invalid("hotkeys.accelerator", "快捷键不能为空且不能包含控制字符")
+			}
+			if hk.Action.ID != "" {
+				return invalid("hotkeys.action.id", "快捷键动作不能预置请求关联ID")
+			}
+			action := hk.Action
+			action.ID = "settings:hotkey:validation"
+			if err := action.Validate(); err != nil {
+				return invalid("hotkeys.action", "快捷键动作无效")
+			}
+		}
+	}
+	runtimePaths := []struct {
+		field string
+		value *string
+	}{
+		{field: "tool_path", value: r.ToolPath},
+		{field: "busctl_path", value: r.BusctlPath},
+		{field: "udevadm_path", value: r.UdevadmPath},
+	}
+	for _, item := range runtimePaths {
+		if item.value == nil || *item.value == "" {
+			continue
+		}
+		p := *item.value
+		if strings.TrimSpace(p) != p || strings.ContainsAny(p, "\x00\r\n") || !filepath.IsAbs(p) {
+			return invalid(item.field, "非空运行工具位置必须是有效绝对路径")
+		}
+	}
+	if strings.ContainsAny(r.Source, "\x00\r\n") {
+		return invalid("source", "设置变更来源不能包含控制字符")
+	}
+	return nil
+}
+
+// ManagementSettingsUpdateResult 描述 settings_set 协同落盘后的配置文件路径与生效历史步数。
+type ManagementSettingsUpdateResult struct {
+	SettingsPath    string `json:"settings_path,omitempty"`
+	HistoryMaxSteps int    `json:"history_max_steps"`
+}
+
+func (r ManagementSettingsUpdateResult) Validate() error {
+	if strings.ContainsAny(r.SettingsPath, "\x00\r\n") {
+		return invalid("settings_path", "配置文件路径不能包含控制字符")
+	}
+	if r.HistoryMaxSteps < HistoryMinMaxSteps || r.HistoryMaxSteps > HistoryMaxMaxSteps {
+		return invalid("history_max_steps", "配置历史保存步数必须在0至50之间")
+	}
+	return nil
+}
 
 // ManagementHistoryEntry 描述经由管理 IPC 传递的单条配置改动历史快照元数据。
 type ManagementHistoryEntry struct {
@@ -535,7 +653,8 @@ func (r ManagementRequest) Validate() error {
 	switch r.Action {
 	case ManagementSnapshotAction, ManagementCommitStatus, ManagementActionShutdown,
 		ManagementLoggingGet, ManagementLoggingSet, ManagementLoggingClean,
-		ManagementHistoryList, ManagementHistoryUndo, ManagementHistoryRestore, ManagementHistorySetConfig:
+		ManagementHistoryList, ManagementHistoryUndo, ManagementHistoryRestore, ManagementHistorySetConfig,
+		ManagementSettingsSet:
 	case ManagementDiagnose, ManagementCalibrationBegin, ManagementTrialBegin,
 		ManagementTrialStep, ManagementTrialStop, ManagementPrepareConfig,
 		ManagementPrepareRules, ManagementPrepareCalibration, ManagementApplyCommit,

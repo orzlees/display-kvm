@@ -21,21 +21,24 @@ import (
 // 此夹具仅提供后台应答边界；Service、发现配置、核心客户端、帧校验和连接
 // 失效均使用生产路径，不在页面或测试中重写桌面连接/门禁逻辑。
 type managementServer struct {
-	t           *testing.T
-	root        string
-	instance    *ipc.Instance
-	cfg         config.Config
-	mu                sync.Mutex
-	address           string
-	generation        model.RuntimeGeneration
-	failApply         bool
-	shutdownErr       error
-	shutdownCount     int
-	requests          []model.ManagementRequest
-	stepEntered chan struct{}
-	stepRelease chan struct{}
-	cancel      context.CancelFunc
-	done        chan error
+	t             *testing.T
+	root          string
+	instance      *ipc.Instance
+	cfg           config.Config
+	mu            sync.Mutex
+	address       string
+	generation    model.RuntimeGeneration
+	failApply     bool
+	shutdownErr   error
+	shutdownCount int
+	devices       []model.Device
+	devicesSet    bool
+	settingsErr   error
+	requests      []model.ManagementRequest
+	stepEntered   chan struct{}
+	stepRelease   chan struct{}
+	cancel        context.CancelFunc
+	done          chan error
 }
 
 func newManagementServer(t *testing.T) *managementServer {
@@ -114,7 +117,15 @@ func (s *managementServer) handle(ctx context.Context, request model.Request) mo
 	response := model.Response{Version: model.ProtocolVersion, ID: request.ID, Operation: request.Operation}
 	switch request.Operation {
 	case model.OperationEnumerate:
-		response.Devices = []model.Device{{BackendID: "physical", Name: "左屏", Identity: model.IdentityHints{Manufacturer: "ABC", Serial: "one"}}}
+		s.mu.Lock()
+		custom := s.devicesSet
+		devs := append([]model.Device(nil), s.devices...)
+		s.mu.Unlock()
+		if custom {
+			response.Devices = devs
+		} else {
+			response.Devices = []model.Device{{BackendID: "physical", Name: "左屏", Identity: model.IdentityHints{Manufacturer: "ABC", Serial: "one"}}}
+		}
 	case model.OperationManagementCapabilities:
 		response.Accepted = true
 	case model.OperationManagement:
@@ -184,6 +195,32 @@ func (s *managementServer) handle(ctx context.Context, request model.Request) mo
 				res.State = model.StateConfirmed
 			}
 			encoded, err := json.Marshal(res)
+			if err != nil {
+				response.Error = ipc.PublicError(err)
+				return response
+			}
+			management.Data = encoded
+		case model.ManagementSettingsSet:
+			s.mu.Lock()
+			stErr := s.settingsErr
+			s.mu.Unlock()
+			if stErr != nil {
+				response.Error = ipc.PublicError(stErr)
+				return response
+			}
+			var req model.ManagementSettingsUpdateRequest
+			if err := model.DecodeJSON(request.Management.Data, &req); err != nil {
+				response.Error = ipc.PublicError(err)
+				return response
+			}
+			steps := model.HistoryDefaultMaxSteps
+			if req.HistoryMaxSteps != nil {
+				steps = *req.HistoryMaxSteps
+			}
+			encoded, err := json.Marshal(model.ManagementSettingsUpdateResult{
+				SettingsPath:    filepath.Join(s.root, "settings.json"),
+				HistoryMaxSteps: steps,
+			})
 			if err != nil {
 				response.Error = ipc.PublicError(err)
 				return response
@@ -563,4 +600,85 @@ func TestManagementServiceStopDaemonAndRecoverableDisconnect(t *testing.T) {
 			t.Fatalf("旧版不支持应返回明确中文升级/手动停止提示，得到: %v", err)
 		}
 	})
+}
+
+func TestManagementServiceUpdateSettingsAndDevicesSnapshotState(t *testing.T) {
+	server := newManagementServer(t)
+	service := New(func() (Client, error) { return coreclient.Connect(server.root) })
+	defer service.Close()
+
+	// 1. 未连接时 DevicesSnapshotState 返回 (nil, false)。
+	if devs, ok := service.DevicesSnapshotState(); ok || devs != nil {
+		t.Fatalf("未连接时应返回 (nil, false)，实际 ok=%v devs=%+v", ok, devs)
+	}
+
+	// 2. 已连接但真实枚举为 0 台显示器时返回 non-nil []model.Device{} 与 true。
+	server.mu.Lock()
+	server.devicesSet = true
+	server.devices = []model.Device{}
+	server.mu.Unlock()
+	if err := service.Reconnect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if devs, ok := service.DevicesSnapshotState(); !ok || devs == nil || len(devs) != 0 {
+		t.Fatalf("已连接 0 设备应返回 ([], true)，实际 ok=%v devs=%#v", ok, devs)
+	}
+
+	// 3. 已连接且有 N 台设备时返回副本与 true。
+	server.mu.Lock()
+	server.devices = []model.Device{{BackendID: "p1", Name: "主屏"}}
+	server.mu.Unlock()
+	if err := service.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	devs, ok := service.DevicesSnapshotState()
+	if !ok || len(devs) != 1 || devs[0].BackendID != "p1" {
+		t.Fatalf("已连接 1 设备应返回副本与 true，实际 ok=%v devs=%+v", ok, devs)
+	}
+	devs[0].BackendID = "mutated"
+	if check, _ := service.DevicesSnapshotState(); check[0].BackendID != "p1" {
+		t.Fatalf("DevicesSnapshotState 必须返回独立副本，内部状态被污染: %+v", check)
+	}
+
+	// 4. UpdateSettings 正向透传与负向本地校验。
+	lang := "en"
+	steps := 12
+	res, err := service.UpdateSettings(context.Background(), model.ManagementSettingsUpdateRequest{
+		Language:        &lang,
+		HistoryMaxSteps: &steps,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings 正向调用失败: %v", err)
+	}
+	if res.SettingsPath == "" || res.HistoryMaxSteps != 12 {
+		t.Fatalf("UpdateSettings 返回值不符: %+v", res)
+	}
+	if _, err := service.UpdateSettings(context.Background(), model.ManagementSettingsUpdateRequest{}); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("空设置补丁应在本地拒绝: %v", err)
+	}
+
+	// 5. 共享 busy 期间 UpdateSettings 返回 ErrBusy。
+	server.mu.Lock()
+	server.stepEntered, server.stepRelease = make(chan struct{}), make(chan struct{})
+	server.mu.Unlock()
+	stepDone := make(chan error, 1)
+	go func() {
+		_, sErr := service.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementTrialStep,
+			ExpectedGeneration: "run-one",
+			SessionID:          "session-settings-busy",
+			Confirmed:          true,
+		})
+		stepDone <- sErr
+	}()
+	select {
+	case <-server.stepEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("未进入试切忙碌阶段")
+	}
+	if _, err := service.UpdateSettings(context.Background(), model.ManagementSettingsUpdateRequest{Language: &lang}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("忙碌期间 UpdateSettings 应返回 ErrBusy，实际: %v", err)
+	}
+	close(server.stepRelease)
+	<-stepDone
 }
