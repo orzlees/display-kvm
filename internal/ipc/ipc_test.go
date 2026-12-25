@@ -843,6 +843,26 @@ func TestPrivateRuntimeReadOnlyMissingDirChecksAncestors(t *testing.T) {
 	if _, err := LoadConfiguration(emptyConfig, sampleEndpoint); model.CodeOf(err) != model.CodeDaemonUnavailable {
 		t.Fatalf("DisplayKVM/runtime 缺失时应映射为 CodeDaemonUnavailable，实际: %v", err)
 	}
+
+	// 非 root 下父目录为 0000（os.Lstat 返回 EACCES）应归类为 CodePermissionDenied，而非 CodeIO/CodeDaemonUnavailable。
+	if os.Geteuid() != 0 {
+		lockedParent := filepath.Join(root, "locked")
+		if err := os.Mkdir(lockedParent, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedParent, 0000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedParent, 0700) })
+
+		lockedChild := filepath.Join(lockedParent, "cfg")
+		if _, _, err := privateRuntime(lockedChild, false); model.CodeOf(err) != model.CodePermissionDenied {
+			t.Fatalf("0000 父目录只读探测应返回 CodePermissionDenied，实际: %v", err)
+		}
+		if _, err := LoadConfiguration(lockedChild, sampleEndpoint); model.CodeOf(err) != model.CodePermissionDenied {
+			t.Fatalf("LoadConfiguration 遇 0000 父目录应透传 CodePermissionDenied，实际: %v", err)
+		}
+	}
 }
 
 func TestPrivatePublishSweepsStalePublicationsSafely(t *testing.T) {

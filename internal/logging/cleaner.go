@@ -71,11 +71,8 @@ func cleanDirAtWithLimit(dir string, fileBases []string, retentionDays, maxArchi
 	if err != nil {
 		return result, err
 	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 {
-		return result, fmt.Errorf("%w: %w: refusing to clean symlink directory %q", ErrUnsafePath, os.ErrPermission, dir)
-	}
-	if !dirInfo.IsDir() {
-		return result, fmt.Errorf("%w: %w: clean target %q is not a directory", ErrUnsafePath, os.ErrPermission, dir)
+	if err := verifyLogDir(dir, dirInfo, false); err != nil {
+		return result, err
 	}
 
 	entries, err := os.ReadDir(dir)

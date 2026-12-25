@@ -173,6 +173,27 @@ func TestCleanerSymlinkDirAndEdgeCases(t *testing.T) {
 		if _, err := os.Lstat(targetArchive); err != nil {
 			t.Fatalf("file inside symlink target dir should not be deleted: %v", err)
 		}
+
+		// 组/全局可写目录（如 0777）必须被 verifyLogDir 拒绝并返回 ErrUnsafePath。
+		worldWritableDir := filepath.Join(base, "world-writable")
+		if err := os.Mkdir(worldWritableDir, 0o700); err != nil {
+			t.Fatalf("Mkdir(world-writable) error: %v", err)
+		}
+		if err := os.Chmod(worldWritableDir, 0o777); err != nil {
+			t.Fatalf("Chmod(0777) error: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(worldWritableDir, 0o700) })
+		wwArchive := filepath.Join(worldWritableDir, "displaykvmd-20200101-000000.000.log")
+		if err := os.WriteFile(wwArchive, []byte("old"), 0o600); err != nil {
+			t.Fatalf("WriteFile(wwArchive) error: %v", err)
+		}
+		_ = os.Chtimes(wwArchive, old, old)
+		if _, err := CleanDir(worldWritableDir, []string{"displaykvmd"}, 7); !errors.Is(err, ErrUnsafePath) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("CleanDir(0777 dir) err = %v, want ErrUnsafePath and os.ErrPermission", err)
+		}
+		if _, err := os.Lstat(wwArchive); err != nil {
+			t.Fatalf("archive inside 0777 dir should not be deleted: %v", err)
+		}
 	}
 }
 

@@ -536,3 +536,30 @@ func TestRotatingWriterMaxArchivesAndRotateCooldown(t *testing.T) {
 	}
 	cw.mu.Unlock()
 }
+
+func TestRotatingWriterInvalidMaxBytesAndDirCollision(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := NewRotatingWriter(dir, "bad", 0); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewRotatingWriter(maxBytes=0) err = %v, want ErrInvalidConfig", err)
+	}
+
+	w, err := NewRotatingWriter(dir, "good", 1024)
+	if err != nil {
+		t.Fatalf("NewRotatingWriter() error: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	if err := w.Reconfigure(dir, "good", -1); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Reconfigure(maxBytes=-1) err = %v, want ErrInvalidConfig", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		collideDir := filepath.Join(dir, "collide.log")
+		if err := os.Mkdir(collideDir, 0o700); err != nil {
+			t.Fatalf("Mkdir(collide.log) error: %v", err)
+		}
+		if _, err := NewRotatingWriter(dir, "collide", 1024); !errors.Is(err, ErrUnsafePath) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("NewRotatingWriter(dir colliding with active log) err = %v, want ErrUnsafePath and os.ErrPermission", err)
+		}
+	}
+}

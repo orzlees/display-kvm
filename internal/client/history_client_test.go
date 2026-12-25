@@ -577,3 +577,55 @@ func TestClientHistoryInvalidDataAndMarshalWrap(t *testing.T) {
 		}
 	})
 }
+
+func TestClientHistoryPollRejectsMissingOrMismatchedCommitID(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		commit *model.CommitStatus
+	}{
+		{name: "nil-commit", commit: nil},
+		{
+			name: "mismatched-commit-id",
+			commit: &model.CommitStatus{
+				ID:    "history-other-id",
+				Kind:  model.ManagementHistoryUndo,
+				Phase: model.CommitApplying,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var polls atomic.Int32
+			cli := newMockManagementClient(t, func(_ context.Context, req model.ManagementRequest) model.Response {
+				switch req.Action {
+				case model.ManagementHistoryUndo:
+					return model.Response{Management: &model.ManagementResponse{
+						Generation: "run-1",
+						Commit: &model.CommitStatus{
+							ID:    "history-expected-1",
+							Kind:  model.ManagementHistoryUndo,
+							Phase: model.CommitApplying,
+						},
+						Data: testHistoryActionPayload(model.ManagementHistoryUndo, "history-expected-1"),
+					}}
+				case model.ManagementCommitStatus:
+					polls.Add(1)
+					return model.Response{Management: &model.ManagementResponse{
+						Generation: "run-1",
+						Commit:     tc.commit,
+					}}
+				default:
+					return model.Response{Error: model.NewError(model.CodeUnsupportedOperation, "unexpected", nil)}
+				}
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := cli.HistoryUndo(ctx); model.CodeOf(err) != model.CodeTransport {
+				t.Fatalf("缺失或错配 CommitID 应立即返回 CodeTransport: %v", err)
+			}
+			if polls.Load() != 1 {
+				t.Fatalf("缺失或错配 CommitID 应立即失败且不继续轮询: polls=%d", polls.Load())
+			}
+		})
+	}
+}

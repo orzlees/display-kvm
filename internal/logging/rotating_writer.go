@@ -95,7 +95,7 @@ func NewRotatingWriter(dir, fileBase string, maxBytes int64, opts ...RotatingWri
 		return nil, err
 	}
 	if maxBytes <= 0 {
-		return nil, fmt.Errorf("logging: maxBytes %d must be > 0", maxBytes)
+		return nil, fmt.Errorf("%w: maxBytes %d must be > 0", ErrInvalidConfig, maxBytes)
 	}
 
 	w := &RotatingWriter{
@@ -201,7 +201,7 @@ func (w *RotatingWriter) Reconfigure(dir, fileBase string, maxBytes int64) error
 		return err
 	}
 	if maxBytes <= 0 {
-		return fmt.Errorf("logging: maxBytes %d must be > 0", maxBytes)
+		return fmt.Errorf("%w: maxBytes %d must be > 0", ErrInvalidConfig, maxBytes)
 	}
 
 	w.mu.Lock()

@@ -654,6 +654,62 @@ func TestRedactTimeDurationErrorSemantics(t *testing.T) {
 	}
 }
 
+type jsonMarshalerError struct {
+	Msg    string
+	Secret string
+}
+
+func (e jsonMarshalerError) Error() string { return e.Msg }
+func (e jsonMarshalerError) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Msg    string `json:"msg"`
+		Secret string `json:"secret"`
+	}{Msg: e.Msg, Secret: e.Secret})
+}
+
+type textMarshalerError struct {
+	Msg    string
+	Secret string
+}
+
+func (e textMarshalerError) Error() string                { return e.Msg }
+func (e textMarshalerError) MarshalText() ([]byte, error) { return []byte(e.Secret), nil }
+
+func TestRedactEmbeddedAndMarshalerErrors(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(NewRedactHandler(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	logger.Info("errors",
+		"errs", []error{errors.New("io")},
+		"any_errs", []any{errors.New("timeout")},
+		"json_err", jsonMarshalerError{Msg: "rpc failed", Secret: "top-secret-json"},
+		"text_err", textMarshalerError{Msg: "parse failed", Secret: "top-secret-text"},
+	)
+
+	out := buf.String()
+	if strings.Contains(out, "top-secret-json") || strings.Contains(out, "top-secret-text") {
+		t.Fatalf("marshaler error leaked secret:\n%s", out)
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &parsed); err != nil {
+		t.Fatalf("invalid JSON (%v):\n%s", err, out)
+	}
+	errs, ok := parsed["errs"].([]any)
+	if !ok || len(errs) != 1 || errs[0] != "io" {
+		t.Fatalf("errs = %#v, want [\"io\"]", parsed["errs"])
+	}
+	anyErrs, ok := parsed["any_errs"].([]any)
+	if !ok || len(anyErrs) != 1 || anyErrs[0] != "timeout" {
+		t.Fatalf("any_errs = %#v, want [\"timeout\"]", parsed["any_errs"])
+	}
+	if parsed["json_err"] != "rpc failed" {
+		t.Fatalf("json_err = %#v, want \"rpc failed\"", parsed["json_err"])
+	}
+	if parsed["text_err"] != "parse failed" {
+		t.Fatalf("text_err = %#v, want \"parse failed\"", parsed["text_err"])
+	}
+}
+
 func TestRedactDepthLimit(t *testing.T) {
 	// 构造 20 层嵌套 map（超过 maxRedactDepth = 16）。
 	deep := map[string]any{"leaf": "deep-leaf-secret"}

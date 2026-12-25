@@ -46,7 +46,7 @@ func openAppendPrivateFile(path string) (*os.File, int64, error) {
 	flags := syscall.O_CREAT | syscall.O_APPEND | syscall.O_WRONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
 	fd, err := syscall.Open(path, flags, 0o600)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
 			return nil, 0, fmt.Errorf("%w: %w: open active log %q: %w", ErrUnsafePath, os.ErrPermission, path, err)
 		}
 		return nil, 0, err

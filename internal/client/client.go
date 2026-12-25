@@ -330,11 +330,12 @@ func (c *Client) settleHistoryAction(ctx context.Context, resp model.ManagementR
 			}
 			return result, err
 		}
-		if stResp.Commit != nil && stResp.Commit.ID == commit.ID {
-			commit = *stResp.Commit
-			if stResp.Generation != "" {
-				result.Generation = stResp.Generation
-			}
+		if stResp.Commit == nil || stResp.Commit.ID != commit.ID {
+			return result, model.NewError(model.CodeTransport, "后台未返回匹配的提交状态", nil)
+		}
+		commit = *stResp.Commit
+		if stResp.Generation != "" {
+			result.Generation = stResp.Generation
 		}
 	}
 }

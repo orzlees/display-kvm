@@ -2,6 +2,8 @@ package logging
 
 import (
 	"context"
+	"encoding"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -253,10 +255,20 @@ func redactGoValueWithStack(raw any, depth int, activePtrs map[uintptr]struct{})
 	}
 	if err, ok := raw.(error); ok {
 		s := err.Error()
-		if redacted := redactString(s); redacted != s {
+		redacted := redactString(s)
+		if redacted != s {
 			return redacted
 		}
-		return err
+		// 仅顶层且未实现 json.Marshaler/encoding.TextMarshaler 的 error 保留原对象（兼容 slog 原生 error 语义）；
+		// 容器内嵌 error（depth > 0）或自定义编组器须返回脱敏文本，防止 encoding/json 输出 "{}" 或直接序列化导出字段。
+		if depth == 0 {
+			if _, isJSON := raw.(json.Marshaler); !isJSON {
+				if _, isText := raw.(encoding.TextMarshaler); !isText {
+					return err
+				}
+			}
+		}
+		return redacted
 	}
 	// *url.URL 专有分支置于通用 fmt.Stringer 之前，先脱敏 userinfo 口令再走 redactString 处理查询参数。
 	if u, ok := raw.(*url.URL); ok {

@@ -11,6 +11,10 @@ import (
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
+func isPermissionOrLoopError(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)
+}
+
 func privateRuntime(configDirectory string, create bool) (directory string, release func() error, result error) {
 	if configDirectory == "" || !filepath.IsAbs(configDirectory) {
 		return "", nil, model.NewError(model.CodePermissionDenied, "配置目录必须是当前用户的绝对私有位置", nil)
@@ -36,7 +40,11 @@ func privateRuntime(configDirectory string, create bool) (directory string, rele
 			continue
 		}
 		if err != nil {
-			return "", nil, model.NewError(model.CodeIO, "检查配置父目录失败", err)
+			code := model.CodeIO
+			if isPermissionOrLoopError(err) {
+				code = model.CodePermissionDenied
+			}
+			return "", nil, model.NewError(code, "检查配置父目录失败", err)
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || (stat.Uid != uint32(os.Getuid()) && stat.Uid != 0) || (info.Mode().Perm()&0022 != 0 && !(stat.Uid == 0 && info.Mode()&os.ModeSticky != 0)) {
@@ -78,7 +86,11 @@ func privateRuntime(configDirectory string, create bool) (directory string, rele
 		}
 		info, err := os.Lstat(directory)
 		if err != nil {
-			return "", nil, model.NewError(model.CodeIO, "读取后台私有目录失败", err)
+			code := model.CodeIO
+			if isPermissionOrLoopError(err) {
+				code = model.CodePermissionDenied
+			}
+			return "", nil, model.NewError(code, "读取后台私有目录失败", err)
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0700 || stat.Uid != uint32(os.Getuid()) {
@@ -96,7 +108,7 @@ func openPrivate(path string, create bool) (*os.File, error) {
 	fd, err := syscall.Open(path, flags, 0600)
 	if err != nil {
 		code := model.CodeIO
-		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+		if isPermissionOrLoopError(err) {
 			code = model.CodePermissionDenied
 		}
 		return nil, model.NewError(code, "无法安全打开私有文件", err)
