@@ -72,7 +72,8 @@ func verifyPrivateHistoryDirUnix(configDir, bucketHash string) (string, bool, er
 	base := filepath.Clean(configDir)
 	uid := uint32(os.Getuid())
 	hasMissing := false
-	level := 0
+	// 层级对齐 Windows：0..2 为 DisplayKVM/history/<hash> 私有目录，3 起为 ConfigDir 及其祖先。
+	level := 3
 	for path := base; ; path = filepath.Dir(path) {
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -120,7 +121,8 @@ func ensurePrivateHistoryDir(configDir, bucketHash string) (string, error) {
 	base := filepath.Clean(configDir)
 	uid := uint32(os.Getuid())
 	var missing []string
-	level := 0
+	// 层级对齐 Windows：0..2 为 DisplayKVM/history/<hash> 私有目录，3 起为 ConfigDir 及其祖先。
+	level := 3
 	for path := base; ; path = filepath.Dir(path) {
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -139,7 +141,7 @@ func ensurePrivateHistoryDir(configDir, bucketHash string) (string, error) {
 		if err := os.Mkdir(missing[i], 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 			return "", wrapManagedError("创建配置历史基础目录失败", err)
 		}
-		if err := checkHistoryUnixPrivateDir(missing[i], uid, i); err != nil {
+		if err := checkHistoryUnixPrivateDir(missing[i], uid, 3+i); err != nil {
 			return "", err
 		}
 	}

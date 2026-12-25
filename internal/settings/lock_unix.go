@@ -83,7 +83,7 @@ func acquireSettingsLock(ctx context.Context, env Environment, target string) (*
 func checkSettingsLock(file *os.File) error {
 	info, err := file.Stat()
 	if err != nil {
-		return err
+		return wrapManagedError("检查内部配置锁状态失败", err)
 	}
 	uid := os.Getuid()
 	stat, ok := info.Sys().(*syscall.Stat_t)
@@ -119,7 +119,7 @@ func checkSettingsLockDirectories(path string, uid int) error {
 	for directory := lockDirectory; ; directory = filepath.Dir(directory) {
 		info, err := os.Lstat(directory)
 		if err != nil {
-			return err
+			return wrapManagedError("检查内部配置锁状态失败", err)
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		var statUID uint32
@@ -191,7 +191,7 @@ func privateSettingsDirectory(env Environment) (string, error) {
 		}
 		info, err := os.Lstat(missing[index])
 		if err != nil {
-			return "", err
+			return "", wrapManagedError("检查内部配置锁状态失败", err)
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		var statUID uint32
@@ -211,7 +211,7 @@ func privateSettingsDirectory(env Environment) (string, error) {
 		}
 		info, err := os.Lstat(directory)
 		if err != nil {
-			return "", err
+			return "", wrapManagedError("检查内部配置锁状态失败", err)
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		var statUID uint32

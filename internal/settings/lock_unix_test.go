@@ -354,3 +354,62 @@ func TestCheckSettingsLockRejectsWeakPermHardLinkAndReplacement(t *testing.T) {
 		t.Fatalf("孤立锁句柄 cause 应包含 nlink=0: %v", cause)
 	}
 }
+
+func TestCheckSettingsLockAndDirectoriesWrapOSErrors(t *testing.T) {
+	t.Run("closed-lock-file-wrapped", func(t *testing.T) {
+		root := unixRealTempDir(t)
+		lockPath := filepath.Join(root, "settings.json.lock")
+		file, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		err = checkSettingsLock(file)
+		var problem *model.Error
+		if !errors.As(err, &problem) {
+			t.Fatalf("错误类型应为 *model.Error: %v", err)
+		}
+		if problem.Code != model.CodeIO {
+			t.Fatalf("关闭句柄错误码应为 %s: got=%s err=%v", model.CodeIO, problem.Code, err)
+		}
+		if strings.Contains(problem.Message, root) || strings.Contains(problem.Message, lockPath) {
+			t.Fatalf("model.Error.Message 不得暴露宿主路径: %q", problem.Message)
+		}
+		if !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("包装后应保留 os.ErrClosed cause 链: %v", err)
+		}
+	})
+
+	if os.Geteuid() != 0 {
+		t.Run("unsearchable-lock-parent-wrapped", func(t *testing.T) {
+			root := unixRealTempDir(t)
+			parent := filepath.Join(root, "blocked-parent")
+			lockDir := filepath.Join(parent, "settings-locks")
+			if err := os.MkdirAll(lockDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(parent, 0000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(parent, 0700) })
+
+			lockPath := filepath.Join(lockDir, "settings.json.lock")
+			err := checkSettingsLockDirectories(lockPath, os.Getuid())
+			var problem *model.Error
+			if !errors.As(err, &problem) {
+				t.Fatalf("错误类型应为 *model.Error: %v", err)
+			}
+			if problem.Code != model.CodePermissionDenied {
+				t.Fatalf("无权限父目录错误码应为 %s: got=%s err=%v", model.CodePermissionDenied, problem.Code, err)
+			}
+			if strings.Contains(problem.Message, root) || strings.Contains(problem.Message, parent) || strings.Contains(problem.Message, lockDir) {
+				t.Fatalf("model.Error.Message 不得暴露宿主路径: %q", problem.Message)
+			}
+			if !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("包装后应保留 os.ErrPermission cause 链: %v", err)
+			}
+		})
+	}
+}

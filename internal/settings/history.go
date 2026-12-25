@@ -678,6 +678,13 @@ func resolveHistoryParentPath(parent string) (string, error) {
 	for {
 		resolved, err := filepath.EvalSymlinks(cur)
 		if err == nil {
+			info, statErr := os.Stat(resolved)
+			if statErr != nil {
+				return "", wrapManagedError("读取配置历史父目录状态失败", statErr)
+			}
+			if !info.IsDir() {
+				return "", model.NewError(model.CodePermissionDenied, "配置历史父路径必须是目录", fmt.Errorf("path=%q mode=%s", resolved, info.Mode()))
+			}
 			for i := len(missing) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, missing[i])
 			}

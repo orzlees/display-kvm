@@ -870,7 +870,7 @@ func TestHistoryStoreSecurityBaselineAndReadOnlyNoCreate(t *testing.T) {
 		t.Fatalf("不得自动 chmod 弱权限历史目录: info=%v err=%v", info, err)
 	}
 
-	// 3. 符号链接 ConfigDir 必须被拒绝。
+	// 3. 符号链接 ConfigDir 与不安全祖先必须被拒绝，且 cause 中 level >= 3（与私有目录 0..2 区分）。
 	realTarget := filepath.Join(historyRealTempDir(t), "real-cfg")
 	if err := os.Mkdir(realTarget, 0o700); err != nil {
 		t.Fatal(err)
@@ -883,8 +883,47 @@ func TestHistoryStoreSecurityBaselineAndReadOnlyNoCreate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := linkStore.Record(ctx, settingsPath, doc0, doc1, "desktop", 10); model.CodeOf(err) != model.CodePermissionDenied {
+	_, _, err = linkStore.Record(ctx, settingsPath, doc0, doc1, "desktop", 10)
+	var linkErr *model.Error
+	if !errors.As(err, &linkErr) || linkErr.Code != model.CodePermissionDenied {
 		t.Fatalf("软链 ConfigDir 应被拒绝: %v", err)
+	}
+	if strings.Contains(linkErr.Message, linkCfg) || strings.Contains(linkErr.Message, realTarget) {
+		t.Fatalf("软链 ConfigDir 错误 Message 不得暴露宿主路径: %q", linkErr.Message)
+	}
+	if cause := errors.Unwrap(linkErr); cause == nil || !strings.Contains(cause.Error(), "level=3") {
+		t.Fatalf("ConfigDir 拒绝 cause 应记录 level=3（与私有目录 0..2 区分）: %v", cause)
+	}
+	// 验证 verifyPrivateHistoryDirUnix 与 ensurePrivateHistoryDir 对 ConfigDir 父祖先均报 level=4。
+	unsafeAncestorRoot := historyRealTempDir(t)
+	unsafeAncestor := filepath.Join(unsafeAncestorRoot, "unsafe-ancestor")
+	if err := os.Mkdir(unsafeAncestor, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unsafeAncestor, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unsafeAncestor, 0o700) })
+	nestedCfg := filepath.Join(unsafeAncestor, "cfg")
+	ancestorStore, err := NewHistoryStore(HistoryStoreOptions{ConfigDir: nestedCfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, op := range map[string]func() error{
+		"List":   func() error { _, e := ancestorStore.List(settingsPath); return e },
+		"Record": func() error { _, _, e := ancestorStore.Record(ctx, settingsPath, doc0, doc1, "desktop", 10); return e },
+	} {
+		opErr := op()
+		var verr *model.Error
+		if !errors.As(opErr, &verr) || verr.Code != model.CodePermissionDenied {
+			t.Fatalf("%s 对不安全祖先应返回 CodePermissionDenied: %v", name, opErr)
+		}
+		if strings.Contains(verr.Message, unsafeAncestor) || strings.Contains(verr.Message, nestedCfg) {
+			t.Fatalf("%s 错误 Message 不得暴露宿主路径: %q", name, verr.Message)
+		}
+		if cause := errors.Unwrap(verr); cause == nil || !strings.Contains(cause.Error(), "level=4") {
+			t.Fatalf("%s 对 ConfigDir 父祖先拒绝 cause 应记录 level=4: %v", name, cause)
+		}
 	}
 
 	// 4. 原子写目标为软链或硬链时必须拒绝且不篡改目标文件。
@@ -1032,7 +1071,24 @@ func TestCanonicalHistoryTargetPathAndDarwinAPFSAliases(t *testing.T) {
 		}
 	}
 
-	// 5. 空路径与控制字符拒绝。
+	// 5. 父路径为普通文件时必须报 CodePermissionDenied 且 Message 不露宿主路径。
+	regularParent := filepath.Join(root, "parent-is-file")
+	if err := os.WriteFile(regularParent, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, fileParentErr := store.HistoryDir(filepath.Join(regularParent, "settings.json"))
+	var fpErr *model.Error
+	if !errors.As(fileParentErr, &fpErr) || fpErr.Code != model.CodePermissionDenied {
+		t.Fatalf("父路径为普通文件应报 CodePermissionDenied: %v", fileParentErr)
+	}
+	if strings.Contains(fpErr.Message, root) || strings.Contains(fpErr.Message, regularParent) {
+		t.Fatalf("父路径为普通文件错误 Message 不得暴露宿主路径: %q", fpErr.Message)
+	}
+	if errors.Unwrap(fpErr) == nil {
+		t.Fatalf("父路径为普通文件应保留进程内 cause: %v", fileParentErr)
+	}
+
+	// 6. 空路径与控制字符拒绝。
 	for _, bad := range []string{"", "   ", filepath.Join(root, "a\x00b.json"), filepath.Join(root, "a\nb.json")} {
 		if _, err := store.HistoryDir(bad); model.CodeOf(err) != model.CodeInvalidRequest {
 			t.Fatalf("非法路径 %q 应报 CodeInvalidRequest: %v", bad, err)
