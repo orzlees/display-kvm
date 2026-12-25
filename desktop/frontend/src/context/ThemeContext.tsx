@@ -8,15 +8,20 @@ import {
   useRef,
   useState,
 } from 'react';
-import { ApiError, api } from '../lib/api';
+import { api, toApiError } from '../lib/api';
 import type { ResolvedTheme, ThemePreference } from '../types/api';
 import { useToastActions } from './ToastContext';
 
 const THEME_STORAGE_KEY = 'displaykvm-theme';
 
 function getSystemDark(): boolean {
-  if (typeof window === 'undefined' || !window.matchMedia) return false;
-  return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return Boolean(window.matchMedia('(prefers-color-scheme: dark)')?.matches);
+}
+
+function getInitialPlatform(): string {
+  if (typeof document === 'undefined') return '';
+  return (document.documentElement.dataset.platform ?? '').trim().toLowerCase();
 }
 
 export function normalizeTheme(raw: unknown): ThemePreference {
@@ -30,10 +35,21 @@ function resolveEffectiveTheme(pref: ThemePreference, systemDark: boolean): Reso
   return systemDark ? 'dark' : 'light';
 }
 
-function applyThemeToDOM(pref: ThemePreference, resolved: ResolvedTheme): void {
+function shouldEnableMica(platform: string, resolved: ResolvedTheme, systemDark: boolean): boolean {
+  // 仅 Windows 11 且解析主题与系统浅/深外观同向时开启 Mica 透明材质，避免显式反色对比度坍塌。
+  const systemTheme: ResolvedTheme = systemDark ? 'dark' : 'light';
+  return platform === 'windows' && resolved === systemTheme;
+}
+
+function applyThemeToDOM(
+  pref: ThemePreference,
+  resolved: ResolvedTheme,
+  micaEnabled: boolean,
+): void {
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.theme = resolved;
     document.documentElement.style.colorScheme = resolved;
+    document.documentElement.dataset.mica = micaEnabled ? 'true' : 'false';
   }
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, pref);
@@ -50,7 +66,8 @@ export interface ThemeContextValue {
 
 export interface ThemeSyncContextValue {
   syncThemePreference: (raw: unknown) => void;
-  syncSystemDark: (dark: boolean) => void;
+  syncSystemDark: (dark: unknown) => void;
+  syncPlatform: (platform: string) => void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
@@ -63,6 +80,7 @@ export interface ThemeProviderProps {
 export function ThemeProvider({ children }: ThemeProviderProps) {
   const { toast } = useToastActions();
   const [systemDark, setSystemDark] = useState<boolean>(getSystemDark);
+  const [platform, setPlatform] = useState<string>(getInitialPlatform);
   const [theme, setThemeState] = useState<ThemePreference>(() => {
     try {
       return normalizeTheme(window.localStorage.getItem(THEME_STORAGE_KEY));
@@ -77,27 +95,46 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
     () => resolveEffectiveTheme(theme, systemDark),
     [theme, systemDark],
   );
+  const micaEnabled = useMemo(
+    () => shouldEnableMica(platform, resolvedTheme, systemDark),
+    [platform, resolvedTheme, systemDark],
+  );
 
-  // 同步 HTML data-theme 与 localStorage
+  // 同步 HTML data-theme / data-mica 与 localStorage（保留既有 data-platform 兼容 AppShell 与单测）
   useEffect(() => {
-    applyThemeToDOM(theme, resolvedTheme);
-  }, [theme, resolvedTheme]);
+    applyThemeToDOM(theme, resolvedTheme, micaEnabled);
+  }, [theme, resolvedTheme, micaEnabled]);
 
-  // 监听操作系统浅/深主题变化
+  // 监听操作系统浅/深主题变化，无 matchMedia 桩时安全降级并成对解绑监听
   useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (!mq || typeof mq.addEventListener !== 'function') return;
     const handler = (ev: MediaQueryListEvent) => setSystemDark(ev.matches);
-    mq.addEventListener?.('change', handler);
-    return () => mq.removeEventListener?.('change', handler);
+    mq.addEventListener('change', handler);
+    return () => {
+      mq.removeEventListener?.('change', handler);
+    };
   }, []);
 
   const syncThemePreference = useCallback((raw: unknown) => {
     setThemeState(normalizeTheme(raw));
   }, []);
 
-  const syncSystemDark = useCallback((dark: boolean) => {
+  const syncSystemDark = useCallback((dark: unknown) => {
+    // 缺字段或非布尔值绝不强转覆写既有 matchMedia 兜底值
+    if (typeof dark !== 'boolean') return;
     setSystemDark(dark);
+  }, []);
+
+  const syncPlatform = useCallback((nextPlatform: string) => {
+    if (typeof nextPlatform !== 'string') return;
+    const normalized = nextPlatform.trim().toLowerCase();
+    if (!normalized) return;
+    setPlatform(normalized);
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.platform = normalized;
+    }
   }, []);
 
   const setTheme = useCallback(
@@ -108,8 +145,7 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
         await api.updateSettings({ theme: nextTheme });
       } catch (err) {
         setThemeState(prevTheme);
-        const apiErr =
-          err instanceof ApiError ? err : new ApiError(0, { code: 'internal', error: String(err) });
+        const apiErr = toApiError(err);
         toast({ title: apiErr.message, tone: 'danger' });
         throw apiErr;
       }
@@ -123,8 +159,8 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
   );
 
   const syncValue = useMemo<ThemeSyncContextValue>(
-    () => ({ syncThemePreference, syncSystemDark }),
-    [syncThemePreference, syncSystemDark],
+    () => ({ syncThemePreference, syncSystemDark, syncPlatform }),
+    [syncThemePreference, syncSystemDark, syncPlatform],
   );
 
   return (

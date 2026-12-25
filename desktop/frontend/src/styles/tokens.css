@@ -1,13 +1,14 @@
 /* Refined Native Desktop Hardware Console Design Tokens
  * 非 Windows 平台表面底色严格与 Wails 原生窗口底色对齐（Light #F5F5F7 / Dark #141518），避免首帧与主题切换色差；
- * Windows 11 Mica 模式下通过 :root[data-platform="windows"] 透出系统材质，同时维持卡片与文字高对比度。
+ * Windows 11 Mica 仅在系统主题与解析主题同向（data-platform="windows" 且 data-mica="true"）时透出系统材质，
+ * 显式反色主题回落实底表面色，避免浅字透浅底或深字透深底导致对比度坍塌。
  */
 
 :root,
 :root[data-theme="light"] {
-  /* Surfaces: 清晰拉开 canvas / sidebar / card / elevated 四个层级 */
-  --bg-app: #f3f4f7;
-  --bg-header: #f3f4f7;
+  /* Surfaces: 清晰拉开 canvas / sidebar / card / elevated 四个层级，并对齐宿主 Light #F5F5F7 */
+  --bg-app: #f5f5f7;
+  --bg-header: #f5f5f7;
   --bg-sidebar: #e9ebf0;
   --bg-surface: #ffffff;
   --bg-surface-elevated: #ffffff;
@@ -21,10 +22,10 @@
   --text-tooltip: #f7f8fb;
   --border-tooltip: rgba(255, 255, 255, 0.12);
 
-  /* Ink / Typography */
+  /* Ink / Typography（--text-tertiary 相对白底/canvas/sidebar/control 均 >= 5.06:1 AA） */
   --text-primary: #12151c;
   --text-secondary: #4e5563;
-  --text-tertiary: #757e8f;
+  --text-tertiary: #5b6373;
   --text-inverse: #ffffff;
 
   /* Hairline Borders */
@@ -36,6 +37,8 @@
   --accent: #0a66e6;
   --accent-hover: #0857c5;
   --accent-active: #0649a6;
+  --accent-solid: #0a66e6;
+  --accent-solid-hover: #0857c5;
   --accent-soft: rgba(10, 102, 230, 0.11);
   --accent-border: rgba(10, 102, 230, 0.3);
 
@@ -52,6 +55,7 @@
 
   --danger: #dc2626;
   --danger-hover: #b91c1c;
+  --danger-text: var(--danger);
   --danger-dot: #ef4444;
   --danger-soft: rgba(220, 38, 38, 0.11);
   --danger-border: rgba(220, 38, 38, 0.28);
@@ -95,9 +99,9 @@
 }
 
 :root[data-theme="dark"] {
-  /* Surfaces: 深色模式下显著拉开 canvas(#111318) -> sidebar(#171921) -> card(#1e212a) -> elevated(#272b37) */
-  --bg-app: #111318;
-  --bg-header: #111318;
+  /* Surfaces: 对齐宿主 Dark #141518，并拉开 canvas -> sidebar(#171921) -> card(#1e212a) -> elevated(#272b37) */
+  --bg-app: #141518;
+  --bg-header: #141518;
   --bg-sidebar: #171921;
   --bg-surface: #1e212a;
   --bg-surface-elevated: #272b37;
@@ -111,10 +115,10 @@
   --text-tooltip: #f5f7fb;
   --border-tooltip: rgba(255, 255, 255, 0.16);
 
-  /* Ink / Typography */
+  /* Ink / Typography（--text-tertiary 相对深色 card/elevated/hover/control 均 >= 4.59:1 AA） */
   --text-primary: #f2f4f8;
   --text-secondary: #a5adbc;
-  --text-tertiary: #767f91;
+  --text-tertiary: #929aab;
   --text-inverse: #ffffff;
 
   /* Hairline Borders */
@@ -122,10 +126,12 @@
   --border-default: rgba(255, 255, 255, 0.13);
   --border-strong: rgba(255, 255, 255, 0.22);
 
-  /* Accent */
+  /* Accent（保留 --accent 原语义；实底主按钮专用 --accent-solid 4.68:1 / hover 5.62:1 满足 AA） */
   --accent: #3b8bff;
   --accent-hover: #539aff;
   --accent-active: #2a78eb;
+  --accent-solid: #1d6fe8;
+  --accent-solid-hover: #1862d4;
   --accent-soft: rgba(59, 139, 255, 0.17);
   --accent-border: rgba(59, 139, 255, 0.4);
 
@@ -142,6 +148,7 @@
 
   --danger: #f87171;
   --danger-hover: #ef4444;
+  --danger-text: var(--danger);
   --danger-dot: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.15);
   --danger-border: rgba(248, 113, 113, 0.34);
@@ -158,11 +165,11 @@
   --ring-focus: 0 0 0 2px var(--bg-surface), 0 0 0 4px rgba(59, 139, 255, 0.56);
 }
 
-/* Windows 11 Mica 透明层级适配：仅在 data-platform="windows" 下启用透明根背景与通透侧边栏，
- * 避免 CSS 实色遮挡 DWM Mica 材质；macOS / Linux 非 Mica 平台不受影响，维持实底杜绝透明残影。
+/* Windows 11 Mica 透明层级适配：仅在 data-platform="windows" 且 data-mica="true" 下启用透明根背景与通透侧边栏，
+ * 避免显式反色主题透出底层 DWM Mica 材质导致对比度坍塌；macOS / Linux 非 Mica 平台不受影响。
  */
-:root[data-platform="windows"],
-:root[data-platform="windows"][data-theme="light"] {
+:root[data-platform="windows"][data-mica="true"],
+:root[data-platform="windows"][data-mica="true"][data-theme="light"] {
   --bg-app: transparent;
   --bg-header: rgba(245, 246, 250, 0.5);
   --bg-sidebar: rgba(238, 240, 246, 0.56);
@@ -173,7 +180,7 @@
   --bg-surface-active: rgba(220, 224, 234, 0.86);
 }
 
-:root[data-platform="windows"][data-theme="dark"] {
+:root[data-platform="windows"][data-mica="true"][data-theme="dark"] {
   --bg-app: transparent;
   --bg-header: rgba(18, 20, 26, 0.46);
   --bg-sidebar: rgba(22, 24, 32, 0.56);

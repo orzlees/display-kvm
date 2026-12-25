@@ -1,11 +1,18 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="light" data-mica="false">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>DisplayKVM</title>
     <script>
       (() => {
+        try {
+          const savedLocale = window.localStorage.getItem('displaykvm-locale');
+          document.documentElement.lang =
+            savedLocale === 'zh-CN' || savedLocale === 'en' ? savedLocale : 'en';
+        } catch (_) {
+          // 忽略受限环境下的 localStorage 访问异常，保留默认语言 en。
+        }
         try {
           const pref = window.localStorage.getItem('displaykvm-theme') || 'system';
           const dark =

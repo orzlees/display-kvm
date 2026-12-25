@@ -33,18 +33,27 @@ body {
   user-select: none;
 }
 
-/* Windows Mica 模式下强制根文档透明，确保 WebView2 透出底层系统材质 */
-html[data-platform="windows"],
-html[data-platform="windows"] body,
-html[data-platform="windows"] #root {
+/* Windows Mica 模式下仅当系统与应用主题同向时强制根文档透明，确保 WebView2 透出底层系统材质 */
+html[data-platform="windows"][data-mica="true"],
+html[data-platform="windows"][data-mica="true"] body,
+html[data-platform="windows"][data-mica="true"] #root {
   background-color: transparent;
 }
 
-/* 允许正文、表单输入与诊断数据自由选中复制 */
+/* Windows 显式反色主题关闭 Mica，强制实底背景杜绝浅字透浅底/深字透深底不可读 */
+html[data-platform="windows"][data-mica="false"],
+html[data-platform="windows"][data-mica="false"] body,
+html[data-platform="windows"][data-mica="false"] #root {
+  background-color: var(--bg-app);
+}
+
+/* 允许正文、表单输入、错误提示、Toast 与诊断数据自由选中复制 */
 input,
 textarea,
 code,
 pre,
+[role="alert"],
+[data-toast-id],
 [data-selectable="true"] {
   user-select: text;
 }
