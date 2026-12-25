@@ -637,24 +637,8 @@ func TestSourceSupervisionMalformedIsolationAndReconnectOrdering(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("畸形源未能重连恢复并投递有效事件")
 	}
-	// Verify static unsupported reason remained intact and USBAdded recovered to Available:true.
-	var usbCap, sessCap model.EventCapability
-	for _, c := range d.eventCapabilities() {
-		if c.Kind == model.EventUSBAdded {
-			usbCap = c
-		}
-		if c.Kind == model.EventSessionStarted {
-			sessCap = c
-		}
-	}
-	if !usbCap.Available {
-		t.Fatalf("重连成功后 USBAdded 应恢复 Available=true: %+v", usbCap)
-	}
-	if sessCap.Reason != "静态不支持会话" {
-		t.Fatalf("重连后静态不支持说明被破坏: %q", sessCap.Reason)
-	}
-
-	// Verify SourceDegraded & SourceRecovered signals arrived.
+	// Verify SourceDegraded & SourceRecovered signals arrived before asserting recovered capabilities,
+	// because valid-usb may be delivered before sourceRecovered updates d.caps/d.provided.
 	deadline := time.After(time.Second)
 	for {
 		sigMu.Lock()
@@ -670,6 +654,22 @@ func TestSourceSupervisionMalformedIsolationAndReconnectOrdering(t *testing.T) {
 			sigMu.Unlock()
 		case <-time.After(time.Millisecond):
 		}
+	}
+	// Verify static unsupported reason remained intact and USBAdded recovered to Available:true.
+	var usbCap, sessCap model.EventCapability
+	for _, c := range d.eventCapabilities() {
+		if c.Kind == model.EventUSBAdded {
+			usbCap = c
+		}
+		if c.Kind == model.EventSessionStarted {
+			sessCap = c
+		}
+	}
+	if !usbCap.Available {
+		t.Fatalf("重连成功后 USBAdded 应恢复 Available=true: %+v", usbCap)
+	}
+	if sessCap.Reason != "静态不支持会话" {
+		t.Fatalf("重连后静态不支持说明被破坏: %q", sessCap.Reason)
 	}
 	cancel()
 	select {
