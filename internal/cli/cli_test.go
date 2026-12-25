@@ -430,6 +430,28 @@ func TestEmitUsesUnifiedClientAndReportsAcceptanceOnly(t *testing.T) {
 	}
 }
 
+func TestEmitAllowsAndForwardsConfigDir(t *testing.T) {
+	f := &fakeClient{}
+	var stdout, stderr bytes.Buffer
+	gotDir := ""
+	code := Run(context.Background(), []string{"--json", "--config-dir", "ipc-custom-dir", "event", "emit", "--name", "ready"}, Options{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Connect: func(dir string) (Client, error) {
+			gotDir = dir
+			return f, nil
+		},
+		NewID: func() (string, error) { return "cli-dir-test", nil },
+		Now:   func() time.Time { return fixedTime },
+	})
+	if code != ExitOK || gotDir != "ipc-custom-dir" || len(f.events) != 1 {
+		t.Fatalf("在线 event emit 未正常透传 --config-dir: code=%d dir=%q events=%d out=%s", code, gotDir, len(f.events), stdout.String())
+	}
+	if string(decodeEnvelope(t, stdout.String())["ok"]) != "true" {
+		t.Fatalf("event emit 返回非成功外壳: %s", stdout.String())
+	}
+}
+
 type brokenOutput struct{}
 
 func (brokenOutput) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }

@@ -275,9 +275,6 @@ func (r *runner) emit(ctx context.Context, args []string) outcome {
 	if err := parse(fs, args[1:]); err != nil {
 		return r.parseFailure(err)
 	}
-	if r.directory != "" {
-		return failure(usageError("config-dir", "config不接受IPC配置目录参数，离线操作请通过--file指定配置文件"))
-	}
 	event := model.Event{ID: "cli-validation", Kind: model.EventCustom, Source: "cli", ObservedAt: r.opts.Now(), Name: *name}
 	if len(attributes) != 0 {
 		event.Attributes = make(map[string]string, len(attributes))
