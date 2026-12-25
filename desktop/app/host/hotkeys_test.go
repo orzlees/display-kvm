@@ -518,3 +518,528 @@ func TestHotkeyManagerBoundedSingleFlightDispatchAndLogging(t *testing.T) {
 		t.Fatal("未捕获单飞防堆积 Debug 日志")
 	}
 }
+
+// blockingShortcutRegistrar 在 Register/Unregister 内可挂起阻塞，用于模拟 Wails 主线程 InvokeSync 互锁场景。
+type blockingShortcutRegistrar struct {
+	*fakeShortcutRegistrar
+
+	blockMu         sync.Mutex
+	onRegisterEnter chan string
+	releaseRegister chan struct{}
+	onUnregEnter    chan string
+	releaseUnreg    chan struct{}
+}
+
+func newBlockingShortcutRegistrar() *blockingShortcutRegistrar {
+	return &blockingShortcutRegistrar{
+		fakeShortcutRegistrar: newFakeShortcutRegistrar(),
+	}
+}
+
+func (b *blockingShortcutRegistrar) armRegisterBlock() (entered <-chan string, release func()) {
+	ch := make(chan string, 4)
+	rel := make(chan struct{})
+	b.blockMu.Lock()
+	b.onRegisterEnter = ch
+	b.releaseRegister = rel
+	b.blockMu.Unlock()
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			b.blockMu.Lock()
+			b.onRegisterEnter = nil
+			b.releaseRegister = nil
+			b.blockMu.Unlock()
+			close(rel)
+		})
+	}
+}
+
+func (b *blockingShortcutRegistrar) armUnregisterBlock() (entered <-chan string, release func()) {
+	ch := make(chan string, 4)
+	rel := make(chan struct{})
+	b.blockMu.Lock()
+	b.onUnregEnter = ch
+	b.releaseUnreg = rel
+	b.blockMu.Unlock()
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			b.blockMu.Lock()
+			b.onUnregEnter = nil
+			b.releaseUnreg = nil
+			b.blockMu.Unlock()
+			close(rel)
+		})
+	}
+}
+
+func (b *blockingShortcutRegistrar) Register(accel string, callback func()) error {
+	b.blockMu.Lock()
+	enter := b.onRegisterEnter
+	rel := b.releaseRegister
+	b.blockMu.Unlock()
+	if enter != nil && rel != nil {
+		enter <- accel
+		<-rel
+	}
+	return b.fakeShortcutRegistrar.Register(accel, callback)
+}
+
+func (b *blockingShortcutRegistrar) Unregister(accel string) error {
+	b.blockMu.Lock()
+	enter := b.onUnregEnter
+	rel := b.releaseUnreg
+	b.blockMu.Unlock()
+	if enter != nil && rel != nil {
+		enter <- accel
+		<-rel
+	}
+	return b.fakeShortcutRegistrar.Unregister(accel)
+}
+
+func (f *fakeShortcutRegistrar) unregAllCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.unregAllCalls
+}
+
+// TestHotkeyManagerCloseNonBlockingDuringInFlightOps 验证 K03：
+// 在 Sync/Pause/Resume 持有 opMu 且阻塞于 registrar.Register/Unregister 时调用 Close() 必须立即返回不死锁，
+// 在途操作解除阻塞后必须兜底触发 UnregisterAll()、不覆写注册表与 Statuses、不触发关闭后晚到 onStatusChange。
+func TestHotkeyManagerCloseNonBlockingDuringInFlightOps(t *testing.T) {
+	t.Run("Sync阻塞于Register时Close无死锁且退出兜底清理", func(t *testing.T) {
+		reg := newBlockingShortcutRegistrar()
+		mgr := newHotkeyManager("darwin", context.Background(), reg, nil)
+
+		var closedFlag atomic.Bool
+		var lateEvents atomic.Int32
+		mgr.SetOnStatusChange(func(_ []HotkeyStatus) {
+			if closedFlag.Load() {
+				lateEvents.Add(1)
+			}
+		})
+
+		entered, release := reg.armRegisterBlock()
+		defer release()
+
+		syncDone := make(chan []HotkeyStatus, 1)
+		go func() {
+			syncDone <- mgr.Sync([]settings.HotkeyBinding{
+				{ID: "hk1", Enabled: true, Accelerator: "Cmd+Shift+1", Action: model.SwitchRequest{TargetID: "pc1", GroupID: "desk"}},
+				{ID: "hk2", Enabled: true, Accelerator: "Cmd+Shift+2", Action: model.SwitchRequest{TargetID: "pc2", GroupID: "desk"}},
+			})
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Sync 未进入 registrar.Register 阻塞点")
+		}
+
+		// Close 必须非阻塞立即返回（模拟 Wails OnShutdown 主线程回调）。
+		closedFlag.Store(true)
+		closeDone := make(chan struct{})
+		go func() {
+			mgr.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Close() 在 opMu 被 Sync 占用时发生死锁/阻塞")
+		}
+
+		// 放行在途 Register，确认 Sync 退出前兜底 UnregisterAll 且无状态/事件残留。
+		release()
+		select {
+		case got := <-syncDone:
+			if len(got) != 0 {
+				t.Fatalf("关闭期间完成的 Sync 不应返回非空状态：got=%+v", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("放行后 Sync 未及时退出")
+		}
+
+		if got := reg.unregAllCount(); got != 1 {
+			t.Fatalf("在途 Sync 退出时必须兜底调用 UnregisterAll 一次：got=%d", got)
+		}
+		if reg.count() != 0 {
+			t.Fatalf("兜底清理后底层注册表必须为空：count=%d", reg.count())
+		}
+		if len(mgr.Statuses()) != 0 {
+			t.Fatalf("Close 后 Statuses 必须为空（禁止被晚到 syncLocked 覆写）：got=%+v", mgr.Statuses())
+		}
+		if lateEvents.Load() != 0 {
+			t.Fatalf("Close 后禁止触发晚到 onStatusChange：count=%d", lateEvents.Load())
+		}
+	})
+
+	t.Run("Pause阻塞于Unregister时Close无死锁且退出兜底清理", func(t *testing.T) {
+		reg := newBlockingShortcutRegistrar()
+		mgr := newHotkeyManager("linux", context.Background(), reg, nil)
+		mgr.Sync([]settings.HotkeyBinding{
+			{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "pc1", GroupID: "desk"}},
+		})
+
+		entered, release := reg.armUnregisterBlock()
+		defer release()
+
+		pauseDone := make(chan struct{})
+		go func() {
+			mgr.Pause()
+			close(pauseDone)
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Pause 未进入 registrar.Unregister 阻塞点")
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			mgr.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Close() 在 opMu 被 Pause 占用时发生死锁/阻塞")
+		}
+
+		release()
+		select {
+		case <-pauseDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("放行后 Pause 未及时退出")
+		}
+
+		if got := reg.unregAllCount(); got != 1 {
+			t.Fatalf("在途 Pause 退出时必须兜底调用 UnregisterAll 一次：got=%d", got)
+		}
+		if reg.count() != 0 {
+			t.Fatalf("兜底清理后注册表必须为空：count=%d", reg.count())
+		}
+	})
+
+	t.Run("Resume阻塞于Register时Close无死锁且退出兜底清理", func(t *testing.T) {
+		reg := newBlockingShortcutRegistrar()
+		mgr := newHotkeyManager("windows", context.Background(), reg, nil)
+		mgr.Sync([]settings.HotkeyBinding{
+			{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "pc1", GroupID: "desk"}},
+		})
+		mgr.Pause()
+
+		var closedFlag atomic.Bool
+		var lateEvents atomic.Int32
+		mgr.SetOnStatusChange(func(_ []HotkeyStatus) {
+			if closedFlag.Load() {
+				lateEvents.Add(1)
+			}
+		})
+
+		entered, release := reg.armRegisterBlock()
+		defer release()
+
+		resumeDone := make(chan []HotkeyStatus, 1)
+		go func() {
+			resumeDone <- mgr.Resume()
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Resume 未进入 registrar.Register 阻塞点")
+		}
+
+		closedFlag.Store(true)
+		closeDone := make(chan struct{})
+		go func() {
+			mgr.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Close() 在 opMu 被 Resume 占用时发生死锁/阻塞")
+		}
+
+		release()
+		select {
+		case got := <-resumeDone:
+			if len(got) != 0 {
+				t.Fatalf("关闭期间完成的 Resume 不应返回非空状态：got=%+v", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("放行后 Resume 未及时退出")
+		}
+
+		if got := reg.unregAllCount(); got != 1 {
+			t.Fatalf("在途 Resume 退出时必须兜底调用 UnregisterAll 一次：got=%d", got)
+		}
+		if reg.count() != 0 || len(mgr.Statuses()) != 0 || lateEvents.Load() != 0 {
+			t.Fatalf("Resume 兜底清理后不得有残留：count=%d statuses=%d lateEvents=%d",
+				reg.count(), len(mgr.Statuses()), lateEvents.Load())
+		}
+	})
+}
+
+// TestHotkeyManagerOperationsAfterCloseAreNoOp 验证 Close() 后再调用 bindRegistrar/Sync/Resume/Pause
+// 不会重新注册、不触发 onStatusChange、也不新建泄漏 runCancel。
+func TestHotkeyManagerOperationsAfterCloseAreNoOp(t *testing.T) {
+	initialReg := newFakeShortcutRegistrar()
+	mgr := newHotkeyManager("darwin", context.Background(), initialReg, nil)
+
+	var events atomic.Int32
+	mgr.SetOnStatusChange(func(_ []HotkeyStatus) {
+		events.Add(1)
+	})
+
+	mgr.Close()
+	if initialReg.unregAllCount() != 1 {
+		t.Fatalf("首次 Close 应调用 UnregisterAll 一次：got=%d", initialReg.unregAllCount())
+	}
+
+	// 重复 Close 幂等且不重复触发 UnregisterAll。
+	mgr.Close()
+	if initialReg.unregAllCount() != 1 {
+		t.Fatalf("重复 Close 不应重复调用 UnregisterAll：got=%d", initialReg.unregAllCount())
+	}
+
+	// Close 后再调用 bindRegistrar：严禁替换 registrar、严禁分配新 cancel、严禁进入同步。
+	freshReg := newFakeShortcutRegistrar()
+	bindStatuses := mgr.bindRegistrar(context.Background(), freshReg)
+	if len(bindStatuses) != 0 {
+		t.Fatalf("Close 后 bindRegistrar 应返回空状态：got=%+v", bindStatuses)
+	}
+	mgr.stateMu.RLock()
+	gotCancel := mgr.cancel
+	gotRegistrar := mgr.registrar
+	mgr.stateMu.RUnlock()
+	if gotCancel != nil {
+		t.Fatal("Close 后 bindRegistrar 不得新建或写入 m.cancel")
+	}
+	if gotRegistrar == freshReg {
+		t.Fatal("Close 后 bindRegistrar 不得覆写 m.registrar")
+	}
+
+	// Close 后再调用 Sync/Resume/Pause 均为空操作。
+	syncStatuses := mgr.Sync([]settings.HotkeyBinding{
+		{ID: "hk1", Enabled: true, Accelerator: "Cmd+Shift+1", Action: model.SwitchRequest{TargetID: "pc1", GroupID: "desk"}},
+	})
+	resumeStatuses := mgr.Resume()
+	mgr.Pause()
+
+	if len(syncStatuses) != 0 || len(resumeStatuses) != 0 || len(mgr.Statuses()) != 0 {
+		t.Fatalf("Close 后 Sync/Resume 不得产生状态：sync=%+v resume=%+v statuses=%+v",
+			syncStatuses, resumeStatuses, mgr.Statuses())
+	}
+	if initialReg.count() != 0 || freshReg.count() != 0 || len(freshReg.registerCalls) != 0 {
+		t.Fatalf("Close 后严禁再调用 Register：initial=%d fresh=%d calls=%+v",
+			initialReg.count(), freshReg.count(), freshReg.registerCalls)
+	}
+	if events.Load() != 0 {
+		t.Fatalf("Close 后不得触发 onStatusChange：count=%d", events.Load())
+	}
+}
+
+// TestHotkeyParserCrossPlatformModifierFoldingAndKeyWhitelist 验证 A02：
+// - darwin 下 meta/super 折叠为 cmd、命中危险键黑名单与查重，win 被显式拒绝；
+// - 非 darwin 下 cmd/command 折叠为 super、命中 super+l 危险键黑名单与查重；
+// - plus 与 "=" 折叠为同一物理键查重；
+// - 非白名单 Shift 符号键被拒，合法 ASCII 物理键放行。
+func TestHotkeyParserCrossPlatformModifierFoldingAndKeyWhitelist(t *testing.T) {
+	t.Run("darwin修饰键折叠与Win拒绝", func(t *testing.T) {
+		for _, dangerous := range []string{"Meta+Q", "Super+Q", "Meta+Tab", "Super+Space", "Meta+C", "Win+1", "Win+L"} {
+			if got, err := parseAndValidateHotkey(dangerous, "darwin"); err == nil {
+				t.Errorf("darwin 下 %q 必须被拒绝，却解析为 %+v", dangerous, got)
+			}
+		}
+
+		// 同组合内 Meta+Cmd / Super+Command 判重复修饰键。
+		for _, dupMod := range []string{"Meta+Cmd+1", "Super+Command+2", "CmdOrCtrl+Meta+3"} {
+			if got, err := parseAndValidateHotkey(dupMod, "darwin"); err == nil {
+				t.Errorf("darwin 下 %q 应判重复修饰键，却解析为 %+v", dupMod, got)
+			}
+		}
+
+		reg := newFakeShortcutRegistrar()
+		mgr := newHotkeyManager("darwin", context.Background(), reg, nil)
+		statuses := mgr.Sync([]settings.HotkeyBinding{
+			{ID: "first", Enabled: true, Accelerator: "Meta+1", Action: model.SwitchRequest{TargetID: "pc1", GroupID: "desk"}},
+			{ID: "dup-cmd", Enabled: true, Accelerator: "Cmd+1", Action: model.SwitchRequest{TargetID: "pc2", GroupID: "desk"}},
+			{ID: "dup-super", Enabled: true, Accelerator: "Super+1", Action: model.SwitchRequest{TargetID: "pc3", GroupID: "desk"}},
+			{ID: "win-rejected", Enabled: true, Accelerator: "Win+2", Action: model.SwitchRequest{TargetID: "pc4", GroupID: "desk"}},
+		})
+		if statuses[0].Status != HotkeyStatusActive || statuses[0].Normalized != "cmd+1" {
+			t.Fatalf("darwin 下 Meta+1 应折叠为 cmd+1 并激活：got=%+v", statuses[0])
+		}
+		if statuses[1].Status != HotkeyStatusConflict || !strings.Contains(statuses[1].Message, "first") {
+			t.Fatalf("darwin 下 Cmd+1 必须与 Meta+1 判重复：got=%+v", statuses[1])
+		}
+		if statuses[2].Status != HotkeyStatusConflict || !strings.Contains(statuses[2].Message, "first") {
+			t.Fatalf("darwin 下 Super+1 必须与 Meta+1 判重复：got=%+v", statuses[2])
+		}
+		if statuses[3].Status != HotkeyStatusConflict || statuses[3].Message == "" {
+			t.Fatalf("darwin 下 Win+2 必须被拒绝：got=%+v", statuses[3])
+		}
+		if reg.registerCalls["Cmd+1"] != 1 || reg.count() != 1 {
+			t.Fatalf("darwin 下仅应向 Wails 注册 Cmd+1 一次：calls=%+v count=%d", reg.registerCalls, reg.count())
+		}
+	})
+
+	t.Run("非darwin修饰键折叠与黑名单查重", func(t *testing.T) {
+		for _, goos := range []string{"windows", "linux"} {
+			for _, dangerous := range []string{"Cmd+L", "Command+L", "Meta+L", "Win+L", "Cmd+Tab"} {
+				if got, err := parseAndValidateHotkey(dangerous, goos); err == nil {
+					t.Errorf("%s 下 %q 应折叠为 super 命中危险键黑名单，却解析为 %+v", goos, dangerous, got)
+				}
+			}
+			for _, dupMod := range []string{"Cmd+Super+1", "Command+Win+2", "Meta+Cmd+3"} {
+				if got, err := parseAndValidateHotkey(dupMod, goos); err == nil {
+					t.Errorf("%s 下 %q 应判重复修饰键，却解析为 %+v", goos, dupMod, got)
+				}
+			}
+
+			reg := newFakeShortcutRegistrar()
+			mgr := newHotkeyManager(goos, context.Background(), reg, nil)
+			statuses := mgr.Sync([]settings.HotkeyBinding{
+				{ID: "first", Enabled: true, Accelerator: "Cmd+1", Action: model.SwitchRequest{TargetID: "pc1", GroupID: "desk"}},
+				{ID: "dup-super", Enabled: true, Accelerator: "Super+1", Action: model.SwitchRequest{TargetID: "pc2", GroupID: "desk"}},
+				{ID: "dup-win", Enabled: true, Accelerator: "Win+1", Action: model.SwitchRequest{TargetID: "pc3", GroupID: "desk"}},
+			})
+			if statuses[0].Status != HotkeyStatusActive || statuses[0].Normalized != "super+1" {
+				t.Fatalf("%s 下 Cmd+1 应折叠为 super+1 并激活：got=%+v", goos, statuses[0])
+			}
+			if statuses[1].Status != HotkeyStatusConflict || !strings.Contains(statuses[1].Message, "first") {
+				t.Fatalf("%s 下 Super+1 必须与 Cmd+1 判重复：got=%+v", goos, statuses[1])
+			}
+			if statuses[2].Status != HotkeyStatusConflict || !strings.Contains(statuses[2].Message, "first") {
+				t.Fatalf("%s 下 Win+1 必须与 Cmd+1 判重复：got=%+v", goos, statuses[2])
+			}
+			if reg.registerCalls["Super+1"] != 1 || reg.count() != 1 {
+				t.Fatalf("%s 下仅应向 Wails 注册 Super+1 一次：calls=%+v count=%d", goos, reg.registerCalls, reg.count())
+			}
+		}
+	})
+
+	t.Run("Plus与等号同物理键折叠查重", func(t *testing.T) {
+		for _, goos := range []string{"darwin", "windows", "linux"} {
+			mod := "Ctrl+Shift"
+			if goos == "darwin" {
+				mod = "Cmd"
+			}
+			reg := newFakeShortcutRegistrar()
+			mgr := newHotkeyManager(goos, context.Background(), reg, nil)
+			statuses := mgr.Sync([]settings.HotkeyBinding{
+				{ID: "plus-key", Enabled: true, Accelerator: mod + "+Plus", Action: model.SwitchRequest{TargetID: "pc1", GroupID: "desk"}},
+				{ID: "eq-key", Enabled: true, Accelerator: mod + "+=", Action: model.SwitchRequest{TargetID: "pc2", GroupID: "desk"}},
+			})
+			if statuses[0].Status != HotkeyStatusActive {
+				t.Fatalf("%s 下 %s+Plus 应激活：got=%+v", goos, mod, statuses[0])
+			}
+			if statuses[1].Status != HotkeyStatusConflict || !strings.Contains(statuses[1].Message, "plus-key") {
+				t.Fatalf("%s 下 %s+= 必须与 %s+Plus 判重复：got=%+v", goos, mod, mod, statuses[1])
+			}
+			if statuses[0].Normalized != statuses[1].Normalized || !strings.HasSuffix(statuses[0].Normalized, "+=") {
+				t.Fatalf("%s 下 Plus 与 = 应折叠为同一规范键：plus=%q eq=%q", goos, statuses[0].Normalized, statuses[1].Normalized)
+			}
+			if reg.count() != 1 {
+				t.Fatalf("%s 下 Plus 与 = 仅允许注册 1 条：count=%d", goos, reg.count())
+			}
+		}
+	})
+
+	t.Run("单字符主键白名单收紧与合法ASCII放行", func(t *testing.T) {
+		validKeys := []string{
+			"a", "Z", "0", "9",
+			"`", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/", "Plus",
+		}
+		for _, k := range validKeys {
+			parsed, err := parseAndValidateHotkey("Ctrl+Alt+"+k, "windows")
+			if err != nil {
+				t.Errorf("合法 ASCII 主键 %q 应放行，却报错：%v", k, err)
+			}
+			if parsed.normalized == "" || parsed.wailsAccel == "" {
+				t.Errorf("合法 ASCII 主键 %q 解析结果为空：%+v", k, parsed)
+			}
+		}
+
+		invalidKeys := []string{
+			"!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "_",
+			"{", "}", "|", ":", "\"", "<", ">", "?", "~",
+		}
+		for _, k := range invalidKeys {
+			if got, err := parseAndValidateHotkey("Ctrl+Alt+"+k, "windows"); err == nil {
+				t.Errorf("非白名单符号主键 %q 必须被拒绝，却解析为 %+v", k, got)
+			}
+		}
+	})
+}
+
+// TestServiceHotkeyDispatcherLocalValidationLogsWarning 验证 维7-P2：
+// 当热键切屏动作未指定 group_id 且 len(DisplayIDs) != 1（如多屏 ID 或多屏环境省略 display_ids）时，
+// 必须本地早退返回明确错误并输出带完整上下文的 slog.Warn 日志。
+func TestServiceHotkeyDispatcherLocalValidationLogsWarning(t *testing.T) {
+	handler := &hotkeyTestLogHandler{min: slog.LevelDebug}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	lang, err := i18n.New("zh-CN", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeSwitchClient{
+		cfg: config.Config{
+			Version: config.CurrentVersion,
+			Displays: []model.Display{
+				{ID: "d1", Name: "主屏", Binding: &model.Binding{Path: "path-d1"}},
+				{ID: "d2", Name: "副屏", Binding: &model.Binding{Path: "path-d2"}},
+			},
+			InputSchemes: []model.InputScheme{
+				{ID: "dp1", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 15},
+			},
+			Targets: []model.Target{
+				{ID: "pc1", Name: "工作站", Inputs: []model.TargetInput{{DisplayID: "d1", SchemeID: "dp1"}}},
+			},
+		},
+		devices: []model.Device{
+			{BackendID: "dev1", Identity: model.IdentityHints{Path: "path-d1"}},
+			{BackendID: "dev2", Identity: model.IdentityHints{Path: "path-d2"}},
+		},
+		switched: make(chan model.SwitchRequest, 2),
+	}
+	svc := app.NewWithLanguage(func() (app.Client, error) { return client, nil }, lang)
+	defer svc.Close()
+	if err := svc.Reconnect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	dispatch := ServiceHotkeyDispatcher(svc)
+
+	// 场景 1：len(DisplayIDs) == 2（非 1）本地早退并写 Warn。
+	if err := dispatch(context.Background(), model.SwitchRequest{
+		TargetID:   "pc1",
+		DisplayIDs: []model.DisplayID{"d1", "d2"},
+	}); err == nil {
+		t.Fatal("多台 DisplayIDs 且无 GroupID 时应本地早退返错")
+	}
+
+	// 场景 2：多屏快照下省略 DisplayIDs 与 GroupID（len == 0 && len(Displays) == 2）本地早退并写 Warn。
+	if err := dispatch(context.Background(), model.SwitchRequest{
+		TargetID: "pc1",
+	}); err == nil {
+		t.Fatal("多屏环境下未指定 DisplayIDs 或 GroupID 时应本地早退返错")
+	}
+
+	if got := handler.countBy(slog.LevelWarn, "快捷键切屏动作缺少明确屏组或单台显示器"); got != 2 {
+		t.Fatalf("应记录 2 条本地拦截 Warn 日志：got=%d", got)
+	}
+	select {
+	case req := <-client.switched:
+		t.Fatalf("本地拦截动作不应下发到后台客户端：%+v", req)
+	default:
+	}
+}

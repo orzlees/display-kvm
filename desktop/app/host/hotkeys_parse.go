@@ -36,7 +36,11 @@ func parseAndValidateHotkey(raw, goos string) (parsedHotkey, error) {
 			return parsedHotkey{}, errors.New("快捷键键位不能包含空白字符")
 		}
 		token := strings.ToLower(part)
-		if mod, ok := canonicalHotkeyModifier(token, goos); ok {
+		mod, isMod, modErr := canonicalHotkeyModifier(token, goos)
+		if modErr != nil {
+			return parsedHotkey{}, modErr
+		}
+		if isMod {
 			if mods[mod] {
 				return parsedHotkey{}, fmt.Errorf("快捷键包含重复修饰键：%s", part)
 			}
@@ -83,26 +87,39 @@ func parseAndValidateHotkey(raw, goos string) (parsedHotkey, error) {
 	}, nil
 }
 
-// canonicalHotkeyModifier 按当前操作系统解析 CmdOrCtrl 及别名，确保 macOS 下 CmdOrCtrl+Shift+1 与 Cmd+Shift+1 识别为重复。
-func canonicalHotkeyModifier(token, goos string) (string, bool) {
+// canonicalHotkeyModifier 按当前操作系统物理键位折叠修饰键别名，避免别名绕过黑名单与查重：
+// - darwin：CmdOrCtrl/Cmd/Command/Super/Meta 均折叠为 "cmd"，并显式拒绝无对应物理键的 "win"；
+// - 非 darwin：CmdOrCtrl 折叠为 "ctrl"，Cmd/Command/Super/Meta/Win 均折叠为 "super"。
+func canonicalHotkeyModifier(token, goos string) (string, bool, error) {
 	switch token {
 	case "cmdorctrl", "commandorcontrol":
 		if goos == "darwin" {
-			return "cmd", true
+			return "cmd", true, nil
 		}
-		return "ctrl", true
+		return "ctrl", true, nil
 	case "cmd", "command":
-		return "cmd", true
+		if goos == "darwin" {
+			return "cmd", true, nil
+		}
+		return "super", true, nil
 	case "ctrl", "control":
-		return "ctrl", true
+		return "ctrl", true, nil
 	case "alt", "option", "opt", "optionoralt":
-		return "alt", true
+		return "alt", true, nil
 	case "shift":
-		return "shift", true
-	case "super", "meta", "win":
-		return "super", true
+		return "shift", true, nil
+	case "super", "meta":
+		if goos == "darwin" {
+			return "cmd", true, nil
+		}
+		return "super", true, nil
+	case "win":
+		if goos == "darwin" {
+			return "", false, errors.New("macOS 不支持 Win 修饰键")
+		}
+		return "super", true, nil
 	default:
-		return "", false
+		return "", false, nil
 	}
 }
 
@@ -149,7 +166,9 @@ var allowedNamedHotkeyKeys = map[string]string{
 	"end":       "end",
 	"pageup":    "page up",
 	"pagedown":  "page down",
-	"f1":        "f1", "f2": "f2", "f3": "f3", "f4": "f4",
+	// plus 与 "=" 在 Wails macOS（键码 24）及 Windows（0xBB）均映射为同一物理键，折叠至 "=" 防止查重绕过。
+	"plus": "=",
+	"f1":   "f1", "f2": "f2", "f3": "f3", "f4": "f4",
 	"f5": "f5", "f6": "f6", "f7": "f7", "f8": "f8",
 	"f9": "f9", "f10": "f10", "f11": "f11", "f12": "f12",
 	"f13": "f13", "f14": "f14", "f15": "f15", "f16": "f16",
@@ -157,13 +176,28 @@ var allowedNamedHotkeyKeys = map[string]string{
 }
 
 func canonicalHotkeyKey(token string) (string, bool) {
+	token = strings.ToLower(token)
 	if mapped, ok := allowedNamedHotkeyKeys[token]; ok {
 		return mapped, true
 	}
-	if len(token) == 1 && token[0] >= 0x21 && token[0] <= 0x7e {
+	if len(token) == 1 && isAllowedSingleHotkeyChar(token[0]) {
 		return token, true
 	}
 	return "", false
+}
+
+// isAllowedSingleHotkeyChar 收敛单字符主键至 Wails 三端（macOS/Windows/Linux X11）均映射支持的物理键位，
+// 拒绝 !/@/# 等无独立物理键码的 Shift 符号字符。
+func isAllowedSingleHotkeyChar(b byte) bool {
+	if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '`', '-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/':
+		return true
+	default:
+		return false
+	}
 }
 
 func wailsKeyToken(key string) string {

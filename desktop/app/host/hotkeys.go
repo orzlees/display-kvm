@@ -70,10 +70,12 @@ type HotkeyManager struct {
 	dispatchTimeout time.Duration
 	onStatusChange  func([]HotkeyStatus)
 
-	paused     bool
-	desired    []settings.HotkeyBinding
-	registered map[string]registeredHotkey // key: normalized accelerator
-	statuses   []HotkeyStatus
+	closed                 bool
+	unregisteredAfterClose bool
+	paused                 bool
+	desired                []settings.HotkeyBinding
+	registered             map[string]registeredHotkey // key: normalized accelerator
+	statuses               []HotkeyStatus
 }
 
 // NewHotkeyManager 创建全局快捷键管理器；生产环境在 ApplicationStarted 后再绑定原生 GlobalShortcutManager。
@@ -122,7 +124,17 @@ func ServiceHotkeyDispatcher(service *app.Service) HotkeyDispatcher {
 			choice.Kind = "display"
 			choice.DisplayID = snap.Displays[0].ID
 		default:
-			return errors.New("快捷键切屏动作必须明确指定屏组或单台显示器")
+			err := errors.New("快捷键切屏动作必须明确指定屏组或单台显示器")
+			slog.Warn("快捷键切屏动作缺少明确屏组或单台显示器，已本地拦截",
+				"target_id", action.TargetID,
+				"group_id", action.GroupID,
+				"display_ids", action.DisplayIDs,
+				"display_id_count", len(action.DisplayIDs),
+				"snapshot_display_count", len(snap.Displays),
+				"connected", snap.Connected,
+				"error", err,
+			)
+			return err
 		}
 		return service.BeginSwitch(choice)
 	}
@@ -153,13 +165,19 @@ func (m *HotkeyManager) Bind(ctx context.Context, registrar *application.GlobalS
 
 func (m *HotkeyManager) bindRegistrar(ctx context.Context, registrar globalShortcutRegistrar) []HotkeyStatus {
 	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	defer m.unlockOp()
 
+	// 若在绑定前已 Close()，严禁新建 context.WithCancel 或覆写 m.cancel/m.registrar，
+	// 防止极早期关闭竞态导致取消函数泄漏或关闭后重新注册。
+	m.stateMu.Lock()
+	if m.closed {
+		m.stateMu.Unlock()
+		return []HotkeyStatus{}
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	runCtx, runCancel := context.WithCancel(ctx)
-	m.stateMu.Lock()
 	prevCancel := m.cancel
 	m.ctx = runCtx
 	m.cancel = runCancel
@@ -177,10 +195,14 @@ func (m *HotkeyManager) bindRegistrar(ctx context.Context, registrar globalShort
 // Sync 按最新配置执行差量同步：仅注销失效项、保留未变项、注册新增项，并回传逐条状态。
 func (m *HotkeyManager) Sync(bindings []settings.HotkeyBinding) []HotkeyStatus {
 	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	defer m.unlockOp()
 
 	copied := cloneHotkeyBindings(bindings)
 	m.stateMu.Lock()
+	if m.closed {
+		m.stateMu.Unlock()
+		return []HotkeyStatus{}
+	}
 	m.desired = copied
 	m.stateMu.Unlock()
 
@@ -190,10 +212,10 @@ func (m *HotkeyManager) Sync(bindings []settings.HotkeyBinding) []HotkeyStatus {
 // Pause 在前端录制快捷键前暂挂全局监听，主动释放 OS 注册以防录制组合键被系统截获误切。
 func (m *HotkeyManager) Pause() {
 	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	defer m.unlockOp()
 
 	m.stateMu.Lock()
-	if m.paused {
+	if m.closed || m.paused {
 		m.stateMu.Unlock()
 		return
 	}
@@ -209,6 +231,9 @@ func (m *HotkeyManager) Pause() {
 	slog.Debug("暂挂全局快捷键监听", "unregister_count", len(toUnregister))
 	if registrar != nil {
 		for _, entry := range toUnregister {
+			if m.isClosed() {
+				break
+			}
 			if err := registrar.Unregister(entry.wailsAccel); err != nil {
 				slog.Warn("暂挂全局快捷键注销失败",
 					"hotkey_id", entry.id,
@@ -223,9 +248,13 @@ func (m *HotkeyManager) Pause() {
 // Resume 结束前端录制并重新按期望配置注册全部有效热键。
 func (m *HotkeyManager) Resume() []HotkeyStatus {
 	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	defer m.unlockOp()
 
 	m.stateMu.Lock()
+	if m.closed {
+		m.stateMu.Unlock()
+		return []HotkeyStatus{}
+	}
 	m.paused = false
 	desired := cloneHotkeyBindings(m.desired)
 	m.stateMu.Unlock()
@@ -249,25 +278,71 @@ func (m *HotkeyManager) Statuses() []HotkeyStatus {
 }
 
 // Close 在应用退出时取消在途热键派发上下文并释放全部操作系统级全局快捷键。
+// Close 可能运行在 Wails OnShutdown 主线程回调中，严禁阻塞争抢 opMu（否则会与持有 opMu 并调用
+// Wails InvokeSync 的 Register/Unregister 形成 AB-BA 死锁），也严禁持 stateMu 调用 registrar.*；
+// 当 opMu 正被在途同步占用时，由在途操作在释放 opMu 时复核 m.closed 兜底执行 UnregisterAll。
 func (m *HotkeyManager) Close() {
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-
 	m.stateMu.Lock()
-	registrar := m.registrar
+	m.closed = true
 	cancel := m.cancel
 	m.cancel = nil
 	m.registered = make(map[string]registeredHotkey)
+	m.statuses = []HotkeyStatus{}
 	m.stateMu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
 	slog.Debug("开始释放全部全局快捷键")
+	if m.opMu.TryLock() {
+		defer m.opMu.Unlock()
+		m.cleanupIfClosedLocked()
+	}
+}
+
+func (m *HotkeyManager) isClosed() bool {
+	m.stateMu.RLock()
+	closed := m.closed
+	m.stateMu.RUnlock()
+	return closed
+}
+
+// cleanupIfClosedLocked 要求调用方已持有 opMu（且未持有 stateMu）。
+// 若已关闭则确保状态清空并至多执行一次 registrar.UnregisterAll()。
+func (m *HotkeyManager) cleanupIfClosedLocked() bool {
+	m.stateMu.Lock()
+	if !m.closed {
+		m.stateMu.Unlock()
+		return false
+	}
+	m.registered = make(map[string]registeredHotkey)
+	m.statuses = []HotkeyStatus{}
+	if m.unregisteredAfterClose {
+		m.stateMu.Unlock()
+		return true
+	}
+	m.unregisteredAfterClose = true
+	registrar := m.registrar
+	m.stateMu.Unlock()
+
 	if registrar != nil {
 		if err := registrar.UnregisterAll(); err != nil {
 			slog.Warn("退出释放全局快捷键失败", "error", err)
 		}
+	}
+	return true
+}
+
+// unlockOp 在释放 opMu 前后复核 m.closed，消除 Close() 在清理检查与 opMu.Unlock() 之间进入的竞态窗口。
+func (m *HotkeyManager) unlockOp() {
+	cleaned := m.cleanupIfClosedLocked()
+	m.opMu.Unlock()
+	if cleaned {
+		return
+	}
+	if m.isClosed() && m.opMu.TryLock() {
+		defer m.opMu.Unlock()
+		m.cleanupIfClosedLocked()
 	}
 }
 
@@ -354,6 +429,9 @@ func (m *HotkeyManager) syncLocked(bindings []settings.HotkeyBinding) []HotkeySt
 	// 差量注销：移除已停用、被删改或暂挂状态下不再需要持有的 OS 绑定。
 	nextRegistered := make(map[string]registeredHotkey, len(plans))
 	for norm, entry := range existing {
+		if m.isClosed() {
+			break
+		}
 		if paused || !desiredSet[norm] {
 			if registrar != nil {
 				if err := registrar.Unregister(entry.wailsAccel); err != nil {
@@ -371,6 +449,9 @@ func (m *HotkeyManager) syncLocked(bindings []settings.HotkeyBinding) []HotkeySt
 
 	// 差量注册：已注册且键位未变的仅刷新 action；新增项调用 Wails 注册并捕获第三层 OS 冲突。
 	for _, plan := range plans {
+		if m.isClosed() {
+			break
+		}
 		if paused {
 			statuses[plan.index].Status = HotkeyStatusActive
 			statuses[plan.index].Message = "快捷键录制中，已临时暂停触发"
@@ -418,6 +499,14 @@ func (m *HotkeyManager) syncLocked(bindings []settings.HotkeyBinding) []HotkeySt
 	}
 
 	m.stateMu.Lock()
+	if m.closed {
+		// 若同步期间已 Close()，严禁覆写已清空的注册表/状态或向宿主误发晚到 onStatusChange；
+		// 外层 defer unlockOp() 将在持 opMu 状态兜底调用 registrar.UnregisterAll()。
+		m.registered = make(map[string]registeredHotkey)
+		m.statuses = []HotkeyStatus{}
+		m.stateMu.Unlock()
+		return []HotkeyStatus{}
+	}
 	m.registered = nextRegistered
 	m.statuses = cloneHotkeyStatuses(statuses)
 	onChange := m.onStatusChange
@@ -430,7 +519,7 @@ func (m *HotkeyManager) syncLocked(bindings []settings.HotkeyBinding) []HotkeySt
 	)
 
 	result := cloneHotkeyStatuses(statuses)
-	if onChange != nil {
+	if onChange != nil && !m.isClosed() {
 		onChange(cloneHotkeyStatuses(statuses))
 	}
 	return result
@@ -439,6 +528,7 @@ func (m *HotkeyManager) syncLocked(bindings []settings.HotkeyBinding) []HotkeySt
 func (m *HotkeyManager) makeCallback(normalized string) func() {
 	return func() {
 		m.stateMu.RLock()
+		closed := m.closed
 		paused := m.paused
 		entry, ok := m.registered[normalized]
 		dispatch := m.dispatch
@@ -446,8 +536,8 @@ func (m *HotkeyManager) makeCallback(normalized string) func() {
 		timeout := m.dispatchTimeout
 		m.stateMu.RUnlock()
 
-		// 即使 OS 回调在 Pause/Sync 注销瞬间晚到，也必须由本地状态兜底拦截，杜绝误切。
-		if paused || !ok || dispatch == nil {
+		// 即使 OS 回调在 Pause/Sync/Close 注销瞬间晚到，也必须由本地状态兜底拦截，杜绝误切。
+		if closed || paused || !ok || dispatch == nil {
 			return
 		}
 		if ctx != nil && ctx.Err() != nil {
@@ -479,6 +569,7 @@ func (m *HotkeyManager) makeCallback(normalized string) func() {
 				"accelerator", entry.accelerator,
 				"target_id", action.TargetID,
 				"group_id", action.GroupID,
+				"display_ids", action.DisplayIDs,
 			)
 			if err := dispatch(dispatchCtx, action); err != nil {
 				slog.Warn("全局快捷键触发切屏失败",
@@ -486,6 +577,7 @@ func (m *HotkeyManager) makeCallback(normalized string) func() {
 					"accelerator", entry.accelerator,
 					"target_id", action.TargetID,
 					"group_id", action.GroupID,
+					"display_ids", action.DisplayIDs,
 					"error", err,
 				)
 			}
