@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/orzlee/displayKvm/internal/model"
 )
@@ -84,6 +85,35 @@ func (s *Server) handleDisplayVCPSet(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 0, err)
 		return
 	}
+	if req.Code == 0x60 && result.Error == nil {
+		m := s.displays
+		if result.Observation != nil && result.Observation.Value > 0 {
+			val := result.Observation.Value
+			label := formatInputPortLabel(val)
+			m.mu.Lock()
+			if existing := m.diagnostics[displayID]; existing != nil {
+				existing.ProbedAt = time.Now().UTC()
+				existing.DDCStatus = "ok"
+				existing.DDCMessage = ""
+				existing.Readable = true
+				existing.CurrentInputCode = 0x60
+				vCopy := val
+				existing.CurrentInputValue = &vCopy
+				existing.CurrentInputLabel = label
+			}
+			m.mu.Unlock()
+			s.BroadcastState()
+		} else if *req.Value > 0 {
+			m.mu.Lock()
+			if existing := m.diagnostics[displayID]; existing != nil {
+				existing.ProbedAt = time.Now().UTC()
+				existing.CurrentInputValue = nil
+				existing.CurrentInputLabel = ""
+			}
+			m.mu.Unlock()
+			s.BroadcastState()
+		}
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"generation": returnedGen,
 		"result":     result,
@@ -144,6 +174,11 @@ func (s *Server) handleDisplaySchemeUpsert(w http.ResponseWriter, r *http.Reques
 	if m.hasPendingCommitLocked() {
 		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未完成的提交，请先处理原提交"})
+		return
+	}
+	if m.hasOpenTrialLocked() {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在进行中的试切会话，请先完成或停止试切"})
 		return
 	}
 	baseCfg := m.cfg
@@ -224,6 +259,11 @@ func (s *Server) handleDisplaySchemeDelete(w http.ResponseWriter, r *http.Reques
 	if m.hasPendingCommitLocked() {
 		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未完成的提交，请先处理原提交"})
+		return
+	}
+	if m.hasOpenTrialLocked() {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在进行中的试切会话，请先完成或停止试切"})
 		return
 	}
 	baseCfg := m.cfg

@@ -200,10 +200,11 @@ func TestDisplayDiagnosticCacheProbeAllHotReloadRetentionAndWorkbenchProjection(
 		t.Fatalf("probe-all=%d %s", probeRec.Code, probeRec.Body.String())
 	}
 	var dispResp struct {
-		Generation  model.RuntimeGeneration                       `json:"generation"`
+		Generation  model.RuntimeGeneration                            `json:"generation"`
 		Diagnostics map[model.DisplayID]*api.DisplayDiagnosticSnapshot `json:"diagnostics"`
 		Displays    []struct {
 			ID                model.DisplayID `json:"id"`
+			MatchStatus       string          `json:"match_status"`
 			DDCStatus         string          `json:"ddc_status"`
 			DDCMessage        string          `json:"ddc_message"`
 			CurrentInputValue *uint16         `json:"current_input_value"`
@@ -212,6 +213,11 @@ func TestDisplayDiagnosticCacheProbeAllHotReloadRetentionAndWorkbenchProjection(
 	}
 	if err := json.Unmarshal(probeRec.Body.Bytes(), &dispResp); err != nil {
 		t.Fatal(err)
+	}
+	for _, d := range dispResp.Displays {
+		if d.MatchStatus != "matched" {
+			t.Fatalf("expected connected display %s match_status=matched, got %q", d.ID, d.MatchStatus)
+		}
 	}
 	leftDiag := dispResp.Diagnostics["left"]
 	rightDiag := dispResp.Diagnostics["right"]
@@ -287,7 +293,7 @@ func TestDisplayDiagnosticCacheProbeAllHotReloadRetentionAndWorkbenchProjection(
 		t.Fatalf("scheme upsert=%d %s", schemeRec.Code, schemeRec.Body.String())
 	}
 	var afterReload struct {
-		Generation  model.RuntimeGeneration                          `json:"generation"`
+		Generation  model.RuntimeGeneration                            `json:"generation"`
 		Diagnostics map[model.DisplayID]*api.DisplayDiagnosticSnapshot `json:"diagnostics"`
 	}
 	if err := json.Unmarshal(schemeRec.Body.Bytes(), &afterReload); err != nil {
@@ -392,8 +398,8 @@ func TestOneClickSaveAndTestEndpoints(t *testing.T) {
 		t.Fatalf("quick-bind=%d %s", qbRec.Code, qbRec.Body.String())
 	}
 	var qbResp struct {
-		Generation  model.RuntimeGeneration                          `json:"generation"`
-		Displays    []struct{ ID model.DisplayID }                   `json:"displays"`
+		Generation  model.RuntimeGeneration                            `json:"generation"`
+		Displays    []struct{ ID model.DisplayID }                     `json:"displays"`
 		Diagnostics map[model.DisplayID]*api.DisplayDiagnosticSnapshot `json:"diagnostics"`
 	}
 	_ = json.Unmarshal(qbRec.Body.Bytes(), &qbResp)

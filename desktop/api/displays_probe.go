@@ -155,6 +155,9 @@ func (m *displaysModule) probeDisplay(
 	now := time.Now().UTC()
 	diag, _, err := m.service.DiagnoseDisplay(ctx, gen, displayID, schemeID)
 	if err != nil {
+		if isTransientBusyOrUnavailable(err) {
+			return nil, nil, err
+		}
 		snap := &DisplayDiagnosticSnapshot{
 			DisplayID:  displayID,
 			ProbedAt:   now,
@@ -179,6 +182,9 @@ func (m *displaysModule) probeDisplay(
 	}
 
 	if diag.BackendIssue != nil {
+		if isTransientBusyOrUnavailable(diag.BackendIssue) {
+			return nil, nil, diag.BackendIssue
+		}
 		snap.DDCStatus = classifyDDCStatus(diag.BackendIssue)
 		snap.DDCMessage = diag.BackendIssue.Message
 		return snap, &diagCopy, nil //nolint:nilerr // 诊断结果已记录至快照字段，按契约返回诊断快照而非调用失败
@@ -199,6 +205,9 @@ func (m *displaysModule) probeDisplay(
 		return snap, &diagCopy, nil
 	}
 	if diag.ObservationIssue != nil {
+		if isTransientBusyOrUnavailable(diag.ObservationIssue) {
+			return nil, nil, diag.ObservationIssue
+		}
 		snap.DDCStatus = classifyDDCStatus(diag.ObservationIssue)
 		snap.DDCMessage = diag.ObservationIssue.Message
 		return snap, &diagCopy, nil //nolint:nilerr // 诊断结果已记录至快照字段，按契约返回诊断快照而非调用失败
@@ -210,11 +219,17 @@ func (m *displaysModule) probeDisplay(
 		Code:      0x60,
 	})
 	if vcpErr != nil {
+		if isTransientBusyOrUnavailable(vcpErr) {
+			return nil, nil, vcpErr
+		}
 		snap.DDCStatus = classifyDDCStatus(vcpErr)
 		snap.DDCMessage = vcpErr.Error()
 		return snap, &diagCopy, nil //nolint:nilerr // VCP 读回失败已记录至快照字段，按契约返回诊断快照而非调用失败
 	}
 	if vcpRes.Error != nil {
+		if isTransientBusyOrUnavailable(vcpRes.Error) {
+			return nil, nil, vcpRes.Error
+		}
 		snap.DDCStatus = classifyDDCStatus(vcpRes.Error)
 		snap.DDCMessage = vcpRes.Error.Message
 		return snap, &diagCopy, nil //nolint:nilerr // VCP 读回错误已记录至快照字段，按契约返回诊断快照而非调用失败
@@ -280,6 +295,7 @@ func (s *Server) handleDisplaysScan(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Lock()
 	m.devices = append([]model.Device(nil), backend.Devices...)
+	m.devicesLoaded = true
 	m.diagnostic = nil
 	m.calibration = nil
 	m.calibrationEv = nil
@@ -370,7 +386,11 @@ func (s *Server) handleDisplaysProbeAll(w http.ResponseWriter, r *http.Request) 
 		if !req.Force && cached[d.ID] {
 			continue
 		}
-		snap, _, _ := m.probeDisplay(r.Context(), gen, d.ID, "")
+		snap, _, err := m.probeDisplay(r.Context(), gen, d.ID, "")
+		if err != nil && isTransientBusyOrUnavailable(err) {
+			// 活跃预览或本地忙态等瞬态前置拒绝不覆写既有健康 DDC 缓存。
+			continue
+		}
 		if snap != nil {
 			m.mu.Lock()
 			m.diagnostics[d.ID] = snap

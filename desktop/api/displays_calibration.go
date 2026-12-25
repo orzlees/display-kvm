@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -90,6 +91,233 @@ func (s *Server) handleDisplaysBind(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, m.view())
 }
 
+func (m *displaysModule) resolveDevicesForBind(ctx context.Context, gen model.RuntimeGeneration, cached []model.Device, requiredIDs []string) []model.Device {
+	hasAll := func(list []model.Device) bool {
+		if len(requiredIDs) == 0 {
+			return true
+		}
+		seen := make(map[string]bool, len(list))
+		for _, dev := range list {
+			seen[dev.BackendID] = true
+		}
+		for _, id := range requiredIDs {
+			if !seen[id] {
+				return false
+			}
+		}
+		return true
+	}
+	if hasAll(cached) || m.service == nil {
+		return cached
+	}
+	if snapDevs, ok := m.service.DevicesSnapshotState(); ok && hasAll(snapDevs) {
+		m.mu.Lock()
+		m.devices = append([]model.Device(nil), snapDevs...)
+		m.devicesLoaded = true
+		m.mu.Unlock()
+		return snapDevs
+	}
+	if backend, _, bErr := m.service.DiagnoseBackend(ctx, gen); bErr == nil && backend.Available {
+		devs := append([]model.Device(nil), backend.Devices...)
+		m.mu.Lock()
+		m.devices = append([]model.Device(nil), devs...)
+		m.devicesLoaded = true
+		m.mu.Unlock()
+		return devs
+	}
+	return cached
+}
+
+type displayBatchBindItem struct {
+	DisplayID model.DisplayID `json:"display_id"`
+	Name      string          `json:"name,omitempty"`
+	BackendID string          `json:"backend_id"`
+}
+
+func bindDisplaysBatch(baseCfg config.Config, devices []model.Device, items []displayBatchBindItem) (config.Config, error) {
+	devByID := make(map[string]model.Device, len(devices))
+	pathCount := make(map[string]int, len(devices))
+	for _, dev := range devices {
+		devByID[dev.BackendID] = dev
+		if strings.TrimSpace(dev.Identity.Path) != "" {
+			pathCount[dev.Identity.Path]++
+		}
+	}
+	participating := make(map[model.DisplayID]bool, len(items))
+	for _, item := range items {
+		participating[item.DisplayID] = true
+		dev, ok := devByID[item.BackendID]
+		if !ok {
+			return config.Config{}, &apiError{status: http.StatusNotFound, code: model.CodeNotFound, field: "bindings", message: fmt.Sprintf("批量绑定选择的设备 %s 不在当前枚举中", item.BackendID)}
+		}
+		if strings.TrimSpace(dev.Identity.Path) == "" {
+			return config.Config{}, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "bindings", message: fmt.Sprintf("设备 %s 缺少可保存的物理路径，不能绑定", item.BackendID)}
+		}
+		if pathCount[dev.Identity.Path] != 1 {
+			return config.Config{}, &apiError{status: http.StatusConflict, code: model.CodeIdentityAmbiguous, field: "bindings", message: fmt.Sprintf("设备 %s 的物理路径对应多个枚举对象，不能唯一绑定", item.BackendID)}
+		}
+	}
+	nonParticipatingPaths := make(map[string]model.DisplayID, len(baseCfg.Displays))
+	for _, d := range baseCfg.Displays {
+		if participating[d.ID] {
+			continue
+		}
+		occupied := d.Identity.Path
+		if d.Binding != nil {
+			occupied = d.Binding.Path
+		}
+		if strings.TrimSpace(occupied) != "" {
+			nonParticipatingPaths[occupied] = d.ID
+		}
+	}
+	for _, item := range items {
+		targetPath := devByID[item.BackendID].Identity.Path
+		if owner, taken := nonParticipatingPaths[targetPath]; taken {
+			return config.Config{}, &apiError{
+				status:  http.StatusConflict,
+				code:    model.CodeIdentityAmbiguous,
+				field:   "bindings",
+				message: fmt.Sprintf("目标路径已由未参与本批的显示器 %s 占用，请将其一并纳入批量重绑", owner),
+			}
+		}
+	}
+	cfg, err := cloneFullConfig(baseCfg)
+	if err != nil {
+		return config.Config{}, err
+	}
+	origNames := make(map[model.DisplayID]string, len(cfg.Displays))
+	existing := make(map[model.DisplayID]bool, len(cfg.Displays))
+	for i := range cfg.Displays {
+		d := &cfg.Displays[i]
+		existing[d.ID] = true
+		origNames[d.ID] = d.Name
+		if participating[d.ID] {
+			// 在克隆副本上先释放参与本批显示器的旧路径占位，再委托 identity.Bind 校验一对一身份与路径约束。
+			d.Binding = nil
+			d.Identity.Path = ""
+		}
+	}
+	for _, item := range items {
+		name := strings.TrimSpace(item.Name)
+		if !existing[item.DisplayID] {
+			if name == "" {
+				return config.Config{}, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "name", message: fmt.Sprintf("新增显示器 %s 时名称不能为空", item.DisplayID)}
+			}
+			cfg.Displays = append(cfg.Displays, model.Display{ID: item.DisplayID, Name: name})
+			existing[item.DisplayID] = true
+			origNames[item.DisplayID] = name
+		}
+	}
+	displays := cfg.Displays
+	for _, item := range items {
+		displays, err = identity.Bind(displays, devices, item.DisplayID, item.BackendID)
+		if err != nil {
+			return config.Config{}, err
+		}
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			name = origNames[item.DisplayID]
+		}
+		for i := range displays {
+			if displays[i].ID == item.DisplayID {
+				displays[i].Name = name
+			}
+		}
+	}
+	cfg.Displays = displays
+	if err := cfg.Validate(); err != nil {
+		return config.Config{}, err
+	}
+	return cfg, nil
+}
+
+func (s *Server) handleDisplaysBatchBind(w http.ResponseWriter, r *http.Request) {
+	m := s.displays
+	var req struct {
+		Generation model.RuntimeGeneration `json:"generation,omitempty"`
+		Confirmed  bool                    `json:"confirmed"`
+		Bindings   []displayBatchBindItem  `json:"bindings"`
+	}
+	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
+		return
+	}
+	if !req.Confirmed {
+		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "confirmed", message: "批量身份绑定需要明确确认"})
+		return
+	}
+	if len(req.Bindings) == 0 {
+		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "bindings", message: "请至少提供一条绑定项"})
+		return
+	}
+	if len(req.Bindings) > 64 {
+		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "bindings", message: "批量绑定数量超过上限 64"})
+		return
+	}
+	seenDisplays := make(map[model.DisplayID]bool, len(req.Bindings))
+	seenBackends := make(map[string]bool, len(req.Bindings))
+	requiredIDs := make([]string, 0, len(req.Bindings))
+	for i := range req.Bindings {
+		item := &req.Bindings[i]
+		item.BackendID = strings.TrimSpace(item.BackendID)
+		item.Name = strings.TrimSpace(item.Name)
+		if !model.ValidID(string(item.DisplayID)) {
+			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "display_id", message: "显示器逻辑ID无效"})
+			return
+		}
+		if item.BackendID == "" {
+			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "backend_id", message: "扫描设备标识不能为空"})
+			return
+		}
+		if len(item.Name) > 256 {
+			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "name", message: "显示器名称长度不能超过256字节"})
+			return
+		}
+		if seenDisplays[item.DisplayID] {
+			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "bindings", message: fmt.Sprintf("批量绑定包含重复的显示器逻辑ID：%s", item.DisplayID)})
+			return
+		}
+		if seenBackends[item.BackendID] {
+			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "bindings", message: fmt.Sprintf("批量绑定包含重复的扫描设备标识：%s", item.BackendID)})
+			return
+		}
+		seenDisplays[item.DisplayID] = true
+		seenBackends[item.BackendID] = true
+		requiredIDs = append(requiredIDs, item.BackendID)
+	}
+	if !m.opMu.TryLock() {
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "已有显示器管理操作正在执行"})
+		return
+	}
+	defer m.opMu.Unlock()
+
+	if err := m.loadSnapshot(r.Context()); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	if err := m.ensureReadyForEdit(req.Generation); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	m.mu.Lock()
+	gen := m.generation
+	devices := append([]model.Device(nil), m.devices...)
+	baseCfg := m.cfg
+	m.mu.Unlock()
+
+	devices = m.resolveDevicesForBind(r.Context(), gen, devices, requiredIDs)
+	cfg, err := bindDisplaysBatch(baseCfg, devices, req.Bindings)
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	if err := m.commitConfigOneClick(r.Context(), cfg); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	s.BroadcastState()
+	s.writeJSON(w, http.StatusOK, m.view())
+}
+
 func (s *Server) handleDisplaysQuickBind(w http.ResponseWriter, r *http.Request) {
 	m := s.displays
 	var req struct {
@@ -128,28 +356,16 @@ func (s *Server) handleDisplaysQuickBind(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未完成的提交，请先处理原提交"})
 		return
 	}
+	if m.hasOpenTrialLocked() {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在进行中的试切会话，请先完成或停止试切"})
+		return
+	}
 	devices := append([]model.Device(nil), m.devices...)
 	baseCfg := m.cfg
 	m.mu.Unlock()
 
-	hasBackendDevice := func(list []model.Device, bid string) bool {
-		for _, dev := range list {
-			if dev.BackendID == bid {
-				return true
-			}
-		}
-		return false
-	}
-	if !hasBackendDevice(devices, req.BackendID) && m.service != nil {
-		if snapDevs := m.service.DevicesSnapshot(); hasBackendDevice(snapDevs, req.BackendID) {
-			devices = snapDevs
-		} else if backend, _, bErr := m.service.DiagnoseBackend(r.Context(), gen); bErr == nil && backend.Available {
-			devices = append([]model.Device(nil), backend.Devices...)
-			m.mu.Lock()
-			m.devices = append([]model.Device(nil), devices...)
-			m.mu.Unlock()
-		}
-	}
+	devices = m.resolveDevicesForBind(r.Context(), gen, devices, []string{req.BackendID})
 
 	id := req.DisplayID
 	if id == "" {
@@ -325,6 +541,11 @@ func (s *Server) handleDisplayCalibrationCancel(w http.ResponseWriter, r *http.R
 		return
 	}
 	m := s.displays
+	if !m.opMu.TryLock() {
+		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "已有显示器管理操作正在执行"})
+		return
+	}
+	defer m.opMu.Unlock()
 	m.mu.Lock()
 	m.calibration = nil
 	m.calibrationEv = nil
@@ -400,6 +621,7 @@ func (s *Server) handleDisplaysCommitApply(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	commitCopy := *commit
 	response, synced, err := m.commits.apply(r.Context(), commitApplyOptions{
 		Scope:             "displays",
 		Generation:        gen,
@@ -415,34 +637,44 @@ func (s *Server) handleDisplaysCommitApply(w http.ResponseWriter, r *http.Reques
 			m.commit = &model.CommitStatus{ID: commit.ID, Kind: commit.Kind, Phase: model.CommitUnknown, PreparedGeneration: gen}
 			m.mu.Unlock()
 		},
+		OnRejected: func() {
+			// 本地 app.ErrBusy 或后台执行前确定性拒绝：未消费预备单，核对归属后恢复为可重试的 CommitAccepted。
+			m.mu.Lock()
+			if m.commit != nil && m.commit.ID == commit.ID {
+				restored := commitCopy
+				restored.Phase = model.CommitAccepted
+				m.commit = &restored
+				m.commitKnown = true
+				m.applyAttempted = false
+			}
+			m.mu.Unlock()
+		},
 	})
 	if err != nil {
 		s.writeError(w, 0, err)
 		return
 	}
 
+	var newCfg config.Config
+	var newGen model.RuntimeGeneration
+	var cfgOK bool
+	var devs []model.Device
+	var devsOK bool
+	if synced && m.service != nil {
+		if c, _, ok := m.service.ConfigSnapshot(); ok {
+			newCfg, cfgOK = c, true
+			newGen = m.service.ManagementGeneration()
+			if newGen == "" && response.Commit != nil && response.Commit.EffectiveGeneration != "" {
+				newGen = response.Commit.EffectiveGeneration
+			}
+			devs, devsOK = m.service.DevicesSnapshotState()
+		}
+	}
 	m.mu.Lock()
 	copyCommit := *response.Commit
 	m.commit = &copyCommit
-	if synced && m.service != nil {
-		if newCfg, _, ok := m.service.ConfigSnapshot(); ok {
-			newGen := m.service.ManagementGeneration()
-			if newGen == "" && copyCommit.EffectiveGeneration != "" {
-				newGen = copyCommit.EffectiveGeneration
-			}
-			if newGen != "" && m.generation != newGen {
-				m.diagnostic = nil
-				m.calibration = nil
-				m.calibrationEv = nil
-				m.clearTrialLocked()
-				m.generation = newGen
-			}
-			m.cfg = newCfg
-			m.pruneDiagnosticsLocked(newCfg.Displays)
-			if devs := m.service.DevicesSnapshot(); len(devs) > 0 {
-				m.devices = devs
-			}
-		}
+	if cfgOK {
+		m.applySyncedServiceStateLocked(newCfg, newGen, devs, devsOK)
 	}
 	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, m.view())
@@ -476,9 +708,27 @@ func (s *Server) handleDisplaysCommitQuery(w http.ResponseWriter, r *http.Reques
 	}
 	m.mu.Lock()
 	copyCommit := *response.Commit
-	m.commit = &copyCommit
-	// 查询可恢复 Prepare 丢失的 accepted 回执，但 Apply 一旦发起就永不重新开放 Apply。
-	m.commitKnown = copyCommit.Phase == model.CommitAccepted && !m.applyAttempted
+	switch {
+	case !m.applyAttempted && copyCommit.Phase == model.CommitUnknown && copyCommit.Kind == "" && response.Generation == m.generation:
+		// 同代活连接确认后台未登记该 Prepare 提交（孤儿 CommitUnknown），自动清除本地锁解锁页面。
+		m.commit = nil
+		m.commitKnown = false
+		m.applyAttempted = false
+	case copyCommit.Phase == model.CommitAccepted && response.Generation == m.generation &&
+		((copyCommit.PreparedGeneration == "" && (m.commit == nil || m.commit.PreparedGeneration == "" || m.commit.PreparedGeneration == m.generation)) ||
+			copyCommit.PreparedGeneration == m.generation):
+		// 同代活连接权威确认提交仍处于 CommitAccepted（说明此前 Apply 在到达后台前超时或被拒未被消费），
+		// 复位 applyAttempted 允许重新应用；CommitUnknown / CommitApplying / CommitApplied / CommitFailed 绝不重开 CanApply。
+		if copyCommit.PreparedGeneration == "" {
+			copyCommit.PreparedGeneration = m.generation
+		}
+		m.commit = &copyCommit
+		m.applyAttempted = false
+		m.commitKnown = true
+	default:
+		m.commit = &copyCommit
+		m.commitKnown = false
+	}
 	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, m.view())
 }
@@ -510,6 +760,15 @@ func (m *displaysModule) prepareCommit(ctx context.Context, gen model.RuntimeGen
 			m.commit = &model.CommitStatus{ID: id, Kind: action, Phase: model.CommitUnknown, PreparedGeneration: gen}
 			m.commitKnown = false
 			m.applyAttempted = false
+			m.mu.Unlock()
+		},
+		OnRejected: func(id model.RequestID) {
+			m.mu.Lock()
+			if m.commit != nil && m.commit.ID == id {
+				m.commit = nil
+				m.commitKnown = false
+				m.applyAttempted = false
+			}
 			m.mu.Unlock()
 		},
 	})
@@ -550,6 +809,29 @@ func (m *displaysModule) commitConfigOneClick(ctx context.Context, cfg config.Co
 		PrepareInvalidMsg: "后台未返回有效的预备提交回执",
 		ApplyInvalidMsg:   "后台未返回匹配的应用提交回执",
 		FailedFallbackMsg: "配置保存未生效",
+		BeforePrepare: func(id model.RequestID) {
+			m.mu.Lock()
+			m.commit = &model.CommitStatus{ID: id, Kind: model.ManagementPrepareConfig, Phase: model.CommitUnknown, PreparedGeneration: gen}
+			m.commitKnown = false
+			m.applyAttempted = false
+			m.mu.Unlock()
+		},
+		BeforeApply: func(id model.RequestID) {
+			m.mu.Lock()
+			m.commit = &model.CommitStatus{ID: id, Kind: model.ManagementPrepareConfig, Phase: model.CommitUnknown, PreparedGeneration: gen}
+			m.commitKnown = false
+			m.applyAttempted = true
+			m.mu.Unlock()
+		},
+		OnRejected: func(id model.RequestID) {
+			m.mu.Lock()
+			if m.commit != nil && m.commit.ID == id {
+				m.commit = nil
+				m.commitKnown = false
+				m.applyAttempted = false
+			}
+			m.mu.Unlock()
+		},
 	})
 	if err != nil {
 		return err

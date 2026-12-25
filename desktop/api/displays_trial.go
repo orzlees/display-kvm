@@ -16,6 +16,7 @@ func (m *displaysModule) clearTrialLocked() {
 	m.progress = diagnostics.TrialProgress{}
 	m.trialInFlight = false
 	m.trialUncertain = false
+	m.observed = make(map[string]bool)
 }
 
 func (m *displaysModule) hasOpenTrialLocked() bool {
@@ -115,6 +116,7 @@ func (s *Server) handleDisplayTrialStart(w http.ResponseWriter, r *http.Request)
 	m.trial = response.Session
 	m.progress = progress
 	m.trialUncertain = false
+	m.observed = make(map[string]bool)
 	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, m.view())
 }
@@ -216,6 +218,12 @@ func (s *Server) handleDisplayTrialAction(w http.ResponseWriter, r *http.Request
 				s.writeJSON(w, http.StatusOK, m.view())
 				return
 			}
+		}
+		if !stop && !isAmbiguousTransportErr(err) {
+			// 本地忙态或后台执行前确定性业务拒绝：未派发硬件切换，不误置 trialUncertain，按真实状态码透传。
+			m.mu.Unlock()
+			s.writeError(w, 0, err)
+			return
 		}
 		m.trialUncertain = true
 		m.mu.Unlock()

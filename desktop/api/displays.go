@@ -28,6 +28,7 @@ type displaysModule struct {
 	generation     model.RuntimeGeneration
 	cfg            config.Config
 	devices        []model.Device
+	devicesLoaded  bool
 	diagnostic     *diagnostics.Diagnostic
 	diagnostics    map[model.DisplayID]*DisplayDiagnosticSnapshot
 	calibration    *model.CalibrationSession
@@ -60,6 +61,7 @@ func (s *Server) registerDisplayRoutes() {
 	s.mux.HandleFunc("POST /api/v1/displays/scan", s.handleDisplaysScan)
 	s.mux.HandleFunc("POST /api/v1/displays/probe-all", s.handleDisplaysProbeAll)
 	s.mux.HandleFunc("POST /api/v1/displays/bind", s.handleDisplaysBind)
+	s.mux.HandleFunc("POST /api/v1/displays/bind-batch", s.handleDisplaysBatchBind)
 	s.mux.HandleFunc("POST /api/v1/displays/quick-bind", s.handleDisplaysQuickBind)
 	s.mux.HandleFunc("POST /api/v1/displays/{id}/inspect", s.handleDisplayInspect)
 	s.mux.HandleFunc("POST /api/v1/displays/{id}/schemes", s.handleDisplaySchemeUpsert)
@@ -153,16 +155,27 @@ func (m *displaysModule) loadSnapshot(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	devs, devsOK := m.service.DevicesSnapshotState()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.generation != "" && m.generation != snapshot.Generation {
+	genChanged := m.generation != "" && m.generation != snapshot.Generation
+	if genChanged {
 		// 后台重建后，枚举候选、校准与旧试切会话均已由 displaykvmd 清理，同步清空本地状态以杜绝僵尸试切；
 		// 逐屏内存诊断缓存跨热重载保留（仅裁剪已删除显示器），提交记录保留以便查询原 CommitID。
 		m.devices = nil
+		m.devicesLoaded = false
 		m.diagnostic = nil
 		m.calibration = nil
 		m.calibrationEv = nil
 		m.clearTrialLocked()
+	}
+	if !m.devicesLoaded || genChanged {
+		if devsOK {
+			m.devices = devs
+			m.devicesLoaded = true
+		} else {
+			m.devicesLoaded = false
+		}
 	}
 	if m.commit != nil && m.commit.Phase == model.CommitApplied &&
 		m.commit.PreparedGeneration != "" && m.commit.PreparedGeneration != snapshot.Generation {
@@ -209,7 +222,11 @@ func (m *displaysModule) view() displaysStateResponse {
 	resp.CanScan = ready && !pending && !trialActive
 	resp.CanBind = ready && !pending && !trialActive && len(m.devices) > 0
 
-	resolved, resolveErr := identity.Resolve(m.cfg.Displays, m.devices)
+	var resolved []identity.Resolution
+	var resolveErr error
+	if m.devicesLoaded {
+		resolved, resolveErr = identity.Resolve(m.cfg.Displays, m.devices)
+	}
 	claimed := make(map[string]bool)
 	for i, d := range m.cfg.Displays {
 		item := displayItemView{
@@ -234,7 +251,7 @@ func (m *displaysModule) view() displaysStateResponse {
 				item.ProbedAt = &ts
 			}
 		}
-		if resolveErr == nil && i < len(resolved) {
+		if m.devicesLoaded && resolveErr == nil && i < len(resolved) {
 			res := resolved[i]
 			if res.Error != nil {
 				if model.CodeOf(res.Error) == model.CodeIdentityAmbiguous {
@@ -376,6 +393,27 @@ func (m *displaysModule) manage(ctx context.Context, request model.ManagementReq
 	return response, err
 }
 
+func (m *displaysModule) applySyncedServiceStateLocked(newCfg config.Config, newGen model.RuntimeGeneration, devs []model.Device, devsOK bool) {
+	if newGen != "" && m.generation != newGen {
+		m.devices = nil
+		m.devicesLoaded = false
+		m.diagnostic = nil
+		m.calibration = nil
+		m.calibrationEv = nil
+		m.clearTrialLocked()
+		m.generation = newGen
+	}
+	m.cfg = newCfg
+	m.pruneDiagnosticsLocked(newCfg.Displays)
+	if devsOK {
+		m.devices = devs
+		m.devicesLoaded = true
+	} else {
+		m.devices = nil
+		m.devicesLoaded = false
+	}
+}
+
 func (m *displaysModule) syncAfterSave(ctx context.Context, response model.ManagementResponse, synced bool) {
 	if !synced && m.service != nil && m.service.Snapshot().Connected {
 		if err := m.service.HotReloadSync(ctx); err == nil {
@@ -390,22 +428,12 @@ func (m *displaysModule) syncAfterSave(ctx context.Context, response model.Manag
 			if newGen == "" && response.Commit != nil && response.Commit.EffectiveGeneration != "" {
 				newGen = response.Commit.EffectiveGeneration
 			}
+			devs, devsOK := m.service.DevicesSnapshotState()
 			m.mu.Lock()
-			if newGen != "" && m.generation != newGen {
-				m.diagnostic = nil
-				m.calibration = nil
-				m.calibrationEv = nil
-				m.clearTrialLocked()
-				m.generation = newGen
-			}
-			m.cfg = newCfg
+			m.applySyncedServiceStateLocked(newCfg, newGen, devs, devsOK)
 			m.commit = nil
 			m.commitKnown = false
 			m.applyAttempted = false
-			m.pruneDiagnosticsLocked(newCfg.Displays)
-			if devs := m.service.DevicesSnapshot(); len(devs) > 0 {
-				m.devices = devs
-			}
 			m.mu.Unlock()
 			return
 		}
