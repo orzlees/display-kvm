@@ -370,7 +370,11 @@ func (m *settingsModule) isDaemonActivePath(ctx context.Context, targetPath stri
 		activePath = fallbackPath
 	} else if trimmed := strings.TrimSpace(list.SettingsPath); trimmed != "" {
 		activePath = trimmed
-		m.cacheDaemonSettingsPath(localGen, mgmtGen, activePath)
+		// HistoryList 成功后 app.Service 可能已将 ManagementGeneration() 从空串刷新为真实运行代，
+		// 重读键后再写入缓存（仅当仍属同一本地连接代际），避免下次请求因 "" != "gen-1" 冗余未命中。
+		if stillConnected, curLocalGen, curMgmtGen := m.daemonConnKey(); stillConnected && curLocalGen == localGen {
+			m.cacheDaemonSettingsPath(curLocalGen, curMgmtGen, activePath)
+		}
 	} else {
 		activePath = fallbackPath
 	}

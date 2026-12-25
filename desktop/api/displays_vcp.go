@@ -91,16 +91,22 @@ func (s *Server) handleDisplayVCPSet(w http.ResponseWriter, r *http.Request) {
 			val := result.Observation.Value
 			label := formatInputPortLabel(val)
 			m.mu.Lock()
-			if existing := m.diagnostics[displayID]; existing != nil {
-				existing.ProbedAt = time.Now().UTC()
-				existing.DDCStatus = "ok"
-				existing.DDCMessage = ""
-				existing.Readable = true
-				existing.CurrentInputCode = 0x60
-				vCopy := val
-				existing.CurrentInputValue = &vCopy
-				existing.CurrentInputLabel = label
+			existing := m.diagnostics[displayID]
+			if existing == nil {
+				existing = &DisplayDiagnosticSnapshot{
+					DisplayID: displayID,
+					Protocols: []string{},
+				}
+				m.diagnostics[displayID] = existing
 			}
+			existing.ProbedAt = time.Now().UTC()
+			existing.DDCStatus = "ok"
+			existing.DDCMessage = ""
+			existing.Readable = true
+			existing.CurrentInputCode = 0x60
+			vCopy := val
+			existing.CurrentInputValue = &vCopy
+			existing.CurrentInputLabel = label
 			m.mu.Unlock()
 			s.BroadcastState()
 		} else if *req.Value > 0 {

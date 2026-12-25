@@ -894,10 +894,12 @@ func TestLoggingAPISentinelErrorsAndOpenDirWhitelist(t *testing.T) {
 		t.Fatalf("非法 max_size_mb 错误码应为 invalid_config: got=%+v", errResp)
 	}
 
-	// 4. open-dir 拒绝 UNC 路径、白名单外目录与软链目录（均不调用 OpenDirectory）。
-	uncRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": `\\127.0.0.1\share\logs`})
-	if uncRec.Code != http.StatusBadRequest || dialogs.openDirCalls != 0 {
-		t.Fatalf("UNC 路径应返回 400 且零调用打开器: code=%d calls=%d body=%s", uncRec.Code, dialogs.openDirCalls, uncRec.Body.String())
+	// 4. open-dir 拒绝 UNC 路径（含混合斜杠）、白名单外目录与软链目录（均不调用 OpenDirectory）。
+	for _, badUNC := range []string{`\\127.0.0.1\share\logs`, `\/192.0.2.1/share/logs`, `/\192.0.2.1/share/logs`, `//192.0.2.1/share/logs`} {
+		uncRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": badUNC})
+		if uncRec.Code != http.StatusBadRequest || dialogs.openDirCalls != 0 {
+			t.Fatalf("UNC 路径 %q 应返回 400 且零调用打开器: code=%d calls=%d body=%s", badUNC, uncRec.Code, dialogs.openDirCalls, uncRec.Body.String())
+		}
 	}
 	otherDir := filepath.Join(root, "unrelated-dir")
 	if err := os.MkdirAll(otherDir, 0o700); err != nil {

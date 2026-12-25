@@ -163,7 +163,7 @@ func bindDisplaysBatch(baseCfg config.Config, devices []model.Device, items []di
 			continue
 		}
 		occupied := d.Identity.Path
-		if d.Binding != nil {
+		if d.Binding != nil && strings.TrimSpace(d.Binding.Path) != "" {
 			occupied = d.Binding.Path
 		}
 		if strings.TrimSpace(occupied) != "" {

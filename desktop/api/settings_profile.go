@@ -239,6 +239,7 @@ func (s *Server) handleSettingsProfileConfirmOverwrite(w http.ResponseWriter, r 
 		return
 	}
 	targetPath := m.pendingPath
+	pendingDoc := m.pendingDocument
 	m.mu.Unlock()
 
 	// 在锁外校验目标是否为后台活动路径；遇忙/超时等错误保留 m.pending* 供用户重试。
@@ -249,8 +250,8 @@ func (s *Server) handleSettingsProfileConfirmOverwrite(w http.ResponseWriter, r 
 	}
 
 	m.mu.Lock()
-	// 重获锁后必须复核 pending 状态未被并发 cancel/confirm 修改或清空，防止 nil 解引用。
-	if m.pendingPath != targetPath || m.pendingDocument == nil {
+	// 重获锁后同时复核路径与待确认文档指针身份，防止并发 cancel + 同路径 save-as 造成 ABA 误覆盖。
+	if m.pendingPath != targetPath || m.pendingDocument == nil || m.pendingDocument != pendingDoc {
 		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "待确认覆盖的目标文件已变更或已取消"})
 		return

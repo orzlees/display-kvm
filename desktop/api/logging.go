@@ -539,12 +539,19 @@ func (s *Server) handleLoggingOpenDir(w http.ResponseWriter, r *http.Request) {
 		targetDir = s.currentEffectiveLogDir(r.Context())
 		usingEffectiveDir = true
 	}
-	// 拒绝 UNC 网络路径与含控制字符/非绝对路径，避免在 Windows 下触发 SMB 外联探测。
+	// 拒绝空路径、控制字符、非绝对路径与 UNC 网络路径（含混合斜杠），
+	// 先 Clean 再统一校验前缀，避免在 Windows 下触发 SMB 外联探测。
+	cleaned := filepath.Clean(targetDir)
 	if targetDir == "" ||
+		strings.ContainsAny(targetDir, "\x00\r\n\t") ||
 		strings.HasPrefix(targetDir, `\\`) ||
 		strings.HasPrefix(targetDir, "//") ||
-		!filepath.IsAbs(targetDir) ||
-		strings.ContainsAny(targetDir, "\x00\r\n\t") {
+		strings.HasPrefix(targetDir, `\/`) ||
+		strings.HasPrefix(targetDir, `/\`) ||
+		strings.HasPrefix(cleaned, `\\`) ||
+		strings.HasPrefix(cleaned, "//") ||
+		strings.HasPrefix(filepath.VolumeName(cleaned), `\\`) ||
+		!filepath.IsAbs(cleaned) {
 		s.writeError(w, http.StatusBadRequest, &apiError{
 			status:  http.StatusBadRequest,
 			code:    model.CodeInvalidRequest,
@@ -553,7 +560,7 @@ func (s *Server) handleLoggingOpenDir(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	targetDir = filepath.Clean(targetDir)
+	targetDir = cleaned
 	if !usingEffectiveDir && !s.isAllowedLogOpenDir(r.Context(), targetDir) {
 		s.writeError(w, http.StatusBadRequest, &apiError{
 			status:  http.StatusBadRequest,

@@ -156,6 +156,10 @@ func (s *Server) handleDiagnosticsRun(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &req) {
 		return
 	}
+	m := s.diagnostics
+	m.mu.Lock()
+	startGen := m.generation
+	m.mu.Unlock()
 	snapshot, err := s.service.ManagementSnapshot(r.Context())
 	if err != nil {
 		s.writeError(w, http.StatusServiceUnavailable, err)
@@ -171,16 +175,30 @@ func (s *Server) handleDiagnosticsRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	m := s.diagnostics
 	now := time.Now().UTC()
 	if req.DisplayID == "" {
 		backend, gen, err := s.service.DiagnoseBackend(r.Context(), snapshot.Generation)
 		if err != nil {
+			if snapshot.Generation != "" && gen != "" && gen != snapshot.Generation {
+				s.writeError(w, http.StatusConflict, &apiError{
+					status:  http.StatusConflict,
+					code:    model.CodeInvalidRequest,
+					field:   "generation",
+					message: "诊断期间后台运行代已变更，请刷新诊断页后重试",
+					cause:   err,
+				})
+				return
+			}
 			s.writeError(w, 0, err)
 			return
 		}
+		effectiveGen := gen
+		if effectiveGen == "" {
+			effectiveGen = snapshot.Generation
+		}
 		m.mu.Lock()
-		if m.generation != "" && m.generation != snapshot.Generation && m.generation != gen {
+		if (snapshot.Generation != "" && gen != "" && gen != snapshot.Generation) ||
+			(m.generation != startGen && m.generation != "" && m.generation != effectiveGen) {
 			m.mu.Unlock()
 			s.writeError(w, http.StatusConflict, &apiError{
 				status:  http.StatusConflict,
@@ -190,10 +208,11 @@ func (s *Server) handleDiagnosticsRun(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if m.generation != "" && m.generation != gen {
+		if m.generation != "" && m.generation != effectiveGen {
+			m.backend = nil
 			m.displays = make(map[model.DisplayID]diagnostics.Diagnostic)
 		}
-		m.generation = gen
+		m.generation = effectiveGen
 		bCopy := backend
 		bCopy.Devices = append([]model.Device(nil), backend.Devices...)
 		m.backend = &bCopy
@@ -215,11 +234,26 @@ func (s *Server) handleDiagnosticsRun(w http.ResponseWriter, r *http.Request) {
 
 	diag, gen, err := s.service.DiagnoseDisplay(r.Context(), snapshot.Generation, req.DisplayID, req.SchemeID)
 	if err != nil {
+		if snapshot.Generation != "" && gen != "" && gen != snapshot.Generation {
+			s.writeError(w, http.StatusConflict, &apiError{
+				status:  http.StatusConflict,
+				code:    model.CodeInvalidRequest,
+				field:   "generation",
+				message: "诊断期间后台运行代已变更，请刷新诊断页后重试",
+				cause:   err,
+			})
+			return
+		}
 		s.writeError(w, 0, err)
 		return
 	}
+	effectiveGen := gen
+	if effectiveGen == "" {
+		effectiveGen = snapshot.Generation
+	}
 	m.mu.Lock()
-	if m.generation != "" && m.generation != snapshot.Generation && m.generation != gen {
+	if (snapshot.Generation != "" && gen != "" && gen != snapshot.Generation) ||
+		(m.generation != startGen && m.generation != "" && m.generation != effectiveGen) {
 		m.mu.Unlock()
 		s.writeError(w, http.StatusConflict, &apiError{
 			status:  http.StatusConflict,
@@ -229,11 +263,11 @@ func (s *Server) handleDiagnosticsRun(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if m.generation != "" && m.generation != gen {
+	if m.generation != "" && m.generation != effectiveGen {
 		m.backend = nil
 		m.displays = make(map[model.DisplayID]diagnostics.Diagnostic)
 	}
-	m.generation = gen
+	m.generation = effectiveGen
 	m.displays[req.DisplayID] = diag
 	m.capabilities = append([]model.EventCapability{}, snapshot.Capabilities...)
 	m.timer = snapshot.Timer

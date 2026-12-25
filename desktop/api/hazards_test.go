@@ -1708,4 +1708,289 @@ func TestDiagnosticsHealthObservationIssueAndNoGenRegression(t *testing.T) {
 			t.Fatalf("m.generation regressed to %q, want gen-p2", gotGen)
 		}
 	})
+
+	t.Run("sequential_gen_advance_backend_and_display_succeed_and_clear_stale_cache", func(t *testing.T) {
+		cfg, err := config.Load(strings.NewReader(`{
+			"version": 3,
+			"displays": [
+				{"id":"left","name":"Left","identity":{"manufacturer":"DEL","product_code":"1001","path":"/dev/i2c-1"},"binding":{"path":"/dev/i2c-1"}}
+			],
+			"input_schemes": [
+				{"id":"dp1","protocol":"vcp","vcp_code":96,"value":15}
+			],
+			"targets": [
+				{"id":"mac","name":"Mac","inputs":[{"display_id":"left","scheme_id":"dp1"}]}
+			],
+			"groups": []
+		}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mc *pipelineMockClient
+		mc = &pipelineMockClient{
+			cfg: cfg,
+			gen: "gen-p1",
+			management: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+				mc.mu.Lock()
+				gen := mc.gen
+				mc.mu.Unlock()
+				if req.Action == model.ManagementDiagnose {
+					var data model.ManagementDiagnoseData
+					if len(req.Data) > 0 {
+						_ = json.Unmarshal(req.Data, &data)
+					}
+					if data.DisplayID != "" {
+						raw, _ := json.Marshal(diagnostics.Diagnostic{Display: model.Display{ID: data.DisplayID}})
+						return model.ManagementResponse{Generation: gen, Data: raw}, nil
+					}
+					raw, _ := json.Marshal(diagnostics.BackendDiagnostic{Available: true})
+					return model.ManagementResponse{Generation: gen, Data: raw}, nil
+				}
+				return model.ManagementResponse{Generation: gen}, nil
+			},
+		}
+		svc := app.New(func() (app.Client, error) { return mc, nil })
+		t.Cleanup(svc.Close)
+		if err := svc.Reconnect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(Options{Service: svc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		doRun := func(body string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/diagnostics/run", strings.NewReader(body))
+			req.Header.Set(TokenHeader, srv.Token())
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			return rec
+		}
+
+		// 1. 在 gen-p1 执行全量与单屏诊断建立缓存。
+		if rec := doRun(`{}`); rec.Code != http.StatusOK {
+			t.Fatalf("gen-p1 backend run=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if rec := doRun(`{"display_id":"old-disp"}`); rec.Code != http.StatusOK {
+			t.Fatalf("gen-p1 display run=%d body=%s", rec.Code, rec.Body.String())
+		}
+
+		// 2. 顺序推进后台至 gen-p2，不先 GET /api/v1/diagnostics，直接全量诊断。
+		mc.mu.Lock()
+		mc.gen = "gen-p2"
+		mc.mu.Unlock()
+		if rec := doRun(`{}`); rec.Code != http.StatusOK {
+			t.Fatalf("gen-p2 backend run expected 200, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		srv.diagnostics.mu.Lock()
+		if srv.diagnostics.generation != "gen-p2" || len(srv.diagnostics.displays) != 0 || srv.diagnostics.backend == nil {
+			t.Fatalf("gen-p2 backend run cache state mismatch: gen=%q displays=%d backendNil=%v",
+				srv.diagnostics.generation, len(srv.diagnostics.displays), srv.diagnostics.backend == nil)
+		}
+		srv.diagnostics.mu.Unlock()
+
+		// 3. 顺序推进后台至 gen-p3，不先 GET /api/v1/diagnostics，直接单屏诊断应清空旧代 m.backend 与 m.displays。
+		srv.diagnostics.mu.Lock()
+		srv.diagnostics.displays["stale-disp"] = diagnostics.Diagnostic{Display: model.Display{ID: "stale-disp"}}
+		srv.diagnostics.mu.Unlock()
+		mc.mu.Lock()
+		mc.gen = "gen-p3"
+		mc.mu.Unlock()
+		if rec := doRun(`{"display_id":"new-disp"}`); rec.Code != http.StatusOK {
+			t.Fatalf("gen-p3 display run expected 200, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		srv.diagnostics.mu.Lock()
+		if srv.diagnostics.generation != "gen-p3" || srv.diagnostics.backend != nil || len(srv.diagnostics.displays) != 1 {
+			t.Fatalf("gen-p3 display run cache state mismatch: gen=%q backendNil=%v displays=%v",
+				srv.diagnostics.generation, srv.diagnostics.backend == nil, srv.diagnostics.displays)
+		}
+		if _, hasNew := srv.diagnostics.displays["new-disp"]; !hasNew {
+			t.Fatalf("gen-p3 display run missing new-disp: %v", srv.diagnostics.displays)
+		}
+		srv.diagnostics.mu.Unlock()
+	})
+
+	t.Run("mid_flight_snapshot_gen_mismatch_returns_409", func(t *testing.T) {
+		_, p := newPipelineTestService(t, func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			switch req.Action {
+			case model.ManagementSnapshotAction:
+				return model.ManagementResponse{
+					Generation: "gen-p1",
+					Snapshot:   &model.ManagementSnapshot{Generation: "gen-p1"},
+				}, nil
+			case model.ManagementDiagnose:
+				var data model.ManagementDiagnoseData
+				if len(req.Data) > 0 {
+					_ = json.Unmarshal(req.Data, &data)
+				}
+				if data.DisplayID != "" {
+					raw, _ := json.Marshal(diagnostics.Diagnostic{Display: model.Display{ID: data.DisplayID}})
+					return model.ManagementResponse{Generation: "gen-p2", Data: raw}, nil
+				}
+				raw, _ := json.Marshal(diagnostics.BackendDiagnostic{Available: true})
+				return model.ManagementResponse{Generation: "gen-p2", Data: raw}, nil
+			}
+			return model.ManagementResponse{Generation: "gen-p1"}, nil
+		})
+		srv, err := NewServer(Options{Service: p.service})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		srv.diagnostics.mu.Lock()
+		srv.diagnostics.generation = "gen-p1"
+		srv.diagnostics.mu.Unlock()
+
+		for _, body := range []string{`{}`, `{"display_id":"left"}`} {
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/diagnostics/run", strings.NewReader(body))
+			req.Header.Set(TokenHeader, srv.Token())
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("body=%s expected 409 on snapshot/diagnose gen mismatch, got %d body=%s", body, rec.Code, rec.Body.String())
+			}
+		}
+		srv.diagnostics.mu.Lock()
+		gotGen := srv.diagnostics.generation
+		srv.diagnostics.mu.Unlock()
+		if gotGen != "gen-p1" {
+			t.Fatalf("m.generation changed on mismatch: got %q want gen-p1", gotGen)
+		}
+	})
+}
+
+func TestBindDisplaysBatchEmptyBindingPathFallsBackToIdentityPath(t *testing.T) {
+	baseCfg := config.Config{
+		Version: config.CurrentVersion,
+		Displays: []model.Display{
+			{
+				ID:       "left",
+				Name:     "Left Monitor",
+				Identity: model.IdentityHints{Manufacturer: "DEL", ProductCode: "1001", Serial: "SN-001", Path: "/dev/i2c-1"},
+				Binding:  &model.Binding{Path: "/dev/i2c-1"},
+			},
+			{
+				ID:       "third",
+				Name:     "Third Monitor",
+				Identity: model.IdentityHints{Manufacturer: "SAM", ProductCode: "3003", Serial: "SN-003", Path: "/dev/i2c-3"},
+				Binding:  &model.Binding{Path: ""},
+			},
+		},
+	}
+	devices := []model.Device{
+		{
+			BackendID: "dev-3",
+			Name:      "Third Monitor",
+			Identity:  model.IdentityHints{Manufacturer: "SAM", ProductCode: "3003", Serial: "SN-003", Path: "/dev/i2c-3"},
+		},
+	}
+	_, err := bindDisplaysBatch(baseCfg, devices, []displayBatchBindItem{
+		{DisplayID: "left", BackendID: "dev-3"},
+	})
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.status != http.StatusConflict || !strings.Contains(ae.message, "third") {
+		t.Fatalf("expected 409 naming owner 'third', got err=%v", err)
+	}
+}
+
+func TestSettingsConfirmOverwriteABARejected(t *testing.T) {
+	dir := t.TempDir()
+	activePath := filepath.Join(dir, "active.json")
+	targetPath := filepath.Join(dir, "target.json")
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	_, p := newPipelineTestService(t, func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+		if req.Action == model.ManagementHistoryList {
+			once.Do(func() { close(entered) })
+			<-release
+			raw, _ := json.Marshal(model.ManagementHistoryListResponse{SettingsPath: activePath})
+			return model.ManagementResponse{Generation: "gen-p1", Data: raw}, nil
+		}
+		return model.ManagementResponse{Generation: "gen-p1"}, nil
+	})
+	docOrig := settings.NewDocument()
+	backend := &blockingStartupBackend{
+		state: startup.State{
+			ConfigPath:    activePath,
+			ConfigKnown:   true,
+			ProfileExists: true,
+		},
+		doc:    docOrig,
+		docRev: "rev-orig",
+	}
+	srv, err := NewServer(Options{Service: p.service, Settings: backend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// 1. 构造首次待确认覆盖状态（docA）。
+	docA := settings.NewDocument()
+	docA.Desktop.Theme = "light"
+	existingCopy := docOrig
+	srv.settingsMod.mu.Lock()
+	srv.settingsMod.backend = backend
+	srv.settingsMod.pendingPath = targetPath
+	srv.settingsMod.pendingRevision = "rev-orig"
+	srv.settingsMod.pendingDocument = &docA
+	srv.settingsMod.pendingExistingDoc = &existingCopy
+	srv.settingsMod.mu.Unlock()
+
+	// 2. 发起 confirm-overwrite，在锁外 isDaemonActivePath(HistoryList) 处阻塞。
+	confirmDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/settings/profile/confirm-overwrite", strings.NewReader(`{"confirmed":true}`))
+		req.Header.Set(TokenHeader, srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		confirmDone <- rec
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("confirm-overwrite did not enter HistoryList")
+	}
+
+	// 3. 阻塞期间并发 cancel-overwrite + 同路径重新挂起新的 pendingDocument 指针（docB）。
+	cancelReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/settings/profile/cancel-overwrite", nil)
+	cancelReq.Header.Set(TokenHeader, srv.Token())
+	cancelRec := httptest.NewRecorder()
+	srv.ServeHTTP(cancelRec, cancelReq)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("cancel-overwrite=%d %s", cancelRec.Code, cancelRec.Body.String())
+	}
+	docB := settings.NewDocument()
+	docB.Desktop.Theme = "dark"
+	srv.settingsMod.mu.Lock()
+	srv.settingsMod.pendingPath = targetPath
+	srv.settingsMod.pendingRevision = "rev-orig"
+	srv.settingsMod.pendingDocument = &docB
+	srv.settingsMod.pendingExistingDoc = &existingCopy
+	srv.settingsMod.mu.Unlock()
+
+	// 4. 放行旧 confirm-overwrite，应因 pendingDocument 指针身份变更返回 409，且不覆写文件或清掉 docB。
+	close(release)
+	confirmRec := <-confirmDone
+	if confirmRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on ABA confirm-overwrite, got %d body=%s", confirmRec.Code, confirmRec.Body.String())
+	}
+	backend.mu.Lock()
+	gotRev := backend.docRev
+	backend.mu.Unlock()
+	if gotRev != "rev-orig" {
+		t.Fatalf("target file was overwritten by stale confirm-overwrite: rev=%q", gotRev)
+	}
+	srv.settingsMod.mu.Lock()
+	stillDocB := srv.settingsMod.pendingDocument == &docB
+	srv.settingsMod.mu.Unlock()
+	if !stillDocB {
+		t.Fatal("stale confirm-overwrite cleared or replaced newer pendingDocument docB")
+	}
 }

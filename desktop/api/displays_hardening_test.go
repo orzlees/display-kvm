@@ -637,6 +637,53 @@ func TestDisplaysPrepareRecoveryAndCommitLifecycle(t *testing.T) {
 		if orphState.Commit != nil || !orphState.CanScan {
 			t.Fatalf("expected same-gen orphan CommitUnknown(Kind=='') to unlock page, got %+v", orphState)
 		}
+
+		// 5. 活动预备单期间查询无关 commit_id 必须返 409 且不清空原 m.commit
+		fcGuard := newFakeClient(t)
+		ccGuard := &controllableDisplaysClient{fakeClient: fcGuard}
+		var activeID model.RequestID
+		queryCalls := 0
+		ccGuard.mu.Lock()
+		ccGuard.onManagement = func(ctx context.Context, req model.ManagementRequest, next func() (model.ManagementResponse, error)) (model.ManagementResponse, error) {
+			if req.Action == model.ManagementPrepareConfig {
+				activeID = req.CommitID
+				return model.ManagementResponse{}, errors.New("lost prepare reply")
+			}
+			if req.Action == model.ManagementCommitStatus {
+				queryCalls++
+				return model.ManagementResponse{
+					Generation: fcGuard.generation,
+					Commit: &model.CommitStatus{
+						ID:    req.CommitID,
+						Phase: model.CommitUnknown,
+						Kind:  "",
+					},
+				}, nil
+			}
+			return next()
+		}
+		ccGuard.mu.Unlock()
+		srvGuard, _ := newControllableDisplayServer(t, ccGuard, true)
+		_ = doJSON(t, srvGuard, http.MethodGet, "/api/v1/displays", "", nil)
+		_ = doJSON(t, srvGuard, http.MethodPost, "/api/v1/displays/bind", srvGuard.Token(), map[string]any{
+			"generation": "gen-1", "display_id": "left", "name": "Left", "backend_id": "dev-1", "confirmed": true,
+		})
+		unrelatedQuery := doJSON(t, srvGuard, http.MethodPost, "/api/v1/displays/commit/query", srvGuard.Token(), map[string]any{
+			"commit_id": "unrelated-commit-id",
+		})
+		if unrelatedQuery.Code != http.StatusConflict || queryCalls != 0 {
+			t.Fatalf("expected 409 with 0 daemon queries for unrelated commit_id, got code=%d calls=%d body=%s", unrelatedQuery.Code, queryCalls, unrelatedQuery.Body.String())
+		}
+		stillPending := doJSON(t, srvGuard, http.MethodGet, "/api/v1/displays", "", nil)
+		var guardState struct {
+			Commit *struct {
+				ID model.RequestID `json:"id"`
+			} `json:"commit"`
+		}
+		_ = json.Unmarshal(stillPending.Body.Bytes(), &guardState)
+		if guardState.Commit == nil || guardState.Commit.ID != activeID {
+			t.Fatalf("unrelated commit/query must preserve active m.commit %q, got %+v", activeID, guardState.Commit)
+		}
 	})
 }
 
@@ -701,7 +748,7 @@ func TestDisplaysPreviewIsolationTrialGatesObservedAndVCP0x60(t *testing.T) {
 		t.Fatalf("real transport error must still record ddc_status=error, got %+v", diagState.Diagnostics["right"])
 	}
 
-	// 4. VCP 0x60 写入同步更新/失效诊断缓存，非 0x60 写不影响输入缓存
+	// 4. VCP 0x60 写入同步更新/失效诊断缓存，非 0x60 写不影响输入缓存；未 probe 屏带有效观测时直接初始化缓存。
 	cc.mu.Lock()
 	cc.onManagement = func(ctx context.Context, req model.ManagementRequest, next func() (model.ManagementResponse, error)) (model.ManagementResponse, error) {
 		if req.Action == model.ManagementVCPSet {
@@ -728,6 +775,20 @@ func TestDisplaysPreviewIsolationTrialGatesObservedAndVCP0x60(t *testing.T) {
 		return next()
 	}
 	cc.mu.Unlock()
+	// 尚未 probe 的新服务器直接 VCP 0x60 切源带观测应初始化 m.diagnostics[left]。
+	srvUnprobed, _ := newControllableDisplayServer(t, cc, true)
+	unprobedSet := doJSON(t, srvUnprobed, http.MethodPut, "/api/v1/displays/left/vcp", srvUnprobed.Token(), map[string]any{"code": 0x60, "value": 18})
+	if unprobedSet.Code != http.StatusOK {
+		t.Fatalf("unprobed vcp set 0x60 with obs=%d", unprobedSet.Code)
+	}
+	unprobedGet := doJSON(t, srvUnprobed, http.MethodGet, "/api/v1/displays", "", nil)
+	var unprobedDiag struct {
+		Diagnostics map[model.DisplayID]*api.DisplayDiagnosticSnapshot `json:"diagnostics"`
+	}
+	_ = json.Unmarshal(unprobedGet.Body.Bytes(), &unprobedDiag)
+	if unprobedDiag.Diagnostics["left"] == nil || unprobedDiag.Diagnostics["left"].CurrentInputValue == nil || *unprobedDiag.Diagnostics["left"].CurrentInputValue != 18 || unprobedDiag.Diagnostics["left"].CurrentInputLabel != "HDMI 2 (18)" {
+		t.Fatalf("expected unprobed VCP 0x60 write with observation to initialize cache, got %+v", unprobedDiag.Diagnostics["left"])
+	}
 	setObs := doJSON(t, srv, http.MethodPut, "/api/v1/displays/left/vcp", srv.Token(), map[string]any{"code": 0x60, "value": 18})
 	if setObs.Code != http.StatusOK {
 		t.Fatalf("vcp set 0x60 with obs=%d", setObs.Code)

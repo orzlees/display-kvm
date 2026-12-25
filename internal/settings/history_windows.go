@@ -258,12 +258,20 @@ func tryLockHistoryFile(configDir, bucketHash, _ string, create bool) (unlock fu
 	if !exists {
 		return func() {}, false, nil
 	}
-	var opened *os.File
+	var (
+		opened     *os.File
+		lockedFile *os.File
+	)
 	defer func() {
 		result = errors.Join(result, closeWindowsSettingsDirectories(files))
 		if (result != nil || busy) && opened != nil {
 			result = errors.Join(result, opened.Close())
 			opened = nil
+		}
+		if result != nil && lockedFile != nil {
+			result = errors.Join(result, lockedFile.Close())
+			lockedFile = nil
+			unlock = nil
 		}
 	}()
 
@@ -319,7 +327,7 @@ func tryLockHistoryFile(configDir, bucketHash, _ string, create bool) (unlock fu
 	if err := checkHistoryWindowsLockHandle(opened, sid); err != nil {
 		return nil, false, err
 	}
-	lockedFile := opened
+	lockedFile = opened
 	opened = nil
 	return func() { _ = lockedFile.Close() }, false, nil
 }
