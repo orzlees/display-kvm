@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf16"
 
+	"github.com/orzlee/displayKvm/desktop/app"
 	"github.com/orzlee/displayKvm/desktop/i18n"
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
@@ -342,5 +344,94 @@ func TestSettingsProductMainReadsSelectedDocumentAndSharesLanguage(t *testing.T)
 func TestSettingsProductHostRejectsMissingLanguageBeforeNativeStartup(t *testing.T) {
 	if err := Run(nil, nil, nil); err == nil {
 		t.Fatal("缺少语言实例必须在创建原生应用和后台服务前失败")
+	}
+}
+
+func TestWatchHostChangesMulticastIndependentFromLegacyChangesAndCleansUp(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	language, err := i18n.New("en", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := app.NewWithLanguage(nil, language)
+	defer service.Close()
+
+	var cancelSvcCalls atomic.Int32
+	subscribeSvc := func() (<-chan struct{}, func()) {
+		ch, unsub := service.SubscribeChanges()
+		return ch, func() {
+			cancelSvcCalls.Add(1)
+			unsub()
+		}
+	}
+
+	svcEvents := make(chan struct{}, 8)
+	langEvents := make(chan i18n.Catalog, 8)
+	// 模拟 ApplicationStarted 返回：startHostChangesWatcher 立即返回后，
+	// 订阅清理必须仅留在长期监听协程的 defer 内，不得在启动函数返回时提前退订。
+	done := startHostChangesWatcher(
+		ctx,
+		subscribeSvc,
+		language,
+		func(fn func()) { fn() },
+		func() { svcEvents <- struct{}{} },
+		func(catalog i18n.Catalog) { langEvents <- catalog },
+	)
+
+	if cancelSvcCalls.Load() != 0 {
+		t.Fatalf("启动监听返回后不得提前退订服务多播：cancelCalls=%d", cancelSvcCalls.Load())
+	}
+
+	legacySvc := service.Changes()
+	legacyLang := language.Changes()
+
+	// 连续触发 2 次服务外观变化：legacy Changes() 与宿主 SubscribeChanges() 必须各自独立收到通知。
+	for _, theme := range []string{"dark", "light"} {
+		if err := service.SetAppearance(theme); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-legacySvc:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("legacy service.Changes() 未收到主题 %q 变更", theme)
+		}
+		select {
+		case <-svcEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("宿主多播监听未收到主题 %q 变更（疑似与 legacy 竞争或提前退订）", theme)
+		}
+	}
+
+	// 连续触发 2 次语言切换：legacy language.Changes() 与宿主 SubscribeChanges() 必须各自独立收到。
+	for _, pref := range []string{"zh-CN", "en"} {
+		if err := language.SetPreference(pref); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-legacyLang:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("legacy language.Changes() 未收到语言 %q 变更", pref)
+		}
+		select {
+		case cat := <-langEvents:
+			if cat.Locale != pref {
+				t.Fatalf("宿主多播收到语言不匹配：got=%q want=%q", cat.Locale, pref)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("宿主多播监听未收到语言 %q 变更", pref)
+		}
+	}
+
+	// 取消上下文后，监听协程必须退出并执行退订清理。
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ctx 取消后多播监听协程未及时退出")
+	}
+	if cancelSvcCalls.Load() != 1 {
+		t.Fatalf("退出监听后必须精确执行一次服务退订：got=%d", cancelSvcCalls.Load())
 	}
 }

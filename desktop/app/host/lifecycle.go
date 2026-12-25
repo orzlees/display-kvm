@@ -65,6 +65,41 @@ func (l *windowLifecycle) quit() {
 	}
 }
 
+// buildShowWindow 构造主窗口恢复回调（须在 UI 主线程执行）：
+// 1. 仅初始以 --login-start（macOS Accessory）启动时，首次恢复先升级为 Regular，确保 Dock 与窗口获焦正常，重复恢复不重入；
+// 2. 若窗口已最小化则先反最小化，再执行 Show + Focus，避免最小化窗口无法唤回。
+func buildShowWindow(loginStart bool, isMinimised func() bool, unMinimise func(), showAndFocus func()) func() {
+	var promotedRegular atomic.Bool
+	return func() {
+		if loginStart && promotedRegular.CompareAndSwap(false, true) {
+			promoteRegularActivationPolicy()
+		}
+		if isMinimised != nil && isMinimised() && unMinimise != nil {
+			unMinimise()
+		}
+		if showAndFocus != nil {
+			showAndFocus()
+		}
+	}
+}
+
+// windowsThemeForPreference 将桌面主题偏好映射为 Windows 冷启动原生窗口主题，
+// 避免用户显式选择浅色或深色时 Windows 11 Mica 标题栏/材质仍固定使用 SystemDefault。
+func windowsThemeForPreference(theme string) application.Theme {
+	pref, err := normalizeThemePreference(theme)
+	if err != nil {
+		return application.SystemDefault
+	}
+	switch pref {
+	case ThemeLight:
+		return application.Light
+	case ThemeDark:
+		return application.Dark
+	default:
+		return application.SystemDefault
+	}
+}
+
 func launchOptions(args []string, restore func()) (application.Options, application.WebviewWindowOptions) {
 	return launchOptionsForPlatform(args, restore, runtime.GOOS, nil)
 }
@@ -78,8 +113,10 @@ func launchOptionsForPlatform(args []string, restore func(), goos string, theme 
 		policy = application.ActivationPolicyAccessory
 	}
 	backgroundColour := LightSurfaceColour
+	winTheme := application.SystemDefault
 	if theme != nil {
 		backgroundColour = theme.BackgroundColour()
+		winTheme = windowsThemeForPreference(theme.Theme())
 	}
 	// Windows 11 Mica 材质在 Wails v3.1.0 中要求 BackgroundTypeTranslucent 与前端透明根背景
 	// （data-platform="windows"）联动才会透出系统材质；macOS 与 Linux 坚持纯公开实底色，
@@ -121,7 +158,7 @@ func launchOptionsForPlatform(args []string, restore func(), goos string, theme 
 				InvisibleTitleBarHeight: macTitleBarHeight,
 			},
 			Windows: application.WindowsWindow{
-				Theme:        application.SystemDefault,
+				Theme:        winTheme,
 				BackdropType: application.Mica,
 			},
 		}

@@ -217,6 +217,37 @@ func loadStartupDesktopPreferences(
 	return prefs
 }
 
+// initDesktopLanguage 初始化桌面语言管理器。
+// 当配置文件中记录了非法语言偏好时，仅在内存中降级为 "system" 并记录 Warn，
+// 不改写磁盘文件且不阻断桌面启动；仅当兜底 "system" 仍失败（如内嵌词典损坏）时返回错误。
+func initDesktopLanguage(preference string, preferred []string) (*i18n.Manager, error) {
+	language, err := i18n.New(preference, preferred)
+	if err == nil {
+		return language, nil
+	}
+	if preference == "system" {
+		return nil, err
+	}
+	slog.Warn("配置中的桌面语言偏好无效，已在内存中降级为跟随系统", "preference", preference, "error", err)
+	language, err = i18n.New("system", preferred)
+	if err != nil {
+		return nil, err
+	}
+	return language, nil
+}
+
+// dispatchDesktopThemeChange 将完整主题状态双发至 SSE 与 Wails 原生事件总线。
+// 因 hostBridgeAdapter.EmitEvent 会过滤 EventDesktopTheme 以防 api 路径回环，
+// 此处必须同时调用 broadcast（推 SSE）与 emitWails（推 Wails），保证双端各精确收到 1 帧。
+func dispatchDesktopThemeChange(broadcast func(string, any), emitWails func(string, any), state host.ThemeState) {
+	if broadcast != nil {
+		broadcast(host.EventDesktopTheme, state)
+	}
+	if emitWails != nil {
+		emitWails(host.EventDesktopTheme, state)
+	}
+}
+
 func main() {
 	if err := runMain(); err != nil {
 		os.Exit(1)
@@ -267,7 +298,7 @@ func runMain() error {
 	// 不保存默认值，也不替换用户原文件。
 	prefs := loadStartupDesktopPreferences(appCtx, manager, files, logManager, startupPreferencesTimeout)
 	logManager = prefs.LogManager
-	language, err := i18n.New(prefs.Language, preferred)
+	language, err := initDesktopLanguage(prefs.Language, preferred)
 	if err != nil {
 		slog.Error("初始化桌面语言失败", "preference", prefs.Language, "error", err)
 		return fmt.Errorf("初始化桌面语言失败：%w", err)
@@ -338,6 +369,13 @@ func runMain() error {
 			if srv := currentServer(); srv != nil {
 				srv.BroadcastState()
 			}
+		},
+		OnThemeChange: func(state host.ThemeState) {
+			var broadcast func(string, any)
+			if srv := currentServer(); srv != nil {
+				broadcast = srv.Broadcast
+			}
+			dispatchDesktopThemeChange(broadcast, events.EmitEvent, state)
 		},
 		OnHotkeyStatusChange: func(statuses []host.HotkeyStatus) {
 			converted := convertHotkeyStatuses(statuses)

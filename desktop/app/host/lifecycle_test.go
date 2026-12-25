@@ -1,8 +1,17 @@
 package host
 
 import (
+	"context"
+	"errors"
+	"log/slog"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/orzlee/displayKvm/desktop/tray"
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
@@ -125,4 +134,243 @@ func TestStartupSettingsRejectsNavigationAfterQuit(t *testing.T) {
 	if route != "/" || visible {
 		t.Fatalf("退出后的迟到菜单动作不能导航或恢复：route=%q visible=%v", route, visible)
 	}
+}
+
+func TestWindowLifecycleLoginStartRestorePromotesBeforeUnMinimiseAndShow(t *testing.T) {
+	origPromote := promoteRegularActivationPolicy
+	t.Cleanup(func() { promoteRegularActivationPolicy = origPromote })
+
+	t.Run("login-start首次恢复先升级Regular再反最小化与显示且不重入", func(t *testing.T) {
+		var mu sync.Mutex
+		var steps []string
+		minimised := true
+		promoteRegularActivationPolicy = func() {
+			mu.Lock()
+			steps = append(steps, "promote")
+			mu.Unlock()
+		}
+		lifecycle := windowLifecycle{
+			showWindow: buildShowWindow(
+				true,
+				func() bool { return minimised },
+				func() {
+					mu.Lock()
+					steps = append(steps, "unminimise")
+					mu.Unlock()
+					minimised = false
+				},
+				func() {
+					mu.Lock()
+					steps = append(steps, "show_focus")
+					mu.Unlock()
+				},
+			),
+		}
+
+		lifecycle.restore()
+		wantFirst := []string{"promote", "unminimise", "show_focus"}
+		if !reflect.DeepEqual(steps, wantFirst) {
+			t.Fatalf("--login-start 首次恢复顺序错误：got=%v want=%v", steps, wantFirst)
+		}
+
+		// 二次最小化再恢复，不得重入 promoteRegularActivationPolicy。
+		steps = nil
+		minimised = true
+		lifecycle.restore()
+		wantSecond := []string{"unminimise", "show_focus"}
+		if !reflect.DeepEqual(steps, wantSecond) {
+			t.Fatalf("重复恢复不得再次升级激活策略：got=%v want=%v", steps, wantSecond)
+		}
+
+		// 非最小化窗口恢复不应调用 UnMinimise。
+		steps = nil
+		minimised = false
+		lifecycle.restore()
+		wantThird := []string{"show_focus"}
+		if !reflect.DeepEqual(steps, wantThird) {
+			t.Fatalf("非最小化窗口恢复不应调用 UnMinimise：got=%v want=%v", steps, wantThird)
+		}
+	})
+
+	t.Run("非login-start启动恢复不触发激活策略升级但仍反最小化", func(t *testing.T) {
+		var steps []string
+		promoteRegularActivationPolicy = func() {
+			steps = append(steps, "promote")
+		}
+		lifecycle := windowLifecycle{
+			showWindow: buildShowWindow(
+				false,
+				func() bool { return true },
+				func() { steps = append(steps, "unminimise") },
+				func() { steps = append(steps, "show_focus") },
+			),
+		}
+
+		lifecycle.restore()
+		want := []string{"unminimise", "show_focus"}
+		if !reflect.DeepEqual(steps, want) {
+			t.Fatalf("非 --login-start 恢复不应升级激活策略：got=%v want=%v", steps, want)
+		}
+	})
+
+	t.Run("并发首次恢复仅升级一次激活策略", func(t *testing.T) {
+		var promotes atomic.Int32
+		var shows atomic.Int32
+		promoteRegularActivationPolicy = func() { promotes.Add(1) }
+		lifecycle := windowLifecycle{
+			showWindow: buildShowWindow(
+				true,
+				func() bool { return false },
+				nil,
+				func() { shows.Add(1) },
+			),
+		}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				lifecycle.restore()
+			}()
+		}
+		wg.Wait()
+		if promotes.Load() != 1 || shows.Load() != 8 {
+			t.Fatalf("并发恢复应精确升级一次激活策略：promotes=%d shows=%d", promotes.Load(), shows.Load())
+		}
+	})
+}
+
+type hostTestLogHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *hostTestLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *hostTestLogHandler) Handle(_ context.Context, rec slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, rec.Clone())
+	h.mu.Unlock()
+	return nil
+}
+func (h *hostTestLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *hostTestLogHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *hostTestLogHandler) debugCount(substr string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, r := range h.records {
+		if r.Level == slog.LevelDebug && strings.Contains(r.Message, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestWindowLifecycleTraySingleFlightDropsDuplicateDaemonActions(t *testing.T) {
+	logs := &hostTestLogHandler{}
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(logs))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	started := make(chan string, 8)
+	release := make(chan struct{})
+	showDone := make(chan struct{}, 1)
+	var daemonCalls atomic.Int32
+	var errorCalls atomic.Int32
+	failNext := atomic.Bool{}
+
+	activate := newTrayEntryActivator(
+		context.Background(),
+		func(_ context.Context, entry tray.Entry) error {
+			if isTrayDaemonAction(entry.Kind) {
+				daemonCalls.Add(1)
+				started <- entry.Kind
+				if failNext.Load() {
+					return errors.New("boom")
+				}
+				<-release
+				return nil
+			}
+			if entry.Kind == "show" {
+				showDone <- struct{}{}
+			}
+			return nil
+		},
+		func(tray.Entry, error) {
+			errorCalls.Add(1)
+		},
+	)
+
+	// 首次点击 start_daemon 进入执行并阻塞在 release。
+	activate(tray.Entry{Kind: "start_daemon"})
+	select {
+	case kind := <-started:
+		if kind != "start_daemon" {
+			t.Fatalf("首个执行动作应为 start_daemon：got=%q", kind)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("首个 start_daemon 未启动")
+	}
+
+	// 在途阻塞期间，连点 start_daemon/stop_daemon/connect 必须立即被单飞门禁丢弃。
+	for _, dup := range []string{"start_daemon", "stop_daemon", "connect", "start_daemon"} {
+		activate(tray.Entry{Kind: dup})
+	}
+
+	// 普通 UI 动作（如 show）不能被后台启停单飞门禁阻塞。
+	activate(tray.Entry{Kind: "show"})
+	select {
+	case <-showDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("show 动作不应被后台单飞门禁阻塞")
+	}
+
+	if daemonCalls.Load() != 1 {
+		t.Fatalf("首调未结束前不得并发放行重复启停/连接：calls=%d", daemonCalls.Load())
+	}
+	if logs.debugCount("忽略重复点击") < 4 {
+		t.Fatalf("被单飞门禁丢弃的连点必须记录 slog.Debug：got=%d", logs.debugCount("忽略重复点击"))
+	}
+
+	// 释放首调后门禁自动解除，后续可再次执行并在报错时回调 onError 且不死锁门禁。
+	close(release)
+	failNext.Store(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		activate(tray.Entry{Kind: "stop_daemon"})
+		select {
+		case kind := <-started:
+			if kind != "stop_daemon" {
+				t.Fatalf("释放后动作应为 stop_daemon：got=%q", kind)
+			}
+			goto afterStop
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("首调结束后单飞门禁未释放，stop_daemon 未执行")
+
+afterStop:
+	// 等待失败回调触发并确认下一次 connect 仍可执行（失败不泄漏锁）。
+	errDeadline := time.Now().Add(2 * time.Second)
+	for errorCalls.Load() == 0 && time.Now().Before(errDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if errorCalls.Load() != 1 {
+		t.Fatalf("托盘动作失败应触发 onError 回调：calls=%d", errorCalls.Load())
+	}
+
+	connectDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(connectDeadline) {
+		activate(tray.Entry{Kind: "connect"})
+		select {
+		case kind := <-started:
+			if kind != "connect" {
+				t.Fatalf("预期执行 connect：got=%q", kind)
+			}
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("失败返回后单飞门禁未释放，connect 无法执行")
 }

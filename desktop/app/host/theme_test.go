@@ -1,6 +1,8 @@
 package host
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/orzlee/displayKvm/desktop/tray"
@@ -25,15 +27,26 @@ func TestThemeManagerSyncsBackgroundAndPreventsLightFlash(t *testing.T) {
 
 	// 启动首次同步：系统处于深色模式
 	state := mgr.SyncSystemTheme(true, true)
-	if state.Effective != ThemeDark || len(applied) != 1 || applied[0] != DarkSurfaceColour || len(emitted) != 1 {
+	if state.Theme != ThemeSystem || state.Preference != ThemeSystem || state.Effective != ThemeDark || len(applied) != 1 || applied[0] != DarkSurfaceColour || len(emitted) != 1 {
 		t.Fatalf("启动同步深色失败：state=%+v applied=%+v emitted=%+v", state, applied, emitted)
+	}
+	rawJSON, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("序列化 ThemeState 失败：%v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rawJSON, &payload); err != nil {
+		t.Fatalf("反序列化 ThemeState 失败：%v", err)
+	}
+	if payload["theme"] != ThemeSystem || payload["preference"] != ThemeSystem || payload["effective"] != ThemeDark || payload["systemDark"] != true {
+		t.Fatalf("ThemeState JSON 必须完整包含 theme/preference/effective/systemDark 四字段：%s", string(rawJSON))
 	}
 
 	// 用户显式切换为浅色模式：立即切换浅底色并广播
 	if err := mgr.SetTheme("light"); err != nil {
 		t.Fatal(err)
 	}
-	if mgr.Theme() != ThemeLight || applied[len(applied)-1] != LightSurfaceColour || emitted[len(emitted)-1].Effective != ThemeLight {
+	if mgr.Theme() != ThemeLight || applied[len(applied)-1] != LightSurfaceColour || emitted[len(emitted)-1].Effective != ThemeLight || emitted[len(emitted)-1].Theme != ThemeLight {
 		t.Fatalf("显式切换浅色失败：theme=%q applied=%+v emitted=%+v", mgr.Theme(), applied, emitted)
 	}
 
@@ -81,16 +94,29 @@ func TestLaunchOptionsPlatformWindowDefaults(t *testing.T) {
 	}
 
 	_, winWin := launchOptionsForPlatform([]string{"DisplayKVM"}, func() {}, "windows", darkTheme)
-	if winWin.Windows.Theme != application.SystemDefault || winWin.Windows.BackdropType != application.Mica {
-		t.Fatalf("Windows 必须启用 SystemDefault 主题与 Mica 背景：%+v", winWin.Windows)
+	if winWin.Windows.Theme != application.Dark || winWin.Windows.BackdropType != application.Mica {
+		t.Fatalf("Windows 深色偏好必须映射 application.Dark 并保持 Mica 背景：%+v", winWin.Windows)
 	}
 	if winWin.BackgroundType != application.BackgroundTypeTranslucent || winWin.BackgroundColour != DarkSurfaceColour {
 		t.Fatalf("Windows Mica 需开启 BackgroundTypeTranslucent 并同步深色底色：type=%v colour=%+v", winWin.BackgroundType, winWin.BackgroundColour)
 	}
 
 	_, winLightWin := launchOptionsForPlatform([]string{"DisplayKVM"}, func() {}, "windows", lightTheme)
-	if winLightWin.Windows.BackdropType != application.Mica || winLightWin.BackgroundType != application.BackgroundTypeTranslucent || winLightWin.BackgroundColour != LightSurfaceColour {
-		t.Fatalf("Windows 浅色模式同样必须保持 Mica + Translucent 并同步浅色底色：type=%v colour=%+v", winLightWin.BackgroundType, winLightWin.BackgroundColour)
+	if winLightWin.Windows.Theme != application.Light || winLightWin.Windows.BackdropType != application.Mica || winLightWin.BackgroundType != application.BackgroundTypeTranslucent || winLightWin.BackgroundColour != LightSurfaceColour {
+		t.Fatalf("Windows 浅色偏好必须映射 application.Light 并保持 Mica + Translucent + 浅色底色：win=%+v type=%v colour=%+v", winLightWin.Windows, winLightWin.BackgroundType, winLightWin.BackgroundColour)
+	}
+
+	systemTheme := NewThemeManager(ThemeSystem)
+	_, winSystemWin := launchOptionsForPlatform([]string{"DisplayKVM"}, func() {}, "windows", systemTheme)
+	if winSystemWin.Windows.Theme != application.SystemDefault || winSystemWin.Windows.BackdropType != application.Mica {
+		t.Fatalf("Windows system 偏好必须映射 application.SystemDefault 并保持 Mica：%+v", winSystemWin.Windows)
+	}
+	_, winNilThemeWin := launchOptionsForPlatform([]string{"DisplayKVM"}, func() {}, "windows", nil)
+	if winNilThemeWin.Windows.Theme != application.SystemDefault {
+		t.Fatalf("未提供 ThemeManager 时 Windows 应回退 application.SystemDefault：%+v", winNilThemeWin.Windows)
+	}
+	if got := windowsThemeForPreference("invalid"); got != application.SystemDefault {
+		t.Fatalf("非法主题偏好映射应回退 application.SystemDefault：got=%v", got)
 	}
 
 	_, linuxWin := launchOptionsForPlatform([]string{"DisplayKVM"}, func() {}, "linux", lightTheme)
@@ -144,4 +170,59 @@ func TestPopulateNativeMenuBuildsGroupedSubmenus(t *testing.T) {
 	if len(clicked) != 0 {
 		t.Fatalf("构造菜单期间不得触发点击回调：%v", clicked)
 	}
+}
+
+func TestThemeManagerHostDispatchPrefersOnThemeChange(t *testing.T) {
+	state := ThemeState{
+		Theme:      ThemeDark,
+		Preference: ThemeDark,
+		Effective:  ThemeDark,
+		SystemDark: true,
+	}
+
+	t.Run("设置OnThemeChange后立即返回不重复触发nativeEmit", func(t *testing.T) {
+		var onChangeCalls []ThemeState
+		nativeCalls := 0
+		dispatchHostThemeChange(
+			context.Background(),
+			state,
+			func(s ThemeState) { onChangeCalls = append(onChangeCalls, s) },
+			func(string, any) { nativeCalls++ },
+		)
+		if len(onChangeCalls) != 1 || onChangeCalls[0] != state || nativeCalls != 0 {
+			t.Fatalf("注入 OnThemeChange 时应精确调用一次且不再触发 native.Event.Emit：onChange=%+v nativeCalls=%d", onChangeCalls, nativeCalls)
+		}
+	})
+
+	t.Run("未设置OnThemeChange时回退nativeEmit", func(t *testing.T) {
+		var gotName string
+		var gotPayload any
+		dispatchHostThemeChange(
+			context.Background(),
+			state,
+			nil,
+			func(name string, payload any) {
+				gotName = name
+				gotPayload = payload
+			},
+		)
+		if gotName != EventDesktopTheme || gotPayload != state {
+			t.Fatalf("无 OnThemeChange 时应回退发出 desktop:theme：name=%q payload=%+v", gotName, gotPayload)
+		}
+	})
+
+	t.Run("上下文取消后不派发任何主题事件", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		onChangeCalls, nativeCalls := 0, 0
+		dispatchHostThemeChange(
+			ctx,
+			state,
+			func(ThemeState) { onChangeCalls++ },
+			func(string, any) { nativeCalls++ },
+		)
+		if onChangeCalls != 0 || nativeCalls != 0 {
+			t.Fatalf("上下文已取消后不得派发主题事件：onChange=%d native=%d", onChangeCalls, nativeCalls)
+		}
+	})
 }

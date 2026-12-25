@@ -22,8 +22,10 @@ var (
 	DarkSurfaceColour  = application.NewRGB(20, 21, 24)
 )
 
-// ThemeState 描述当前主题偏好与实际生效外观，通过 Wails 事件 desktop:theme 推送至前端。
+// ThemeState 描述当前主题偏好与实际生效外观，通过桌面事件 desktop:theme 推送至前端。
+// Theme 与 Preference 保持同值，兼顾前端 ThemeEventPayload 对 theme/preference 双字段口径。
 type ThemeState struct {
+	Theme      string `json:"theme"`
 	Preference string `json:"preference"`
 	Effective  string `json:"effective"`
 	SystemDark bool   `json:"systemDark"`
@@ -97,6 +99,7 @@ func (m *ThemeManager) stateLocked() ThemeState {
 		}
 	}
 	return ThemeState{
+		Theme:      pref,
 		Preference: pref,
 		Effective:  effective,
 		SystemDark: m.systemDark,

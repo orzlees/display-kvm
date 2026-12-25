@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/orzlee/displayKvm/desktop/app"
@@ -73,6 +74,7 @@ type RuntimeOptions struct {
 	InitialHotkeys       []settings.HotkeyBinding
 	Events               *EventBridge
 	OnStateSync          func()
+	OnThemeChange        func(ThemeState)
 	OnHotkeyStatusChange func([]HotkeyStatus)
 	OnShutdown           func()
 	DaemonLauncher       *DaemonLauncher
@@ -151,6 +153,7 @@ func RunWithOptions(opts RuntimeOptions) error {
 			}
 		})
 	}
+	loginStart := isLoginStart(os.Args)
 	options, windowOptions := launchOptionsForPlatform(os.Args, show, runtime.GOOS, theme)
 	applyLanguageOptions(&options, &windowOptions, language.Snapshot())
 	options.Assets = application.AssetOptions{Handler: rootHandler}
@@ -163,7 +166,7 @@ func RunWithOptions(opts RuntimeOptions) error {
 		})
 	}
 	window := native.Window.NewWithOptions(windowOptions)
-	lifecycle.showWindow = func() { window.Show().Focus() }
+	lifecycle.showWindow = buildShowWindow(loginStart, window.IsMinimised, window.UnMinimise, func() { window.Show().Focus() })
 	lifecycle.hideWindow = func() { window.Hide() }
 	// SetURL会由Wails按资源基址解析站内路径，macOS使用wails://localhost；
 	// 保留框架解析，不能把/startup/当成磁盘路径或另起原生窗口。
@@ -180,9 +183,9 @@ func RunWithOptions(opts RuntimeOptions) error {
 			})
 		},
 		func(state ThemeState) {
-			if ctx.Err() == nil {
-				native.Event.Emit(EventDesktopTheme, state)
-			}
+			dispatchHostThemeChange(ctx, state, opts.OnThemeChange, func(name string, payload any) {
+				native.Event.Emit(name, payload)
+			})
 		},
 	)
 	hotkeys.SetOnStatusChange(func(statuses []HotkeyStatus) {
@@ -253,15 +256,9 @@ func RunWithOptions(opts RuntimeOptions) error {
 	systemTray.OnClick(show)
 
 	menu := application.NewMenu()
-	activateEntry := func(entry tray.Entry) {
-		// 连接读取不能阻塞原生菜单回调；界面动作和后台等待都归同一GUI生命周期。
-		go func() {
-			if err := actions.Activate(ctx, entry); err != nil {
-				slog.Warn("执行托盘操作失败", "kind", entry.Kind, "error", err)
-				show()
-			}
-		}()
-	}
+	activateEntry := newTrayEntryActivator(ctx, actions.Activate, func(tray.Entry, error) {
+		show()
+	})
 	updateMenu := func() {
 		// 复用菜单容器，让框架管理已显示旧项的生命周期；旧项即使晚到，仍由
 		// service检查快照代际和当前忙碌状态，不能绕过窗口侧同一请求门禁。
@@ -337,7 +334,9 @@ func RunWithOptions(opts RuntimeOptions) error {
 			hotkeys.Sync(opts.InitialHotkeys)
 		}
 		emitState()
-		go watchHostChanges(ctx, service.Changes(), language, application.InvokeAsync, func() {
+		// 通过多播 SubscribeChanges 独立接收服务与语言更新，避免与 api.Server.watchChanges 争抢单缓冲 Changes()。
+		// 退订清理绑定在 startHostChangesWatcher 的长期监听协程 defer 内，避免 ApplicationStarted 返回即退订。
+		startHostChangesWatcher(ctx, service.SubscribeChanges, language, application.InvokeAsync, func() {
 			updateMenu()
 			// 若已通过 EventBridge 接入统一 API Server，则由 API Server 统一向 Wails 与 SSE 推送
 			// 完整工作台快照（避免同一次变更向 Wails 发送两种不同结构的 desktop:state 事件）。
@@ -367,6 +366,62 @@ func RunWithOptions(opts RuntimeOptions) error {
 		}()
 	})
 	return native.Run()
+}
+
+// dispatchHostThemeChange 统一分发主题状态变更：若上层注入了 OnThemeChange（负责 SSE+Wails 双发）
+// 则直接交由上层并立即返回，避免再次触发 native.Event.Emit 导致 Wails 端重复收帧。
+func dispatchHostThemeChange(ctx context.Context, state ThemeState, onThemeChange func(ThemeState), emitNative func(string, any)) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if onThemeChange != nil {
+		onThemeChange(state)
+		return
+	}
+	if emitNative != nil {
+		emitNative(EventDesktopTheme, state)
+	}
+}
+
+func isTrayDaemonAction(kind string) bool {
+	switch kind {
+	case "start_daemon", "stop_daemon", "connect":
+		return true
+	default:
+		return false
+	}
+}
+
+// newTrayEntryActivator 构造托盘条目激活器，对 start_daemon/stop_daemon/connect
+// 施加非阻塞 atomic.Bool 单飞门禁，防止用户连点并发启停后台或重复连接。
+func newTrayEntryActivator(
+	ctx context.Context,
+	activate func(context.Context, tray.Entry) error,
+	onError func(tray.Entry, error),
+) func(tray.Entry) {
+	var inFlight atomic.Bool
+	return func(entry tray.Entry) {
+		singleFlight := isTrayDaemonAction(entry.Kind)
+		if singleFlight && !inFlight.CompareAndSwap(false, true) {
+			slog.Debug("已有托盘后台操作正在执行，忽略重复点击", "kind", entry.Kind)
+			return
+		}
+		// 连接读取不能阻塞原生菜单回调；界面动作和后台等待都归同一GUI生命周期。
+		go func() {
+			if singleFlight {
+				defer inFlight.Store(false)
+			}
+			if activate == nil {
+				return
+			}
+			if err := activate(ctx, entry); err != nil {
+				slog.Warn("执行托盘操作失败", "kind", entry.Kind, "error", err)
+				if onError != nil {
+					onError(entry, err)
+				}
+			}
+		}()
+	}
 }
 
 type nativeTrayIconTarget struct {
