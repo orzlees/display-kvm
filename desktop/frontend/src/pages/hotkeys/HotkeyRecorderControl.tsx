@@ -1,5 +1,6 @@
 import { X } from 'lucide-react';
 import type React from 'react';
+import { useEffect, useRef } from 'react';
 import { Button } from '../../components/ui';
 import { splitAcceleratorParts } from '../ops/hotkeyFormat';
 
@@ -26,7 +27,15 @@ export function HotkeyRecorderControl({
   onClear,
   t,
 }: HotkeyRecorderControlProps) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
   const parts = splitAcceleratorParts(accelerator);
+
+  // 进入录制态时程序化聚焦按钮，确保点击或快捷键切换后按键能直接被控件捕获
+  useEffect(() => {
+    if (isRecording) {
+      buttonRef.current?.focus();
+    }
+  }, [isRecording]);
 
   return (
     <div>
@@ -35,6 +44,7 @@ export function HotkeyRecorderControl({
       </div>
       <div className="flex items-center gap-1.5">
         <button
+          ref={buttonRef}
           type="button"
           data-recorder-id={bindingId}
           data-hotkey-recording={isRecording ? 'true' : undefined}

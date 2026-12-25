@@ -1,20 +1,35 @@
-import { AlertTriangle, Keyboard, Plus, RefreshCw, Save } from 'lucide-react';
+import { AlertTriangle, Copy, Keyboard, Plus, RefreshCw, Save } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
-import { Button, Card, ConfirmModal, EmptyState, ErrorState, PageSkeleton } from '../components/ui';
+import {
+  Button,
+  Card,
+  ConfirmModal,
+  EmptyState,
+  ErrorState,
+  PageSkeleton,
+  RemoteUpdateBanner,
+} from '../components/ui';
 import { useUnsavedDraftGuard } from '../context/AppContext';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
+import { copyToClipboard } from './core/format';
 import { HotkeyBindingCard } from './hotkeys/HotkeyBindingCard';
-import { useHotkeysState } from './hotkeys/useHotkeysState';
+import { getScopeMode, useHotkeysState } from './hotkeys/useHotkeysState';
 
 export function HotkeysPage() {
   const {
     t,
+    toast,
     loading,
     loadError,
+    loadErrorCopy,
     saving,
     data,
     draft,
     dirty,
+    scopeById,
+    remoteUpdated,
+    handleReloadRemote,
+    handleDismissRemoteUpdate,
     recordingId,
     recordHint,
     deleteTarget,
@@ -46,7 +61,10 @@ export function HotkeysPage() {
 
   usePageShortcuts({
     onSave: dirty && !saving && !recordingId ? () => void handleSave() : undefined,
-    onRefresh: !loading && !saving && !recordingId ? () => void loadHotkeys() : undefined,
+    onRefresh:
+      !loading && !saving && !recordingId
+        ? () => void loadHotkeys({ silent: Boolean(data) })
+        : undefined,
   });
 
   return (
@@ -69,7 +87,7 @@ export function HotkeysPage() {
               size="sm"
               variant="secondary"
               icon={<RefreshCw className="h-3.5 w-3.5" />}
-              onClick={() => void loadHotkeys()}
+              onClick={() => void loadHotkeys({ silent: Boolean(data) })}
               disabled={loading || saving}
             >
               {t('common.refresh', 'Refresh')}
@@ -101,6 +119,66 @@ export function HotkeysPage() {
           </>
         }
       />
+
+      {/* 脏态遇远端更新提示横幅 */}
+      {remoteUpdated && (
+        <RemoteUpdateBanner
+          message={t(
+            'hotkeys.remote_updated',
+            'Hotkey settings changed in the background. Reload latest or keep editing your draft.',
+          )}
+          reloadLabel={t('hotkeys.reload_latest', 'Reload latest')}
+          keepLabel={t('hotkeys.keep_draft', 'Keep draft')}
+          onReload={handleReloadRemote}
+          onKeep={handleDismissRemoteUpdate}
+        />
+      )}
+
+      {/* 旧数据态刷新失败：非阻塞 Stale 警示条，保留既有列表与草稿 */}
+      {loadError && data && (
+        <Card
+          subtle
+          padding="sm"
+          role="alert"
+          data-testid="hotkeys-stale-banner"
+          className="border-[var(--warning-border)] bg-[var(--warning-soft)]/60 flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 text-[12.5px] text-[var(--warning)] min-w-0 flex-1">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span className="break-words">{loadError}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {loadErrorCopy && (
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={<Copy className="h-3.5 w-3.5" />}
+                onClick={() => {
+                  void copyToClipboard(loadErrorCopy).then((ok) => {
+                    toast({
+                      title: ok
+                        ? t('common.copied', 'Copied')
+                        : t('common.copy_failed', 'Copy failed'),
+                      tone: ok ? 'success' : 'warning',
+                    });
+                  });
+                }}
+              >
+                {t('common.copy', 'Copy')}
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<RefreshCw className="h-3.5 w-3.5" />}
+              onClick={() => void loadHotkeys({ silent: true })}
+              disabled={loading || saving}
+            >
+              {t('common.retry', 'Retry')}
+            </Button>
+          </div>
+        </Card>
+      )}
 
       {/* 录制期间已暂停全局热键横幅 */}
       {recordingId && (
@@ -148,6 +226,7 @@ export function HotkeysPage() {
         <ErrorState
           title={t('common.error_load_failed', 'Failed to load data')}
           description={loadError}
+          copyText={loadErrorCopy}
           retryLabel={t('common.retry', 'Retry')}
           onRetry={() => void loadHotkeys()}
         />
@@ -181,6 +260,7 @@ export function HotkeysPage() {
               displays={data?.displays ?? []}
               targetOptions={targetOptions}
               groupOptions={groupOptions}
+              scopeMode={scopeById[binding.id] ?? getScopeMode(binding.action)}
               isRecording={recordingId === binding.id}
               recordHint={recordHint}
               onEnterRecording={enterRecording}
@@ -201,7 +281,7 @@ export function HotkeysPage() {
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         onConfirm={handleConfirmDelete}
-        title={t('common.delete', 'Remove Hotkey')}
+        title={t('hotkeys.delete_title', 'Delete hotkey')}
         description={
           deleteTarget
             ? `${deleteTarget.id}${deleteTarget.accelerator ? ` (${deleteTarget.accelerator})` : ''}`

@@ -27,6 +27,7 @@ export interface HotkeyBindingCardProps {
   displays: HotkeysResponse['displays'];
   targetOptions: SelectOption[];
   groupOptions: SelectOption[];
+  scopeMode: ScopeMode;
   isRecording: boolean;
   recordHint: string;
   onEnterRecording: (id: string) => void;
@@ -47,6 +48,7 @@ export function HotkeyBindingCard({
   displays,
   targetOptions,
   groupOptions,
+  scopeMode,
   isRecording,
   recordHint,
   onEnterRecording,
@@ -61,7 +63,7 @@ export function HotkeyBindingCard({
   const effectiveState: HotkeyStatusState = !binding.enabled
     ? 'disabled'
     : (status?.state ?? (supported ? 'active' : 'unsupported'));
-  const scope = getScopeMode(binding.action);
+  const scope = scopeMode ?? getScopeMode(binding.action);
 
   return (
     <Card data-hotkey-id={binding.id}>
@@ -79,6 +81,7 @@ export function HotkeyBindingCard({
             <Switch
               size="sm"
               checked={binding.enabled}
+              aria-label={`${t('common.enabled', 'Enabled')} ${binding.id}`}
               onChange={(enabled) => onUpdateBinding(binding.id, (b) => ({ ...b, enabled }))}
             />
             <Button
@@ -174,41 +177,57 @@ export function HotkeyBindingCard({
           />
 
           {scope === 'group' && (
-            <Select
-              id={`hotkey-group-${binding.id}`}
-              options={groupOptions}
-              value={binding.action.group_id ?? ''}
-              placeholder={t('rules.choose_group', 'Select group…')}
-              onChange={(groupId) =>
-                onUpdateBinding(binding.id, (b) => ({
-                  ...b,
-                  action: { target_id: b.action.target_id, group_id: groupId },
-                }))
-              }
-            />
+            <div>
+              {/* Select 原语未暴露 aria-label prop，通过关联 sr-only label 为 combobox 补齐可访问名称 */}
+              <label htmlFor={`hotkey-group-${binding.id}`} className="sr-only">
+                {`${t('hotkeys.scope_group', 'Display group')} ${binding.id}`}
+              </label>
+              <Select
+                id={`hotkey-group-${binding.id}`}
+                options={groupOptions}
+                value={binding.action.group_id ?? ''}
+                placeholder={t('rules.choose_group', 'Select group…')}
+                onChange={(groupId) =>
+                  onUpdateBinding(binding.id, (b) => ({
+                    ...b,
+                    action: { target_id: b.action.target_id, group_id: groupId },
+                  }))
+                }
+              />
+            </div>
           )}
 
           {scope === 'displays' && (
-            <div className="flex flex-wrap gap-1.5">
-              {(displays ?? []).map((disp) => {
-                const active = (binding.action.display_ids ?? []).includes(disp.id);
-                return (
-                  <button
-                    key={disp.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onToggleDisplay(binding.id, disp.id)}
-                    className={[
-                      'px-2 py-0.5 rounded-[var(--radius-pill)] text-[11.5px] font-medium border transition-colors cursor-pointer',
-                      active
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]'
-                        : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-default)]',
-                    ].join(' ')}
-                  >
-                    {disp.name || disp.id}
-                  </button>
-                );
-              })}
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap gap-1.5">
+                {(displays ?? []).map((disp) => {
+                  const active = (binding.action.display_ids ?? []).includes(disp.id);
+                  return (
+                    <button
+                      key={disp.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onToggleDisplay(binding.id, disp.id)}
+                      className={[
+                        'px-2 py-0.5 rounded-[var(--radius-pill)] text-[11.5px] font-medium border transition-colors cursor-pointer',
+                        active
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-default)]',
+                      ].join(' ')}
+                    >
+                      {disp.name || disp.id}
+                    </button>
+                  );
+                })}
+              </div>
+              {(binding.action.display_ids?.length ?? 0) === 0 && (
+                <p className="text-[11.5px] text-[var(--danger)]">
+                  {t(
+                    'hotkeys.error.displays_empty_hint',
+                    'Select at least one display before saving.',
+                  )}
+                </p>
+              )}
             </div>
           )}
         </div>
