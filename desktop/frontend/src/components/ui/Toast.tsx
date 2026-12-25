@@ -1,7 +1,11 @@
-import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Check, CheckCircle2, Copy, Info, X } from 'lucide-react';
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ToastItem, ToastTone } from '../../context/ToastContext';
+import {
+  type ToastItem,
+  type ToastTone,
+  useToastViewportRegistration,
+} from '../../context/ToastContext';
 
 export interface ToastViewportProps {
   toasts: ToastItem[];
@@ -39,21 +43,178 @@ interface TimerMeta {
   startedAt: number;
   paused: boolean;
   everPaused: boolean;
+  activeHover: boolean;
   manuallyDismissed: boolean;
+  lastUpdatedAt: number | undefined;
   timerId: number | null;
   exitTimerId: number | null;
 }
 
+type CopyState = 'idle' | 'copied' | 'failed';
+
+interface ToastCardProps {
+  entry: ManagedToast;
+  dismissLabel: string;
+  onPause: (id: string) => void;
+  onResume: (id: string) => void;
+  onDismiss: (id: string) => void;
+}
+
+function ToastCard({ entry, dismissLabel, onPause, onResume, onDismiss }: ToastCardProps) {
+  const { item, paused, exiting } = entry;
+  const [copyState, setCopyState] = useState<CopyState>('idle');
+  const copyResetTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(async () => {
+    if (!item.copyText) return;
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(item.copyText);
+      if (!mountedRef.current) return;
+      setCopyState('copied');
+    } catch {
+      if (!mountedRef.current) return;
+      setCopyState('failed');
+    }
+    copyResetTimerRef.current = window.setTimeout(() => {
+      copyResetTimerRef.current = null;
+      if (mountedRef.current) {
+        setCopyState('idle');
+      }
+    }, 2000);
+  }, [item.copyText]);
+
+  const copyLabel =
+    copyState === 'copied'
+      ? (item.copiedLabel ?? 'Copied')
+      : copyState === 'failed'
+        ? (item.copyFailedLabel ?? 'Copy failed')
+        : (item.copyLabel ?? 'Copy');
+
+  const count = item.count ?? 1;
+
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: Toast 悬停与子焦点事件用于暂停自动消失计时（WCAG 2.2.1）
+    <div
+      role={item.tone === 'danger' ? undefined : 'status'}
+      data-toast-id={item.id}
+      data-toast-paused={paused ? 'true' : 'false'}
+      data-toast-exiting={exiting ? 'true' : 'false'}
+      onMouseEnter={() => onPause(item.id)}
+      onMouseLeave={() => onResume(item.id)}
+      onFocus={() => onPause(item.id)}
+      onBlur={(ev) => {
+        const nextTarget = ev.relatedTarget as Node | null;
+        if (nextTarget && ev.currentTarget.contains(nextTarget)) return;
+        onResume(item.id);
+      }}
+      className={[
+        'pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-[var(--radius-md)]',
+        'bg-[var(--bg-surface-elevated)] border shadow-[var(--shadow-md)]',
+        'transition-shadow duration-[var(--duration-fast)] ease-[var(--ease-standard)]',
+        exiting ? 'dk-toast-exit' : 'dk-toast-enter',
+        paused ? 'shadow-[var(--shadow-lg)]' : '',
+        BORDER_MAP[item.tone],
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <div className="mt-0.5">{ICON_MAP[item.tone]}</div>
+      <div className="min-w-0 flex-1 select-text">
+        <div className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)] leading-snug">
+          <span className="min-w-0 break-words">{item.title}</span>
+          {count > 1 && (
+            <span
+              data-testid="toast-count-badge"
+              className="shrink-0 rounded-full bg-[var(--bg-surface-hover)] px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--text-secondary)]"
+            >
+              ×{count}
+            </span>
+          )}
+        </div>
+        {item.description && (
+          <div className="mt-0.5 text-[12px] text-[var(--text-secondary)] leading-relaxed break-words">
+            {item.description}
+          </div>
+        )}
+        {(item.action || item.copyText) && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {item.action && (
+              <button
+                type="button"
+                onClick={item.action.onClick}
+                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer transition-colors"
+              >
+                {item.action.label}
+              </button>
+            )}
+            {item.copyText && (
+              <button
+                type="button"
+                data-copy-state={copyState}
+                onClick={() => {
+                  void handleCopy();
+                }}
+                className={[
+                  'inline-flex items-center gap-1 rounded-[var(--radius-sm)] border px-2 py-0.5 text-[11px] font-medium cursor-pointer transition-colors',
+                  copyState === 'failed'
+                    ? 'border-[var(--danger-border)] text-[var(--danger-text)] bg-[var(--bg-surface)]'
+                    : 'border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] bg-[var(--bg-surface)]',
+                ].join(' ')}
+              >
+                {copyState === 'copied' ? (
+                  <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3 w-3 shrink-0" aria-hidden="true" />
+                )}
+                <span>{copyLabel}</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={() => onDismiss(item.id)}
+        aria-label={dismissLabel}
+        className="p-0.5 rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer transition-colors shrink-0"
+      >
+        <X className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 /**
- * 统一 Toast 视口：支持鼠标悬停/键盘聚焦暂停自动消失倒计时（离开后按剩余时间恢复）以及平滑进出动画；
- * 即使上游 ToastProvider 按原始 duration 提前移除条目，正在悬停或已延期的条目也会由视口安全暂留直至剩余时间归零。
+ * 统一 Toast 视口：常驻分离 polite/assertive 双 aria-live 区域，单一定时器驱动悬停暂停/恢复与退出动画；
+ * 挂载在 ToastProvider 内时通过可选注册 Hook 接管计时，独立挂载于无 Provider 场景时安全 no-op。
  */
 export function ToastViewport({
   toasts,
   onDismiss,
   dismissLabel = 'Dismiss',
-  exitDurationMs = 150,
+  exitDurationMs = 160,
 }: ToastViewportProps) {
+  useToastViewportRegistration();
+
   const [entries, setEntries] = useState<ManagedToast[]>(() =>
     toasts.map((item) => ({ item, paused: false, exiting: false })),
   );
@@ -94,8 +255,6 @@ export function ToastViewport({
         meta.exitTimerId = window.setTimeout(() => {
           removeEntry(id);
         }, exitDurationMs);
-      } else if (!meta) {
-        window.setTimeout(() => removeEntry(id), exitDurationMs);
       }
     },
     [exitDurationMs, removeEntry],
@@ -119,24 +278,53 @@ export function ToastViewport({
     [beginExit],
   );
 
-  // 同步上游 toasts 增删：新增立即启动计时；若上游移除了正暂停或曾延期的条目则继续暂留至到期
+  // 同步上游 toasts 增删与去重复活：命中同 id 且 updatedAt 递增时取消退出/旧倒计时并满额重启
   useEffect(() => {
-    const incomingIds = new Set(toasts.map((t) => t.id));
+    const incomingById = new Map(toasts.map((t) => [t.id, t]));
+    const revivedIds = new Set<string>();
 
     for (const item of toasts) {
-      if (!metaMapRef.current.has(item.id)) {
+      const existingMeta = metaMapRef.current.get(item.id);
+      if (!existingMeta) {
         const meta: TimerMeta = {
           remainingMs: item.duration,
           startedAt: Date.now(),
           paused: false,
           everPaused: false,
+          activeHover: false,
           manuallyDismissed: false,
+          lastUpdatedAt: item.updatedAt,
           timerId: null,
           exitTimerId: null,
         };
         metaMapRef.current.set(item.id, meta);
         if (item.duration > 0) {
           scheduleCountdown(item.id, item.duration);
+        }
+      } else if (item.updatedAt !== undefined && item.updatedAt !== existingMeta.lastUpdatedAt) {
+        // 去重命中（包括退出动画窗口中途）：取消在途倒计时与退出句柄并满额复位
+        if (existingMeta.timerId !== null) {
+          window.clearTimeout(existingMeta.timerId);
+          existingMeta.timerId = null;
+        }
+        if (existingMeta.exitTimerId !== null) {
+          window.clearTimeout(existingMeta.exitTimerId);
+          existingMeta.exitTimerId = null;
+        }
+        existingMeta.lastUpdatedAt = item.updatedAt;
+        existingMeta.manuallyDismissed = false;
+        existingMeta.remainingMs = item.duration;
+        existingMeta.startedAt = Date.now();
+        existingMeta.everPaused = false;
+        revivedIds.add(item.id);
+        if (existingMeta.activeHover) {
+          existingMeta.paused = true;
+          existingMeta.everPaused = true;
+        } else {
+          existingMeta.paused = false;
+          if (item.duration > 0) {
+            scheduleCountdown(item.id, item.duration);
+          }
         }
       }
     }
@@ -147,9 +335,15 @@ export function ToastViewport({
 
       for (const existing of prev) {
         const id = existing.item.id;
-        if (incomingIds.has(id)) {
-          const fresh = toasts.find((t) => t.id === id) ?? existing.item;
-          next.push({ ...existing, item: fresh });
+        const fresh = incomingById.get(id);
+        if (fresh) {
+          const revived = revivedIds.has(id);
+          const meta = metaMapRef.current.get(id);
+          next.push({
+            item: fresh,
+            paused: revived ? Boolean(meta?.paused) : existing.paused,
+            exiting: revived ? false : existing.exiting,
+          });
           seen.add(id);
         } else {
           const meta = metaMapRef.current.get(id);
@@ -158,19 +352,14 @@ export function ToastViewport({
             !meta.manuallyDismissed &&
             !existing.exiting &&
             (meta.paused || (meta.everPaused && meta.remainingMs > 0));
-          if (shouldHold) {
+          if (shouldHold || existing.exiting) {
             next.push(existing);
             seen.add(id);
-          } else if (existing.exiting) {
-            next.push(existing);
-            seen.add(id);
-          } else {
+          } else if (meta) {
             // 上游已主动移除且未暂停：直接清理
-            if (meta) {
-              if (meta.timerId !== null) window.clearTimeout(meta.timerId);
-              if (meta.exitTimerId !== null) window.clearTimeout(meta.exitTimerId);
-              metaMapRef.current.delete(id);
-            }
+            if (meta.timerId !== null) window.clearTimeout(meta.timerId);
+            if (meta.exitTimerId !== null) window.clearTimeout(meta.exitTimerId);
+            metaMapRef.current.delete(id);
           }
         }
       }
@@ -198,7 +387,9 @@ export function ToastViewport({
 
   const handlePause = useCallback((id: string) => {
     const meta = metaMapRef.current.get(id);
-    if (!meta || meta.paused || meta.manuallyDismissed || meta.exitTimerId !== null) return;
+    if (!meta) return;
+    meta.activeHover = true;
+    if (meta.paused || meta.manuallyDismissed || meta.exitTimerId !== null) return;
     if (meta.timerId !== null) {
       window.clearTimeout(meta.timerId);
       meta.timerId = null;
@@ -213,7 +404,9 @@ export function ToastViewport({
   const handleResume = useCallback(
     (id: string) => {
       const meta = metaMapRef.current.get(id);
-      if (!meta?.paused || meta.manuallyDismissed || meta.exitTimerId !== null) return;
+      if (!meta) return;
+      meta.activeHover = false;
+      if (!meta.paused || meta.manuallyDismissed || meta.exitTimerId !== null) return;
       meta.paused = false;
       setEntries((prev) => prev.map((e) => (e.item.id === id ? { ...e, paused: false } : e)));
       if (meta.remainingMs > 0) {
@@ -236,62 +429,46 @@ export function ToastViewport({
     [beginExit],
   );
 
-  if (entries.length === 0) return null;
+  const politeEntries = entries.filter((entry) => entry.item.tone !== 'danger');
+  const assertiveEntries = entries.filter((entry) => entry.item.tone === 'danger');
 
   return (
-    <div
-      aria-live="polite"
-      aria-atomic="false"
-      className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 w-[340px] max-w-[calc(100vw-2rem)] pointer-events-none"
-    >
-      {entries.map(({ item, paused, exiting }) => (
-        // biome-ignore lint/a11y/noStaticElementInteractions: Toast 悬停与子焦点事件用于暂停自动消失计时（WCAG 2.2.1）
-        <div
-          key={item.id}
-          role={item.tone === 'danger' ? 'alert' : 'status'}
-          data-toast-id={item.id}
-          data-toast-paused={paused ? 'true' : 'false'}
-          data-toast-exiting={exiting ? 'true' : 'false'}
-          onMouseEnter={() => handlePause(item.id)}
-          onMouseLeave={() => handleResume(item.id)}
-          onFocus={() => handlePause(item.id)}
-          onBlur={(ev) => {
-            const nextTarget = ev.relatedTarget as Node | null;
-            if (nextTarget && ev.currentTarget.contains(nextTarget)) return;
-            handleResume(item.id);
-          }}
-          className={[
-            'pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-[var(--radius-md)]',
-            'bg-[var(--bg-surface-elevated)] border shadow-[var(--shadow-md)]',
-            'transition-shadow duration-[var(--duration-fast)] ease-[var(--ease-standard)]',
-            exiting ? 'dk-toast-exit' : 'dk-toast-enter',
-            paused ? 'shadow-[var(--shadow-lg)]' : '',
-            BORDER_MAP[item.tone],
-          ]
-            .filter(Boolean)
-            .join(' ')}
-        >
-          <div className="mt-0.5">{ICON_MAP[item.tone]}</div>
-          <div className="min-w-0 flex-1">
-            <div className="text-[13px] font-medium text-[var(--text-primary)] leading-snug">
-              {item.title}
-            </div>
-            {item.description && (
-              <div className="mt-0.5 text-[12px] text-[var(--text-secondary)] leading-relaxed">
-                {item.description}
-              </div>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => handleManualDismiss(item.id)}
-            aria-label={dismissLabel}
-            className="p-0.5 rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer transition-colors"
-          >
-            <X className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-        </div>
-      ))}
+    <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 w-[340px] max-w-[calc(100vw-2rem)] pointer-events-none">
+      {/* 常驻双 aria-live 区域：空列表不卸载、外层不设 role="status"，danger 与非 danger 严格分离 */}
+      <div
+        data-toast-region="polite"
+        aria-live="polite"
+        aria-atomic="false"
+        className="flex flex-col gap-2"
+      >
+        {politeEntries.map((entry) => (
+          <ToastCard
+            key={entry.item.id}
+            entry={entry}
+            dismissLabel={dismissLabel}
+            onPause={handlePause}
+            onResume={handleResume}
+            onDismiss={handleManualDismiss}
+          />
+        ))}
+      </div>
+      <div
+        data-toast-region="assertive"
+        aria-live="assertive"
+        aria-atomic="false"
+        className="flex flex-col gap-2"
+      >
+        {assertiveEntries.map((entry) => (
+          <ToastCard
+            key={entry.item.id}
+            entry={entry}
+            dismissLabel={dismissLabel}
+            onPause={handlePause}
+            onResume={handleResume}
+            onDismiss={handleManualDismiss}
+          />
+        ))}
+      </div>
     </div>
   );
 }
