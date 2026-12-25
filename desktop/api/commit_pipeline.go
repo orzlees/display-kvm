@@ -3,14 +3,55 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/orzlee/displayKvm/desktop/app"
 	coreclient "github.com/orzlee/displayKvm/internal/client"
 	"github.com/orzlee/displayKvm/internal/model"
 )
+
+// isAmbiguousTransportErr 采用显式确定性拒绝白名单：仅 nil、本地 app.ErrBusy 与
+// 6 类执行前业务拒绝错误码判定为已明确拒绝（返回 false）；其余一切错误（含 CodeIO、CodeInternal、
+// CodeTimeout、CodeTransport、CodeUnreachable、CodeDaemonUnavailable、CodeCanceled、context.*
+// 及非结构化原始断连错）一律 fail-safe 返回 true，避免误清未决提交锁。
+func isAmbiguousTransportErr(err error) bool {
+	if err == nil || errors.Is(err, app.ErrBusy) {
+		return false
+	}
+	var me *model.Error
+	if errors.As(err, &me) && me != nil {
+		switch me.Code {
+		case model.CodeBackendUnavailable,
+			model.CodeInvalidRequest,
+			model.CodeInvalidConfig,
+			model.CodeUnsupportedOperation,
+			model.CodeNotFound,
+			model.CodePermissionDenied:
+			return false
+		}
+	}
+	return true
+}
+
+// isTransientBusyOrUnavailable 识别本地忙态与后台瞬态不可用/取消前置拒绝，供探测与预览试切隔离复用。
+func isTransientBusyOrUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, app.ErrBusy) {
+		return true
+	}
+	switch model.CodeOf(err) {
+	case model.CodeBackendUnavailable, model.CodeDaemonUnavailable, model.CodeCanceled:
+		return true
+	default:
+		return false
+	}
+}
 
 // CommitHookMeta 描述即将应用提交的上下文信息，供保存前自动快照等扩展钩子使用。
 type CommitHookMeta struct {
@@ -28,10 +69,27 @@ type CommitHookFunc func(ctx context.Context, meta CommitHookMeta) error
 type commitPipeline struct {
 	service     *app.Service
 	beforeApply CommitHookFunc
+	mu          sync.RWMutex
+	onApplied   func(context.Context)
 }
 
 func newCommitPipeline(service *app.Service) *commitPipeline {
 	return &commitPipeline{service: service}
+}
+
+func (p *commitPipeline) setOnApplied(fn func(context.Context)) {
+	p.mu.Lock()
+	p.onApplied = fn
+	p.mu.Unlock()
+}
+
+func (p *commitPipeline) notifyApplied(ctx context.Context) {
+	p.mu.RLock()
+	fn := p.onApplied
+	p.mu.RUnlock()
+	if fn != nil {
+		fn(ctx)
+	}
 }
 
 type commitPrepareOptions struct {
@@ -48,6 +106,7 @@ type commitPrepareOptions struct {
 	UnknownErrorMsg   string
 	InvalidReceiptMsg string
 	BeforeSend        func(commitID model.RequestID)
+	OnRejected        func(commitID model.RequestID)
 	Verify            func(resp model.ManagementResponse, commitID model.RequestID) error
 }
 
@@ -62,23 +121,25 @@ type commitApplyOptions struct {
 	UnknownErrorMsg   string
 	InvalidReceiptMsg string
 	BeforeSend        func()
+	OnRejected        func()
 	Verify            func(resp model.ManagementResponse, commitID model.RequestID) error
 }
 
 type oneClickCommitOptions struct {
-	Scope              string
-	PrepareAction      model.ManagementAction
-	Generation         model.RuntimeGeneration
-	Data               json.RawMessage
-	PrepareConfirmed   bool
-	ApplyErrorStatus   int
-	PrepareInvalidMsg  string
-	ApplyInvalidMsg    string
-	FailedFallbackMsg  string
-	BeforePrepare      func(commitID model.RequestID)
-	BeforeApply        func(commitID model.RequestID)
-	VerifyPrepare      func(resp model.ManagementResponse, commitID model.RequestID) error
-	VerifyApply        func(resp model.ManagementResponse, commitID model.RequestID) error
+	Scope             string
+	PrepareAction     model.ManagementAction
+	Generation        model.RuntimeGeneration
+	Data              json.RawMessage
+	PrepareConfirmed  bool
+	ApplyErrorStatus  int
+	PrepareInvalidMsg string
+	ApplyInvalidMsg   string
+	FailedFallbackMsg string
+	BeforePrepare     func(commitID model.RequestID)
+	BeforeApply       func(commitID model.RequestID)
+	OnRejected        func(commitID model.RequestID)
+	VerifyPrepare     func(resp model.ManagementResponse, commitID model.RequestID) error
+	VerifyApply       func(resp model.ManagementResponse, commitID model.RequestID) error
 }
 
 func (p *commitPipeline) prepare(ctx context.Context, opts commitPrepareOptions) (model.ManagementResponse, error) {
@@ -111,6 +172,11 @@ func (p *commitPipeline) prepare(ctx context.Context, opts commitPrepareOptions)
 	if opts.BeforeSend != nil {
 		opts.BeforeSend(commitID)
 	}
+	reject := func() {
+		if opts.OnRejected != nil {
+			opts.OnRejected(commitID)
+		}
+	}
 	resp, err := p.service.Management(ctx, req)
 	if err != nil {
 		slog.Warn("管理提交预备请求失败",
@@ -120,6 +186,10 @@ func (p *commitPipeline) prepare(ctx context.Context, opts commitPrepareOptions)
 			"generation", opts.Generation,
 			"error", err,
 		)
+		if !isAmbiguousTransportErr(err) {
+			reject()
+			return model.ManagementResponse{}, err
+		}
 		if opts.UnknownErrorMsg != "" {
 			status := opts.ErrorStatus
 			if status == 0 {
@@ -135,6 +205,7 @@ func (p *commitPipeline) prepare(ctx context.Context, opts commitPrepareOptions)
 		return model.ManagementResponse{}, err
 	}
 	if opts.CheckResponseGen && opts.Generation != "" && resp.Generation != opts.Generation {
+		reject()
 		return model.ManagementResponse{}, &apiError{
 			status:  http.StatusConflict,
 			code:    model.CodeInvalidRequest,
@@ -144,13 +215,33 @@ func (p *commitPipeline) prepare(ctx context.Context, opts commitPrepareOptions)
 	}
 	if opts.Verify != nil {
 		if err := opts.Verify(resp, commitID); err != nil {
+			reject()
 			return model.ManagementResponse{}, err
+		}
+		if opts.RequireAccepted && (resp.Commit == nil || resp.Commit.Phase != model.CommitAccepted) {
+			reject()
+			msg := opts.InvalidReceiptMsg
+			if msg == "" {
+				msg = "后台未返回有效的预备提交回执"
+			}
+			slog.Warn("后台预备提交回执校验失败",
+				"scope", opts.Scope,
+				"action", opts.Action,
+				"commit_id", commitID,
+				"generation", opts.Generation,
+			)
+			return model.ManagementResponse{}, &apiError{
+				status:  http.StatusBadGateway,
+				code:    model.CodeInvalidRequest,
+				message: msg,
+			}
 		}
 	} else {
 		if resp.Commit == nil || resp.Commit.ID != commitID ||
 			(opts.Action != "" && resp.Commit.Kind != "" && resp.Commit.Kind != opts.Action) ||
 			(opts.RequireAccepted && resp.Commit.Phase != model.CommitAccepted) ||
 			(opts.Generation != "" && resp.Commit.PreparedGeneration != "" && resp.Commit.PreparedGeneration != opts.Generation) {
+			reject()
 			msg := opts.InvalidReceiptMsg
 			if msg == "" {
 				msg = "后台未返回有效的预备提交回执"
@@ -205,6 +296,9 @@ func (p *commitPipeline) apply(ctx context.Context, opts commitApplyOptions) (mo
 				"commit_id", opts.CommitID,
 				"error", err,
 			)
+			if !isAmbiguousTransportErr(err) {
+				return model.ManagementResponse{}, false, err
+			}
 			if opts.ErrorStatus != 0 {
 				return model.ManagementResponse{}, false, &apiError{
 					status:  opts.ErrorStatus,
@@ -215,23 +309,28 @@ func (p *commitPipeline) apply(ctx context.Context, opts commitApplyOptions) (mo
 			}
 			return model.ManagementResponse{}, false, err
 		}
-		if opts.Verify != nil {
-			if err := opts.Verify(prior, opts.CommitID); err != nil {
-				return model.ManagementResponse{}, false, err
-			}
-		} else if prior.Commit == nil || prior.Commit.ID != opts.CommitID ||
-			(opts.ExpectedKind != "" && prior.Commit.Kind != opts.ExpectedKind) {
-			msg := opts.InvalidReceiptMsg
-			if msg == "" {
-				msg = "后台未返回匹配的提交回执"
-			}
-			return model.ManagementResponse{}, false, &apiError{
-				status:  http.StatusBadGateway,
-				code:    model.CodeInvalidRequest,
-				message: msg,
+		// 后台未登记该提交时会返回 {ID, Phase: CommitUnknown, Kind: ""}；跳过 502 类型断言直落 409 Conflict。
+		isPriorUnknown := prior.Commit != nil && prior.Commit.ID == opts.CommitID &&
+			prior.Commit.Phase == model.CommitUnknown && prior.Commit.Kind == ""
+		if !isPriorUnknown {
+			if opts.Verify != nil {
+				if err := opts.Verify(prior, opts.CommitID); err != nil {
+					return model.ManagementResponse{}, false, err
+				}
+			} else if prior.Commit == nil || prior.Commit.ID != opts.CommitID ||
+				(opts.ExpectedKind != "" && prior.Commit.Kind != opts.ExpectedKind) {
+				msg := opts.InvalidReceiptMsg
+				if msg == "" {
+					msg = "后台未返回匹配的提交回执"
+				}
+				return model.ManagementResponse{}, false, &apiError{
+					status:  http.StatusBadGateway,
+					code:    model.CodeInvalidRequest,
+					message: msg,
+				}
 			}
 		}
-		if prior.Generation != opts.Generation ||
+		if isPriorUnknown || prior.Generation != opts.Generation ||
 			(prior.Commit.PreparedGeneration != "" && prior.Commit.PreparedGeneration != opts.Generation) ||
 			prior.Commit.Phase != model.CommitAccepted {
 			msg := opts.PriorConflictMsg
@@ -272,6 +371,16 @@ func (p *commitPipeline) apply(ctx context.Context, opts commitApplyOptions) (mo
 			"generation", opts.Generation,
 			"error", err,
 		)
+		if !isAmbiguousTransportErr(err) {
+			if opts.OnRejected != nil {
+				opts.OnRejected()
+			}
+			// desktop/app 在 ApplyCommit 报错后会保守置 connected=false；非本地忙态的确定性拒绝后最佳努力恢复连接态。
+			if !errors.Is(err, app.ErrBusy) && !p.service.Snapshot().Connected {
+				_ = p.service.Reconnect(ctx)
+			}
+			return model.ManagementResponse{}, false, err
+		}
 		if opts.UnknownErrorMsg != "" {
 			status := opts.ErrorStatus
 			if status == 0 {
@@ -333,6 +442,10 @@ func (p *commitPipeline) apply(ctx context.Context, opts commitApplyOptions) (mo
 			"error", resp.Commit.Error,
 		)
 	} else {
+		if resp.Commit != nil && resp.Commit.Phase == model.CommitApplied {
+			// 仅在 apply 确认终态 CommitApplied 时通知本地刷新持久化文档，不放入共用 settleHotReloadCommit 以避免历史回退双重读盘。
+			p.notifyApplied(ctx)
+		}
 		slog.Info("管理提交已应用",
 			"scope", opts.Scope,
 			"commit_id", opts.CommitID,
@@ -353,12 +466,16 @@ func (p *commitPipeline) executeOneClick(ctx context.Context, opts oneClickCommi
 		RequireAccepted:   true,
 		InvalidReceiptMsg: opts.PrepareInvalidMsg,
 		BeforeSend:        opts.BeforePrepare,
+		OnRejected:        opts.OnRejected,
 		Verify:            opts.VerifyPrepare,
 	})
 	if err != nil {
 		return model.ManagementResponse{}, false, err
 	}
 	if prepResp.Commit == nil || prepResp.Commit.Phase != model.CommitAccepted {
+		if opts.OnRejected != nil && prepResp.Commit != nil {
+			opts.OnRejected(prepResp.Commit.ID)
+		}
 		msg := opts.PrepareInvalidMsg
 		if msg == "" {
 			msg = "后台未返回有效的预备提交回执"
@@ -370,6 +487,7 @@ func (p *commitPipeline) executeOneClick(ctx context.Context, opts oneClickCommi
 		}
 	}
 	commitID := prepResp.Commit.ID
+	applyDispatched := false
 	applyResp, synced, err := p.apply(ctx, commitApplyOptions{
 		Scope:             opts.Scope,
 		ExpectedKind:      opts.PrepareAction,
@@ -378,16 +496,28 @@ func (p *commitPipeline) executeOneClick(ctx context.Context, opts oneClickCommi
 		ErrorStatus:       opts.ApplyErrorStatus,
 		InvalidReceiptMsg: opts.ApplyInvalidMsg,
 		BeforeSend: func() {
+			applyDispatched = true
 			if opts.BeforeApply != nil {
 				opts.BeforeApply(commitID)
+			}
+		},
+		OnRejected: func() {
+			if opts.OnRejected != nil {
+				opts.OnRejected(commitID)
 			}
 		},
 		Verify: opts.VerifyApply,
 	})
 	if err != nil {
+		if !applyDispatched && opts.OnRejected != nil {
+			opts.OnRejected(commitID)
+		}
 		return model.ManagementResponse{}, false, err
 	}
 	if applyResp.Commit != nil && applyResp.Commit.Phase == model.CommitFailed {
+		if opts.OnRejected != nil {
+			opts.OnRejected(commitID)
+		}
 		if applyResp.Commit.Error != nil {
 			return applyResp, synced, applyResp.Commit.Error
 		}
@@ -399,6 +529,15 @@ func (p *commitPipeline) executeOneClick(ctx context.Context, opts oneClickCommi
 			status:  http.StatusInternalServerError,
 			code:    model.CodeIO,
 			message: msg,
+		}
+	}
+	if applyResp.Commit == nil || applyResp.Commit.Phase != model.CommitApplied {
+		// apply 已发出但热重载仍未达终态时绝不清理本地提交锁，也不假装成功返回 200。
+		return applyResp, synced, &apiError{
+			status:    http.StatusGatewayTimeout,
+			code:      model.CodeTimeout,
+			retryable: true,
+			message:   "后台配置仍在热重载生效中，请稍后查询原提交状态",
 		}
 	}
 	return applyResp, synced, nil
@@ -450,6 +589,12 @@ func (p *commitPipeline) query(
 		)
 		return model.ManagementResponse{}, err
 	}
+	// 放行未登记孤儿提交回执 {Phase: CommitUnknown, Kind: ""}，由各业务域在同代活连接下执行安全解锁；
+	// 非空错配 Kind 与错配非空 ID 仍严格返回 502。
+	if resp.Commit != nil && (resp.Commit.ID == "" || resp.Commit.ID == commitID) &&
+		resp.Commit.Phase == model.CommitUnknown && resp.Commit.Kind == "" {
+		return resp, nil
+	}
 	if verify != nil {
 		if err := verify(resp, commitID); err != nil {
 			return model.ManagementResponse{}, err
@@ -485,19 +630,20 @@ func settleHotReloadCommit(
 	if service == nil || !service.Snapshot().Connected {
 		return current, false
 	}
-	pollDelays := [...]time.Duration{
-		0,
-		20 * time.Millisecond,
-		50 * time.Millisecond,
-		100 * time.Millisecond,
-		150 * time.Millisecond,
-		250 * time.Millisecond,
-	}
-	for _, delay := range pollDelays {
+	deadline := time.Now().Add(model.DefaultRequestTimeout)
+	delay := time.Duration(0)
+	for {
 		if current.Commit != nil && (current.Commit.Phase == model.CommitApplied || current.Commit.Phase == model.CommitFailed) {
 			break
 		}
 		if delay > 0 {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				break
+			}
+			if delay > remaining {
+				delay = remaining
+			}
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
@@ -516,6 +662,21 @@ func settleHotReloadCommit(
 		}
 		if resp.Commit != nil && resp.Commit.ID == commitID {
 			current = resp
+		}
+		if current.Commit != nil && (current.Commit.Phase == model.CommitApplied || current.Commit.Phase == model.CommitFailed) {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		switch {
+		case delay == 0:
+			delay = 20 * time.Millisecond
+		case delay < 250*time.Millisecond:
+			delay *= 2
+			if delay > 250*time.Millisecond {
+				delay = 250 * time.Millisecond
+			}
 		}
 	}
 	synced := false

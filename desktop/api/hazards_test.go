@@ -1,10 +1,12 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 	"github.com/orzlee/displayKvm/desktop/app"
 	"github.com/orzlee/displayKvm/desktop/views/startup"
 	"github.com/orzlee/displayKvm/internal/automation"
+	coreclient "github.com/orzlee/displayKvm/internal/client"
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/diagnostics"
 	"github.com/orzlee/displayKvm/internal/model"
@@ -83,17 +86,17 @@ func installMemoryLogger(t *testing.T, min slog.Level) *memoryLogHandler {
 }
 
 type blockingStartupBackend struct {
-	mu           sync.Mutex
-	state        startup.State
-	doc          settings.Document
-	docPath      string
-	docRev       settings.Revision
-	readErr      error
-	saveEntered  chan struct{}
-	saveRelease  chan struct{}
-	saveOnce     sync.Once
-	saveResult   startup.SaveResult
-	saveErr      error
+	mu          sync.Mutex
+	state       startup.State
+	doc         settings.Document
+	docPath     string
+	docRev      settings.Revision
+	readErr     error
+	saveEntered chan struct{}
+	saveRelease chan struct{}
+	saveOnce    sync.Once
+	saveResult  startup.SaveResult
+	saveErr     error
 }
 
 func (b *blockingStartupBackend) Read(context.Context) (startup.State, error) {
@@ -168,9 +171,9 @@ type failingHostBridge struct {
 	setThemeErr error
 }
 
-func (h *failingHostBridge) SetTheme(string) error              { return h.setThemeErr }
-func (h *failingHostBridge) EmitEvent(string, any)              {}
-func (h *failingHostBridge) StartDaemon(context.Context) error  { return nil }
+func (h *failingHostBridge) SetTheme(string) error                    { return h.setThemeErr }
+func (h *failingHostBridge) EmitEvent(string, any)                    {}
+func (h *failingHostBridge) StartDaemon(context.Context) error        { return nil }
 func (h *failingHostBridge) StopDaemon(context.Context) (bool, error) { return true, nil }
 
 // TestSettingsLockFreeIOErrorPropagationAndTokenRedaction 回归验证隐患 1：
@@ -495,11 +498,11 @@ func TestSSEWriteFailureDisconnectsCleansUpAndLogs(t *testing.T) {
 }
 
 type hookTestClient struct {
-	mu           sync.Mutex
-	cfg          config.Config
-	generation   model.RuntimeGeneration
-	commits      map[model.RequestID]model.CommitStatus
-	applyCalls   atomic.Int32
+	mu         sync.Mutex
+	cfg        config.Config
+	generation model.RuntimeGeneration
+	commits    map[model.RequestID]model.CommitStatus
+	applyCalls atomic.Int32
 }
 
 func newHookTestClient(t *testing.T) *hookTestClient {
@@ -740,4 +743,969 @@ func TestPlatformStartCommandsUseSettingsFlagAndUnifiedDefaultPath(t *testing.T)
 			t.Fatalf("%s: command must not use invalid --config flag: %q", tc.goos, cmds[0])
 		}
 	}
+}
+
+func TestWriteErrorStructuredBusyRetryableAndFallbackStatus(t *testing.T) {
+	cases := []struct {
+		name           string
+		fallbackStatus int
+		err            error
+		wantStatus     int
+		wantCode       model.ErrorCode
+		wantRetryable  bool
+		wantErrorLog   bool
+	}{
+		{
+			name:           "app.ErrBusy 映射 409 retryable 无 Error 日志",
+			fallbackStatus: http.StatusServiceUnavailable,
+			err:            app.ErrBusy,
+			wantStatus:     http.StatusConflict,
+			wantCode:       model.CodeBackendUnavailable,
+			wantRetryable:  true,
+			wantErrorLog:   false,
+		},
+		{
+			name:           "CodeBackendUnavailable Retryable=true 映射 409",
+			fallbackStatus: http.StatusServiceUnavailable,
+			err:            &model.Error{Code: model.CodeBackendUnavailable, Message: "busy", Retryable: true},
+			wantStatus:     http.StatusConflict,
+			wantCode:       model.CodeBackendUnavailable,
+			wantRetryable:  true,
+			wantErrorLog:   false,
+		},
+		{
+			name:           "CodeBackendUnavailable Retryable=false 保持 503",
+			fallbackStatus: 0,
+			err:            &model.Error{Code: model.CodeBackendUnavailable, Message: "down", Retryable: false},
+			wantStatus:     http.StatusServiceUnavailable,
+			wantCode:       model.CodeBackendUnavailable,
+			wantRetryable:  false,
+			wantErrorLog:   true,
+		},
+		{
+			name:           "fallback 503 遇 CodeIO 保持 503",
+			fallbackStatus: http.StatusServiceUnavailable,
+			err:            &model.Error{Code: model.CodeIO, Message: "io err"},
+			wantStatus:     http.StatusServiceUnavailable,
+			wantCode:       model.CodeIO,
+			wantErrorLog:   true,
+		},
+		{
+			name:           "fallback 503 遇 CodeInternal 保持 503",
+			fallbackStatus: http.StatusServiceUnavailable,
+			err:            &model.Error{Code: model.CodeInternal, Message: "internal err"},
+			wantStatus:     http.StatusServiceUnavailable,
+			wantCode:       model.CodeInternal,
+			wantErrorLog:   true,
+		},
+		{
+			name:           "fallback 503 遇 CodeCanceled 保持 503",
+			fallbackStatus: http.StatusServiceUnavailable,
+			err:            &model.Error{Code: model.CodeCanceled, Message: "canceled"},
+			wantStatus:     http.StatusServiceUnavailable,
+			wantCode:       model.CodeCanceled,
+			wantErrorLog:   true,
+		},
+		{
+			name:           "fallback 503 遇 CodeInvalidConfig 还原 400",
+			fallbackStatus: http.StatusServiceUnavailable,
+			err:            &model.Error{Code: model.CodeInvalidConfig, Message: "bad cfg"},
+			wantStatus:     http.StatusBadRequest,
+			wantCode:       model.CodeInvalidConfig,
+			wantErrorLog:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := installMemoryLogger(t, slog.LevelDebug)
+			srv, err := NewServer(Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+
+			rec := httptest.NewRecorder()
+			srv.writeError(rec, tc.fallbackStatus, tc.err)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status=%d want=%d body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			var resp ErrorResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Code != tc.wantCode || resp.Retryable != tc.wantRetryable {
+				t.Fatalf("resp=%+v want code=%q retryable=%v", resp, tc.wantCode, tc.wantRetryable)
+			}
+			sawError := false
+			for _, r := range logs.snapshot() {
+				if r.Level >= slog.LevelError {
+					sawError = true
+				}
+			}
+			if sawError != tc.wantErrorLog {
+				t.Fatalf("sawErrorLog=%v want=%v records=%+v", sawError, tc.wantErrorLog, logs.snapshot())
+			}
+		})
+	}
+}
+
+type blockingSSEWriter struct {
+	mu      sync.Mutex
+	header  http.Header
+	status  int
+	blockOn int
+	writes  int
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	buf     bytes.Buffer
+}
+
+func (w *blockingSSEWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *blockingSSEWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	w.status = code
+	w.mu.Unlock()
+}
+
+func (w *blockingSSEWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.writes++
+	n := w.writes
+	entered, release := w.entered, w.release
+	blockOn := w.blockOn
+	w.mu.Unlock()
+	if n == blockOn && entered != nil {
+		w.once.Do(func() { close(entered) })
+		<-release
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *blockingSSEWriter) Flush() {}
+
+func (w *blockingSSEWriter) output() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func parseSSEFrames(raw string) []struct {
+	event string
+	data  string
+} {
+	var out []struct {
+		event string
+		data  string
+	}
+	sc := bufio.NewScanner(strings.NewReader(raw))
+	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	var curEvent, curData string
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			if curEvent != "" {
+				out = append(out, struct {
+					event string
+					data  string
+				}{event: curEvent, data: curData})
+				curEvent, curData = "", ""
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "event: ") {
+			curEvent = strings.TrimPrefix(line, "event: ")
+		} else if strings.HasPrefix(line, "data: ") {
+			curData = strings.TrimPrefix(line, "data: ")
+		}
+	}
+	return out
+}
+
+func TestSSEMaxClientsOverflowRecoveryAndThrottle(t *testing.T) {
+	t.Run("max_clients_32_limit", func(t *testing.T) {
+		srv, err := NewServer(Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		cancels := make([]context.CancelFunc, 0, maxSSEClients)
+		dones := make([]chan struct{}, 0, maxSSEClients)
+		for i := range maxSSEClients {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancels = append(cancels, cancel)
+			done := make(chan struct{})
+			dones = append(dones, done)
+			w := &blockingSSEWriter{}
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/events", nil).WithContext(ctx)
+			go func() {
+				srv.ServeHTTP(w, req)
+				close(done)
+			}()
+			deadline := time.Now().Add(2 * time.Second)
+			for srv.sseClientCount() < i+1 && time.Now().Before(deadline) {
+				time.Sleep(2 * time.Millisecond)
+			}
+			if srv.sseClientCount() != i+1 {
+				for _, c := range cancels {
+					c()
+				}
+				t.Fatalf("SSE client %d did not register in time, count=%d", i+1, srv.sseClientCount())
+			}
+		}
+
+		// 第 33 个连接返回 503。
+		rec33 := httptest.NewRecorder()
+		srv.ServeHTTP(rec33, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/events", nil))
+		if rec33.Code != http.StatusServiceUnavailable {
+			t.Fatalf("33rd SSE client expected 503, got %d body=%s", rec33.Code, rec33.Body.String())
+		}
+
+		// 断开 1 个连接后恢复 200。
+		cancels[0]()
+		<-dones[0]
+		ctx34, cancel34 := context.WithCancel(context.Background())
+		done34 := make(chan struct{})
+		w34 := &blockingSSEWriter{}
+		go func() {
+			srv.ServeHTTP(w34, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/events", nil).WithContext(ctx34))
+			close(done34)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for srv.sseClientCount() < maxSSEClients && time.Now().Before(deadline) {
+			time.Sleep(2 * time.Millisecond)
+		}
+		if srv.sseClientCount() != maxSSEClients {
+			t.Fatalf("expected 32 clients after reconnect, got %d", srv.sseClientCount())
+		}
+		w34.mu.Lock()
+		status34 := w34.status
+		w34.mu.Unlock()
+		if status34 != http.StatusOK {
+			t.Fatalf("reconnected SSE client expected 200, got %d", status34)
+		}
+		cancel34()
+		<-done34
+		for i := 1; i < len(cancels); i++ {
+			cancels[i]()
+			<-dones[i]
+		}
+	})
+
+	t.Run("overflow_drains_stale_frames_and_pushes_authoritative_snapshot", func(t *testing.T) {
+		svc := app.New(nil)
+		t.Cleanup(svc.Close)
+		srv, err := NewServer(Options{Service: svc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		srv.sseHeartbeatInterval = 10 * time.Second
+
+		w := &blockingSSEWriter{
+			blockOn: 2, // 第 1 次为 ready，第 2 次阻塞在首帧事件写入
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/events", nil).WithContext(ctx))
+			close(done)
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for srv.sseClientCount() == 0 && time.Now().Before(deadline) {
+			time.Sleep(2 * time.Millisecond)
+		}
+		// 注入第 0 帧触发阻塞写入。
+		srv.Broadcast("desktop:state", map[string]int{"seq": 0})
+		select {
+		case <-w.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("writer did not block on frame 0")
+		}
+
+		// 在写阻塞期间连续注入 25 帧递增状态与主题切换（含第 16 帧为 light），最终主题设为 dark。
+		for i := 1; i <= 25; i++ {
+			theme := "light"
+			if i%2 == 1 {
+				theme = "dark"
+			}
+			_ = svc.SetAppearance(theme)
+			srv.Broadcast("desktop:theme", map[string]string{"theme": theme})
+		}
+		// 确保至少 16 帧满载并额外注入溢出帧（即使 watchChanges 已合并部分 desktop:state）。
+		wantRev := srv.workbenchSnapshot().View.Revision
+		close(w.release)
+
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			frames := parseSSEFrames(w.output())
+			sawHistory := false
+			for _, f := range frames {
+				if f.event == "settings:history" {
+					sawHistory = true
+				}
+			}
+			if sawHistory {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+		<-done
+
+		frames := parseSSEFrames(w.output())
+		var lastTheme, lastState string
+		var sawHistory bool
+		for _, f := range frames {
+			switch f.event {
+			case "desktop:theme":
+				lastTheme = f.data
+			case "desktop:state":
+				lastState = f.data
+			case "settings:history":
+				sawHistory = true
+			}
+		}
+		if !sawHistory {
+			t.Fatalf("expected settings:history resync frame after overflow, got frames=%d", len(frames))
+		}
+		var themePayload struct {
+			Theme string `json:"theme"`
+		}
+		if err := json.Unmarshal([]byte(lastTheme), &themePayload); err != nil {
+			t.Fatalf("invalid last theme payload %q: %v", lastTheme, err)
+		}
+		if themePayload.Theme != "dark" {
+			t.Fatalf("last theme=%q want=dark (stale frame overwrote authoritative snapshot)", themePayload.Theme)
+		}
+		var statePayload struct {
+			View app.View `json:"view"`
+		}
+		if err := json.Unmarshal([]byte(lastState), &statePayload); err != nil {
+			t.Fatalf("invalid last state payload %q: %v", lastState, err)
+		}
+		if statePayload.View.Revision != wantRev {
+			t.Fatalf("last state revision=%d want=%d (stale frame overwrote authoritative snapshot)", statePayload.View.Revision, wantRev)
+		}
+	})
+
+	t.Run("watch_changes_leading_and_trailing_throttle", func(t *testing.T) {
+		svc := app.New(nil)
+		t.Cleanup(svc.Close)
+		host := &fakeHostCounter{}
+		srv, err := NewServer(Options{Service: svc, Host: host})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		// 单次切换首帧立即发出。
+		_ = svc.SetAppearance("light")
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for host.count("desktop:state") < 1 && time.Now().Before(deadline) {
+			time.Sleep(2 * time.Millisecond)
+		}
+		if host.count("desktop:state") != 1 {
+			t.Fatalf("leading desktop:state expected 1, got %d", host.count("desktop:state"))
+		}
+
+		// 冷却期内连续触发 10 次变更，应合并为至多 1 个尾帧。
+		for i := range 10 {
+			theme := "dark"
+			if i%2 == 0 {
+				theme = "light"
+			}
+			_ = svc.SetAppearance(theme)
+		}
+		time.Sleep(sseThrottleCooldown * 3)
+		got := host.count("desktop:state")
+		if got < 2 || got > 3 {
+			t.Fatalf("expected burst coalesced into trailing frame (2..3 total), got %d", got)
+		}
+	})
+}
+
+type fakeHostCounter struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (h *fakeHostCounter) SetTheme(string) error                    { return nil }
+func (h *fakeHostCounter) StartDaemon(context.Context) error        { return nil }
+func (h *fakeHostCounter) StopDaemon(context.Context) (bool, error) { return true, nil }
+func (h *fakeHostCounter) EmitEvent(name string, _ any) {
+	h.mu.Lock()
+	if h.counts == nil {
+		h.counts = make(map[string]int)
+	}
+	h.counts[name]++
+	h.mu.Unlock()
+}
+func (h *fakeHostCounter) count(name string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.counts[name]
+}
+
+type pipelineMockClient struct {
+	mu         sync.Mutex
+	cfg        config.Config
+	gen        model.RuntimeGeneration
+	management func(context.Context, model.ManagementRequest) (model.ManagementResponse, error)
+}
+
+func (c *pipelineMockClient) Configuration() (config.Config, error) { return c.cfg, nil }
+func (c *pipelineMockClient) Enumerate(context.Context) ([]model.Device, error) {
+	return nil, nil
+}
+func (c *pipelineMockClient) Switch(context.Context, model.SwitchRequest) (model.SwitchResult, error) {
+	return model.SwitchResult{}, nil
+}
+func (c *pipelineMockClient) Management(ctx context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+	if req.Action == model.ManagementSnapshotAction {
+		c.mu.Lock()
+		gen := c.gen
+		var cfgBuf bytes.Buffer
+		_ = config.Encode(&cfgBuf, c.cfg)
+		c.mu.Unlock()
+		rulesBytes, _ := json.Marshal(struct {
+			Version int               `json:"version"`
+			Rules   []automation.Rule `json:"rules"`
+		}{1, []automation.Rule{}})
+		return model.ManagementResponse{
+			Generation: gen,
+			Snapshot: &model.ManagementSnapshot{
+				Generation:      gen,
+				Configuration:   cfgBuf.Bytes(),
+				Rules:           rulesBytes,
+				RulesWritable:   true,
+				EngineAvailable: true,
+			},
+		}, nil
+	}
+	return c.management(ctx, req)
+}
+
+func newPipelineTestService(t *testing.T, fn func(context.Context, model.ManagementRequest) (model.ManagementResponse, error)) (*app.Service, *commitPipeline) {
+	t.Helper()
+	cfg, err := config.Load(strings.NewReader(`{
+		"version": 3,
+		"displays": [
+			{"id":"left","name":"Left","identity":{"manufacturer":"DEL","product_code":"1001","path":"/dev/i2c-1"},"binding":{"path":"/dev/i2c-1"}}
+		],
+		"input_schemes": [
+			{"id":"dp1","protocol":"vcp","vcp_code":96,"value":15}
+		],
+		"targets": [
+			{"id":"mac","name":"Mac","inputs":[{"display_id":"left","scheme_id":"dp1"}]}
+		],
+		"groups": []
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc := &pipelineMockClient{cfg: cfg, gen: "gen-p1", management: fn}
+	svc := app.New(func() (app.Client, error) { return mc, nil })
+	t.Cleanup(svc.Close)
+	if err := svc.Reconnect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return svc, newCommitPipeline(svc)
+}
+
+func TestCommitPipelineClassificationRejectionRecoveryAndOnApplied(t *testing.T) {
+	t.Run("isAmbiguousTransportErr_whitelist", func(t *testing.T) {
+		nonAmbiguous := []error{
+			nil,
+			app.ErrBusy,
+			fmt.Errorf("wrapped: %w", app.ErrBusy),
+			&model.Error{Code: model.CodeBackendUnavailable, Retryable: true},
+			&model.Error{Code: model.CodeBackendUnavailable, Retryable: false},
+			&model.Error{Code: model.CodeInvalidRequest},
+			&model.Error{Code: model.CodeInvalidConfig},
+			&model.Error{Code: model.CodeUnsupportedOperation},
+			&model.Error{Code: model.CodeNotFound},
+			&model.Error{Code: model.CodePermissionDenied},
+		}
+		for _, err := range nonAmbiguous {
+			if isAmbiguousTransportErr(err) {
+				t.Fatalf("expected non-ambiguous for %v", err)
+			}
+		}
+		ambiguous := []error{
+			&model.Error{Code: model.CodeIO},
+			&model.Error{Code: model.CodeInternal},
+			&model.Error{Code: model.CodeTimeout},
+			&model.Error{Code: model.CodeTransport},
+			&model.Error{Code: model.CodeUnreachable},
+			&model.Error{Code: model.CodeDaemonUnavailable},
+			&model.Error{Code: model.CodeCanceled},
+			context.DeadlineExceeded,
+			errors.New("connection lost unexpectedly"),
+		}
+		for _, err := range ambiguous {
+			if !isAmbiguousTransportErr(err) {
+				t.Fatalf("expected ambiguous (fail-safe) for %v", err)
+			}
+		}
+	})
+
+	t.Run("prepare_on_rejected_paths", func(t *testing.T) {
+		validID, err := coreclient.NewCommitID("gen-p1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cases := []struct {
+			name            string
+			resp            model.ManagementResponse
+			err             error
+			checkGen        bool
+			requireAccepted bool
+			verify          func(model.ManagementResponse, model.RequestID) error
+			wantReject      bool
+			wantStatus      int
+		}{
+			{
+				name:       "deterministic_busy_reject",
+				err:        app.ErrBusy,
+				wantReject: true,
+			},
+			{
+				name:       "ambiguous_io_keeps_lock",
+				err:        &model.Error{Code: model.CodeIO, Message: "broken pipe"},
+				wantReject: false,
+				wantStatus: http.StatusServiceUnavailable,
+			},
+			{
+				name:       "check_response_gen_mismatch",
+				resp:       model.ManagementResponse{Generation: "gen-other"},
+				checkGen:   true,
+				wantReject: true,
+				wantStatus: http.StatusConflict,
+			},
+			{
+				name:       "custom_verify_err",
+				resp:       model.ManagementResponse{Generation: "gen-p1"},
+				verify:     func(model.ManagementResponse, model.RequestID) error { return errors.New("bad receipt") },
+				wantReject: true,
+			},
+			{
+				name:            "custom_verify_nil_but_require_accepted_missing_commit",
+				resp:            model.ManagementResponse{Generation: "gen-p1", Commit: nil},
+				requireAccepted: true,
+				verify:          func(model.ManagementResponse, model.RequestID) error { return nil },
+				wantReject:      true,
+				wantStatus:      http.StatusBadGateway,
+			},
+			{
+				name: "custom_verify_nil_but_require_accepted_wrong_phase",
+				resp: model.ManagementResponse{
+					Generation: "gen-p1",
+					Commit:     &model.CommitStatus{ID: validID, Kind: model.ManagementPrepareConfig, Phase: model.CommitUnknown},
+				},
+				requireAccepted: true,
+				verify:          func(model.ManagementResponse, model.RequestID) error { return nil },
+				wantReject:      true,
+				wantStatus:      http.StatusBadGateway,
+			},
+			{
+				name:       "default_502_invalid_receipt",
+				resp:       model.ManagementResponse{Generation: "gen-p1", Commit: nil},
+				wantReject: true,
+				wantStatus: http.StatusBadGateway,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, p := newPipelineTestService(t, func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+					return tc.resp, tc.err
+				})
+				rejected := false
+				_, err := p.prepare(context.Background(), commitPrepareOptions{
+					Scope:            "targets",
+					Action:           model.ManagementPrepareConfig,
+					Generation:       "gen-p1",
+					CommitID:         validID,
+					Data:             json.RawMessage(`{}`),
+					CheckResponseGen: tc.checkGen,
+					RequireAccepted:  tc.requireAccepted,
+					ErrorStatus:      http.StatusServiceUnavailable,
+					UnknownErrorMsg:  "unknown",
+					Verify:           tc.verify,
+					OnRejected:       func(model.RequestID) { rejected = true },
+				})
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				if rejected != tc.wantReject {
+					t.Fatalf("rejected=%v want=%v err=%v", rejected, tc.wantReject, err)
+				}
+				if tc.wantStatus != 0 {
+					var ae *apiError
+					if !errors.As(err, &ae) || ae.status != tc.wantStatus {
+						t.Fatalf("expected apiError status=%d, got %v", tc.wantStatus, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("apply_verify_prior_and_reject_semantics", func(t *testing.T) {
+		// VerifyPrior 遇 app.ErrBusy 原样返错（不被 503 遮蔽）
+		_, pBusy := newPipelineTestService(t, func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+			return model.ManagementResponse{}, app.ErrBusy
+		})
+		_, _, err := pBusy.apply(context.Background(), commitApplyOptions{
+			Scope:        "displays",
+			ExpectedKind: model.ManagementPrepareConfig,
+			Generation:   "gen-p1",
+			CommitID:     "c-1",
+			VerifyPrior:  true,
+			ErrorStatus:  http.StatusServiceUnavailable,
+		})
+		if !errors.Is(err, app.ErrBusy) {
+			t.Fatalf("expected raw app.ErrBusy, got %v", err)
+		}
+
+		// VerifyPrior 遇 {ID, Phase: CommitUnknown, Kind: ""} 返回 409 而非 502
+		_, pUnknown := newPipelineTestService(t, func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+			return model.ManagementResponse{
+				Generation: "gen-p1",
+				Commit:     &model.CommitStatus{ID: "c-1", Phase: model.CommitUnknown, Kind: ""},
+			}, nil
+		})
+		_, _, err = pUnknown.apply(context.Background(), commitApplyOptions{
+			Scope:        "displays",
+			ExpectedKind: model.ManagementPrepareConfig,
+			Generation:   "gen-p1",
+			CommitID:     "c-1",
+			VerifyPrior:  true,
+		})
+		var ae *apiError
+		if !errors.As(err, &ae) || ae.status != http.StatusConflict {
+			t.Fatalf("expected 409 for prior CommitUnknown, got %v", err)
+		}
+
+		// VerifyPrior 遇非空错配 Kind 仍返 502
+		_, pMismatch := newPipelineTestService(t, func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+			return model.ManagementResponse{
+				Generation: "gen-p1",
+				Commit:     &model.CommitStatus{ID: "c-1", Phase: model.CommitAccepted, Kind: model.ManagementPrepareRules},
+			}, nil
+		})
+		_, _, err = pMismatch.apply(context.Background(), commitApplyOptions{
+			Scope:        "displays",
+			ExpectedKind: model.ManagementPrepareConfig,
+			Generation:   "gen-p1",
+			CommitID:     "c-1",
+			VerifyPrior:  true,
+		})
+		if !errors.As(err, &ae) || ae.status != http.StatusBadGateway {
+			t.Fatalf("expected 502 for mismatched Kind, got %v", err)
+		}
+
+		// Apply 遇确定性拒绝回调 OnRejected 并透传原错；遇超时/CodeIO/原始断连保留锁返 503
+		for _, rejErr := range []error{
+			app.ErrBusy,
+			&model.Error{Code: model.CodeBackendUnavailable, Retryable: true, Message: "busy"},
+			&model.Error{Code: model.CodeInvalidRequest, Message: "bad"},
+		} {
+			_, pRej := newPipelineTestService(t, func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+				return model.ManagementResponse{}, rejErr
+			})
+			rejected := false
+			_, _, err := pRej.apply(context.Background(), commitApplyOptions{
+				Scope:           "displays",
+				ExpectedKind:    model.ManagementPrepareConfig,
+				Generation:      "gen-p1",
+				CommitID:        "c-1",
+				ErrorStatus:     http.StatusServiceUnavailable,
+				UnknownErrorMsg: "unknown",
+				OnRejected:      func() { rejected = true },
+			})
+			if !rejected {
+				t.Fatalf("expected OnRejected for %v", rejErr)
+			}
+			if !errors.Is(err, rejErr) {
+				t.Fatalf("expected raw err %v, got %v", rejErr, err)
+			}
+		}
+		for _, ambErr := range []error{
+			&model.Error{Code: model.CodeTimeout, Message: "timeout"},
+			&model.Error{Code: model.CodeIO, Message: "io"},
+			errors.New("connection lost"),
+		} {
+			_, pAmb := newPipelineTestService(t, func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+				return model.ManagementResponse{}, ambErr
+			})
+			rejected := false
+			_, _, err := pAmb.apply(context.Background(), commitApplyOptions{
+				Scope:           "displays",
+				ExpectedKind:    model.ManagementPrepareConfig,
+				Generation:      "gen-p1",
+				CommitID:        "c-1",
+				ErrorStatus:     http.StatusServiceUnavailable,
+				UnknownErrorMsg: "unknown",
+				OnRejected:      func() { rejected = true },
+			})
+			if rejected {
+				t.Fatalf("must NOT call OnRejected for ambiguous err %v", ambErr)
+			}
+			var aeAmb *apiError
+			if !errors.As(err, &aeAmb) || aeAmb.status != http.StatusServiceUnavailable {
+				t.Fatalf("expected 503 for ambiguous err %v, got %v", ambErr, err)
+			}
+		}
+	})
+
+	t.Run("executeOneClick_and_query_and_onApplied", func(t *testing.T) {
+		// CommitApplying 超时返 504 retryable 且绝不调 OnRejected
+		_, pApplying := newPipelineTestService(t, func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			switch req.Action {
+			case model.ManagementPrepareConfig:
+				return model.ManagementResponse{
+					Generation: "gen-p1",
+					Commit:     &model.CommitStatus{ID: req.CommitID, Kind: model.ManagementPrepareConfig, Phase: model.CommitAccepted, PreparedGeneration: "gen-p1"},
+				}, nil
+			case model.ManagementApplyCommit, model.ManagementCommitStatus:
+				return model.ManagementResponse{
+					Generation: "gen-p1",
+					Commit:     &model.CommitStatus{ID: req.CommitID, Kind: model.ManagementPrepareConfig, Phase: model.CommitApplying, PreparedGeneration: "gen-p1"},
+				}, nil
+			}
+			return model.ManagementResponse{}, model.NewError(model.CodeUnsupportedOperation, "unsupported", nil)
+		})
+		rejected := false
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		_, _, err := pApplying.executeOneClick(ctx, oneClickCommitOptions{
+			Scope:            "targets",
+			PrepareAction:    model.ManagementPrepareConfig,
+			Generation:       "gen-p1",
+			Data:             json.RawMessage(`{}`),
+			PrepareConfirmed: true,
+			ApplyErrorStatus: http.StatusServiceUnavailable,
+			OnRejected:       func(model.RequestID) { rejected = true },
+		})
+		if rejected {
+			t.Fatal("must NOT call OnRejected when CommitApplying times out")
+		}
+		var ae *apiError
+		if !errors.As(err, &ae) || ae.status != http.StatusGatewayTimeout || !ae.retryable {
+			t.Fatalf("expected 504 retryable timeout, got %v", err)
+		}
+
+		// BeforeApply hook error (!applyDispatched) 调用一次 OnRejected
+		_, pHook := newPipelineTestService(t, func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			return model.ManagementResponse{
+				Generation: "gen-p1",
+				Commit:     &model.CommitStatus{ID: req.CommitID, Kind: model.ManagementPrepareConfig, Phase: model.CommitAccepted, PreparedGeneration: "gen-p1"},
+			}, nil
+		})
+		pHook.beforeApply = func(context.Context, CommitHookMeta) error { return errors.New("hook fail") }
+		rejectCount := 0
+		_, _, err = pHook.executeOneClick(context.Background(), oneClickCommitOptions{
+			Scope:            "targets",
+			PrepareAction:    model.ManagementPrepareConfig,
+			Generation:       "gen-p1",
+			Data:             json.RawMessage(`{}`),
+			PrepareConfirmed: true,
+			OnRejected:       func(model.RequestID) { rejectCount++ },
+		})
+		if err == nil || rejectCount != 1 {
+			t.Fatalf("expected hook fail with 1 OnRejected, err=%v count=%d", err, rejectCount)
+		}
+
+		// CommitFailed 终态调用一次 OnRejected
+		_, pFailed := newPipelineTestService(t, func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			if req.Action == model.ManagementPrepareConfig {
+				return model.ManagementResponse{
+					Generation: "gen-p1",
+					Commit:     &model.CommitStatus{ID: req.CommitID, Kind: model.ManagementPrepareConfig, Phase: model.CommitAccepted, PreparedGeneration: "gen-p1"},
+				}, nil
+			}
+			return model.ManagementResponse{
+				Generation: "gen-p1",
+				Commit:     &model.CommitStatus{ID: req.CommitID, Kind: model.ManagementPrepareConfig, Phase: model.CommitFailed, PreparedGeneration: "gen-p1"},
+			}, nil
+		})
+		rejectCount = 0
+		_, _, err = pFailed.executeOneClick(context.Background(), oneClickCommitOptions{
+			Scope:            "targets",
+			PrepareAction:    model.ManagementPrepareConfig,
+			Generation:       "gen-p1",
+			Data:             json.RawMessage(`{}`),
+			PrepareConfirmed: true,
+			OnRejected:       func(model.RequestID) { rejectCount++ },
+		})
+		if err == nil || rejectCount != 1 {
+			t.Fatalf("expected CommitFailed with 1 OnRejected, err=%v count=%d", err, rejectCount)
+		}
+
+		// query 放行 {Phase: CommitUnknown, Kind: ""} 并拒绝非空错配 Kind
+		_, pQuery := newPipelineTestService(t, func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			if req.CommitID == "orphan" {
+				return model.ManagementResponse{
+					Generation: "gen-p1",
+					Commit:     &model.CommitStatus{ID: "orphan", Phase: model.CommitUnknown, Kind: ""},
+				}, nil
+			}
+			return model.ManagementResponse{
+				Generation: "gen-p1",
+				Commit:     &model.CommitStatus{ID: req.CommitID, Phase: model.CommitAccepted, Kind: model.ManagementPrepareRules},
+			}, nil
+		})
+		qResp, qErr := pQuery.query(context.Background(), "displays", "orphan", model.ManagementPrepareConfig, "mismatch", nil)
+		if qErr != nil || qResp.Commit == nil || qResp.Commit.Phase != model.CommitUnknown {
+			t.Fatalf("expected orphan CommitUnknown passthrough, resp=%+v err=%v", qResp, qErr)
+		}
+		_, qErr = pQuery.query(context.Background(), "displays", "other", model.ManagementPrepareConfig, "mismatch", nil)
+		if !errors.As(qErr, &ae) || ae.status != http.StatusBadGateway {
+			t.Fatalf("expected 502 for mismatched query Kind, got %v", qErr)
+		}
+
+		// onApplied 仅在 apply 达 CommitApplied 时触发一次
+		yes := true
+		svcApplied, pApplied := newPipelineTestService(t, func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			if req.Action == model.ManagementPrepareConfig {
+				return model.ManagementResponse{
+					Generation: "gen-p1",
+					Commit:     &model.CommitStatus{ID: req.CommitID, Kind: model.ManagementPrepareConfig, Phase: model.CommitAccepted, PreparedGeneration: "gen-p1"},
+				}, nil
+			}
+			return model.ManagementResponse{
+				Generation: "gen-p1",
+				Commit: &model.CommitStatus{
+					ID:                  req.CommitID,
+					Kind:                model.ManagementPrepareConfig,
+					Phase:               model.CommitApplied,
+					PreparedGeneration:  "gen-p1",
+					EffectiveGeneration: "gen-p1",
+					Saved:               &yes,
+					Effective:           &yes,
+				},
+			}, nil
+		})
+		appliedCalls := 0
+		pApplied.setOnApplied(func(context.Context) { appliedCalls++ })
+		_, _ = settleHotReloadCommit(context.Background(), svcApplied, "direct-settle", model.ManagementResponse{
+			Generation: "gen-p1",
+			Commit:     &model.CommitStatus{ID: "direct-settle", Kind: model.ManagementPrepareConfig, Phase: model.CommitApplied},
+		})
+		if appliedCalls != 0 {
+			t.Fatalf("settleHotReloadCommit must NOT trigger onApplied, got %d", appliedCalls)
+		}
+		_, _, err = pApplied.executeOneClick(context.Background(), oneClickCommitOptions{
+			Scope:            "targets",
+			PrepareAction:    model.ManagementPrepareConfig,
+			Generation:       "gen-p1",
+			Data:             json.RawMessage(`{}`),
+			PrepareConfirmed: true,
+		})
+		if err != nil || appliedCalls != 1 {
+			t.Fatalf("executeOneClick CommitApplied expected onApplied=1 err=nil, got calls=%d err=%v", appliedCalls, err)
+		}
+	})
+}
+
+func TestDiagnosticsHealthObservationIssueAndNoGenRegression(t *testing.T) {
+	t.Run("observation_issue_marks_degraded", func(t *testing.T) {
+		fc := newHookTestClient(t)
+		svc := app.New(func() (app.Client, error) { return fc, nil })
+		t.Cleanup(svc.Close)
+		if err := svc.Reconnect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(Options{Service: svc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		srv.diagnostics.mu.Lock()
+		srv.diagnostics.generation = "gen-hook-1"
+		srv.diagnostics.displays["left"] = diagnostics.Diagnostic{
+			ObservationIssue: model.NewError(model.CodeIO, "readback failed", nil),
+		}
+		srv.diagnostics.mu.Unlock()
+
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/diagnostics", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/diagnostics status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp diagnosticsStateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Health != "degraded" {
+			t.Fatalf("expected health=degraded with ObservationIssue, got %q", resp.Health)
+		}
+	})
+
+	t.Run("slow_diagnostic_does_not_regress_generation", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		_, p := newPipelineTestService(t, func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			if req.Action == model.ManagementDiagnose {
+				once.Do(func() { close(entered) })
+				<-release
+				bd := diagnostics.BackendDiagnostic{Available: true}
+				raw, _ := json.Marshal(bd)
+				return model.ManagementResponse{Generation: "gen-p1", Data: raw}, nil
+			}
+			return model.ManagementResponse{Generation: "gen-p1"}, nil
+		})
+		srv, err := NewServer(Options{Service: p.service})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/diagnostics/run", strings.NewReader(`{}`))
+			req.Header.Set(TokenHeader, srv.Token())
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			done <- rec
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("diagnostic run did not enter backend diagnose")
+		}
+		// 诊断飞行期间将 m.generation 推进到 gen-p2
+		srv.diagnostics.mu.Lock()
+		srv.diagnostics.generation = "gen-p2"
+		srv.diagnostics.mu.Unlock()
+		close(release)
+
+		rec := <-done
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 when slow diagnostic would regress generation, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		srv.diagnostics.mu.Lock()
+		gotGen := srv.diagnostics.generation
+		srv.diagnostics.mu.Unlock()
+		if gotGen != "gen-p2" {
+			t.Fatalf("m.generation regressed to %q, want gen-p2", gotGen)
+		}
+	})
 }

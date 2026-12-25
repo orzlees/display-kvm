@@ -48,18 +48,18 @@ func (s *Server) registerDiagnosticRoutes() {
 }
 
 type diagnosticsStateResponse struct {
-	Platform     string                                   `json:"platform"`
-	Connected    bool                                     `json:"connected"`
-	Generation   model.RuntimeGeneration                  `json:"generation,omitempty"`
-	Health       string                                   `json:"health"` // healthy, degraded, disconnected
-	Capabilities []model.EventCapability                  `json:"capabilities"`
-	Timer        model.TimerRuntimeState                  `json:"timer"`
-	Displays     []ruleOption                             `json:"displays"`
-	Backend      *diagnostics.BackendDiagnostic           `json:"backend,omitempty"`
+	Platform     string                                     `json:"platform"`
+	Connected    bool                                       `json:"connected"`
+	Generation   model.RuntimeGeneration                    `json:"generation,omitempty"`
+	Health       string                                     `json:"health"` // healthy, degraded, disconnected
+	Capabilities []model.EventCapability                    `json:"capabilities"`
+	Timer        model.TimerRuntimeState                    `json:"timer"`
+	Displays     []ruleOption                               `json:"displays"`
+	Backend      *diagnostics.BackendDiagnostic             `json:"backend,omitempty"`
 	PerDisplay   map[model.DisplayID]diagnostics.Diagnostic `json:"per_display"`
-	LastRunAt    *time.Time                               `json:"last_run_at,omitempty"`
-	CanSaveFile  bool                                     `json:"can_save_file"`
-	Error        *presentation.Diagnostic                 `json:"error,omitempty"`
+	LastRunAt    *time.Time                                 `json:"last_run_at,omitempty"`
+	CanSaveFile  bool                                       `json:"can_save_file"`
+	Error        *presentation.Diagnostic                   `json:"error,omitempty"`
 }
 
 type diagnosticsExportSaveResponse struct {
@@ -124,7 +124,7 @@ func (s *Server) handleDiagnosticsGet(w http.ResponseWriter, r *http.Request) {
 	}
 	for id, diag := range m.displays {
 		resp.PerDisplay[id] = diag
-		if diag.BackendIssue != nil || diag.IdentityIssue != nil || diag.CapabilityIssue != nil {
+		if diag.BackendIssue != nil || diag.IdentityIssue != nil || diag.CapabilityIssue != nil || diag.ObservationIssue != nil {
 			if resp.Connected {
 				resp.Health = "degraded"
 			}
@@ -180,6 +180,16 @@ func (s *Server) handleDiagnosticsRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.mu.Lock()
+		if m.generation != "" && m.generation != snapshot.Generation && m.generation != gen {
+			m.mu.Unlock()
+			s.writeError(w, http.StatusConflict, &apiError{
+				status:  http.StatusConflict,
+				code:    model.CodeInvalidRequest,
+				field:   "generation",
+				message: "诊断期间后台运行代已变更，请刷新诊断页后重试",
+			})
+			return
+		}
 		if m.generation != "" && m.generation != gen {
 			m.displays = make(map[model.DisplayID]diagnostics.Diagnostic)
 		}
@@ -209,6 +219,16 @@ func (s *Server) handleDiagnosticsRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.mu.Lock()
+	if m.generation != "" && m.generation != snapshot.Generation && m.generation != gen {
+		m.mu.Unlock()
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeInvalidRequest,
+			field:   "generation",
+			message: "诊断期间后台运行代已变更，请刷新诊断页后重试",
+		})
+		return
+	}
 	if m.generation != "" && m.generation != gen {
 		m.backend = nil
 		m.displays = make(map[model.DisplayID]diagnostics.Diagnostic)
@@ -337,16 +357,24 @@ func suggestedDiagnosticsExportPath(requestedFilename string) string {
 	return filepath.Join(os.TempDir(), name)
 }
 
-// writeDiagnosticsFileAtomically 原子写入脱敏诊断 JSON，拒绝覆盖符号链接或目录，避免局部写入或误写敏感链接目标。
+// writeDiagnosticsFileAtomically 原子写入脱敏诊断 JSON，强制 .json 后缀、末端父目录非软链且已存在目标必须为普通文件，避免误写敏感链接或特殊节点。
 func writeDiagnosticsFileAtomically(targetPath string, data []byte) error {
 	cleaned := filepath.Clean(targetPath)
+	if !strings.HasSuffix(strings.ToLower(cleaned), ".json") {
+		return &apiError{
+			status:  http.StatusBadRequest,
+			code:    model.CodeInvalidRequest,
+			field:   "path",
+			message: "导出目标必须是 .json 文件",
+		}
+	}
 	if info, err := os.Lstat(cleaned); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+		if !info.Mode().IsRegular() {
 			return &apiError{
 				status:  http.StatusBadRequest,
 				code:    model.CodeInvalidRequest,
 				field:   "path",
-				message: "导出目标不能是目录或符号链接",
+				message: "导出目标必须是普通文件，不能是目录、符号链接或特殊设备节点",
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -359,13 +387,14 @@ func writeDiagnosticsFileAtomically(targetPath string, data []byte) error {
 		}
 	}
 	parent := filepath.Dir(cleaned)
-	parentInfo, err := os.Stat(parent)
-	if err != nil || !parentInfo.IsDir() {
+	// 使用 os.Lstat 仅校验末端父目录非软链，兼容 macOS /var -> /private/var 等系统祖先软链。
+	parentInfo, err := os.Lstat(parent)
+	if err != nil || parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
 		return &apiError{
 			status:  http.StatusBadRequest,
 			code:    model.CodeInvalidRequest,
 			field:   "path",
-			message: "导出目标所在目录不存在或不可访问",
+			message: "导出目标所在目录不存在、为符号链接或不可访问",
 			cause:   err,
 		}
 	}
@@ -449,32 +478,39 @@ func (s *Server) handleDiagnosticsExportSave(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	targetPath := strings.TrimSpace(req.Path)
-	if targetPath == "" {
-		dialogs := s.dialogBridge()
-		if dialogs == nil {
-			s.writeError(w, http.StatusNotImplemented, &apiError{
-				status:  http.StatusNotImplemented,
-				code:    model.CodeUnsupportedOperation,
-				message: "当前宿主未启用原生保存文件对话框",
-			})
-			return
-		}
-		suggestion := suggestedDiagnosticsExportPath(req.Filename)
-		chosen, canceled, dlgErr := dialogs.SaveFile(r.Context(), suggestion)
-		if dlgErr != nil {
-			s.writeError(w, http.StatusServiceUnavailable, dlgErr)
-			return
-		}
-		if canceled || strings.TrimSpace(chosen) == "" {
-			s.writeJSON(w, http.StatusOK, diagnosticsExportSaveResponse{
-				Saved:    false,
-				Canceled: true,
-			})
-			return
-		}
-		targetPath = strings.TrimSpace(chosen)
+	if strings.TrimSpace(req.Path) != "" {
+		s.writeError(w, http.StatusBadRequest, &apiError{
+			status:  http.StatusBadRequest,
+			code:    model.CodeInvalidRequest,
+			field:   "path",
+			message: "导出路径必须通过原生保存对话框选择，不允许请求直接指定",
+		})
+		return
 	}
+
+	dialogs := s.dialogBridge()
+	if dialogs == nil {
+		s.writeError(w, http.StatusNotImplemented, &apiError{
+			status:  http.StatusNotImplemented,
+			code:    model.CodeUnsupportedOperation,
+			message: "当前宿主未启用原生保存文件对话框",
+		})
+		return
+	}
+	suggestion := suggestedDiagnosticsExportPath(req.Filename)
+	chosen, canceled, dlgErr := dialogs.SaveFile(r.Context(), suggestion)
+	if dlgErr != nil {
+		s.writeError(w, http.StatusServiceUnavailable, dlgErr)
+		return
+	}
+	if canceled || strings.TrimSpace(chosen) == "" {
+		s.writeJSON(w, http.StatusOK, diagnosticsExportSaveResponse{
+			Saved:    false,
+			Canceled: true,
+		})
+		return
+	}
+	targetPath := strings.TrimSpace(chosen)
 
 	if !filepath.IsAbs(targetPath) || strings.ContainsAny(targetPath, "\x00\r\n") {
 		s.writeError(w, http.StatusBadRequest, &apiError{

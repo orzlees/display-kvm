@@ -28,25 +28,25 @@ import (
 
 // fakeClient 实现 app.Client 与 appclient.ManagementClient，用于全链路纯 Go API 契约测试。
 type fakeClient struct {
-	mu           sync.Mutex
-	cfg          config.Config
-	devices      []model.Device
-	generation   model.RuntimeGeneration
-	rules        []automation.Rule
-	schedules    []scheduler.Schedule
-	capabilities []model.EventCapability
-	records      []automation.Record
-	commits      map[model.RequestID]model.CommitStatus
-	vcpValues    map[string]uint16
-	vcpMax       uint16
-	trialStepHit chan struct{}
-	trialRelease chan struct{}
-	trialResults []model.SwitchResult
-	trialStopped bool
-	previewID    string
-	previewState model.InputPreviewStatus
-	requests     []model.ManagementRequest
-	switchReqs   []model.SwitchRequest
+	mu               sync.Mutex
+	cfg              config.Config
+	devices          []model.Device
+	generation       model.RuntimeGeneration
+	rules            []automation.Rule
+	schedules        []scheduler.Schedule
+	capabilities     []model.EventCapability
+	records          []automation.Record
+	commits          map[model.RequestID]model.CommitStatus
+	vcpValues        map[string]uint16
+	vcpMax           uint16
+	trialStepHit     chan struct{}
+	trialRelease     chan struct{}
+	trialResults     []model.SwitchResult
+	trialStopped     bool
+	previewID        string
+	previewState     model.InputPreviewStatus
+	requests         []model.ManagementRequest
+	switchReqs       []model.SwitchRequest
 	applyCount       int
 	prepareCount     int
 	previewCount     int
@@ -527,6 +527,12 @@ func (f *fakeClient) Management(ctx context.Context, req model.ManagementRequest
 			Timer:    model.TimerRuntimeState{Configured: true, Running: true, ResumeAvailable: true, SkipGuaranteed: true},
 		})
 		f.mu.Unlock()
+
+	case model.ManagementActionShutdown:
+		// 兼容旧测试夹具：显式放行远程停止动作。
+
+	default:
+		return resp, model.NewError(model.CodeUnsupportedOperation, "unsupported management action", nil)
 	}
 	return resp, nil
 }
@@ -913,6 +919,103 @@ func TestSameOriginGuardMatchesWailsAndRejectsCrossOrigin(t *testing.T) {
 				t.Fatalf("expected 403, got %d: %s", rec.Code, rec.Body.String())
 			}
 		})
+	}
+
+	// GET /api/v1/bootstrap 与 GET /api/v1/events 同样受同源门禁保护，同时放行空 Origin 与 Wails/localhost GET。
+	for _, path := range []string{"/api/v1/bootstrap", "/api/v1/events"} {
+		t.Run("reject-get/"+strings.TrimPrefix(path, "/api/v1/")+"/cross-site", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil)
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("GET %s with cross-site expected 403, got %d: %s", path, rec.Code, rec.Body.String())
+			}
+		})
+		t.Run("reject-get/"+strings.TrimPrefix(path, "/api/v1/")+"/evil-origin", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil)
+			req.Header.Set("Origin", "https://evil.example")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("GET %s with evil origin expected 403, got %d: %s", path, rec.Code, rec.Body.String())
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*http.Request)
+	}{
+		{"empty-origin", func(*http.Request) {}},
+		{"wails-macos", func(r *http.Request) {
+			r.Host = "localhost"
+			r.URL.Scheme, r.URL.Host = "", ""
+			r.Header.Set("Origin", "wails://localhost")
+		}},
+		{"localhost", func(r *http.Request) {
+			r.Host = "127.0.0.1:5173"
+			r.URL.Scheme, r.URL.Host = "", ""
+			r.Header.Set("Origin", "http://127.0.0.1:5173")
+		}},
+	} {
+		t.Run("allow-get/bootstrap/"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/bootstrap", nil)
+			tc.mutate(req)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/v1/bootstrap (%s) expected 200, got %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestBootstrapDefaultThemeIdempotent(t *testing.T) {
+	srv, _, _, host, _, _ := newTestServer(t)
+
+	// 首次引导确保默认 theme=system
+	rec1 := doJSON(t, srv, http.MethodGet, "/api/v1/bootstrap", "", nil)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("bootstrap 1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	var b1 struct {
+		Theme     string `json:"theme"`
+		Workbench struct {
+			View app.View `json:"view"`
+		} `json:"workbench"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &b1); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	evBefore := len(host.events)
+	host.mu.Unlock()
+
+	rec2 := doJSON(t, srv, http.MethodGet, "/api/v1/bootstrap", "", nil)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("bootstrap 2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var b2 struct {
+		Theme     string `json:"theme"`
+		Workbench struct {
+			View app.View `json:"view"`
+		} `json:"workbench"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &b2); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	evAfter := len(host.events)
+	host.mu.Unlock()
+
+	if b1.Theme != "system" || b2.Theme != "system" {
+		t.Fatalf("expected default theme=system, got %q and %q", b1.Theme, b2.Theme)
+	}
+	if b2.Workbench.View.Revision != b1.Workbench.View.Revision {
+		t.Fatalf("repeated bootstrap with default system theme bumped revision: %d -> %d", b1.Workbench.View.Revision, b2.Workbench.View.Revision)
+	}
+	if evAfter != evBefore {
+		t.Fatalf("repeated bootstrap emitted extra host events: %d -> %d", evBefore, evAfter)
 	}
 }
 

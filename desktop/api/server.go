@@ -140,9 +140,9 @@ func (e *apiError) Unwrap() error { return e.cause }
 
 // Server 承载 /api/v1/* REST 路由、SSE 推送及前端 SPA 静态资源回退。
 type Server struct {
-	service  *app.Service
-	language *i18n.Manager
-	host     HostBridge
+	service         *app.Service
+	language        *i18n.Manager
+	host            HostBridge
 	hotkeys         HotkeyBridge
 	logging         *logging.Manager
 	historyStore    *settings.HistoryStore
@@ -150,8 +150,8 @@ type Server struct {
 	historyMu       sync.Mutex
 	historyInFlight bool
 	assets          fs.FS
-	token    string
-	mux      *http.ServeMux
+	token           string
+	mux             *http.ServeMux
 
 	commits     *commitPipeline
 	displays    *displaysModule
@@ -165,7 +165,7 @@ type Server struct {
 	cancel context.CancelFunc
 
 	sseMu                sync.Mutex
-	clients              map[chan sseEvent]struct{}
+	clients              map[*sseClient]struct{}
 	closed               bool
 	sseHeartbeatInterval time.Duration
 }
@@ -228,7 +228,7 @@ func NewServer(opts Options) (*Server, error) {
 		diagnostics:          newDiagnosticsModule(opts.Service),
 		ctx:                  ctx,
 		cancel:               cancel,
-		clients:              make(map[chan sseEvent]struct{}),
+		clients:              make(map[*sseClient]struct{}),
 		sseHeartbeatInterval: defaultSSEHeartbeatInterval,
 	}
 	s.settingsMod = newSettingsModule(s, opts.Settings, opts.Dialogs)
@@ -251,9 +251,9 @@ func (s *Server) Close() {
 		return
 	}
 	s.closed = true
-	for ch := range s.clients {
-		delete(s.clients, ch)
-		close(ch)
+	for c := range s.clients {
+		delete(s.clients, c)
+		close(c.ch)
 	}
 }
 
@@ -288,23 +288,23 @@ func (s *Server) registerRoutes() {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		w.Header().Set("Cache-Control", "no-store")
+		// 所有 /api/* 请求（含 GET /bootstrap 与 GET /events）统一先经过同源校验，防止跨源页面读取引导令牌或占用 SSE 流。
+		if !sameOrigin(r) {
+			slog.Warn("拒绝跨源桌面 API 请求",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"host", r.Host,
+			)
+			s.writeError(w, http.StatusForbidden, &apiError{
+				status:  http.StatusForbidden,
+				code:    model.CodePermissionDenied,
+				key:     "settings.error.origin",
+				message: "请求来源不受信任，已拒绝访问",
+			})
+			return
+		}
 		if isMutatingMethod(r.Method) {
-			// 所有写操作必须先通过同源与会话令牌双重门禁，避免跨站页面或本机其他网页
-			// 触发硬件切换、配置落盘、热键变更或原生文件框。
-			if !sameOrigin(r) {
-				slog.Warn("拒绝跨源桌面 API 写请求",
-					"method", r.Method,
-					"path", r.URL.Path,
-					"host", r.Host,
-				)
-				s.writeError(w, http.StatusForbidden, &apiError{
-					status:  http.StatusForbidden,
-					code:    model.CodePermissionDenied,
-					key:     "settings.error.origin",
-					message: "请求来源不受信任，已拒绝修改操作",
-				})
-				return
-			}
+			// 所有写操作在同源门禁之外还必须校验会话令牌，避免本机其他网页触发硬件切换、配置落盘、热键变更或原生文件框。
 			if !s.validToken(r.Header.Get(TokenHeader)) {
 				// 严禁在日志中记录请求携带或服务端签发的明文会话令牌。
 				slog.Warn("拒绝缺少或无效会话令牌的桌面 API 写请求",
@@ -397,11 +397,11 @@ func (s *Server) validToken(provided string) bool {
 }
 
 // sameOrigin 严格沿用桌面原生同源语义：
-// 1. 拒绝 Sec-Fetch-Site: cross-site；
-// 2. macOS Wails v3 资源在进入 Handler 前清空 URL.Scheme/URL.Host 并保留 Host=localhost（或 Windows wails.localhost），
-//    仅对该规范化形态且无端口的原生主机允许 wails:// 来源；
-// 3. HTTP/HTTPS（含 http://wails.localhost、http://localhost:port、http://127.0.0.1:port）要求 Origin/Referer 与 Request.Host 精确同源；
-// 4. 非浏览器直连契约测试允许空 Origin 与空 Referer（仍由 X-DisplayKVM-Token 保护）。
+//  1. 拒绝 Sec-Fetch-Site: cross-site；
+//  2. macOS Wails v3 资源在进入 Handler 前清空 URL.Scheme/URL.Host 并保留 Host=localhost（或 Windows wails.localhost），
+//     仅对该规范化形态且无端口的原生主机允许 wails:// 来源；
+//  3. HTTP/HTTPS（含 http://wails.localhost、http://localhost:port、http://127.0.0.1:port）要求 Origin/Referer 与 Request.Host 精确同源；
+//  4. 非浏览器直连契约测试允许空 Origin 与空 Referer（仍由 X-DisplayKVM-Token 保护）。
 func sameOrigin(r *http.Request) bool {
 	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
 		return false
@@ -523,7 +523,13 @@ func (s *Server) writeError(w http.ResponseWriter, fallbackStatus int, err error
 	if resp.Code == "" {
 		resp.Code = model.CodeInternal
 	}
-	if status == 0 {
+	if errors.Is(err, app.ErrBusy) {
+		resp.Code = model.CodeBackendUnavailable
+		resp.Retryable = true
+		status = http.StatusConflict
+	} else if status == 0 || (ae == nil && me != nil && me.Code != model.CodeInternal && me.Code != model.CodeIO && me.Code != model.CodeCanceled) {
+		// 仅在未指定兜底状态，或调用方传入兜底 5xx 但底层为非 CodeInternal/CodeIO/CodeCanceled 的结构化模型错误时，
+		// 由 statusForError 还原精确状态码（防止压扁客户端 4xx 或把 CodeIO 503 反向劣化为 500）。
 		status = statusForError(err)
 	}
 	if status >= http.StatusInternalServerError {
@@ -548,6 +554,13 @@ func statusForError(err error) int {
 	var ae *apiError
 	if errors.As(err, &ae) && ae != nil && ae.status != 0 {
 		return ae.status
+	}
+	if errors.Is(err, app.ErrBusy) {
+		return http.StatusConflict
+	}
+	var me *model.Error
+	if errors.As(err, &me) && me != nil && me.Code == model.CodeBackendUnavailable && me.Retryable {
+		return http.StatusConflict
 	}
 	switch model.CodeOf(err) {
 	case model.CodeInvalidRequest, model.CodeInvalidConfig, model.CodeUnsupportedVersion, model.CodeUnsupportedProtocol:
@@ -686,8 +699,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if theme == "" {
 		theme = "system"
 	}
-	// 若设置文档已配置显式主题且服务仍为默认 system，以持久化主题为准同步外观。
-	if docTheme := s.settingsMod.currentTheme(r.Context()); docTheme != "" && theme == "system" {
+	// 若设置文档已配置非默认显式主题且服务仍为默认 system，以持久化主题为准同步外观，避免默认 system 重复触发广播与快照重算。
+	if docTheme := s.settingsMod.currentTheme(r.Context()); docTheme != "" && theme == "system" && docTheme != theme {
 		theme = docTheme
 		if s.service != nil {
 			if err := s.service.SetAppearance(theme); err != nil {

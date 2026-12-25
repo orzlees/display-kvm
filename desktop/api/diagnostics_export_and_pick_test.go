@@ -13,6 +13,7 @@ import (
 
 	"github.com/orzlee/displayKvm/desktop/api"
 	"github.com/orzlee/displayKvm/desktop/app"
+	"github.com/orzlee/displayKvm/internal/model"
 )
 
 type stubNativeDialogs struct {
@@ -153,25 +154,64 @@ func TestDiagnosticsExportSaveAsNativeDialog(t *testing.T) {
 		t.Fatalf("对话框失败应返回 503，实际 %d", recErr.Code)
 	}
 
-	// 拒绝相对路径与目录目标。
+	// 请求体直传非空合法绝对路径也必须返回 400 且零写盘，强制经原生 SaveFile 对话框导出。
 	dialogs.saveErr = nil
-	recRel := doJSON(t, srv, http.MethodPost, "/api/v1/diagnostics/export", srv.Token(), map[string]any{"path": "relative.json"})
-	if recRel.Code != http.StatusBadRequest {
-		t.Fatalf("相对路径应返回 400，实际 %d", recRel.Code)
+	directPath := filepath.Join(outDir, "direct-bypass.json")
+	recDirect := doJSON(t, srv, http.MethodPost, "/api/v1/diagnostics/export", srv.Token(), map[string]any{"path": directPath})
+	if recDirect.Code != http.StatusBadRequest {
+		t.Fatalf("直传非空 req.Path 应返回 400，实际 %d body=%s", recDirect.Code, recDirect.Body.String())
 	}
-	recDir := doJSON(t, srv, http.MethodPost, "/api/v1/diagnostics/export", srv.Token(), map[string]any{"path": outDir})
-	if recDir.Code != http.StatusBadRequest {
-		t.Fatalf("目录目标应返回 400，实际 %d", recDir.Code)
+	if _, statErr := os.Stat(directPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("直传 req.Path 被拒后不得写入文件: err=%v", statErr)
+	}
+
+	// 经 dialogs.savePath 注入各类危险路径，真实覆盖 writeDiagnosticsFileAtomically 防护分支。
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "relative", path: "relative.json"},
+		{name: "directory", path: outDir},
+		{name: "non-json", path: filepath.Join(outDir, "diag-report.txt")},
+	} {
+		dialogs.savePath = tc.path
+		recBad := doJSON(t, srv, http.MethodPost, "/api/v1/diagnostics/export", srv.Token(), map[string]any{})
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("savePath=%s 应返回 400，实际 %d body=%s", tc.name, recBad.Code, recBad.Body.String())
+		}
 	}
 
 	if runtime.GOOS != "windows" {
 		linkPath := filepath.Join(outDir, "link.json")
 		if err := os.Symlink(outPath, linkPath); err == nil {
-			recLink := doJSON(t, srv, http.MethodPost, "/api/v1/diagnostics/export", srv.Token(), map[string]any{"path": linkPath})
+			dialogs.savePath = linkPath
+			recLink := doJSON(t, srv, http.MethodPost, "/api/v1/diagnostics/export", srv.Token(), map[string]any{})
 			if recLink.Code != http.StatusBadRequest {
-				t.Fatalf("符号链接目标应返回 400，实际 %d", recLink.Code)
+				t.Fatalf("符号链接目标应返回 400，实际 %d body=%s", recLink.Code, recLink.Body.String())
 			}
 		}
+		realSub := filepath.Join(outDir, "real-sub")
+		linkSub := filepath.Join(outDir, "link-sub")
+		if err := os.Mkdir(realSub, 0o700); err == nil {
+			if err := os.Symlink(realSub, linkSub); err == nil {
+				dialogs.savePath = filepath.Join(linkSub, "diag.json")
+				recParentLink := doJSON(t, srv, http.MethodPost, "/api/v1/diagnostics/export", srv.Token(), map[string]any{})
+				if recParentLink.Code != http.StatusBadRequest {
+					t.Fatalf("末端父目录为符号链接应返回 400，实际 %d body=%s", recParentLink.Code, recParentLink.Body.String())
+				}
+			}
+		}
+	}
+
+	// 验证存在非空 req.Path 即使无原生对话框仍按 400 拒绝。
+	recBadNoDlg := doJSON(t, srv, http.MethodPost, "/api/v1/diagnostics/export", srv.Token(), map[string]any{"path": filepath.Join(outDir, "x.json")})
+	if recBadNoDlg.Code != http.StatusBadRequest {
+		t.Fatalf("req.Path 应返回 400，实际 %d", recBadNoDlg.Code)
+	}
+	var badResp api.ErrorResponse
+	_ = json.Unmarshal(recBadNoDlg.Body.Bytes(), &badResp)
+	if badResp.Code != model.CodeInvalidRequest || badResp.Field != "path" {
+		t.Fatalf("req.Path 错误响应字段异常: %+v", badResp)
 	}
 
 	// 未注入原生对话框时返回 501。
