@@ -17,12 +17,22 @@ func privateRuntime(configDirectory string, create bool) (directory string, rele
 	}
 	base := filepath.Clean(configDirectory)
 	var missing []string
+	var notExistErr error
 	// 检查整条父路径，不能只检查末端0700后忽略可由其他用户替换的祖先目录。
 	// 系统拥有的sticky临时根目录允许存在；sticky保证其他用户不能替换本用户子项。
 	for path := base; ; path = filepath.Dir(path) {
 		info, err := os.Lstat(path)
-		if create && errors.Is(err, os.ErrNotExist) {
-			missing = append(missing, path)
+		if errors.Is(err, os.ErrNotExist) {
+			if create {
+				missing = append(missing, path)
+			} else if notExistErr == nil {
+				// 只读场景即使目标目录缺失，也继续向上核验全部已存在祖先，
+				// 避免不安全父路径被目录缺失的 CodeIO 掩盖成“后台未运行”。
+				notExistErr = model.NewError(model.CodeIO, "检查配置父目录失败", err)
+			}
+			if parent := filepath.Dir(path); parent == path {
+				break
+			}
 			continue
 		}
 		if err != nil {
@@ -38,6 +48,9 @@ func privateRuntime(configDirectory string, create bool) (directory string, rele
 		if parent := filepath.Dir(path); parent == path {
 			break
 		}
+	}
+	if notExistErr != nil {
+		return "", nil, notExistErr
 	}
 	// 首次登录时系统配置目录也可能尚不存在；先完整核验现有祖先，再按从父到子
 	// 的顺序创建0700目录。已经存在的目录绝不chmod修复，以免掩盖不安全的路径。

@@ -16,6 +16,12 @@ import (
 
 type Handler func(context.Context, model.Request) model.Response
 
+const (
+	maxConcurrentConnections = 64
+	// 32 字节随机令牌经 RawURLEncoding 编码后的固定长度（ceil(32*8/6) = 43）。
+	encodedTokenLen = 43
+)
+
 type responseCompletionKey struct{}
 
 type responseCompletion struct {
@@ -102,12 +108,12 @@ func Serve(ctx context.Context, listener net.Listener, token string, handler Han
 			return model.NewError(model.CodeTransport, "IPC监听已停止", err)
 		}
 		mu.Lock()
-		if life.Err() != nil || len(connections) >= 64 {
+		if life.Err() != nil || len(connections) >= maxConcurrentConnections {
 			active := len(connections)
 			stopping := life.Err() != nil
 			mu.Unlock()
 			if !stopping {
-				slog.Warn("IPC并发连接达到上限，拒绝新连接", "active_connections", active, "limit", 64)
+				slog.Warn("IPC并发连接达到上限，拒绝新连接", "active_connections", active, "limit", maxConcurrentConnections)
 			}
 			conn.Close()
 			continue
@@ -140,19 +146,21 @@ func ServeConn(ctx context.Context, conn net.Conn, token string, handler Handler
 	defer func() { completion.complete(writeErr) }()
 	stop := context.AfterFunc(life, func() { conn.Close() })
 	defer stop()
-	if err := conn.SetReadDeadline(Deadline(life, model.ResponseTimeout)); err != nil {
+	// 首帧读取与鉴权前仅授予短连接期限，防止未认证慢连接长时间占满并发槽位；
+	// 鉴权通过后再由操作阶段切换到 model.ResponseTimeout。
+	if err := conn.SetReadDeadline(Deadline(life, model.ConnectTimeout)); err != nil {
 		return
 	}
 	body, err := ReadFrame(conn)
 	if err != nil {
 		if ctx.Err() == nil {
-			slog.Debug("读取IPC请求帧失败", "error", PublicError(err))
+			slog.Debug("读取IPC请求帧失败", "code", model.CodeOf(err), "error", err, "cause", errors.Unwrap(err))
 		}
 		return
 	}
 	var request model.Request
 	if err := model.DecodeJSON(body, &request); err != nil {
-		slog.Warn("解码IPC请求JSON失败", "bytes", len(body), "error", PublicError(err))
+		slog.Warn("解码IPC请求JSON失败", "bytes", len(body), "code", model.CodeOf(err), "error", err, "cause", errors.Unwrap(err))
 		return
 	}
 	// 无可信关联字段的非法消息直接关闭；认证失败仍仅回显合法关联 ID 及操作名。
@@ -162,7 +170,7 @@ func ServeConn(ctx context.Context, conn net.Conn, token string, handler Handler
 	}
 	startedAt := time.Now()
 	response := model.Response{Version: model.ProtocolVersion, ID: request.ID, Operation: request.Operation}
-	if len(token) != 43 || subtle.ConstantTimeCompare([]byte(request.Token), []byte(token)) != 1 {
+	if len(token) != encodedTokenLen || subtle.ConstantTimeCompare([]byte(request.Token), []byte(token)) != 1 {
 		// 严格禁止输出明文 token，仅记录凭据是否提供与长度以便排障（且避开脱敏键名子串）。
 		slog.Warn("IPC本地请求鉴权被拒绝",
 			"request_id", request.ID,
@@ -176,8 +184,9 @@ func ServeConn(ctx context.Context, conn net.Conn, token string, handler Handler
 		slog.Warn("IPC请求校验失败",
 			"request_id", request.ID,
 			"operation", request.Operation,
-			"code", pubErr.Code,
-			"error", pubErr,
+			"code", model.CodeOf(err),
+			"error", err,
+			"cause", errors.Unwrap(err),
 		)
 		response.Error = pubErr
 	} else {
@@ -207,15 +216,20 @@ func ServeConn(ctx context.Context, conn net.Conn, token string, handler Handler
 		finish()
 		// 受理后的取消和部分失败属于SwitchResult；这里不再以ctx.Err覆盖结果。
 		response.Version, response.ID, response.Operation = model.ProtocolVersion, request.ID, request.Operation
+		var errorCode model.ErrorCode
+		if response.Error != nil {
+			errorCode = response.Error.Code
+		}
 		slog.Debug("IPC请求处理完成",
 			"request_id", request.ID,
 			"operation", request.Operation,
 			"duration_ms", time.Since(startedAt).Milliseconds(),
 			"has_error", response.Error != nil,
+			"error_code", errorCode,
 		)
 	}
 	if err := response.Validate(); err != nil {
-		slog.Warn("IPC响应不符合协议契约", "request_id", request.ID, "operation", request.Operation, "error", PublicError(err))
+		slog.Warn("IPC响应不符合协议契约", "request_id", request.ID, "operation", request.Operation, "code", model.CodeOf(err), "error", err, "cause", errors.Unwrap(err))
 		if response.SwitchResult != nil {
 			// 已受理结果若违反契约，不能改写成“请求未执行”的外层拒绝。关闭连接让
 			// 客户端明确保留执行状态未知，并要求人工核对；也不发送非法逐屏证据。
@@ -242,7 +256,7 @@ func ServeConn(ctx context.Context, conn net.Conn, token string, handler Handler
 	}
 	writeErr = WriteFrame(conn, body)
 	if writeErr != nil && ctx.Err() == nil {
-		slog.Warn("写入IPC响应帧失败", "request_id", request.ID, "operation", request.Operation, "error", PublicError(writeErr))
+		slog.Warn("写入IPC响应帧失败", "request_id", request.ID, "operation", request.Operation, "code", model.CodeOf(writeErr), "error", writeErr, "cause", errors.Unwrap(writeErr))
 	}
 }
 

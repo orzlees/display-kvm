@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,7 +42,7 @@ func Acquire(configDirectory string) (*Instance, error) {
 		return nil, errors.Join(err, release())
 	}
 	if err := lockExclusive(lock); err != nil {
-		slog.Warn("获取后台独占实例锁失败", "directory", directory, "error", PublicError(err))
+		slog.Warn("获取后台独占实例锁失败", "directory", directory, "code", model.CodeOf(err), "error", err, "cause", errors.Unwrap(err))
 		return nil, errors.Join(err, lock.Close(), release())
 	}
 	var random [32]byte
@@ -80,8 +81,73 @@ func (i *Instance) Publish(endpoint model.Endpoint) error {
 	}
 	i.address = endpoint.Address
 	i.published = info
+	sweepStalePublications(i.directory, i.token)
 	slog.Debug("已发布后台私有IPC端点", "address", endpoint.Address, "pid", endpoint.PID)
 	return nil
+}
+
+// wrapPublishError 保留底层已分类的 *model.Error（例如 CodePermissionDenied），
+// 仅对未分类的系统错误包裹为 CodeIO。
+func wrapPublishError(message string, err error) error {
+	var classified *model.Error
+	if errors.As(err, &classified) && classified != nil {
+		return err
+	}
+	return model.NewError(model.CodeIO, message, err)
+}
+
+func isStalePublicationName(name, activeConfig string) bool {
+	if name == "" || name == "instance.lock" || name == "endpoint.json" || name == activeConfig {
+		return false
+	}
+	if strings.HasPrefix(name, ".publish-") {
+		return true
+	}
+	return strings.HasPrefix(name, "config-") && strings.HasSuffix(name, ".json")
+}
+
+// sweepStalePublications 仅在持独占 instance.lock 且本次发布完成后调用，
+// 回收崩溃/强杀遗留的孤儿 config-*.json（排除当前活跃令牌）与 .publish-*。
+// 跳过非私有/非单链接/重解析对象，任何清扫失败仅告警不阻断已完成的发布。
+func sweepStalePublications(directory, activeToken string) {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		slog.Warn("读取运行目录以清扫旧发布文件失败", "directory", directory, "error", err)
+		return
+	}
+	activeConfig := ""
+	if activeToken != "" {
+		activeConfig = filepath.Base(configurationPath(directory, activeToken))
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isStalePublicationName(name, activeConfig) {
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			slog.Debug("跳过非普通旧发布对象", "directory", directory, "name", name, "mode", entry.Type())
+			continue
+		}
+		path := filepath.Join(directory, name)
+		file, err := openPrivate(path, false)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("跳过无法安全打开的旧发布文件", "directory", directory, "name", name, "code", model.CodeOf(err), "error", err, "cause", errors.Unwrap(err))
+			}
+			continue
+		}
+		info, statErr := file.Stat()
+		// Windows 的 removeOwned 会以非 FILE_SHARE_DELETE 模式重开文件句柄；
+		// 取完 FileInfo 后必须立即 Close，避免与 openPrivate 的共享模式冲突。
+		closeErr := file.Close()
+		if err := errors.Join(statErr, closeErr); err != nil {
+			slog.Warn("读取或关闭待清扫旧发布文件失败", "directory", directory, "name", name, "error", err)
+			continue
+		}
+		if err := removeOwned(path, info); err != nil {
+			slog.Warn("清扫旧发布文件失败", "directory", directory, "name", name, "code", model.CodeOf(err), "error", err, "cause", errors.Unwrap(err))
+		}
+	}
 }
 
 // publishPrivate供端点和固定配置共用同一原子发布边界；替换前检查旧文件，
@@ -101,7 +167,7 @@ func publishPrivate(directory, name string, data []byte) (os.FileInfo, error) {
 	}
 	file, err := createPrivateTemp(directory, ".publish-*")
 	if err != nil {
-		return nil, model.NewError(model.CodeIO, "创建私有临时文件失败", err)
+		return nil, wrapPublishError("创建私有临时文件失败", err)
 	}
 	temporary := file.Name()
 	defer os.Remove(temporary)
@@ -124,18 +190,12 @@ func publishPrivate(directory, name string, data []byte) (os.FileInfo, error) {
 		return nil, model.NewError(model.CodeIO, "核验新私有文件失败", err)
 	}
 	if err := replacePrivate(temporary, path, info); err != nil {
-		return nil, model.NewError(model.CodeIO, "原子发布私有文件失败", err)
+		return nil, wrapPublishError("原子发布私有文件失败", err)
 	}
 	return info, nil
 }
 
-func LoadEndpoint(configDirectory string) (endpoint model.Endpoint, result error) {
-	directory, release, err := privateRuntime(configDirectory, false)
-	if err != nil {
-		return model.Endpoint{}, err
-	}
-	// 发现读取也需固定整条目录链，释放错误不能被成功解析结果掩盖。
-	defer func() { result = errors.Join(result, release()) }()
+func loadEndpointInDir(directory string) (endpoint model.Endpoint, result error) {
 	file, err := openPrivate(filepath.Join(directory, "endpoint.json"), false)
 	if err != nil {
 		return model.Endpoint{}, err
@@ -155,6 +215,16 @@ func LoadEndpoint(configDirectory string) (endpoint model.Endpoint, result error
 		return model.Endpoint{}, err
 	}
 	return endpoint, nil
+}
+
+func LoadEndpoint(configDirectory string) (endpoint model.Endpoint, result error) {
+	directory, release, err := privateRuntime(configDirectory, false)
+	if err != nil {
+		return model.Endpoint{}, err
+	}
+	// 发现读取也需固定整条目录链，释放错误不能被成功解析结果掩盖。
+	defer func() { result = errors.Join(result, release()) }()
+	return loadEndpointInDir(directory)
 }
 
 // Close仅删除本实例实际发布的端点及固定配置inode；替换、损坏或其他实例文件一律保留。

@@ -60,6 +60,7 @@ func (i *Instance) PublishRuntime(address string, cfg config.Config) (model.Endp
 			return model.Endpoint{}, err
 		}
 		i.configuration = info
+		sweepStalePublications(i.directory, i.token)
 		return endpoint, nil
 	}
 	var random [32]byte
@@ -88,27 +89,30 @@ func (i *Instance) PublishRuntime(address string, cfg config.Config) (model.Endp
 	i.address, i.token, i.configuration, i.published = address, token, info, published
 	// 发现发布已完成，旧快照回收错误不能被误报成“新轮次未发布”；保留至Close报告。
 	i.cleanupError = errors.Join(i.cleanupError, removeOwned(configurationPath(i.directory, oldToken), oldInfo))
+	sweepStalePublications(i.directory, i.token)
 	return endpoint, nil
 }
 
-// LoadConfiguration读取期望端点对应的不可变配置。每轮随机令牌绑定文件名，读取
-// 前后核验端点身份：不能把旧后台的配置与新后台的切换能力拼接，也不回退原文件。
-// 第二次核验后后台仍可能退出，但客户端后续请求始终使用同一旧令牌，不会误投到
-// 重启后的新实例；调用者收到不可用错误后须重新Connect并刷新全部选择。
+// LoadConfiguration读取期望端点对应的不可变配置。每轮随机令牌绑定文件名，在单一
+// 目录租约内首尾两次核验端点身份：不能把旧后台的配置与新后台的切换能力拼接，
+// 也不回退原文件。第二次核验后后台仍可能退出，但客户端后续请求始终使用同一旧令牌，
+// 不会误投到重启后的新实例；调用者收到不可用错误后须重新Connect并刷新全部选择。
 func LoadConfiguration(configDirectory string, expected model.Endpoint) (configuration config.Config, result error) {
 	if err := expected.Validate(); err != nil {
 		return config.Config{}, err
 	}
-	if err := checkConfigurationEndpoint(configDirectory, expected); err != nil {
-		return config.Config{}, err
-	}
 	directory, release, err := privateRuntime(configDirectory, false)
 	if err != nil {
+		if model.CodeOf(err) == model.CodePermissionDenied || model.CodeOf(err) == model.CodeUnsupportedVersion {
+			return config.Config{}, err
+		}
+		return config.Config{}, model.NewError(model.CodeDaemonUnavailable, "后台端点已不可用，请重新连接并刷新配置", err)
+	}
+	// 单一目录链租约贯穿首尾端点核验与配置读取，消除重复目录遍历和中间未固定窗口。
+	defer func() { result = errors.Join(result, release()) }()
+	if err := checkConfigurationEndpointInDir(directory, expected); err != nil {
 		return config.Config{}, err
 	}
-	// 租约贯穿配置读取和最后一次端点复核；内层端点读取拥有自己的短期租约，
-	// 不得提前解除外层目录链固定，否则同一令牌文件名仍可能解析到替换后的目录。
-	defer func() { result = errors.Join(result, release()) }()
 	file, err := openPrivate(configurationPath(directory, expected.Token), false)
 	if err != nil {
 		if model.CodeOf(err) == model.CodePermissionDenied {
@@ -120,7 +124,7 @@ func LoadConfiguration(configDirectory string, expected model.Endpoint) (configu
 	if err := errors.Join(loadError, file.Close()); err != nil {
 		return config.Config{}, err
 	}
-	if err := checkConfigurationEndpoint(configDirectory, expected); err != nil {
+	if err := checkConfigurationEndpointInDir(directory, expected); err != nil {
 		return config.Config{}, err
 	}
 	return cfg, nil
@@ -132,8 +136,8 @@ func configurationPath(directory, token string) string {
 	return filepath.Join(directory, "config-"+token+".json")
 }
 
-func checkConfigurationEndpoint(configDirectory string, expected model.Endpoint) error {
-	current, err := LoadEndpoint(configDirectory)
+func checkConfigurationEndpointInDir(directory string, expected model.Endpoint) error {
+	current, err := loadEndpointInDir(directory)
 	if err != nil {
 		if model.CodeOf(err) == model.CodePermissionDenied || model.CodeOf(err) == model.CodeUnsupportedVersion {
 			return err

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -538,4 +539,430 @@ func TestConfigurationSnapshotIsImmutablePrivateAndBoundToInstance(t *testing.T)
 	if _, err := LoadConfiguration(root, endpoint); err == nil {
 		t.Fatal("退出后仍提供配置")
 	}
+}
+
+func TestServeConnPreAuthTimeoutUsesConnectTimeout(t *testing.T) {
+	server, peer := net.Pipe()
+	defer peer.Close()
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		ServeConn(context.Background(), server, testToken, func(context.Context, model.Request) model.Response {
+			t.Error("未发首帧的连接不应进入处理器")
+			return model.Response{}
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(model.ConnectTimeout + 3*time.Second):
+		t.Fatal("首帧读超时未按 ConnectTimeout 收紧")
+	}
+	elapsed := time.Since(start)
+	if elapsed < model.ConnectTimeout-200*time.Millisecond || elapsed >= 5*time.Second {
+		t.Fatalf("首帧读超时时长异常: %v (期望约 %v)", elapsed, model.ConnectTimeout)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	var b [1]byte
+	if _, err := peer.Read(b[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("超时后连接未关闭: %v", err)
+	}
+}
+
+func TestServeConnectionSaturationBackpressureAndRecovery(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	entered := make(chan struct{}, maxConcurrentConnections+4)
+	release := make(chan struct{})
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- Serve(ctx, listener, testToken, func(ctx context.Context, req model.Request) model.Response {
+			cur := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer active.Add(-1)
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return model.Response{Version: model.ProtocolVersion, ID: req.ID, Operation: req.Operation, Devices: []model.Device{}}
+		})
+	}()
+
+	dialAndSend := func(id string) (net.Conn, error) {
+		conn, err := net.DialTimeout("tcp4", addr, 2*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		payload, _ := json.Marshal(model.Request{Version: model.ProtocolVersion, ID: model.RequestID(id), Token: testToken, Operation: model.OperationEnumerate})
+		if err := WriteFrame(conn, payload); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+
+	conns := make([]net.Conn, 0, maxConcurrentConnections)
+	defer func() {
+		for _, c := range conns {
+			c.Close()
+		}
+	}()
+	for i := 0; i < maxConcurrentConnections; i++ {
+		c, err := dialAndSend(fmt.Sprintf("sat-%d", i))
+		if err != nil {
+			close(release)
+			t.Fatalf("第 %d 个连接建立失败: %v", i+1, err)
+		}
+		conns = append(conns, c)
+	}
+	for i := 0; i < maxConcurrentConnections; i++ {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatalf("仅 %d/%d 连接进入处理器", i, maxConcurrentConnections)
+		}
+	}
+
+	// 第 65 个连接应被背压立即关闭，不得进入处理器。
+	extra, err := net.DialTimeout("tcp4", addr, 2*time.Second)
+	if err != nil {
+		close(release)
+		t.Fatalf("第 65 个连接拨号失败: %v", err)
+	}
+	_ = extra.SetDeadline(time.Now().Add(2 * time.Second))
+	extraReq, _ := json.Marshal(model.Request{Version: model.ProtocolVersion, ID: "sat-overflow", Token: testToken, Operation: model.OperationEnumerate})
+	if writeErr := WriteFrame(extra, extraReq); writeErr == nil {
+		if _, readErr := ReadFrame(extra); readErr == nil {
+			extra.Close()
+			close(release)
+			t.Fatal("饱和时第 65 个连接不应收到正常响应")
+		}
+	}
+	extra.Close()
+	if got := maxActive.Load(); got > maxConcurrentConnections {
+		close(release)
+		t.Fatalf("并发活跃数超过上限: %d > %d", got, maxConcurrentConnections)
+	}
+
+	// 释放全部 64 个连接，并确认服务端恢复受理新连接。
+	close(release)
+	for i, c := range conns {
+		if _, err := ReadFrame(c); err != nil {
+			t.Fatalf("第 %d 个连接读取响应失败: %v", i+1, err)
+		}
+		c.Close()
+	}
+	conns = nil
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		c, err := dialAndSend("sat-recover")
+		if err == nil {
+			data, rerr := ReadFrame(c)
+			c.Close()
+			if rerr == nil {
+				resp, derr := model.DecodeResponse(data)
+				if derr == nil && resp.ID == "sat-recover" && resp.Error == nil {
+					break
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("释放饱和连接后未能恢复受理新请求")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case err := <-serveDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Serve 退出异常: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve 未及时退出")
+	}
+}
+
+func TestServeConnTrailingBytesCancelHandler(t *testing.T) {
+	server, peer := net.Pipe()
+	defer peer.Close()
+	started, canceled, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		ServeConn(context.Background(), server, testToken, func(ctx context.Context, req model.Request) model.Response {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return model.Response{Version: model.ProtocolVersion, ID: req.ID, Operation: req.Operation, Devices: []model.Device{}}
+		})
+	}()
+	_ = peer.SetDeadline(time.Now().Add(3 * time.Second))
+	data, _ := json.Marshal(model.Request{Version: model.ProtocolVersion, ID: "trailing-1", Token: testToken, Operation: model.OperationEnumerate})
+	if err := WriteFrame(peer, data); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if _, err := peer.Write([]byte{'x'}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("尾随流水线字节未取消当前请求")
+	}
+	// 读走响应帧或关闭对端，让 ServeConn 正常完成退出。
+	peer.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeConn 未在尾随字节取消后退出")
+	}
+}
+
+func TestServeConnOversizedNonSwitchResponseFallsBackToError(t *testing.T) {
+	server, peer := net.Pipe()
+	defer peer.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ServeConn(context.Background(), server, testToken, func(_ context.Context, req model.Request) model.Response {
+			devices := make([]model.Device, 0, 2000)
+			name := strings.Repeat("D", 600)
+			for i := 0; i < 2000; i++ {
+				devices = append(devices, model.Device{BackendID: fmt.Sprintf("d-%d", i), Name: name})
+			}
+			return model.Response{Version: model.ProtocolVersion, ID: req.ID, Operation: req.Operation, Devices: devices}
+		})
+	}()
+	_ = peer.SetDeadline(time.Now().Add(3 * time.Second))
+	reqData, _ := json.Marshal(model.Request{Version: model.ProtocolVersion, ID: "oversize-1", Token: testToken, Operation: model.OperationEnumerate})
+	if err := WriteFrame(peer, reqData); err != nil {
+		t.Fatal(err)
+	}
+	respData, err := ReadFrame(peer)
+	if err != nil {
+		t.Fatalf("非 SwitchResult 超大响应应回退错误帧而非断连: %v", err)
+	}
+	resp, err := model.DecodeResponse(respData)
+	if err != nil || resp.ID != "oversize-1" || resp.Operation != model.OperationEnumerate {
+		t.Fatalf("回退错误响应无效: %+v %v", resp, err)
+	}
+	if resp.Error == nil || resp.Error.Code != model.CodeMessageTooLarge {
+		t.Fatalf("期望 CodeMessageTooLarge，实际: %+v", resp.Error)
+	}
+	peer.Close()
+	<-done
+}
+
+func TestWrapPublishErrorPreservesModelError(t *testing.T) {
+	denied := model.NewError(model.CodePermissionDenied, "无权创建或替换", nil)
+	got := wrapPublishError("外层兜底", denied)
+	if got != denied || model.CodeOf(got) != model.CodePermissionDenied {
+		t.Fatalf("未原样透传 *model.Error: %v", got)
+	}
+	joined := errors.Join(denied, errors.New("附加清理错误"))
+	gotJoined := wrapPublishError("外层兜底", joined)
+	if model.CodeOf(gotJoined) != model.CodePermissionDenied || !errors.Is(gotJoined, denied) {
+		t.Fatalf("未保留包裹的 *model.Error 分类: %v", gotJoined)
+	}
+	plain := errors.New("disk full")
+	gotPlain := wrapPublishError("外层兜底", plain)
+	if model.CodeOf(gotPlain) != model.CodeIO || !errors.Is(gotPlain, plain) {
+		t.Fatalf("未分类错误应包裹为 CodeIO 并保留原因链: %v", gotPlain)
+	}
+}
+
+func TestPrivateRuntimeReadOnlyMissingDirChecksAncestors(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("本测试使用POSIX权限位")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sampleEndpoint := model.Endpoint{
+		Version:         model.EndpointVersion,
+		ProtocolVersion: model.ProtocolVersion,
+		Network:         "tcp4",
+		Address:         "127.0.0.1:12345",
+		Token:           testToken,
+		PID:             os.Getpid(),
+		StartedAt:       time.Now(),
+	}
+
+	unsafeParent := filepath.Join(root, "unsafe")
+	if err := os.Mkdir(unsafeParent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unsafeParent, 0777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unsafeParent, 0700) })
+
+	unsafeMissing := filepath.Join(unsafeParent, "missing-config")
+	if _, _, err := privateRuntime(unsafeMissing, false); model.CodeOf(err) != model.CodePermissionDenied {
+		t.Fatalf("只读缺失目录应继续检出不安全祖先并返回 CodePermissionDenied，实际: %v", err)
+	}
+	if _, err := LoadConfiguration(unsafeMissing, sampleEndpoint); model.CodeOf(err) != model.CodePermissionDenied {
+		t.Fatalf("LoadConfiguration 应透传祖先不安全的 CodePermissionDenied，实际: %v", err)
+	}
+
+	safeParent := filepath.Join(root, "safe")
+	if err := os.Mkdir(safeParent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	safeMissing := filepath.Join(safeParent, "missing-config")
+	if _, _, err := privateRuntime(safeMissing, false); model.CodeOf(err) != model.CodeIO {
+		t.Fatalf("祖先全部安全的只读缺失目录应返回 CodeIO，实际: %v", err)
+	}
+	if _, err := LoadConfiguration(safeMissing, sampleEndpoint); model.CodeOf(err) != model.CodeDaemonUnavailable {
+		t.Fatalf("LoadConfiguration 在运行目录安全缺失时应映射为 CodeDaemonUnavailable，实际: %v", err)
+	}
+	// configDirectory 存在但 DisplayKVM/runtime 缺失时同样应返回 CodeDaemonUnavailable。
+	emptyConfig := filepath.Join(safeParent, "empty-config")
+	if err := os.Mkdir(emptyConfig, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfiguration(emptyConfig, sampleEndpoint); model.CodeOf(err) != model.CodeDaemonUnavailable {
+		t.Fatalf("DisplayKVM/runtime 缺失时应映射为 CodeDaemonUnavailable，实际: %v", err)
+	}
+}
+
+func TestPrivatePublishSweepsStalePublicationsSafely(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(strings.NewReader(`{"version":2,"displays":[],"input_schemes":[],"targets":[],"groups":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := Acquire(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	runtimeDir := filepath.Dir(model.EndpointPath(root))
+
+	writePrivate := func(name string) string {
+		t.Helper()
+		f, err := createPrivateTemp(runtimeDir, ".seed-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp := f.Name()
+		if _, err := f.WriteString("{}"); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		info, statErr := f.Stat()
+		if err := errors.Join(statErr, f.Close()); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(runtimeDir, name)
+		if err := replacePrivate(tmp, target, info); err != nil {
+			t.Fatal(err)
+		}
+		return target
+	}
+	mustExist := func(path, desc string) {
+		t.Helper()
+		if _, err := os.Lstat(path); err != nil {
+			t.Fatalf("%s 被误删或不可见 (%s): %v", desc, path, err)
+		}
+	}
+	mustNotExist := func(path, desc string) {
+		t.Helper()
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s 未被清扫 (%s): %v", desc, path, err)
+		}
+	}
+
+	staleCfg := writePrivate("config-stale-orphan.json")
+	staleTemp := writePrivate(".publish-deadbeef")
+	unrelated := writePrivate("keep-me.json")
+	staleDir := filepath.Join(runtimeDir, ".publish-dir")
+	if err := os.Mkdir(staleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var looseCfg, symCfg, hardTarget, hardCfg string
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		looseCfg = writePrivate("config-loose.json")
+		if err := os.Chmod(looseCfg, 0644); err != nil {
+			t.Fatal(err)
+		}
+		symCfg = filepath.Join(runtimeDir, "config-symlink.json")
+		if err := os.Symlink(unrelated, symCfg); err != nil {
+			t.Fatal(err)
+		}
+		hardTarget = writePrivate("hard-target.dat")
+		hardCfg = filepath.Join(runtimeDir, "config-hardlink.json")
+		if err := os.Link(hardTarget, hardCfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	endpoint := instance.Endpoint("127.0.0.1:12345")
+	if err := instance.PublishConfiguration(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.Publish(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	mustNotExist(staleCfg, "孤儿旧配置")
+	mustNotExist(staleTemp, "孤儿临时发布文件")
+	mustExist(filepath.Join(runtimeDir, "instance.lock"), "实例锁")
+	mustExist(filepath.Join(runtimeDir, "endpoint.json"), "当前端点")
+	mustExist(configurationPath(runtimeDir, endpoint.Token), "当前活跃配置")
+	mustExist(unrelated, "无关文件")
+	mustExist(staleDir, "同名目录")
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		mustExist(looseCfg, "宽松权限旧配置")
+		mustExist(symCfg, "符号链接旧配置")
+		mustExist(hardCfg, "多硬链接旧配置")
+		mustExist(hardTarget, "硬链接目标")
+	}
+
+	// 验证 PublishRuntime 换地址分支与热重载分支均会清扫孤儿文件且保留当前活跃配置。
+	staleCfg2 := writePrivate("config-stale-round2.json")
+	staleTemp2 := writePrivate(".publish-round2")
+	second, err := instance.PublishRuntime("127.0.0.1:12346", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustNotExist(staleCfg2, "换轮前孤儿旧配置")
+	mustNotExist(staleTemp2, "换轮前孤儿临时文件")
+	mustNotExist(configurationPath(runtimeDir, endpoint.Token), "上一轮旧配置")
+	mustExist(configurationPath(runtimeDir, second.Token), "新轮次活跃配置")
+
+	staleCfg3 := writePrivate("config-stale-reload.json")
+	staleTemp3 := writePrivate(".publish-reload")
+	third, err := instance.PublishRuntime("127.0.0.1:12346", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.Token != second.Token {
+		t.Fatalf("热重载不应更换令牌: %s vs %s", third.Token, second.Token)
+	}
+	mustNotExist(staleCfg3, "热重载前孤儿旧配置")
+	mustNotExist(staleTemp3, "热重载前孤儿临时文件")
+	mustExist(configurationPath(runtimeDir, third.Token), "热重载活跃配置")
 }
