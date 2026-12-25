@@ -63,9 +63,12 @@ static int64_t dk_ts_delta_mono_ns(struct timespec now, struct timespec prev) {
 static int dk_next_observed(struct timespec *observed) {
     struct timespec wall;
     struct timespec mono;
-    if (clock_gettime(CLOCK_REALTIME, &wall) != 0) return -1;
-    if (clock_gettime(CLOCK_MONOTONIC, &mono) != 0) return -1;
     pthread_mutex_lock(&dk_clock_mu);
+    /* 在锁内采样，避免多DKSource并发时先取时后抢锁将dk_last_mono倒写为更早值。 */
+    if (clock_gettime(CLOCK_REALTIME, &wall) != 0 || clock_gettime(CLOCK_MONOTONIC, &mono) != 0) {
+        pthread_mutex_unlock(&dk_clock_mu);
+        return -1;
+    }
     if (!dk_clock_init) {
         dk_clock_init = 1;
         dk_last_wall = wall;

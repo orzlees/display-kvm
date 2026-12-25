@@ -47,7 +47,9 @@ func (c *monotonicClock) now() time.Time {
 	var wall, mono time.Time
 	if c.wallNow == nil && c.monoNow == nil {
 		t := time.Now()
-		wall, mono = t.UTC(), t
+		// Time.UTC()不剥离Go单调时钟读数；必须调Round(0)剥离，避免NTP回拨时
+		// next.Before(floor)误比较单调读数而非墙钟瞬时值。
+		wall, mono = t.UTC().Round(0), t
 	} else {
 		wallFn, monoFn := c.wallNow, c.monoNow
 		if wallFn == nil {
@@ -56,7 +58,7 @@ func (c *monotonicClock) now() time.Time {
 		if monoFn == nil {
 			monoFn = time.Now
 		}
-		wall, mono = wallFn().UTC(), monoFn()
+		wall, mono = wallFn().UTC().Round(0), monoFn()
 	}
 	if !c.init {
 		c.init = true
@@ -82,7 +84,8 @@ func (c *monotonicClock) observe(tc time.Time) time.Time {
 	if tc.IsZero() {
 		return tc
 	}
-	tc = tc.UTC()
+	// 同now()，剥离外部采样时间可能携带的Go单调读数。
+	tc = tc.UTC().Round(0)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	monoFn := c.monoNow

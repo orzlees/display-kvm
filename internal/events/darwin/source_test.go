@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -573,6 +574,59 @@ func TestMonotonicClockObservePreservesBatchIntervalsAndLiftsRollback(t *testing
 	lifted2 := c.observe(base.Add(-2 * time.Second))
 	if !lifted2.After(lifted1) {
 		t.Fatalf("连续跨源回拨未严格递增: lifted1=%v lifted2=%v", lifted1, lifted2)
+	}
+}
+
+func TestMonotonicClockStripsMonotonicReadingOnRollbackAndForwardJump(t *testing.T) {
+	// 生产默认路径返回与内部lastWall均必须剥离Go单调读数，防止NTP回拨时Before比较单调读数。
+	var prod monotonicClock
+	p1 := prod.now()
+	if strings.Contains(p1.String(), " m=") || strings.Contains(prod.lastWall.String(), " m=") {
+		t.Fatalf("生产now()未剥离单调读数: got=%q lastWall=%q", p1.String(), prod.lastWall.String())
+	}
+
+	// 注入携带真实单调读数的时间，验证回拨抬升、同mono正向跳变与observe均剥离单调读数。
+	base := time.Now()
+	if !strings.Contains(base.String(), " m=") {
+		t.Fatal("前置条件失败：time.Now()未携带单调读数")
+	}
+	wall := base
+	mono := base
+	c := monotonicClock{
+		wallNow: func() time.Time { return wall },
+		monoNow: func() time.Time { return mono },
+	}
+	t1 := c.now()
+	if strings.Contains(t1.String(), " m=") || strings.Contains(c.lastWall.String(), " m=") {
+		t.Fatalf("注入now()未剥离单调读数: got=%q lastWall=%q", t1.String(), c.lastWall.String())
+	}
+
+	// 回拨10s且mono前进5ms：即使wall携带单调读数，仍必须抬升至t1+5ms。
+	wall = base.Add(-10 * time.Second)
+	mono = base.Add(5 * time.Millisecond)
+	t2 := c.now()
+	wantT2 := t1.Add(5 * time.Millisecond)
+	if !t2.Equal(wantT2) || strings.Contains(t2.String(), " m=") {
+		t.Fatalf("带单调读数回拨未正确抬升或未剥离: got=%q want=%v", t2.String(), wantT2)
+	}
+	// 与无单调读数的time.Unix(...).UTC()比较（模拟automation/state.go跨源比较）不应倒退。
+	if t2.Before(time.Unix(0, t1.UnixNano()).UTC()) {
+		t.Fatalf("回拨结果早于剥离后的前值: t1=%v t2=%v", t1, t2)
+	}
+
+	// 同mono正向跳变1小时：应当跟进正向墙钟并剥离单调读数。
+	wall = base.Add(time.Hour)
+	mono = base.Add(5 * time.Millisecond)
+	t3 := c.now()
+	wantT3 := base.UTC().Round(0).Add(time.Hour)
+	if !t3.Equal(wantT3) || strings.Contains(t3.String(), " m=") {
+		t.Fatalf("同mono正向跳变未跟进或未剥离: got=%q want=%v", t3.String(), wantT3)
+	}
+
+	// observe收到携带单调读数的回拨时间也必须抬升并剥离。
+	obs := c.observe(base.Add(-time.Second))
+	if !obs.After(t3) || strings.Contains(obs.String(), " m=") {
+		t.Fatalf("带单调读数observe回拨未抬升或未剥离: got=%q last=%v", obs.String(), t3)
 	}
 }
 
