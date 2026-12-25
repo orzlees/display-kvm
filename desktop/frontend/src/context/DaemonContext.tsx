@@ -253,6 +253,7 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       setReloading(false);
 
       setBootstrapData(refreshed);
+      setError(null);
       if (refreshed.workbench && daemonTransitionRef.current === null) {
         applyWorkbenchSnapshot(refreshed.workbench, { force: true });
       }

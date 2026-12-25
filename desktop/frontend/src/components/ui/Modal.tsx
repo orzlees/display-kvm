@@ -231,7 +231,15 @@ export function ConfirmModal({
       closeOnBackdrop={!effectiveCloseDisabled}
       footer={
         <>
-          <Button variant="secondary" onClick={onClose} disabled={loading}>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              if (!effectiveCloseDisabled) {
+                onClose();
+              }
+            }}
+            disabled={effectiveCloseDisabled}
+          >
             {cancelLabel}
           </Button>
           <Button variant={danger ? 'danger' : 'primary'} onClick={onConfirm} loading={loading}>

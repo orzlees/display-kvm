@@ -417,6 +417,21 @@ function DaemonProbe({
   );
 }
 
+function ErrorProbe({
+  switchRef,
+}: {
+  switchRef: { current: ((lang: 'zh-CN' | 'en') => Promise<void>) | null };
+}) {
+  const { loading, error } = useDaemon();
+  const { setLanguage } = useI18n();
+  switchRef.current = (lang) => setLanguage(lang);
+  return (
+    <div data-testid="error-probe">
+      {String(loading)}|{error ? error.message : 'none'}
+    </div>
+  );
+}
+
 describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -1300,5 +1315,60 @@ describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
       await pendingReload;
     });
     expect(screen.getByTestId('daemon-probe').textContent).toBe('false|false|darwin');
+  });
+
+  it('首屏 reloadBootstrap 失败后经语言强刷恢复时同步清零 error', async () => {
+    const recoveredBoot = createMockBootstrap({
+      language: { preference: 'en', locale: 'en', revision: 2, supported: ['zh-CN', 'en'] },
+      i18n: {
+        preference: 'en',
+        locale: 'en',
+        revision: 2,
+        messages: { 'nav.workbench': 'Workbench' },
+      },
+    });
+    vi.spyOn(api, 'bootstrap')
+      .mockRejectedValueOnce(new Error('Initial boot failed'))
+      .mockResolvedValueOnce(recoveredBoot);
+    vi.spyOn(api, 'updateSettings').mockResolvedValue({
+      revision: 2,
+      version: '1',
+      loaded: true,
+      uncertain: false,
+      file_unknown: false,
+      theme: 'light',
+      language: 'en',
+      config_path: '',
+      active_config_path: '',
+      config_known: true,
+      profile_exists: true,
+      unsaved_document: false,
+      document_available: true,
+      service: { supported: false, known: true, enabled: false },
+      desktop: { supported: false, known: true, enabled: false },
+      can_pick: false,
+      can_save_file: true,
+      can_save: true,
+    });
+
+    const switchRef: { current: ((lang: 'zh-CN' | 'en') => Promise<void>) | null } = {
+      current: null,
+    };
+
+    render(
+      <AppProvider initialPage="workbench">
+        <ErrorProbe switchRef={switchRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('error-probe').textContent).toBe('false|Initial boot failed');
+    });
+
+    await act(async () => {
+      await switchRef.current?.('en');
+    });
+
+    expect(screen.getByTestId('error-probe').textContent).toBe('false|none');
   });
 });

@@ -741,6 +741,26 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
       expect(aside?.getAttribute('data-collapsed')).toBe('true');
     });
 
+    // 窄窗再次展开抽屉后经快捷键切页（Cmd+1 回工作台）亦自动收起抽屉
+    fireEvent.click(screen.getByTestId('sidebar-collapse-toggle'));
+    expect(aside?.getAttribute('data-collapsed')).toBe('false');
+    expect(screen.getByTestId('sidebar-backdrop')).toBeTruthy();
+    fireEvent.keyDown(window, { key: '1', metaKey: true });
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-nav-id="workbench"]')?.getAttribute('aria-current'),
+      ).toBe('page');
+      expect(aside?.getAttribute('data-collapsed')).toBe('true');
+      expect(screen.queryByTestId('sidebar-backdrop')).toBeNull();
+    });
+    // 切回设置页，保持后续断言起始页不变
+    fireEvent.keyDown(window, { key: ',', metaKey: true });
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-nav-id="settings"]')?.getAttribute('aria-current'),
+      ).toBe('page');
+    });
+
     // 点击顶栏快捷键速查入口按钮打开速查弹窗，关闭后再验证 `?` 快捷键入口
     fireEvent.click(screen.getByTestId('shortcut-help-toggle'));
     expect(await screen.findByTestId('shortcut-help-list')).toBeTruthy();

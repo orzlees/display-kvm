@@ -319,6 +319,32 @@ describe('UI Components Accessibility & Micro-interactions', () => {
     expect(cancelBtn.disabled).toBe(true);
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(onConfirmClose).not.toHaveBeenCalled();
+
+    cleanup();
+
+    // closeDisabled={true} 且 loading={false} 时，页脚取消按钮须同步禁用且点击不触发 onClose
+    const onCloseDisabled = vi.fn();
+    render(
+      <ConfirmModal
+        open={true}
+        onClose={onCloseDisabled}
+        onConfirm={vi.fn()}
+        title="Locked dialog"
+        cancelLabel="Cancel"
+        closeLabel="Close dialog"
+        loading={false}
+        closeDisabled={true}
+      />,
+    );
+    const lockedCloseBtn = screen.getByRole('button', {
+      name: 'Close dialog',
+    }) as HTMLButtonElement;
+    const lockedCancelBtn = screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement;
+    expect(lockedCloseBtn.disabled).toBe(true);
+    expect(lockedCancelBtn.disabled).toBe(true);
+    fireEvent.click(lockedCancelBtn);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onCloseDisabled).not.toHaveBeenCalled();
   });
 
   it('renders Select in body portal with viewport flip, outside-click, resize/scroll/Tab close, Escape isolation, IME guard, and ARIA links', () => {

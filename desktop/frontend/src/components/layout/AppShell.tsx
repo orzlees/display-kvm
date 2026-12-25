@@ -10,7 +10,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import type React from 'react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDaemon, useI18n, useNavigation, useToast } from '../../context/AppContext';
 import { isEditableElement } from '../../hooks/useAppShortcuts';
 import type { PageId } from '../../types/api';
@@ -187,6 +187,7 @@ export function AppShell({ children }: AppShellProps) {
   const [narrowOverride, setNarrowOverride] = useState<boolean | null>(null);
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const prevActivePageRef = useRef<PageId>(activePage);
 
   // 同步平台标记至根文档，供 Windows Mica 透明层级按平台启用，非 Windows 平台保持实底；
   // 跳过 unknown 占位值，避免 bootstrap 未完成时覆写既有平台标记。
@@ -230,6 +231,16 @@ export function AppShell({ children }: AppShellProps) {
   const collapsed =
     narrowOverride !== null ? narrowOverride : isNarrow ? true : manualCollapsed === true;
   const isDrawerOpen = isNarrow && !collapsed;
+
+  // 监听 activePage 实质变化（排除首挂载与窗口变窄瞬间），确保快捷键或托盘 desktop:navigate 切页时也能自动收起窄窗抽屉
+  useEffect(() => {
+    if (prevActivePageRef.current !== activePage) {
+      prevActivePageRef.current = activePage;
+      if (isNarrow) {
+        setNarrowOverride(true);
+      }
+    }
+  }, [activePage, isNarrow]);
 
   const handleToggleSidebar = useCallback(() => {
     const next = !collapsed;
