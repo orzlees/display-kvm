@@ -1,7 +1,9 @@
 package model
 
 import (
+	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -127,6 +129,14 @@ type ManagementLoggingConfig struct {
 func (c ManagementLoggingConfig) Validate() error {
 	if strings.ContainsAny(c.Dir, "\x00\r\n") {
 		return invalid("dir", "日志目录不能包含控制字符")
+	}
+	if c.Dir != "" {
+		if strings.TrimSpace(c.Dir) != c.Dir {
+			return invalid("dir", "日志目录不能包含首尾空白")
+		}
+		if !filepath.IsAbs(c.Dir) {
+			return invalid("dir", "日志目录必须为绝对路径或留空使用默认目录")
+		}
 	}
 	switch c.Level {
 	case "debug", "info", "warn", "error":
@@ -516,6 +526,11 @@ type CommitStatus struct {
 	Error               *Error            `json:"error,omitempty"`
 }
 
+func hasManagementData(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
 func (r ManagementRequest) Validate() error {
 	switch r.Action {
 	case ManagementSnapshotAction, ManagementCommitStatus, ManagementActionShutdown,
@@ -533,11 +548,31 @@ func (r ManagementRequest) Validate() error {
 	default:
 		return NewError(CodeUnsupportedOperation, "不支持的管理操作", nil)
 	}
-	if r.CommitID != "" && !ValidID(string(r.CommitID)) {
-		return invalid("commit_id", "提交ID无效")
+	if len(r.Data) > MaxMessageBytes {
+		return NewError(CodeMessageTooLarge, "管理负载超过1MiB", nil)
 	}
-	if r.SessionID != "" && !ValidID(r.SessionID) {
-		return invalid("session_id", "会话ID无效")
+	// 13个无Data动作禁止夹带非空负载；裁剪空白后的空切片及字面量null视为空Data。
+	switch r.Action {
+	case ManagementSnapshotAction, ManagementApplyCommit, ManagementCommitStatus,
+		ManagementTrialStep, ManagementTrialStop, ManagementPrepareCalibration,
+		ManagementRuleRecords, ManagementSchedulesState, ManagementPreviewStatus,
+		ManagementActionShutdown, ManagementLoggingGet, ManagementHistoryList, ManagementHistoryUndo:
+		if hasManagementData(r.Data) {
+			return invalid("data", "该管理操作不接受负载数据")
+		}
+	}
+	// Confirmed仅允许显式确认动作：trial_step/prepare_calibration必填，
+	// apply_commit/prepare_config可选（兼容既有CLI与桌面端调用方），其余动作禁传true。
+	switch r.Action {
+	case ManagementTrialStep, ManagementPrepareCalibration:
+		if !r.Confirmed {
+			return invalid("confirmed", "操作必须显式确认")
+		}
+	case ManagementApplyCommit, ManagementPrepareConfig:
+	default:
+		if r.Confirmed {
+			return invalid("confirmed", "该管理操作不接受确认标志")
+		}
 	}
 	switch r.Action {
 	case ManagementPrepareConfig, ManagementPrepareRules, ManagementPrepareCalibration, ManagementPrepareSchedules:
@@ -548,15 +583,24 @@ func (r ManagementRequest) Validate() error {
 		if !ValidID(string(r.CommitID)) {
 			return invalid("commit_id", "操作需要提交ID")
 		}
+	default:
+		if r.CommitID != "" {
+			return invalid("commit_id", "该管理操作不接受提交ID")
+		}
 	}
 	switch r.Action {
 	case ManagementTrialStep, ManagementTrialStop, ManagementPrepareCalibration:
 		if !ValidID(r.SessionID) {
 			return invalid("session_id", "操作需要后台会话ID")
 		}
-	}
-	if len(r.Data) > MaxMessageBytes {
-		return NewError(CodeMessageTooLarge, "管理负载超过1MiB", nil)
+	case ManagementPreviewStatus:
+		if r.SessionID != "" && !ValidID(r.SessionID) {
+			return invalid("session_id", "会话ID无效")
+		}
+	default:
+		if r.SessionID != "" {
+			return invalid("session_id", "该管理操作不接受会话ID")
+		}
 	}
 	return nil
 }
@@ -582,13 +626,37 @@ func (r ManagementResponse) Validate() error {
 		if !ValidID(string(r.Commit.ID)) {
 			return invalid("commit_id", "提交响应ID无效")
 		}
-		switch r.Commit.Phase {
-		case CommitAccepted, CommitSaving, CommitSaved, CommitApplying, CommitApplied, CommitFailed, CommitUnknown:
-		default:
-			return invalid("phase", "提交阶段无效")
+		if r.Commit.PreparedGeneration != "" && !ValidID(string(r.Commit.PreparedGeneration)) {
+			return invalid("prepared_generation", "预备运行代标识无效")
+		}
+		if r.Commit.EffectiveGeneration != "" && !ValidID(string(r.Commit.EffectiveGeneration)) {
+			return invalid("effective_generation", "生效运行代标识无效")
 		}
 		if r.Commit.Error != nil {
-			return r.Commit.Error.Validate()
+			if err := r.Commit.Error.Validate(); err != nil {
+				return err
+			}
+		}
+		switch r.Commit.Phase {
+		case CommitAccepted, CommitSaving, CommitSaved, CommitApplying:
+		case CommitApplied:
+			// Applied允许Saved/Effective为nil（兼容历史响应），也允许保留Error诊断
+			// （cmd/displaykvmd/runtime_loop.go在已替换生效但目录同步报错时会合法返回CommitApplied并附带Error）；
+			// 仅禁止显式否定保存或生效证据。
+			if r.Commit.Saved != nil && !*r.Commit.Saved {
+				return invalid("saved", "已生效提交的保存证据不能为false")
+			}
+			if r.Commit.Effective != nil && !*r.Commit.Effective {
+				return invalid("effective", "已生效提交的生效证据不能为false")
+			}
+		case CommitFailed:
+			if r.Commit.Error == nil {
+				return invalid("error", "失败提交必须说明错误原因")
+			}
+		case CommitUnknown:
+			// Unknown不限制Effective/Error，兼容运行时证据不足时置Effective=false并带错误原因。
+		default:
+			return invalid("phase", "提交阶段无效")
 		}
 	}
 	return nil

@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type EventKind string
 
@@ -83,7 +86,7 @@ func (c EventCapability) Validate() error {
 	default:
 		return NewError(CodeUnsupportedProtocol, "不支持的事件能力种类", nil)
 	}
-	if !c.Available && c.Reason == "" {
+	if !c.Available && strings.TrimSpace(c.Reason) == "" {
 		return invalid("reason", "不可用事件能力必须说明原因")
 	}
 	seen := make(map[string]bool, len(c.FilterFields))

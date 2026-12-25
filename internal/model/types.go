@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/hex"
+	"strings"
 	"time"
 )
 
@@ -198,6 +199,14 @@ func (r VCPResult) Validate() error {
 		if err := r.Error.Validate(); err != nil {
 			return err
 		}
+		// 成功证据与失败原因互斥，避免消费端无法判断本次VCP操作是成功还是失败。
+		if r.Value != nil || r.Observation != nil || r.SentAt != nil {
+			return invalid("error", "VCP失败结果不能同时附带值、观测或发送时间")
+		}
+		return nil
+	}
+	if r.Observation == nil && r.SentAt == nil && r.Value == nil {
+		return invalid("result", "VCP结果必须包含观测、发送证据或错误原因")
 	}
 	return nil
 }
@@ -256,8 +265,8 @@ func (d Display) Validate() error {
 			return invalid("identity.edid_sha256", "EDID摘要必须为64位十六进制SHA256")
 		}
 	}
-	if d.Binding != nil && d.Binding.Path == "" {
-		return invalid("binding.path", "人工绑定路径不能为空")
+	if d.Binding != nil && strings.TrimSpace(d.Binding.Path) == "" {
+		return invalid("binding.path", "人工绑定路径不能为空或纯空白")
 	}
 	return nil
 }
@@ -306,6 +315,10 @@ func (r SwitchResult) Validate() error {
 			if err := display.Error.Validate(); err != nil {
 				return err
 			}
+		}
+		// 非确认态允许保留发送前或历史有效观测（含未解析值nil），仅要求非nil观测必须具备有效时间戳。
+		if display.Observation != nil && display.Observation.ObservedAt.IsZero() {
+			return invalid("displays.observation.observed_at", "输入观测缺少有效时间戳")
 		}
 		switch display.State {
 		case StateAccepted:

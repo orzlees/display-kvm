@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -67,5 +68,27 @@ func TestManagementHistoryProtocolContracts(t *testing.T) {
 	}
 	if err := actionRes.Validate(); err != nil {
 		t.Fatalf("合法回退响应应通过校验: %v", err)
+	}
+
+	// 历史无 Data 动作（list/undo）禁止夹带非空 Data，允许空白或 null。
+	for _, action := range []ManagementAction{ManagementHistoryList, ManagementHistoryUndo} {
+		if err := (ManagementRequest{Action: action, Data: json.RawMessage(`{"x":1}`)}).Validate(); CodeOf(err) != CodeInvalidRequest {
+			t.Fatalf("历史动作 %s 夹带非空 Data 应被拒绝: %v", action, err)
+		}
+		if err := (ManagementRequest{Action: action, Data: json.RawMessage(` null `)}).Validate(); err != nil {
+			t.Fatalf("历史动作 %s 传入 null Data 应视为为空并放行: %v", action, err)
+		}
+	}
+	// 历史动作禁止 Confirmed=true、CommitID 与 SessionID。
+	for _, action := range []ManagementAction{ManagementHistoryList, ManagementHistoryUndo, ManagementHistoryRestore, ManagementHistorySetConfig} {
+		if err := (ManagementRequest{Action: action, Confirmed: true}).Validate(); CodeOf(err) != CodeInvalidRequest {
+			t.Fatalf("历史动作 %s 不应接受 Confirmed=true: %v", action, err)
+		}
+		if err := (ManagementRequest{Action: action, CommitID: "commit-1"}).Validate(); CodeOf(err) != CodeInvalidRequest {
+			t.Fatalf("历史动作 %s 不应接受 CommitID: %v", action, err)
+		}
+		if err := (ManagementRequest{Action: action, SessionID: "sess-1"}).Validate(); CodeOf(err) != CodeInvalidRequest {
+			t.Fatalf("历史动作 %s 不应接受 SessionID: %v", action, err)
+		}
 	}
 }

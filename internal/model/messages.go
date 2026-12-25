@@ -12,6 +12,7 @@ const (
 	ProtocolVersion       = 1
 	EndpointVersion       = 1
 	MaxMessageBytes       = 1 << 20
+	MaxDisplays           = 64
 	ConnectTimeout        = 2 * time.Second
 	DefaultRequestTimeout = 10 * time.Second
 	MaxRequestTimeout     = 30 * time.Second
@@ -32,6 +33,9 @@ func (r SwitchRequest) Validate() error {
 	}
 	if r.GroupID != "" && (!ValidID(string(r.GroupID)) || len(r.DisplayIDs) > 0) {
 		return invalid("group_id", "分组与逐屏选择不能同时指定，分组ID必须有效")
+	}
+	if len(r.DisplayIDs) > MaxDisplays {
+		return invalid("display_ids", "显示器选择数量不能超过64")
 	}
 	seen := make(map[DisplayID]bool, len(r.DisplayIDs))
 	for _, id := range r.DisplayIDs {

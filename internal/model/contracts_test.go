@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -417,6 +420,504 @@ func TestVCPContractsAndManagementActions(t *testing.T) {
 		}
 		if err := wire.Validate(); err != nil {
 			t.Fatalf("合法%s管理请求应通过：%v", action, err)
+		}
+	}
+}
+
+type jsonValUnmarshaler struct {
+	Raw string
+}
+
+func (v *jsonValUnmarshaler) UnmarshalJSON(data []byte) error {
+	v.Raw = string(data)
+	return nil
+}
+
+type jsonValueRecvUnmarshaler struct {
+	Data string
+}
+
+func (jsonValueRecvUnmarshaler) UnmarshalJSON([]byte) error { return nil }
+
+type textPtrUnmarshaler struct {
+	Text string
+}
+
+func (t *textPtrUnmarshaler) UnmarshalText(text []byte) error {
+	t.Text = string(text)
+	return nil
+}
+
+type textValUnmarshaler struct {
+	Text string
+}
+
+func (textValUnmarshaler) UnmarshalText([]byte) error { return nil }
+
+func TestDecodeJSONStrictKeysAndRules(t *testing.T) {
+	t.Run("精确标签与无标签导出字段大小写校验", func(t *testing.T) {
+		type inner struct {
+			Code string `json:"code_name"`
+		}
+		type diagLike struct {
+			Display   inner
+			Available bool
+			Note      string `json:"note,omitempty"`
+			Count     int    `json:"count,string"`
+			Opt       int    `json:"opt,omitzero"`
+			hidden    string
+		}
+		_ = diagLike{hidden: ""}
+		var dst diagLike
+		ok := `{"Display":{"code_name":"ok"},"Available":true,"note":"hi","count":"7","opt":3}`
+		if err := model.DecodeJSON([]byte(ok), &dst); err != nil {
+			t.Fatalf("合法对象应通过: %v", err)
+		}
+		for _, bad := range []string{
+			`{"display":{"code_name":"ok"},"Available":true}`,
+			`{"Display":{"CODE_NAME":"ok"},"Available":true}`,
+			`{"Display":{"code_name":"ok"},"available":true}`,
+			`{"Display":{"code_name":"ok"},"Note":"x"}`,
+			`{"Display":{"code_name":"ok"},"hidden":"x"}`,
+		} {
+			var out diagLike
+			if err := model.DecodeJSON([]byte(bad), &out); err == nil {
+				t.Fatalf("应拒绝大小写不匹配或未导出字段: %s", bad)
+			}
+		}
+	})
+
+	t.Run("切片指针与map值递归校验且跳过map键和RawMessage和any", func(t *testing.T) {
+		type item struct {
+			ItemID string `json:"item_id"`
+		}
+		type wrap struct {
+			Items []item          `json:"items"`
+			Ptr   *item           `json:"ptr"`
+			AnyM  map[string]any  `json:"any_m"`
+			Raw   json.RawMessage `json:"raw"`
+			Dyn   any             `json:"dyn"`
+			MapS  map[string]item `json:"map_s"`
+		}
+		var out wrap
+		ok := `{"items":[{"item_id":"a"}],"ptr":{"item_id":"b"},"any_m":{"AnyCase":1},"raw":{"Unknown":2},"dyn":{"Whatever":3},"map_s":{"k1":{"item_id":"c"}}}`
+		if err := model.DecodeJSON([]byte(ok), &out); err != nil {
+			t.Fatalf("合法复合结构应通过: %v", err)
+		}
+		for _, bad := range []string{
+			`{"items":[{"ITEM_ID":"a"}]}`,
+			`{"ptr":{"Item_Id":"b"}}`,
+			`{"map_s":{"k1":{"ItemID":"c"}}}`,
+			`{"raw":{"dup":1,"dup":2}}`,
+		} {
+			var d wrap
+			if err := model.DecodeJSON([]byte(bad), &d); err == nil {
+				t.Fatalf("应拒绝嵌套错误或RawMessage重复键: %s", bad)
+			}
+		}
+	})
+
+	t.Run("值与指针接收者Unmarshaler和TextUnmarshaler及time.Time跳过键枚举", func(t *testing.T) {
+		type holder struct {
+			When   time.Time                `json:"when"`
+			PtrJ   jsonValUnmarshaler       `json:"ptr_j"`
+			ValJ   jsonValueRecvUnmarshaler `json:"val_j"`
+			PtrT   textPtrUnmarshaler       `json:"ptr_t"`
+			ValT   textValUnmarshaler       `json:"val_t"`
+			PtrPtr *jsonValUnmarshaler      `json:"ptr_ptr"`
+		}
+		var out holder
+		ok := `{"when":"2026-12-25T01:00:00Z","ptr_j":{"AnyKey":1},"val_j":{"Other":2},"ptr_t":"abc","val_t":"def","ptr_ptr":{"Nested":3}}`
+		if err := model.DecodeJSON([]byte(ok), &out); err != nil {
+			t.Fatalf("自定义反序列化器应跳过字段键枚举: %v", err)
+		}
+		var bad holder
+		if err := model.DecodeJSON([]byte(`{"When":"2026-12-25T01:00:00Z"}`), &bad); err == nil {
+			t.Fatal("外层字段名大小写不匹配仍应拒绝")
+		}
+	})
+
+	t.Run("精确区分json短横线忽略与字面键名", func(t *testing.T) {
+		type dash struct {
+			Ignore string `json:"-"`
+			Dash   string `json:"-,"`
+		}
+		var out dash
+		if err := model.DecodeJSON([]byte(`{"-":"literal"}`), &out); err != nil || out.Dash != "literal" {
+			t.Fatalf("json:\"-,\" 应接受字面键名 -: %v %+v", err, out)
+		}
+		for _, bad := range []string{`{"Ignore":"x"}`, `{"Dash":"x"}`} {
+			var d dash
+			if err := model.DecodeJSON([]byte(bad), &d); err == nil {
+				t.Fatalf("不应接受被忽略或改名字段: %s", bad)
+			}
+		}
+	})
+
+	t.Run("匿名嵌入展开与顶层遮蔽及同深度冲突", func(t *testing.T) {
+		type baseA struct {
+			Shared string `json:"shared"`
+			OnlyA  string `json:"only_a"`
+			Name   string
+		}
+		type outer struct {
+			baseA
+			Shared string `json:"shared"`
+			Skip   string `json:"-"`
+		}
+		var out outer
+		if err := model.DecodeJSON([]byte(`{"shared":"top","only_a":"a","Name":"n"}`), &out); err != nil || out.Shared != "top" || out.OnlyA != "a" || out.Name != "n" {
+			t.Fatalf("匿名嵌入与遮蔽失败: %v %+v", err, out)
+		}
+		type shadowDash struct {
+			baseA
+			OnlyA string `json:"-"`
+		}
+		var sd shadowDash
+		if err := model.DecodeJSON([]byte(`{"only_a":"still_visible"}`), &sd); err != nil {
+			t.Fatalf("json:\"-\"不应遮蔽嵌入字段: %v", err)
+		}
+		type BaseB struct {
+			Dup string `json:"dup"`
+		}
+		type BaseC struct {
+			Dup string `json:"dup"`
+		}
+		// 动态构造同深度同 json:"dup" 标签匿名嵌入冲突类型，避免静态 structtag 触发 go vet 报错。
+		tb, tc := reflect.TypeOf(BaseB{}), reflect.TypeOf(BaseC{})
+		conflictType := reflect.StructOf([]reflect.StructField{
+			{Name: tb.Name(), Type: tb, Anonymous: true},
+			{Name: tc.Name(), Type: tc, Anonymous: true},
+		})
+		cf := reflect.New(conflictType).Interface()
+		if err := model.DecodeJSON([]byte(`{"dup":"x"}`), cf); err == nil {
+			t.Fatal("同深度同标签匿名嵌入冲突字段应拒绝")
+		}
+		type uBaseB struct {
+			Same string
+		}
+		type uBaseC struct {
+			Same string
+		}
+		type uConflict struct {
+			uBaseB
+			uBaseC
+		}
+		var ucf uConflict
+		if err := model.DecodeJSON([]byte(`{"Same":"x"}`), &ucf); err == nil {
+			t.Fatal("同深度无标签匿名嵌入同名冲突字段应拒绝")
+		}
+		type BaseA struct {
+			OnlyA string `json:"only_a"`
+		}
+		type namedEmbed struct {
+			BaseA `json:"embedded"`
+		}
+		var ne namedEmbed
+		if err := model.DecodeJSON([]byte(`{"embedded":{"only_a":"ok"}}`), &ne); err != nil {
+			t.Fatalf("带显式名称的匿名嵌入不应拍平: %v", err)
+		}
+		if err := model.DecodeJSON([]byte(`{"only_a":"bad"}`), &ne); err == nil {
+			t.Fatal("带显式名称的匿名嵌入子字段不应出现在顶层")
+		}
+		type unexportedNamedEmbed struct {
+			baseA `json:"embedded"`
+		}
+		var une unexportedNamedEmbed
+		if err := model.DecodeJSON([]byte(`{"embedded":{"only_a":"ok"}}`), &une); err != nil || une.OnlyA != "ok" {
+			t.Fatalf("未导出匿名嵌入带显式名称应与 encoding/json 一致: %v %+v", err, une)
+		}
+		if err := model.DecodeJSON([]byte(`{"only_a":"bad"}`), &une); err == nil {
+			t.Fatal("带显式名称的未导出匿名嵌入子字段不应出现在顶层")
+		}
+	})
+}
+
+func TestDisplayBindingLoggingDirAndMaxDisplays(t *testing.T) {
+	if model.MaxDisplays != 64 {
+		t.Fatalf("MaxDisplays 应为 64，实际为 %d", model.MaxDisplays)
+	}
+
+	// Display.Binding.Path 边界
+	if err := (model.Display{ID: "d1", Name: "D1"}).Validate(); err != nil {
+		t.Fatalf("Binding==nil 应放行: %v", err)
+	}
+	if err := (model.Display{ID: "d1", Name: "D1", Binding: &model.Binding{Path: "/dev/i2c-1"}}).Validate(); err != nil {
+		t.Fatalf("有效绑定路径应放行: %v", err)
+	}
+	for _, blank := range []string{"", "   ", "\t\n"} {
+		if err := (model.Display{ID: "d1", Name: "D1", Binding: &model.Binding{Path: blank}}).Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("空白绑定路径 %q 应拒绝: %v", blank, err)
+		}
+	}
+
+	// ManagementLoggingConfig.Dir 边界
+	absDir := filepath.Join(t.TempDir(), "logs")
+	for _, okDir := range []string{"", absDir} {
+		if err := (model.ManagementLoggingConfig{Dir: okDir, Level: "info", MaxSizeMB: 10}).Validate(); err != nil {
+			t.Fatalf("合法日志目录 %q 应放行: %v", okDir, err)
+		}
+	}
+	for _, badDir := range []string{"   ", " " + absDir, absDir + " ", "relative/logs", "./logs"} {
+		if err := (model.ManagementLoggingConfig{Dir: badDir, Level: "info", MaxSizeMB: 10}).Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("非法日志目录 %q 应拒绝: %v", badDir, err)
+		}
+	}
+
+	// SwitchRequest.DisplayIDs 容量边界：64 放行，65 拒绝
+	ids64 := make([]model.DisplayID, model.MaxDisplays)
+	for i := range ids64 {
+		ids64[i] = model.DisplayID(fmt.Sprintf("disp-%d", i))
+	}
+	if err := (model.SwitchRequest{ID: "req-64", TargetID: "work", DisplayIDs: ids64}).Validate(); err != nil {
+		t.Fatalf("64 台显示器应放行: %v", err)
+	}
+	ids65 := append(append([]model.DisplayID{}, ids64...), "disp-64")
+	if err := (model.SwitchRequest{ID: "req-65", TargetID: "work", DisplayIDs: ids65}).Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("65 台显示器应返回 CodeInvalidRequest: %v", err)
+	}
+}
+
+func baseValidManagementRequest(action model.ManagementAction) model.ManagementRequest {
+	req := model.ManagementRequest{
+		Action:             action,
+		ExpectedGeneration: "run-1",
+	}
+	switch action {
+	case model.ManagementPrepareConfig, model.ManagementPrepareRules, model.ManagementPrepareCalibration, model.ManagementPrepareSchedules:
+		req.CommitID = "commit-run-1-abc"
+	case model.ManagementApplyCommit, model.ManagementCommitStatus:
+		req.CommitID = "commit-run-1-abc"
+	}
+	switch action {
+	case model.ManagementTrialStep, model.ManagementTrialStop, model.ManagementPrepareCalibration:
+		req.SessionID = "sess-1"
+	}
+	switch action {
+	case model.ManagementTrialStep, model.ManagementPrepareCalibration:
+		req.Confirmed = true
+	}
+	return req
+}
+
+func TestManagementRequestActionMatrix(t *testing.T) {
+	allActions := []model.ManagementAction{
+		model.ManagementSnapshotAction,
+		model.ManagementDiagnose,
+		model.ManagementCalibrationBegin,
+		model.ManagementTrialBegin,
+		model.ManagementTrialStep,
+		model.ManagementTrialStop,
+		model.ManagementPrepareConfig,
+		model.ManagementPrepareRules,
+		model.ManagementPrepareCalibration,
+		model.ManagementApplyCommit,
+		model.ManagementCommitStatus,
+		model.ManagementPreviewRules,
+		model.ManagementRuleRecords,
+		model.ManagementSchedulesState,
+		model.ManagementPrepareSchedules,
+		model.ManagementPreviewStart,
+		model.ManagementPreviewStatus,
+		model.ManagementVCPGet,
+		model.ManagementVCPSet,
+		model.ManagementActionInputTest,
+		model.ManagementActionShutdown,
+		model.ManagementLoggingGet,
+		model.ManagementLoggingSet,
+		model.ManagementLoggingClean,
+		model.ManagementHistoryList,
+		model.ManagementHistoryUndo,
+		model.ManagementHistoryRestore,
+		model.ManagementHistorySetConfig,
+	}
+
+	noDataActions := []model.ManagementAction{
+		model.ManagementSnapshotAction,
+		model.ManagementApplyCommit,
+		model.ManagementCommitStatus,
+		model.ManagementTrialStep,
+		model.ManagementTrialStop,
+		model.ManagementPrepareCalibration,
+		model.ManagementRuleRecords,
+		model.ManagementSchedulesState,
+		model.ManagementPreviewStatus,
+		model.ManagementActionShutdown,
+		model.ManagementLoggingGet,
+		model.ManagementHistoryList,
+		model.ManagementHistoryUndo,
+	}
+	for _, action := range noDataActions {
+		req := baseValidManagementRequest(action)
+		for _, emptyData := range []json.RawMessage{nil, json.RawMessage("   \t"), json.RawMessage("null"), json.RawMessage(" null ")} {
+			req.Data = emptyData
+			if err := req.Validate(); err != nil {
+				t.Fatalf("无 Data 动作 %s 传入空/null Data (%q) 应放行: %v", action, emptyData, err)
+			}
+		}
+		for _, nonEmpty := range []json.RawMessage{json.RawMessage(`{}`), json.RawMessage(`{"x":1}`), json.RawMessage(`1`)} {
+			req.Data = nonEmpty
+			if err := req.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+				t.Fatalf("无 Data 动作 %s 夹带非空 Data (%q) 应拒绝: %v", action, nonEmpty, err)
+			}
+		}
+	}
+
+	// Confirmed 矩阵
+	confirmRequired := map[model.ManagementAction]bool{
+		model.ManagementTrialStep:          true,
+		model.ManagementPrepareCalibration: true,
+	}
+	confirmAllowed := map[model.ManagementAction]bool{
+		model.ManagementApplyCommit:   true,
+		model.ManagementPrepareConfig: true,
+	}
+	for _, action := range allActions {
+		req := baseValidManagementRequest(action)
+		req.Confirmed = true
+		if confirmRequired[action] || confirmAllowed[action] {
+			if err := req.Validate(); err != nil {
+				t.Fatalf("动作 %s 应允许 Confirmed=true: %v", action, err)
+			}
+		} else {
+			if err := req.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+				t.Fatalf("动作 %s 应拒绝 Confirmed=true: %v", action, err)
+			}
+		}
+		if confirmRequired[action] {
+			req.Confirmed = false
+			if err := req.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+				t.Fatalf("动作 %s 应要求 Confirmed=true: %v", action, err)
+			}
+		}
+	}
+
+	// CommitID 矩阵
+	commitAllowed := map[model.ManagementAction]bool{
+		model.ManagementPrepareConfig:      true,
+		model.ManagementPrepareRules:       true,
+		model.ManagementPrepareCalibration: true,
+		model.ManagementPrepareSchedules:   true,
+		model.ManagementApplyCommit:        true,
+		model.ManagementCommitStatus:       true,
+	}
+	for _, action := range allActions {
+		if commitAllowed[action] {
+			continue
+		}
+		req := baseValidManagementRequest(action)
+		req.CommitID = "commit-run-1-unexpected"
+		if err := req.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("非提交动作 %s 夹带 CommitID 应拒绝: %v", action, err)
+		}
+	}
+
+	// SessionID 矩阵
+	sessionRequired := map[model.ManagementAction]bool{
+		model.ManagementTrialStep:          true,
+		model.ManagementTrialStop:          true,
+		model.ManagementPrepareCalibration: true,
+	}
+	preview := baseValidManagementRequest(model.ManagementPreviewStatus)
+	preview.SessionID = ""
+	if err := preview.Validate(); err != nil {
+		t.Fatalf("preview_status 不带 SessionID 应放行: %v", err)
+	}
+	preview.SessionID = "preview-sess-1"
+	if err := preview.Validate(); err != nil {
+		t.Fatalf("preview_status 带合法 SessionID 应放行: %v", err)
+	}
+	preview.SessionID = "../bad"
+	if err := preview.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("preview_status 带非法 SessionID 应拒绝: %v", err)
+	}
+	for _, action := range allActions {
+		if sessionRequired[action] || action == model.ManagementPreviewStatus {
+			continue
+		}
+		req := baseValidManagementRequest(action)
+		req.SessionID = "sess-unexpected"
+		if err := req.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("非会话动作 %s 夹带 SessionID 应拒绝: %v", action, err)
+		}
+	}
+}
+
+func TestResultCapabilityAndCommitStatusSafetySubsets(t *testing.T) {
+	when := time.Date(2026, 12, 25, 2, 0, 0, 0, time.UTC)
+	val := uint16(50)
+	vcpErr := model.NewError(model.CodeUnreachable, "读失败", nil)
+
+	// VCPResult 成功/失败互斥
+	if err := (model.VCPResult{DisplayID: "left", Code: model.VCPBrightness}).Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("空 VCPResult 应拒绝: %v", err)
+	}
+	if err := (model.VCPResult{DisplayID: "left", Code: model.VCPBrightness, Error: vcpErr}).Validate(); err != nil {
+		t.Fatalf("纯失败 VCPResult 应放行: %v", err)
+	}
+	for name, bad := range map[string]model.VCPResult{
+		"error+value":       {DisplayID: "left", Code: model.VCPBrightness, Value: &val, Error: vcpErr},
+		"error+sent_at":     {DisplayID: "left", Code: model.VCPBrightness, SentAt: &when, Error: vcpErr},
+		"error+observation": {DisplayID: "left", Code: model.VCPBrightness, Observation: &model.VCPObservation{Code: model.VCPBrightness, Value: 50, ObservedAt: when}, Error: vcpErr},
+	} {
+		if err := bad.Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("%s 应拒绝: %v", name, err)
+		}
+	}
+
+	// SwitchResult 非 nil Observation 统一校验且保留非确认态有效旧观测
+	oldVal := uint16(15)
+	oldObs := &model.InputObservation{Value: &oldVal, ObservedAt: when.Add(-time.Second)}
+	if err := (model.SwitchResult{
+		RequestID: "req-old-obs",
+		Displays:  []model.DisplayResult{{DisplayID: "left", State: model.StateUnknown, DesiredValue: 17, SentAt: &when, Observation: oldObs, Error: vcpErr}},
+	}).Validate(); err != nil {
+		t.Fatalf("非确认态保留有效旧观测应放行: %v", err)
+	}
+	for _, state := range []model.ExecutionState{model.StateAccepted, model.StateSent, model.StateFailed, model.StateUnknown} {
+		dr := model.DisplayResult{DisplayID: "left", State: state, DesiredValue: 17, Observation: &model.InputObservation{Value: &oldVal}}
+		if state == model.StateSent {
+			dr.SentAt = &when
+		}
+		if state == model.StateFailed || state == model.StateUnknown {
+			dr.Error = vcpErr
+		}
+		if err := (model.SwitchResult{RequestID: "req-zero-obs", Displays: []model.DisplayResult{dr}}).Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("状态 %s 附带零时间戳 Observation 应拒绝: %v", state, err)
+		}
+	}
+
+	// EventCapability.Reason TrimSpace
+	if err := (model.EventCapability{Kind: model.EventUSBAdded, Available: false, Reason: "   \t"}).Validate(); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("纯空白不可用原因应拒绝: %v", err)
+	}
+
+	// CommitStatus 安全子集
+	bTrue, bFalse := true, false
+	okResp := func(c *model.CommitStatus) error {
+		return (model.ManagementResponse{Generation: "run-1", Commit: c}).Validate()
+	}
+	if err := okResp(&model.CommitStatus{ID: "c1", Phase: model.CommitApplied}); err != nil {
+		t.Fatalf("CommitApplied 允许 Saved/Effective 为 nil: %v", err)
+	}
+	if err := okResp(&model.CommitStatus{ID: "c1", Phase: model.CommitApplied, Saved: &bTrue, Effective: &bTrue, EffectiveGeneration: "run-2"}); err != nil {
+		t.Fatalf("合法 CommitApplied 应放行: %v", err)
+	}
+	if err := okResp(&model.CommitStatus{ID: "c1", Phase: model.CommitApplied, Saved: &bTrue, Effective: &bTrue, EffectiveGeneration: "run-2", Error: vcpErr}); err != nil {
+		t.Fatalf("CommitApplied 保留替换后同步 Error 诊断应兼容既有运行时契约: %v", err)
+	}
+	if err := okResp(&model.CommitStatus{ID: "c1", Phase: model.CommitUnknown, Effective: &bFalse, Error: vcpErr}); err != nil {
+		t.Fatalf("CommitUnknown 携带 Effective=false 与 Error 必须继续兼容: %v", err)
+	}
+	for name, bad := range map[string]*model.CommitStatus{
+		"bad prepared gen":    {ID: "c1", Phase: model.CommitAccepted, PreparedGeneration: "../bad"},
+		"bad effective gen":   {ID: "c1", Phase: model.CommitApplied, EffectiveGeneration: "bad gen"},
+		"failed without err":  {ID: "c1", Phase: model.CommitFailed},
+		"applied saved=false": {ID: "c1", Phase: model.CommitApplied, Saved: &bFalse},
+		"applied eff=false":   {ID: "c1", Phase: model.CommitApplied, Effective: &bFalse},
+	} {
+		if err := okResp(bad); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("%s 应拒绝: %v", name, err)
 		}
 	}
 }
