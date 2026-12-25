@@ -21,8 +21,40 @@ const maxStartupBytes = 1024 * 1024
 // 文档内容和工具就绪由保存选择及服务启动入口校验，状态查询分别保留已配置和未就绪。
 func LoadServiceProfile(path string) (ServiceProfile, error) { return loadProfile(path, os.Getuid()) }
 
+// preserveLoginError 保留已分类的 *model.Error 错误码（以及底层 os.ErrNotExist 等哨兵链），
+// 仅对未分类错误赋予默认错误码。
+func preserveLoginError(defaultCode model.ErrorCode, message string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var classified *model.Error
+	if errors.As(err, &classified) && classified != nil {
+		return err
+	}
+	return model.NewError(defaultCode, message, err)
+}
+
+// validStartupProfilePath 校验绝对私有 DisplayKVM/startup.json 路径；Windows 分支使用纯词法
+// 解析与 strings.EqualFold 大小写容错，便于在非 Windows 宿主上直接单测。
+func validStartupProfilePath(path, goos string) bool {
+	if goos == "windows" {
+		paths, err := validateWindowsLocalDirPath(path)
+		if err != nil || len(paths) < 3 {
+			return false
+		}
+		lastSlash := strings.LastIndexByte(path, '\\')
+		if lastSlash <= 0 || !strings.EqualFold(path[lastSlash+1:], "startup.json") {
+			return false
+		}
+		parent := path[:lastSlash]
+		parentSlash := strings.LastIndexByte(parent, '\\')
+		return parentSlash >= 0 && strings.EqualFold(parent[parentSlash+1:], "DisplayKVM")
+	}
+	return absolutePath(path) && !strings.ContainsAny(path, "\x00\r\n") && filepath.Base(path) == "startup.json" && filepath.Base(filepath.Dir(path)) == "DisplayKVM"
+}
+
 func loadProfile(path string, uid int) (ServiceProfile, error) {
-	if !absolutePath(path) || filepath.Base(path) != "startup.json" || filepath.Base(filepath.Dir(path)) != "DisplayKVM" {
+	if !validStartupProfilePath(path, runtime.GOOS) {
 		return ServiceProfile{}, model.NewError(model.CodePermissionDenied, "启动档案必须是绝对私有DisplayKVM/startup.json路径", nil)
 	}
 	if err := secureDirectory(filepath.Dir(path), uid, false, true); err != nil {
@@ -69,7 +101,7 @@ func validateProfile(profile ServiceProfile) error {
 	if profile.Version != 2 {
 		return model.NewError(model.CodeUnsupportedVersion, "只接受启动档案版本2", nil)
 	}
-	if !absolutePath(profile.ConfigPath) || strings.ContainsRune(profile.ConfigPath, 0) {
+	if !absolutePath(profile.ConfigPath) || strings.ContainsAny(profile.ConfigPath, "\x00\r\n") {
 		err := model.NewError(model.CodeInvalidConfig, "完整配置文档必须使用明确的绝对文件路径", nil)
 		err.Field = "config_path"
 		return err
@@ -82,7 +114,7 @@ func validateProfile(profile ServiceProfile) error {
 func openSource(path string, executable bool) (*os.File, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, model.NewError(model.CodeIO, "检查显式启动文件失败", err)
+		return nil, preserveLoginError(model.CodeIO, "检查显式启动文件失败", err)
 	}
 	// Windows普通文件没有Unix执行位；应用登记由平台核实PE及真实Go入口，
 	// 不能把合成的0666权限当成不可执行，也不能为兼容Windows给文件补假执行位。
@@ -91,7 +123,7 @@ func openSource(path string, executable bool) (*os.File, error) {
 	}
 	file, err := openSourceFile(path)
 	if err != nil {
-		return nil, model.NewError(model.CodeIO, "打开显式启动文件失败", err)
+		return nil, preserveLoginError(model.CodeIO, "打开显式启动文件失败", err)
 	}
 	opened, err := file.Stat()
 	if err != nil || !os.SameFile(info, opened) {

@@ -5,9 +5,7 @@ package loginstart
 import (
 	"context"
 	"debug/buildinfo"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -58,208 +56,30 @@ func desktopEntryName(target Target) string {
 	return "DisplayKVM"
 }
 
-func encodeDesktopString(value string) string {
-	var builder strings.Builder
-	builder.Grow(len(value))
-	for _, r := range value {
-		switch r {
-		case '\\':
-			builder.WriteString(`\\`)
-		case '\n':
-			builder.WriteString(`\n`)
-		case '\r':
-			builder.WriteString(`\r`)
-		case '\t':
-			builder.WriteString(`\t`)
-		default:
-			builder.WriteRune(r)
-		}
+func (m *Manager) encodeDesktopEntry(target Target, app string) ([]byte, error) {
+	name, err := encodeXDGDesktopString(desktopEntryName(target))
+	if err != nil {
+		return nil, err
 	}
-	return builder.String()
-}
-
-func decodeDesktopString(raw string) (string, error) {
-	var builder strings.Builder
-	builder.Grow(len(raw))
-	for i := 0; i < len(raw); i++ {
-		if raw[i] != '\\' {
-			builder.WriteByte(raw[i])
-			continue
-		}
-		if i+1 >= len(raw) {
-			return "", fmt.Errorf("desktop 值存在未闭合转义")
-		}
-		i++
-		switch raw[i] {
-		case '\\':
-			builder.WriteByte('\\')
-		case 's':
-			builder.WriteByte(' ')
-		case 'n':
-			builder.WriteByte('\n')
-		case 't':
-			builder.WriteByte('\t')
-		case 'r':
-			builder.WriteByte('\r')
-		default:
-			return "", fmt.Errorf("desktop 值包含未知转义 \\%c", raw[i])
-		}
+	rawExec, err := encodeXDGDesktopExec(m.arguments(target, app))
+	if err != nil {
+		return nil, err
 	}
-	return builder.String(), nil
-}
-
-// XDG Desktop Entry 规范要求 Exec 中字面量 % 转义为 %%；含空格或保留字符的参数
-// 需用双引号包裹，并在双引号内转义 "、`、$、\，最后整体再做 desktop 字符串层转义。
-func encodeDesktopExecArg(arg string) string {
-	escapedPercent := strings.ReplaceAll(arg, "%", "%%")
-	needsQuote := escapedPercent == "" || strings.ContainsAny(escapedPercent, " \t\"'\\><~|&;$*?#()=")
-	if !needsQuote {
-		return escapedPercent
+	execLine, err := encodeXDGDesktopString(rawExec)
+	if err != nil {
+		return nil, err
 	}
-	var builder strings.Builder
-	builder.Grow(len(escapedPercent) + 2)
-	builder.WriteByte('"')
-	for i := 0; i < len(escapedPercent); i++ {
-		switch escapedPercent[i] {
-		case '"', '`', '$', '\\':
-			builder.WriteByte('\\')
-		}
-		builder.WriteByte(escapedPercent[i])
-	}
-	builder.WriteByte('"')
-	return builder.String()
-}
-
-func encodeDesktopExec(args []string) string {
-	encoded := make([]string, len(args))
-	for i, arg := range args {
-		encoded[i] = encodeDesktopExecArg(arg)
-	}
-	return strings.Join(encoded, " ")
-}
-
-func decodeDesktopExec(value string) ([]string, error) {
-	var args []string
-	i := 0
-	for i < len(value) {
-		for i < len(value) && (value[i] == ' ' || value[i] == '\t') {
-			i++
-		}
-		if i >= len(value) {
-			break
-		}
-		var token strings.Builder
-		if value[i] == '"' {
-			i++
-			closed := false
-			for i < len(value) {
-				ch := value[i]
-				if ch == '"' {
-					i++
-					closed = true
-					break
-				}
-				if ch == '\\' {
-					if i+1 >= len(value) {
-						return nil, fmt.Errorf("Exec 引号内存在未闭合转义")
-					}
-					i++
-					switch value[i] {
-					case '"', '`', '$', '\\':
-						token.WriteByte(value[i])
-					default:
-						return nil, fmt.Errorf("Exec 引号内存在非法转义 \\%c", value[i])
-					}
-					i++
-					continue
-				}
-				if ch == '%' {
-					if i+1 >= len(value) || value[i+1] != '%' {
-						return nil, fmt.Errorf("Exec 包含未转义字段码")
-					}
-					token.WriteByte('%')
-					i += 2
-					continue
-				}
-				token.WriteByte(ch)
-				i++
-			}
-			if !closed {
-				return nil, fmt.Errorf("Exec 存在未闭合双引号")
-			}
-			if i < len(value) && value[i] != ' ' && value[i] != '\t' {
-				return nil, fmt.Errorf("Exec 引号后缺少分隔空格")
-			}
-		} else {
-			for i < len(value) && value[i] != ' ' && value[i] != '\t' {
-				ch := value[i]
-				if strings.IndexByte("\"'\\><~|&;$*?#()=", ch) >= 0 {
-					return nil, fmt.Errorf("Exec 未加引号参数包含保留字符 %q", ch)
-				}
-				if ch == '%' {
-					if i+1 >= len(value) || value[i+1] != '%' {
-						return nil, fmt.Errorf("Exec 包含未转义字段码")
-					}
-					token.WriteByte('%')
-					i += 2
-					continue
-				}
-				token.WriteByte(ch)
-				i++
-			}
-		}
-		args = append(args, token.String())
-	}
-	if len(args) == 0 {
-		return nil, fmt.Errorf("Exec 不能为空")
-	}
-	return args, nil
-}
-
-func (m *Manager) encodeDesktopEntry(target Target, app string) []byte {
 	lines := []string{
 		"[Desktop Entry]",
 		"Type=Application",
 		"Version=1.0",
-		"Name=" + encodeDesktopString(desktopEntryName(target)),
-		"Exec=" + encodeDesktopString(encodeDesktopExec(m.arguments(target, app))),
+		"Name=" + name,
+		"Exec=" + execLine,
 		"Terminal=false",
 		"X-DisplayKVM-LoginStart=" + desktopMarker,
 		"X-DisplayKVM-Target=" + string(target),
 	}
-	return []byte(strings.Join(lines, "\n") + "\n")
-}
-
-// 严格解析 .desktop 文件的 [Desktop Entry] 键值对：未知键、重复键、额外分组或
-// 篡改的归属标记/参数均判为非本功能拥有，启用和禁用都必须保留原文件而非误覆盖或误删。
-func parseDesktopEntry(data []byte) (map[string]string, error) {
-	if strings.ContainsAny(string(data), "\x00\r") {
-		return nil, fmt.Errorf("desktop 文件包含非法控制字符")
-	}
-	text := strings.TrimSuffix(string(data), "\n")
-	lines := strings.Split(text, "\n")
-	if len(lines) == 0 || lines[0] != "[Desktop Entry]" {
-		return nil, fmt.Errorf("desktop 文件缺少 [Desktop Entry] 节头")
-	}
-	values := make(map[string]string)
-	for _, line := range lines[1:] {
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
-			return nil, fmt.Errorf("desktop 文件包含额外分组、注释或空行")
-		}
-		key, rawValue, ok := strings.Cut(line, "=")
-		if !ok || key == "" || strings.TrimSpace(key) != key {
-			return nil, fmt.Errorf("desktop 键值对格式无效")
-		}
-		if _, exists := values[key]; exists {
-			return nil, fmt.Errorf("desktop 文件存在重复键 %s", key)
-		}
-		decoded, err := decodeDesktopString(rawValue)
-		if err != nil {
-			return nil, err
-		}
-		values[key] = decoded
-	}
-	return values, nil
+	return []byte(strings.Join(lines, "\n") + "\n"), nil
 }
 
 func (m *Manager) readDesktopEntry(target Target) (string, os.FileInfo, error) {
@@ -271,7 +91,7 @@ func (m *Manager) readDesktopEntry(target Target) (string, os.FileInfo, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	values, err := parseDesktopEntry(data)
+	values, err := parseXDGDesktopEntry(data)
 	if err != nil || len(values) != 7 ||
 		values["Type"] != "Application" ||
 		values["Version"] != "1.0" ||
@@ -281,7 +101,7 @@ func (m *Manager) readDesktopEntry(target Target) (string, os.FileInfo, error) {
 		values["X-DisplayKVM-Target"] != string(target) {
 		return "", nil, model.NewError(model.CodePermissionDenied, "同名登录任务不属于本功能，拒绝覆盖或删除", err)
 	}
-	args, err := decodeDesktopExec(values["Exec"])
+	args, err := decodeXDGDesktopExec(values["Exec"])
 	if err != nil || len(args) == 0 || !absolutePath(args[0]) {
 		return "", nil, model.NewError(model.CodePermissionDenied, "登录任务参数无效，不能确认所属功能", err)
 	}
@@ -348,33 +168,18 @@ func (m *Manager) validateLinuxApp(app string, target Target, requireBuildInfo b
 	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 || (stat.Uid != 0 && stat.Uid != uint32(m.env.UID)) || info.Mode().Perm()&0022 != 0 {
 		return errors.Join(model.NewError(model.CodePermissionDenied, "应用程序所有者或权限不可信："+name, nil), file.Close())
 	}
-	if !requireBuildInfo {
-		return file.Close()
-	}
 	if stat.Nlink != 1 {
 		return errors.Join(model.NewError(model.CodePermissionDenied, "应用程序存在额外硬链接："+name, nil), file.Close())
+	}
+	if !requireBuildInfo {
+		return file.Close()
 	}
 	// 通过已核验的文件句柄读取 Go 构建入口，防止将 CLI（cmd/displaykvm）误登记为桌面程序或服务。
 	build, buildErr := buildinfo.Read(file)
 	if err := errors.Join(buildErr, file.Close()); err != nil {
 		return model.NewError(model.CodeInvalidConfig, "无法确认应用程序的真实Go入口："+name, err)
 	}
-	if build.Path != expectedEntry {
-		return model.NewError(model.CodeInvalidConfig, fmt.Sprintf("应用程序%s入口不匹配：实际%s，预期%s", name, build.Path, expectedEntry), nil)
-	}
-	var goos, goarch string
-	for _, setting := range build.Settings {
-		switch setting.Key {
-		case "GOOS":
-			goos = setting.Value
-		case "GOARCH":
-			goarch = setting.Value
-		}
-	}
-	if (goos != "" && goos != "linux") || (goarch != "" && goarch != runtime.GOARCH) {
-		return model.NewError(model.CodeInvalidConfig, fmt.Sprintf("应用程序%s构建平台不匹配：%s/%s", name, goos, goarch), nil)
-	}
-	return nil
+	return validateBinaryBuildInfo(build, expectedEntry, "linux", runtime.GOARCH, name)
 }
 
 func (m *Manager) status(ctx context.Context) (Status, error) {
@@ -428,37 +233,6 @@ func (m *Manager) status(ctx context.Context) (Status, error) {
 	return status, errors.Join(failures...)
 }
 
-func (m *Manager) saveProfile(ctx context.Context, profile ServiceProfile) (Result, error) {
-	if err := ctx.Err(); err != nil {
-		return m.result(ctx, boolean(false), err)
-	}
-	if _, err := loadProfileDocument(profile); err != nil {
-		return m.result(ctx, boolean(false), err)
-	}
-	lock, err := m.settingsLock()
-	if err != nil {
-		return m.result(ctx, boolean(false), err)
-	}
-	var expected os.FileInfo
-	data, info, err := readPrivate(m.profilePath(), m.env.UID)
-	if err == nil {
-		_, err = decodeProfile(data)
-		expected = info
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return m.result(ctx, boolean(false), errors.Join(err, lock.Close()))
-	}
-	encoded, err := json.Marshal(profile)
-	if err != nil {
-		return m.result(ctx, boolean(false), errors.Join(err, lock.Close()))
-	}
-	if err := ctx.Err(); err != nil {
-		return m.result(ctx, boolean(false), errors.Join(err, lock.Close()))
-	}
-	saved, writeErr := atomicPrivate(m.profilePath(), append(encoded, '\n'), m.env.UID, expected)
-	return m.result(ctx, saved, errors.Join(writeErr, lock.Close()))
-}
-
 func (m *Manager) change(ctx context.Context, target Target, app string, enable bool) (Result, error) {
 	if err := validTarget(target); err != nil {
 		return m.result(ctx, boolean(false), err)
@@ -485,7 +259,7 @@ func (m *Manager) change(ctx context.Context, target Target, app string, enable 
 		}
 		app = normalizedApp
 	}
-	lock, err := m.settingsLock()
+	lock, err := m.settingsLock(ctx)
 	if err != nil {
 		return m.result(ctx, boolean(false), err)
 	}
@@ -507,18 +281,13 @@ func (m *Manager) change(ctx context.Context, target Target, app string, enable 
 		if expected == nil {
 			return m.result(ctx, boolean(true), lock.Close())
 		}
-		if err := sameDestination(path, expected); err != nil {
-			return m.result(ctx, boolean(false), errors.Join(err, lock.Close()))
-		}
-		if err := os.Remove(path); err != nil {
-			return m.result(ctx, boolean(false), errors.Join(model.NewError(model.CodeIO, "删除本功能登录任务失败", err), lock.Close()))
-		}
-		_, checkErr := os.Lstat(path)
-		if !errors.Is(checkErr, os.ErrNotExist) {
-			return m.result(ctx, nil, errors.Join(model.NewError(model.CodeIO, "任务已删除，但目标读回无法确认", checkErr), lock.Close()))
-		}
-		return m.result(ctx, boolean(true), lock.Close())
+		saved, removeErr := removePrivateTarget(path, expected)
+		return m.result(ctx, saved, errors.Join(removeErr, lock.Close()))
 	}
-	saved, writeErr := atomicPrivate(path, m.encodeDesktopEntry(target, app), m.env.UID, expected)
+	entryData, encodeErr := m.encodeDesktopEntry(target, app)
+	if encodeErr != nil {
+		return m.result(ctx, boolean(false), errors.Join(model.NewError(model.CodeInvalidRequest, "无法编码登录任务文件", encodeErr), lock.Close()))
+	}
+	saved, writeErr := atomicPrivate(ctx, path, entryData, m.env.UID, expected)
 	return m.result(ctx, saved, errors.Join(writeErr, lock.Close()))
 }

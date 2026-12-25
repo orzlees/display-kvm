@@ -115,7 +115,7 @@ func newRunFixture(t *testing.T) (*runRegistration, *fakeRunKey, string) {
 	r := &runRegistration{
 		manager: m,
 		open:    func(bool) (runKey, error) { return key, nil },
-		lock:    func() (io.Closer, error) { return fakeRunLock{}, nil },
+		lock:    func(context.Context) (io.Closer, error) { return fakeRunLock{}, nil },
 		profile: func(context.Context) (ServiceProfile, error) {
 			return ServiceProfile{Version: 2, ConfigPath: filepath.Join(root, "settings.json")}, nil
 		},
@@ -303,7 +303,7 @@ func TestLoginStartRunErrorsPreserveSavedAndUnknownStates(t *testing.T) {
 			case "readback":
 				key.readAfterWriteErr = failure
 			case "lock":
-				r.lock = func() (io.Closer, error) { return nil, failure }
+				r.lock = func(context.Context) (io.Closer, error) { return nil, failure }
 			}
 			result, err := r.change(context.Background(), Desktop, app, enable)
 			if !errors.Is(err, failure) {
@@ -385,5 +385,31 @@ func TestLoginStartRunEnableChecksCompletePackageAndSelectedProfile(t *testing.T
 	requireRunBool(t, result.Saved, true)
 	if key.writes != 1 {
 		t.Fatal("独立桌面登记被后台档案阻止")
+	}
+}
+
+func TestLoginStartRunLockReceivesContextAndPreservesPrimaryError(t *testing.T) {
+	type ctxKey struct{}
+	r, _, app := newRunFixture(t)
+	var received any
+	r.lock = func(ctx context.Context) (io.Closer, error) {
+		received = ctx.Value(ctxKey{})
+		return fakeRunLock{}, nil
+	}
+	ctx := context.WithValue(context.Background(), ctxKey{}, "sentinel-ctx")
+	if _, err := r.change(ctx, Desktop, app, true); err != nil {
+		t.Fatal(err)
+	}
+	if received != "sentinel-ctx" {
+		t.Fatalf("runRegistration.lock 未收到调用方 ctx: %v", received)
+	}
+	// 当主操作失败且随后 status 查询返回取消时，不得覆盖主错误码。
+	primary := model.NewError(model.CodePermissionDenied, "lock denied", nil)
+	r.lock = func(context.Context) (io.Closer, error) { return nil, primary }
+	r.profile = func(context.Context) (ServiceProfile, error) { return ServiceProfile{}, context.Canceled }
+	res, err := r.change(context.Background(), Desktop, app, true)
+	requireRunBool(t, res.Saved, false)
+	if model.CodeOf(err) != model.CodePermissionDenied || errors.Is(err, context.Canceled) {
+		t.Fatalf("result() 不应让 statusErr 取消叶子劫持主错误: code=%s err=%v", model.CodeOf(err), err)
 	}
 }

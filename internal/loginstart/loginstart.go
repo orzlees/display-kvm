@@ -2,6 +2,7 @@
 package loginstart
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -9,9 +10,57 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"time"
 
 	"github.com/orzlee/displayKvm/internal/model"
 )
+
+const defaultCommandTimeout = 5 * time.Second
+
+type cappedCommandBuffer struct {
+	buf    bytes.Buffer
+	limit  int
+	over   bool
+	cancel context.CancelFunc
+}
+
+func (b *cappedCommandBuffer) Write(p []byte) (int, error) {
+	if b.over {
+		return 0, model.NewError(model.CodeMessageTooLarge, "登录启动命令输出超过1MiB", nil)
+	}
+	if b.buf.Len()+len(p) > b.limit {
+		b.over = true
+		if b.cancel != nil {
+			b.cancel()
+		}
+		return 0, model.NewError(model.CodeMessageTooLarge, "登录启动命令输出超过1MiB", nil)
+	}
+	return b.buf.Write(p)
+}
+
+func defaultCommandRunner(timeout time.Duration, maxBytes int) CommandRunner {
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		childCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		cmd := exec.CommandContext(childCtx, name, args...)
+		// 防止子进程或孙进程持续持有 stdout/stderr 管道导致 Wait 无限挂起。
+		cmd.WaitDelay = 250 * time.Millisecond
+		out := &cappedCommandBuffer{limit: maxBytes + 1, cancel: cancel}
+		cmd.Stdout, cmd.Stderr = out, out
+		err := cmd.Run()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if out.over || out.buf.Len() > maxBytes {
+			return nil, model.NewError(model.CodeMessageTooLarge, "登录启动命令输出超过1MiB", nil)
+		}
+		if errors.Is(childCtx.Err(), context.DeadlineExceeded) {
+			return nil, model.NewError(model.CodeTimeout, "登录启动命令执行超时", context.DeadlineExceeded)
+		}
+		return out.buf.Bytes(), err
+	}
+}
 
 type Target string
 
@@ -88,15 +137,13 @@ func New(opts Options) (*Manager, error) {
 		return nil, err
 	}
 	if opts.Run == nil {
-		opts.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, name, args...).CombinedOutput()
-		}
+		opts.Run = defaultCommandRunner(defaultCommandTimeout, maxStartupBytes)
 	}
 	return &Manager{env: env, run: opts.Run}, nil
 }
 
 func validateEnvironment(env Environment, goos string, identity func() error) error {
-	if !absolutePath(env.ConfigDir) || !absolutePath(env.HomeDir) || (goos != "windows" && env.UID < 0) {
+	if !absolutePath(env.ConfigDir) || !absolutePath(env.HomeDir) || strings.ContainsAny(env.ConfigDir, "\x00\r\n") || strings.ContainsAny(env.HomeDir, "\x00\r\n") || (goos != "windows" && env.UID < 0) {
 		return model.NewError(model.CodePermissionDenied, "登录启动必须使用当前用户的绝对目录及有效平台身份", nil)
 	}
 	// Windows的Getuid固定返回-1；安全边界来自真实进程令牌的SID，不能通过填0
@@ -117,11 +164,11 @@ func (m *Manager) Profile(ctx context.Context) (ServiceProfile, error) {
 
 func (m *Manager) SaveProfile(ctx context.Context, profile ServiceProfile) (Result, error) {
 	res, err := m.saveProfile(ctx, profile)
-	saved := res.Saved != nil && *res.Saved
+	saved, unknown := res.Saved != nil && *res.Saved, res.Saved == nil
 	if err != nil {
-		slog.Warn("保存开机自启服务档案失败", "config_path", profile.ConfigPath, "saved", saved, "error", err)
+		slog.Warn("保存开机自启服务档案失败", "config_path", profile.ConfigPath, "saved", saved, "unknown", unknown, "error", err)
 	} else {
-		slog.Info("开机自启服务档案已更新", "config_path", profile.ConfigPath, "saved", saved)
+		slog.Info("开机自启服务档案已更新", "config_path", profile.ConfigPath, "saved", saved, "unknown", unknown)
 	}
 	return res, err
 }
@@ -130,22 +177,22 @@ func (m *Manager) Status(ctx context.Context) (Status, error) { return m.status(
 
 func (m *Manager) Enable(ctx context.Context, target Target, appPath string) (Result, error) {
 	res, err := m.change(ctx, target, appPath, true)
-	saved := res.Saved != nil && *res.Saved
+	saved, unknown := res.Saved != nil && *res.Saved, res.Saved == nil
 	if err != nil {
-		slog.Warn("启用开机自启失败", "target", target, "saved", saved, "error", err)
+		slog.Warn("启用开机自启失败", "target", target, "saved", saved, "unknown", unknown, "error", err)
 	} else {
-		slog.Info("已启用开机自启", "target", target, "saved", saved)
+		slog.Info("已启用开机自启", "target", target, "saved", saved, "unknown", unknown)
 	}
 	return res, err
 }
 
 func (m *Manager) Disable(ctx context.Context, target Target) (Result, error) {
 	res, err := m.change(ctx, target, "", false)
-	saved := res.Saved != nil && *res.Saved
+	saved, unknown := res.Saved != nil && *res.Saved, res.Saved == nil
 	if err != nil {
-		slog.Warn("停用开机自启失败", "target", target, "saved", saved, "error", err)
+		slog.Warn("停用开机自启失败", "target", target, "saved", saved, "unknown", unknown, "error", err)
 	} else {
-		slog.Info("已停用开机自启", "target", target, "saved", saved)
+		slog.Info("已停用开机自启", "target", target, "saved", saved, "unknown", unknown)
 	}
 	return res, err
 }
@@ -169,9 +216,47 @@ func validTarget(target Target) error {
 	return nil
 }
 
+// nonCancellation 参照 internal/daemon/sources.go 递归剥离错误树中的纯取消/超时叶子，
+// 保留其余真实错误，避免主操作失败后因后续状态查询被取消而劫持错误码。
+func nonCancellation(err error) error {
+	if err == nil || err == context.Canceled || err == context.DeadlineExceeded {
+		return nil
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var remaining error
+		for _, child := range joined.Unwrap() {
+			remaining = errors.Join(remaining, nonCancellation(child))
+		}
+		return remaining
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok && wrapped.Unwrap() != nil {
+		remaining := nonCancellation(wrapped.Unwrap())
+		if remaining == nil {
+			return nil
+		}
+		if model.CodeOf(err) == model.CodeCanceled || model.CodeOf(err) == model.CodeTimeout {
+			return remaining
+		}
+	}
+	var classified *model.Error
+	if errors.As(err, &classified) && classified != nil && classified.Unwrap() == nil && (classified.Code == model.CodeCanceled || classified.Code == model.CodeTimeout) {
+		return nil
+	}
+	return err
+}
+
+// joinOperationError 仅在主操作已返回非取消/非超时错误时剥离 statusErr 中的纯取消/超时叶子；
+// 当 operationErr 为空或自身为取消/超时时，完整保留 statusErr。
+func joinOperationError(operationErr, statusErr error) error {
+	if operationErr != nil && model.CodeOf(operationErr) != model.CodeCanceled && model.CodeOf(operationErr) != model.CodeTimeout {
+		statusErr = nonCancellation(statusErr)
+	}
+	return errors.Join(operationErr, statusErr)
+}
+
 // 写入证据和系统状态分开：原子替换成功后，即使launchctl查询失败也不能谎报
 // 未保存，否则界面可能重发已完成的副作用。写入后无法读回时saved才保留未知。
 func (m *Manager) result(ctx context.Context, saved *bool, operationErr error) (Result, error) {
 	status, statusErr := m.Status(ctx)
-	return Result{Saved: saved, Status: status}, errors.Join(operationErr, statusErr)
+	return Result{Saved: saved, Status: status}, joinOperationError(operationErr, statusErr)
 }

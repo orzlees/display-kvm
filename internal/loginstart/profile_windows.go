@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"github.com/orzlee/displayKvm/internal/model"
@@ -29,11 +30,16 @@ func openSourceFile(path string) (*os.File, error) {
 	file := os.NewFile(uintptr(handle), path)
 	var info syscall.ByHandleFileInformation
 	if err := syscall.GetFileInformationByHandle(handle, &info); err != nil {
-		return nil, errors.Join(err, file.Close())
+		return nil, errors.Join(loginWindowsFailure("获取登录启动来源文件信息失败", err), file.Close())
 	}
-	if info.FileAttributes&(syscall.FILE_ATTRIBUTE_DIRECTORY|syscall.FILE_ATTRIBUTE_REPARSE_POINT) != 0 || info.NumberOfLinks != 1 {
-		return nil, errors.Join(model.NewError(model.CodePermissionDenied, "登录启动来源必须是单链接普通文件，不能是重解析点", nil), file.Close())
+	typeOfFile, err := syscall.GetFileType(handle)
+	if err != nil {
+		return nil, errors.Join(loginWindowsFailure("获取登录启动来源文件类型失败", err), file.Close())
 	}
+	if typeOfFile != syscall.FILE_TYPE_DISK || info.FileAttributes&(syscall.FILE_ATTRIBUTE_DIRECTORY|syscall.FILE_ATTRIBUTE_REPARSE_POINT|0x40) != 0 || info.NumberOfLinks != 1 {
+		return nil, errors.Join(model.NewError(model.CodePermissionDenied, "登录启动来源必须是磁盘上的单链接普通文件，不能是重解析点或设备", nil), file.Close())
+	}
+	runtime.KeepAlive(file)
 	return file, nil
 }
 
@@ -84,12 +90,15 @@ func sameLoginWindowsDestination(path string, expected os.FileInfo) error {
 	return nil
 }
 
-func atomicPrivate(path string, data []byte, _ int, expected os.FileInfo) (*bool, error) {
+func atomicPrivate(ctx context.Context, path string, data []byte, _ int, expected os.FileInfo) (*bool, error) {
+	if err := ctx.Err(); err != nil {
+		return boolean(false), err
+	}
 	directories, err := pinLoginWindowsDirectory(filepath.Dir(path), false, true)
 	if err != nil {
 		return boolean(false), err
 	}
-	write := func(ctx context.Context, target string, bytes []byte) (result error) {
+	write := func(writeCtx context.Context, target string, bytes []byte) (result error) {
 		if err := sameLoginWindowsDestination(target, expected); err != nil {
 			return err
 		}
@@ -140,21 +149,21 @@ func atomicPrivate(path string, data []byte, _ int, expected os.FileInfo) (*bool
 		if closeErr != nil {
 			return closeErr
 		}
-		if err := ctx.Err(); err != nil {
+		if err := writeCtx.Err(); err != nil {
 			return err
 		}
 		if err := sameLoginWindowsDestination(target, expected); err != nil {
 			return err
 		}
 		if err := os.Rename(temporary, target); err != nil {
-			return err
+			return loginWindowsFailure("原子保存登录启动文件失败", err)
 		}
 		temporary = ""
 		return nil
 	}
 	// 复用配置持久化的实际内容核对：写调用失败也可能已提交，无法核实必须
 	// 返回未知。随后再核验私有ACL，避免只因字节正确就认可被外部换身的档案。
-	result := settings.SaveManagedFileWith(context.Background(), path, data, write)
+	result := settings.SaveManagedFileWith(ctx, path, data, write)
 	_, _, checkErr := readPrivate(path, -1)
 	if checkErr != nil {
 		if errors.Is(checkErr, os.ErrNotExist) && result.Saved != nil && !*result.Saved {

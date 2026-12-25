@@ -7,10 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
 )
 
@@ -314,5 +317,106 @@ func TestUnifiedSettingsProfileV2BadProfileAndUnknownQueryStayDistinct(t *testin
 	after, readErr := os.ReadFile(f.manager.profilePath())
 	if readErr != nil || !bytes.Equal(bad, after) || result.Status.Profile != nil || result.Status.ProfileMessage == "" {
 		t.Fatalf("坏档案未保留并明确报告: %s %+v %v", after, result.Status, readErr)
+	}
+}
+
+func TestPreserveLoginErrorAndWindowsStartupProfilePathCaseInsensitive(t *testing.T) {
+	deniedWithNotExist := model.NewError(model.CodePermissionDenied, "denied", os.ErrNotExist)
+	got := preserveLoginError(model.CodeIO, "wrapped", deniedWithNotExist)
+	if model.CodeOf(got) != model.CodePermissionDenied || !errors.Is(got, os.ErrNotExist) {
+		t.Fatalf("preserveLoginError 必须保留已分类错误码与 os.ErrNotExist 链: code=%s err=%v", model.CodeOf(got), got)
+	}
+	plain := preserveLoginError(model.CodeIO, "io wrap", os.ErrNotExist)
+	if model.CodeOf(plain) != model.CodeIO || !errors.Is(plain, os.ErrNotExist) {
+		t.Fatalf("未分类错误应使用默认码并保留原因链: code=%s err=%v", model.CodeOf(plain), plain)
+	}
+
+	// Windows 路径大小写容错可在 macOS 上通过 goos="windows" 直接验证。
+	for _, valid := range []string{
+		`C:\Users\Alice\AppData\Roaming\DisplayKVM\startup.json`,
+		`c:\users\alice\displaykvm\STARTUP.JSON`,
+		`D:\DisplayKvm\Startup.Json`,
+	} {
+		if !validStartupProfilePath(valid, "windows") {
+			t.Errorf("Windows 合法档案路径被误拒: %q", valid)
+		}
+	}
+	for _, invalid := range []string{
+		`C:\startup.json`,
+		`C:\Users\Alice\DisplayKVM\other.json`,
+		`C:\Users\Alice\Other\startup.json`,
+		`\\server\share\DisplayKVM\startup.json`,
+		`C:\Users\Alice\DisplayKVM\startup.json\`,
+		"C:\\Users\\Alice\\DisplayKVM\\startup.json\n",
+	} {
+		if validStartupProfilePath(invalid, "windows") {
+			t.Errorf("Windows 非法档案路径被误放行: %q", invalid)
+		}
+	}
+}
+
+func TestOpenAndReadPrivatePreserveErrorCodes(t *testing.T) {
+	f := newLoginFixture(t)
+	dir := filepath.Join(f.env.ConfigDir, "DisplayKVM")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing.json")
+	if _, _, err := readPrivate(missing, f.env.UID); model.CodeOf(err) != model.CodeNotFound || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("缺失私有文件应返回 CodeNotFound 且保留 os.ErrNotExist: code=%s err=%v", model.CodeOf(err), err)
+	}
+	oversized := filepath.Join(dir, "huge.json")
+	if err := os.WriteFile(oversized, bytes.Repeat([]byte("a"), maxStartupBytes+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readPrivate(oversized, f.env.UID); model.CodeOf(err) != model.CodeMessageTooLarge {
+		t.Fatalf("超限私有文件应保留 CodeMessageTooLarge 而非覆写为 CodeIO: code=%s err=%v", model.CodeOf(err), err)
+	}
+	symlink := filepath.Join(dir, "link.json")
+	if err := os.Symlink(oversized, symlink); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readPrivate(symlink, f.env.UID); model.CodeOf(err) != model.CodePermissionDenied {
+		t.Fatalf("符号链接私有文件应返回 CodePermissionDenied: code=%s err=%v", model.CodeOf(err), err)
+	}
+}
+
+func TestAtomicPrivateChmodAndLogsIncludeUnknownField(t *testing.T) {
+	f := newLoginFixture(t)
+	profile := writeUnifiedProfileDocument(t, f, f.tool)
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	res, err := f.manager.SaveProfile(context.Background(), profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireLoginBool(t, res.Saved, true)
+	if !strings.Contains(logBuf.String(), "unknown=false") {
+		t.Fatalf("SaveProfile 日志缺少 unknown 字段: %s", logBuf.String())
+	}
+	info, err := os.Stat(f.manager.profilePath())
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("atomicPrivate 应确保 0600 权限: %v %v", info, err)
+	}
+	// 确认无残留 .startup-* 临时文件。
+	entries, err := os.ReadDir(filepath.Dir(f.manager.profilePath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".startup-") {
+			t.Fatalf("atomicPrivate 留下了未清理临时文件: %s", entry.Name())
+		}
+	}
+	// 传已取消 ctx 给 atomicPrivate 必须直接返回取消错误且不写文件。
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	saved, err := atomicPrivate(ctx, f.manager.profilePath(), []byte("{}"), f.env.UID, info)
+	requireLoginBool(t, saved, false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("已取消 ctx 未阻断 atomicPrivate: %v", err)
 	}
 }

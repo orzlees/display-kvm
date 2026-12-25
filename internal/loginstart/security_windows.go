@@ -5,9 +5,7 @@ package loginstart
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 
@@ -79,28 +77,35 @@ func loginWindowsSecurity(sid string, directory bool) (*syscall.SecurityAttribut
 }
 
 func checkLoginWindowsHandle(file *os.File, sid string, directory, private bool) error {
+	defer runtime.KeepAlive(file)
+	handle := syscall.Handle(file.Fd())
 	var info syscall.ByHandleFileInformation
-	if err := syscall.GetFileInformationByHandle(syscall.Handle(file.Fd()), &info); err != nil {
+	if err := syscall.GetFileInformationByHandle(handle, &info); err != nil {
 		return loginWindowsFailure("核实登录启动文件句柄失败", err)
 	}
-	if info.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 || (info.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY != 0) != directory || !directory && info.NumberOfLinks != 1 {
-		return model.NewError(model.CodePermissionDenied, "登录启动路径不能是重解析点、错误类型或多硬链接文件", nil)
+	typeOfFile, err := syscall.GetFileType(handle)
+	if err != nil {
+		return loginWindowsFailure("获取登录启动文件类型失败", err)
+	}
+	if typeOfFile != syscall.FILE_TYPE_DISK || info.FileAttributes&(syscall.FILE_ATTRIBUTE_REPARSE_POINT|0x40) != 0 || (info.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY != 0) != directory || !directory && info.NumberOfLinks != 1 {
+		return model.NewError(model.CodePermissionDenied, "登录启动路径必须是磁盘上的非重解析点、正确类型且单链接文件", nil)
 	}
 	policy := winsec.DACLPolicy{
-		CurrentSID:           sid,
-		Owner:                winsec.OwnerTrustedSystem,
-		AllowAddSubdirectory: directory,
+		CurrentSID:            sid,
+		Owner:                 winsec.OwnerTrustedSystem,
+		AllowAddSubdirectory:  directory,
+		RejectUnknownMaskBits: true,
 	}
 	if private {
 		policy = winsec.DACLPolicy{
-			CurrentSID:           sid,
-			Owner:                winsec.OwnerCurrentOnly,
-			StrictPrivate:        true,
-			AllowAddSubdirectory: directory,
+			CurrentSID:            sid,
+			Owner:                 winsec.OwnerCurrentOnly,
+			StrictPrivate:         true,
+			AllowAddSubdirectory:  directory,
+			RejectUnknownMaskBits: true,
 		}
 	}
-	err := winsec.CheckHandleSecurity(syscall.Handle(file.Fd()), policy)
-	runtime.KeepAlive(file)
+	err = winsec.CheckHandleSecurity(handle, policy)
 	if err != nil {
 		if errors.Is(err, winsec.ErrSecurityViolation) {
 			return model.NewError(model.CodePermissionDenied, err.Error(), err)
@@ -119,16 +124,11 @@ func closeLoginWindowsDirectories(files []*os.File) error {
 }
 
 func pinLoginWindowsDirectory(directory string, create, private bool) (files []*os.File, result error) {
-	volume := filepath.VolumeName(directory)
-	if !absolutePath(directory) || len(volume) != 2 || volume[1] != ':' || strings.HasPrefix(directory, `\\`) || strings.ContainsAny(directory[len(volume):], ":\x00\r\n\"%") {
-		return nil, model.NewError(model.CodePermissionDenied, "登录启动路径只支持明确的本地盘绝对目录，不接受UNC、设备或流路径", nil)
+	paths, err := validateWindowsLocalDirPath(directory)
+	if err != nil {
+		return nil, err
 	}
-	for _, component := range strings.Split(directory[len(volume):], `\`) {
-		if component != "" && strings.TrimRight(component, " .") != component {
-			return nil, model.NewError(model.CodePermissionDenied, "登录启动路径不接受末尾空格或点的目录别名", nil)
-		}
-	}
-	drive, err := winsec.DriveType(volume + `\`)
+	drive, err := winsec.DriveType(paths[0])
 	if err != nil {
 		return nil, err
 	}
@@ -139,40 +139,33 @@ func pinLoginWindowsDirectory(directory string, create, private bool) (files []*
 	if err != nil {
 		return nil, err
 	}
-	var paths []string
-	for path := directory; ; path = filepath.Dir(path) {
-		paths = append(paths, path)
-		if filepath.Dir(path) == path {
-			break
-		}
-	}
 	defer func() {
 		if result != nil {
 			result = errors.Join(result, closeLoginWindowsDirectories(files))
 			files = nil
 		}
 	}()
-	for index := len(paths) - 1; index >= 0; index-- {
-		path := paths[index]
+	const dirAccess = winsec.ReadControl | winsec.ReadAttributes | syscall.FILE_LIST_DIRECTORY
+	for index, path := range paths {
 		name, err := syscall.UTF16PtrFromString(path)
 		if err != nil {
 			return files, err
 		}
-		// 从卷根逐级固定不共享删除的目录句柄；重解析点自身被打开并拒绝，
-		// 防止检查父目录后被替换成junction，再把子文件读写重定向到别处。
-		handle, err := syscall.CreateFile(name, 0x00020000|0x80, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE, nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_BACKUP_SEMANTICS|syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		// 从卷根正序逐级固定不共享删除的目录句柄（带 FILE_LIST_DIRECTORY 真实数据访问位）；
+		// 仅末级目标目录在 private=true 时应用 StrictPrivate，避免误拒卷根。
+		handle, err := syscall.CreateFile(name, dirAccess, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE, nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_BACKUP_SEMANTICS|syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 		if create && errors.Is(err, os.ErrNotExist) {
 			if _, createErr := winsec.CreatePrivateDirectory(path, sid); createErr != nil {
 				return files, loginWindowsFailure("创建登录启动私有目录失败", createErr)
 			}
-			handle, err = syscall.CreateFile(name, winsec.ReadControl|winsec.ReadAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE, nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_BACKUP_SEMANTICS|syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+			handle, err = syscall.CreateFile(name, dirAccess, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE, nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_BACKUP_SEMANTICS|syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 		}
 		if err != nil {
 			return files, loginWindowsFailure("打开登录启动安全目录失败", err)
 		}
 		file := os.NewFile(uintptr(handle), path)
 		files = append(files, file)
-		if err := checkLoginWindowsHandle(file, sid, true, private && index == 0); err != nil {
+		if err := checkLoginWindowsHandle(file, sid, true, private && index == len(paths)-1); err != nil {
 			return files, err
 		}
 		opened, statErr := file.Stat()

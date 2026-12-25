@@ -1,4 +1,4 @@
-//go:build darwin || windows
+//go:build darwin || windows || linux
 
 package loginstart
 
@@ -18,7 +18,7 @@ func (m *Manager) saveProfile(ctx context.Context, profile ServiceProfile) (Resu
 	if _, err := loadProfileDocument(profile); err != nil {
 		return m.result(ctx, boolean(false), err)
 	}
-	lock, err := m.settingsLock()
+	lock, err := m.settingsLock(ctx)
 	if err != nil {
 		return m.result(ctx, boolean(false), err)
 	}
@@ -38,6 +38,6 @@ func (m *Manager) saveProfile(ctx context.Context, profile ServiceProfile) (Resu
 	if err := ctx.Err(); err != nil {
 		return m.result(ctx, boolean(false), errors.Join(err, lock.Close()))
 	}
-	saved, writeErr := atomicPrivate(m.profilePath(), append(encoded, '\n'), m.env.UID, expected)
+	saved, writeErr := atomicPrivate(ctx, m.profilePath(), append(encoded, '\n'), m.env.UID, expected)
 	return m.result(ctx, saved, errors.Join(writeErr, lock.Close()))
 }

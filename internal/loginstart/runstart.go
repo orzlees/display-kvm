@@ -24,7 +24,7 @@ type runKey interface {
 type runRegistration struct {
 	manager  *Manager
 	open     func(bool) (runKey, error)
-	lock     func() (io.Closer, error)
+	lock     func(context.Context) (io.Closer, error)
 	profile  func(context.Context) (ServiceProfile, error)
 	validate func(string, Target, bool) error
 	ready    func(ServiceProfile, string) error
@@ -194,7 +194,7 @@ func (r *runRegistration) status(ctx context.Context) (status Status, result err
 
 func (r *runRegistration) result(ctx context.Context, saved *bool, operationErr error) (Result, error) {
 	status, err := r.status(ctx)
-	return Result{Saved: saved, Status: status}, errors.Join(operationErr, err)
+	return Result{Saved: saved, Status: status}, joinOperationError(operationErr, err)
 }
 
 func (r *runRegistration) change(ctx context.Context, target Target, app string, enable bool) (result Result, resultErr error) {
@@ -218,7 +218,7 @@ func (r *runRegistration) change(ctx context.Context, target Target, app string,
 			return r.result(ctx, boolean(false), err)
 		}
 	}
-	lock, err := r.lock()
+	lock, err := r.lock(ctx)
 	if err != nil {
 		return r.result(ctx, boolean(false), err)
 	}

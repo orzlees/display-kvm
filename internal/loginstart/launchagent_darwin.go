@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -75,7 +76,7 @@ func (m *Manager) validateApp(path string, target Target, requireStartup bool) e
 	if !metadataOK || (metadataStat.Uid != 0 && metadataStat.Uid != uint32(m.env.UID)) || metadataInfo.Mode().Perm()&0022 != 0 {
 		return model.NewError(model.CodePermissionDenied, "应用身份文件所有者或写权限不可信", nil)
 	}
-	values, err := parsePlist(data)
+	values, err := parseInfoPlist(data)
 	if err != nil || values["CFBundleIdentifier"] != "io.github.orzlee.displaykvm" || values["CFBundleExecutable"] != "displaykvm" || values["CFBundlePackageType"] != "APPL" {
 		return model.NewError(model.CodeInvalidConfig, "稳定路径中的应用不是DisplayKVM应用包", err)
 	}
@@ -101,8 +102,8 @@ func (m *Manager) validateApp(path string, target Target, requireStartup bool) e
 		return err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || (stat.Uid != 0 && stat.Uid != uint32(m.env.UID)) || info.Mode().Perm()&0022 != 0 {
-		return model.NewError(model.CodePermissionDenied, "应用辅助程序所有者或写权限不可信", nil)
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 || (stat.Uid != 0 && stat.Uid != uint32(m.env.UID)) || info.Mode().Perm()&0022 != 0 || stat.Nlink != 1 {
+		return model.NewError(model.CodePermissionDenied, "应用辅助程序所有者、权限或链接数不可信", nil)
 	}
 	return nil
 }
@@ -118,7 +119,7 @@ func (m *Manager) validateStartupPrograms(app string) error {
 	} {
 		file, err := openSource(filepath.Join(app, "Contents", "MacOS", program.name), true)
 		if err != nil {
-			return model.NewError(model.CodeInvalidConfig, "应用缺少安全可执行程序"+program.name, err)
+			return preserveLoginError(model.CodeInvalidConfig, "应用缺少安全可执行程序"+program.name, err)
 		}
 		info, statErr := file.Stat()
 		if statErr != nil {
@@ -135,8 +136,8 @@ func (m *Manager) validateStartupPrograms(app string) error {
 		if err := errors.Join(buildErr, file.Close()); err != nil {
 			return model.NewError(model.CodeInvalidConfig, "无法确认应用程序的真实Go入口"+program.name, err)
 		}
-		if build.Path != program.entry {
-			return model.NewError(model.CodeInvalidConfig, fmt.Sprintf("应用程序%s入口不匹配：实际%s，预期%s", program.name, build.Path, program.entry), nil)
+		if err := validateBinaryBuildInfo(build, program.entry, "darwin", runtime.GOARCH, program.name); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -184,7 +185,7 @@ func (m *Manager) readAgent(target Target) (string, os.FileInfo, error) {
 	}
 	app := filepath.Dir(filepath.Dir(filepath.Dir(arguments[0])))
 	if err := m.stableAppPath(app); err != nil {
-		return "", nil, err
+		return "", nil, model.NewError(model.CodePermissionDenied, "登录任务指向非稳定应用路径，拒绝覆盖或删除", err)
 	}
 	want := m.arguments(target, app)
 	if len(arguments) != len(want) {
@@ -204,7 +205,7 @@ type plistNode struct {
 	Children []plistNode `xml:",any"`
 }
 
-func parsePlist(data []byte) (map[string]any, error) {
+func decodePlistRoot(data []byte) ([]plistNode, error) {
 	var root plistNode
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 	if err := decoder.Decode(&root); err != nil {
@@ -228,6 +229,43 @@ func parsePlist(data []byte) (map[string]any, error) {
 	children := root.Children[0].Children
 	if len(children)%2 != 0 {
 		return nil, fmt.Errorf("plist键值不完整")
+	}
+	return children, nil
+}
+
+// parseInfoPlist 跳过 Apple/Wails 写入 Info.plist 的非目标元数据键（如 <dict>/<integer>），
+// 但仍严格校对 4 个应用身份与登录启动版本目标键为无子节点的 <string>，并拒绝重复键。
+func parseInfoPlist(data []byte) (map[string]string, error) {
+	children, err := decodePlistRoot(data)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(children)/2)
+	values := make(map[string]string, 4)
+	for i := 0; i < len(children); i += 2 {
+		key, value := children[i], children[i+1]
+		if key.XMLName.Space != "" || value.XMLName.Space != "" || key.XMLName.Local != "key" || key.Text == "" || len(key.Children) != 0 {
+			return nil, fmt.Errorf("plist键无效")
+		}
+		if _, exists := seen[key.Text]; exists {
+			return nil, fmt.Errorf("plist存在重复键")
+		}
+		seen[key.Text] = struct{}{}
+		switch key.Text {
+		case "CFBundleIdentifier", "CFBundleExecutable", "CFBundlePackageType", "DisplayKVMStartupVersion":
+			if value.XMLName.Local != "string" || len(value.Children) != 0 {
+				return nil, fmt.Errorf("plist目标键必须为字符串")
+			}
+			values[key.Text] = value.Text
+		}
+	}
+	return values, nil
+}
+
+func parsePlist(data []byte) (map[string]any, error) {
+	children, err := decodePlistRoot(data)
+	if err != nil {
+		return nil, err
 	}
 	values := make(map[string]any)
 	for i := 0; i < len(children); i += 2 {
@@ -410,7 +448,7 @@ func (m *Manager) change(ctx context.Context, target Target, app string, enable 
 			}
 		}
 	}
-	lock, err := m.settingsLock()
+	lock, err := m.settingsLock(ctx)
 	if err != nil {
 		return m.result(ctx, boolean(false), err)
 	}
@@ -432,19 +470,10 @@ func (m *Manager) change(ctx context.Context, target Target, app string, enable 
 		if expected == nil {
 			return m.result(ctx, boolean(true), lock.Close())
 		}
-		if err := sameDestination(path, expected); err != nil {
-			return m.result(ctx, boolean(false), errors.Join(err, lock.Close()))
-		}
-		if err := os.Remove(path); err != nil {
-			return m.result(ctx, boolean(false), errors.Join(model.NewError(model.CodeIO, "删除本功能登录任务失败", err), lock.Close()))
-		}
-		_, checkErr := os.Lstat(path)
-		if !errors.Is(checkErr, os.ErrNotExist) {
-			return m.result(ctx, nil, errors.Join(model.NewError(model.CodeIO, "任务已删除，但目标读回无法确认", checkErr), lock.Close()))
-		}
-		return m.result(ctx, boolean(true), lock.Close())
+		saved, removeErr := removePrivateTarget(path, expected)
+		return m.result(ctx, saved, errors.Join(removeErr, lock.Close()))
 	}
-	saved, writeErr := atomicPrivate(path, m.encodeAgent(target, app), m.env.UID, expected)
+	saved, writeErr := atomicPrivate(ctx, path, m.encodeAgent(target, app), m.env.UID, expected)
 	if writeErr != nil {
 		return m.result(ctx, saved, errors.Join(writeErr, lock.Close()))
 	}

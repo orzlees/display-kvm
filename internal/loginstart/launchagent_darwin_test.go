@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
 )
 
@@ -957,5 +958,106 @@ func TestLoginStartPlistArgumentsAreExplicitAndNoKeepAlive(t *testing.T) {
 		if !reflect.DeepEqual(wire.Dict.Arguments, want) {
 			t.Fatalf("实际登录参数=%v，期望=%v", wire.Dict.Arguments, want)
 		}
+	}
+}
+
+func TestParseInfoPlistSkipsNonTargetMetadataAndKeepsStrictTargetTypes(t *testing.T) {
+	valid := `<plist version="1.0"><dict>
+		<key>CFBundleIdentifier</key><string>io.github.orzlee.displaykvm</string>
+		<key>CFBundleExecutable</key><string>displaykvm</string>
+		<key>CFBundlePackageType</key><string>APPL</string>
+		<key>DisplayKVMStartupVersion</key><string>1</string>
+		<key>LSMinimumSystemVersion</key><string>13.0</string>
+		<key>NSHighResolutionCapable</key><true/>
+		<key>BuildNumber</key><integer>42</integer>
+		<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><false/></dict>
+		<key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>cfg</string></dict></array>
+	</dict></plist>`
+	values, err := parseInfoPlist([]byte(valid))
+	if err != nil {
+		t.Fatalf("应跳过非目标元数据键: %v", err)
+	}
+	if values["CFBundleIdentifier"] != "io.github.orzlee.displaykvm" || values["DisplayKVMStartupVersion"] != "1" {
+		t.Fatalf("目标键解析异常: %+v", values)
+	}
+	// 非目标键重复仍必须拒绝。
+	dup := `<plist version="1.0"><dict><key>Extra</key><integer>1</integer><key>Extra</key><integer>2</integer></dict></plist>`
+	if _, err := parseInfoPlist([]byte(dup)); err == nil {
+		t.Fatal("重复元数据键必须被拒绝")
+	}
+	// 目标键类型非 <string> 仍必须拒绝（保持 <integer>1</integer> 契约）。
+	badVersion := `<plist version="1.0"><dict><key>DisplayKVMStartupVersion</key><integer>1</integer></dict></plist>`
+	if _, err := parseInfoPlist([]byte(badVersion)); err == nil {
+		t.Fatal("目标键 DisplayKVMStartupVersion 为 <integer> 必须被拒绝")
+	}
+	// 端到端通过 validateApp 验证含丰富元数据 Info.plist 的合法包。
+	f := newLoginFixture(t)
+	if err := os.WriteFile(filepath.Join(f.app, "Contents", "Info.plist"), []byte(valid), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.manager.validateApp(f.app, Desktop, true); err != nil {
+		t.Fatalf("含合法 Apple/Wails 元数据的应用包被误拒: %v", err)
+	}
+}
+
+func TestDarwinValidateAppHardlinkRejectedWithoutRequireStartupAndReadAgentCode(t *testing.T) {
+	f := newLoginFixture(t)
+	if err := os.Link(filepath.Join(f.app, "Contents", "MacOS", "displaykvm"), filepath.Join(f.app, "Contents", "MacOS", "displaykvm-alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.manager.validateApp(f.app, Desktop, false); model.CodeOf(err) != model.CodePermissionDenied {
+		t.Fatalf("Status 路径前移 Nlink != 1 后应拒绝硬链接: code=%s err=%v", model.CodeOf(err), err)
+	}
+	// 外部 plist 指向非稳定路径时 readAgent 必须归类为 CodePermissionDenied 而非漏出 CodeInvalidRequest。
+	agentsDir := filepath.Dir(f.manager.agentPath(Desktop))
+	if err := os.MkdirAll(agentsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	badPlist := xml.Header + `<plist version="1.0"><dict><key>Label</key><string>` + label(Desktop) + `</string><key>DisplayKVMLoginStart</key><string>` + agentMarker + `</string><key>RunAtLoad</key><true/><key>ProgramArguments</key><array><string>/tmp/Evil.app/Contents/MacOS/displaykvm</string><string>--login-start</string></array></dict></plist>`
+	if err := os.WriteFile(f.manager.agentPath(Desktop), []byte(badPlist), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.manager.readAgent(Desktop); model.CodeOf(err) != model.CodePermissionDenied {
+		t.Fatalf("外部 plist 非法应用路径应归类为 CodePermissionDenied: code=%s err=%v", model.CodeOf(err), err)
+	}
+}
+
+func TestDarwinValidateStartupProgramsPreservesOpenSourceErrorAndPlatform(t *testing.T) {
+	f := newLoginFixture(t)
+	// 删除辅助程序时 openSource 返回 CodeIO（包裹 os.ErrNotExist），不得被覆写为 CodeInvalidConfig。
+	if err := os.Remove(filepath.Join(f.app, "Contents", "MacOS", "displaykvmd")); err != nil {
+		t.Fatal(err)
+	}
+	err := f.manager.validateStartupPrograms(f.app)
+	if model.CodeOf(err) != model.CodeIO || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("validateStartupPrograms 应保真 openSource 错误码: code=%s err=%v", model.CodeOf(err), err)
+	}
+	// 交叉编译 linux 同入口样本验证 macOS 侧严格拒绝 GOOS 错配。
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module github.com/orzlee/displayKvm\n\ngo 1.20\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "cmd", "displaykvmd"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "cmd", "displaykvmd", "main.go"), []byte("package main\nfunc main(){}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(f.app, "Contents", "MacOS", "displaykvmd")
+	cmd := exec.Command(goBin, "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", target, "./cmd/displaykvmd")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off", "GOVCS=*:off", "GOFLAGS=", "GOOS=linux", "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("构建错误 GOOS 样本失败: %v\n%s", err, out)
+	}
+	if err := os.Chmod(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.manager.validateStartupPrograms(f.app); model.CodeOf(err) != model.CodeInvalidConfig {
+		t.Fatalf("macOS 侧必须拒绝 GOOS=linux 二进制: code=%s err=%v", model.CodeOf(err), err)
 	}
 }

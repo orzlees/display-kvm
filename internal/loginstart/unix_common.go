@@ -4,6 +4,7 @@ package loginstart
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -81,7 +82,14 @@ func openPrivate(path string, uid int, create bool) (*os.File, error) {
 	}
 	fd, err := syscall.Open(path, flags, 0600)
 	if err != nil {
-		return nil, model.NewError(model.CodePermissionDenied, "无法安全打开登录启动私有文件", err)
+		code := model.CodeIO
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			code = model.CodeNotFound
+		case errors.Is(err, os.ErrPermission), errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM), errors.Is(err, syscall.ELOOP):
+			code = model.CodePermissionDenied
+		}
+		return nil, model.NewError(code, "无法安全打开登录启动私有文件", err)
 	}
 	file := os.NewFile(uintptr(fd), path)
 	info, err := file.Stat()
@@ -105,17 +113,21 @@ func readPrivate(path string, uid int) ([]byte, os.FileInfo, error) {
 	data, readErr := readBounded(file)
 	info, statErr := file.Stat()
 	if err := errors.Join(readErr, statErr, file.Close()); err != nil {
-		return nil, nil, model.NewError(model.CodeIO, "读取登录启动私有文件失败", err)
+		return nil, nil, preserveLoginError(model.CodeIO, "读取登录启动私有文件失败", err)
 	}
 	return data, info, nil
 }
 
-func (m *Manager) settingsLock() (io.Closer, error) {
+func (m *Manager) settingsLock(ctx context.Context) (io.Closer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	directory := filepath.Dir(m.profilePath())
 	if err := secureDirectory(directory, m.env.UID, true, true); err != nil {
 		return nil, err
 	}
-	file, err := openPrivate(filepath.Join(directory, "startup.lock"), m.env.UID, true)
+	lockPath := filepath.Join(directory, "startup.lock")
+	file, err := openPrivate(lockPath, m.env.UID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -124,6 +136,14 @@ func (m *Manager) settingsLock() (io.Closer, error) {
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		file.Close()
 		return nil, model.NewError(model.CodeIO, "启动设置正被另一进程修改", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	opened, statErr := file.Stat()
+	current, lstatErr := os.Lstat(lockPath)
+	if statErr != nil || lstatErr != nil || !os.SameFile(opened, current) {
+		return nil, errors.Join(model.NewError(model.CodePermissionDenied, "启动锁文件在加锁期间被替换", errors.Join(statErr, lstatErr)), file.Close())
 	}
 	return file, nil
 }
@@ -147,16 +167,26 @@ func sameDestination(path string, expected os.FileInfo) error {
 	return nil
 }
 
-// 临时文件与目标位于同一目录，先同步再原子替换并读回。替换后读回失败属于
-// 保存结果未知，不能报告false诱使上层重发；锁仅覆盖此设置事务，不锁业务文件。
-func atomicPrivate(path string, data []byte, uid int, expected os.FileInfo) (*bool, error) {
+// 临时文件与目标位于同一目录，显式收紧权限并同步后原子替换，最后同步父目录并读回。
+// 替换后读回失败属于保存结果未知，不能报告false诱使上层重发；dir.Sync报错仍按读回判Saved。
+func atomicPrivate(ctx context.Context, path string, data []byte, uid int, expected os.FileInfo) (*bool, error) {
+	if err := ctx.Err(); err != nil {
+		return boolean(false), err
+	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".startup-*")
 	if err != nil {
 		return boolean(false), model.NewError(model.CodeIO, "创建登录启动临时文件失败", err)
 	}
 	temporary := file.Name()
-	defer os.Remove(temporary)
+	defer func() {
+		if temporary != "" {
+			_ = os.Remove(temporary)
+		}
+	}()
 	defer file.Close()
+	if err := file.Chmod(0600); err != nil {
+		return boolean(false), model.NewError(model.CodeIO, "设置登录启动临时文件权限失败", err)
+	}
 	if _, err := file.Write(data); err != nil {
 		return boolean(false), model.NewError(model.CodeIO, "写入登录启动文件失败", err)
 	}
@@ -167,15 +197,40 @@ func atomicPrivate(path string, data []byte, uid int, expected os.FileInfo) (*bo
 	if err != nil || !bytes.Equal(check, data) {
 		return boolean(false), model.NewError(model.CodeIO, "核验登录启动临时文件失败", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return boolean(false), err
+	}
 	if err := sameDestination(path, expected); err != nil {
 		return boolean(false), err
 	}
 	if err := os.Rename(temporary, path); err != nil {
 		return boolean(false), model.NewError(model.CodeIO, "原子保存登录启动文件失败", err)
 	}
+	temporary = ""
+	var syncErr error
+	if dir, openErr := os.Open(filepath.Dir(path)); openErr != nil {
+		syncErr = model.NewError(model.CodeIO, "打开登录启动目录同步失败", openErr)
+	} else if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
+		syncErr = model.NewError(model.CodeIO, "同步登录启动目录失败", err)
+	}
 	check, _, err = readPrivate(path, uid)
 	if err != nil || !bytes.Equal(check, data) {
-		return nil, model.NewError(model.CodeIO, "登录启动文件已替换，但读回无法确认", err)
+		return nil, errors.Join(model.NewError(model.CodeIO, "登录启动文件已替换，但读回无法确认", err), syncErr)
+	}
+	return boolean(true), syncErr
+}
+
+// removePrivateTarget 在确认目标身份未变后删除本功能私有登录任务文件并读回核验。
+func removePrivateTarget(path string, expected os.FileInfo) (*bool, error) {
+	if err := sameDestination(path, expected); err != nil {
+		return boolean(false), err
+	}
+	if err := os.Remove(path); err != nil {
+		return boolean(false), model.NewError(model.CodeIO, "删除本功能登录任务失败", err)
+	}
+	_, checkErr := os.Lstat(path)
+	if !errors.Is(checkErr, os.ErrNotExist) {
+		return nil, model.NewError(model.CodeIO, "任务已删除，但目标读回无法确认", checkErr)
 	}
 	return boolean(true), nil
 }

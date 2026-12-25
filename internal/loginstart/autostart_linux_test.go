@@ -5,6 +5,7 @@ package loginstart
 import (
 	"bytes"
 	"context"
+	"debug/buildinfo"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -284,12 +286,19 @@ func TestLinuxAutostartExecEscapingRoundTripAndPathsWithSpaces(t *testing.T) {
 		{`/home/alice/a$b\c"d%e/displaykvmd`, "-startup-profile", `/home/alice/100% dir/startup.json`},
 	}
 	for _, args := range cases {
-		encodedLine := encodeDesktopString(encodeDesktopExec(args))
-		decodedLine, err := decodeDesktopString(encodedLine)
+		rawExec, err := encodeXDGDesktopExec(args)
+		if err != nil {
+			t.Fatalf("Exec 编码失败 (%v): %v", args, err)
+		}
+		encodedLine, err := encodeXDGDesktopString(rawExec)
+		if err != nil {
+			t.Fatalf("desktop 字符串编码失败 (%v): %v", args, err)
+		}
+		decodedLine, err := decodeXDGDesktopString(encodedLine)
 		if err != nil {
 			t.Fatalf("desktop 字符串解码失败 (%v): %v", args, err)
 		}
-		got, err := decodeDesktopExec(decodedLine)
+		got, err := decodeXDGDesktopExec(decodedLine)
 		if err != nil || !reflect.DeepEqual(got, args) {
 			t.Fatalf("Exec 编解码不一致: want=%q got=%q err=%v", args, got, err)
 		}
@@ -360,5 +369,24 @@ func TestLinuxAutostartSaveProfileDoesNotCreateAutostartDir(t *testing.T) {
 	info, err := os.Stat(f.manager.profilePath())
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("startup.json 权限必须为 0600: info=%v err=%v", info, err)
+	}
+}
+
+func TestLinuxAutostartRejectsHardlinkWithoutBuildInfoAndEmptyGOOS(t *testing.T) {
+	f := newLinuxFixture(t, "")
+	if err := os.Link(f.app, filepath.Join(f.appDir, "displaykvm-alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.manager.validateLinuxApp(f.app, Desktop, false); model.CodeOf(err) != model.CodePermissionDenied {
+		t.Fatalf("Nlink != 1 必须在 !requireBuildInfo 时即被拒绝: code=%s err=%v", model.CodeOf(err), err)
+	}
+	emptyGOOS := &buildinfo.BuildInfo{
+		Path: "github.com/orzlee/displayKvm/desktop",
+		Settings: []debug.BuildSetting{
+			{Key: "GOARCH", Value: runtime.GOARCH},
+		},
+	}
+	if err := validateBinaryBuildInfo(emptyGOOS, "github.com/orzlee/displayKvm/desktop", "linux", runtime.GOARCH, "displaykvm"); model.CodeOf(err) != model.CodeInvalidConfig {
+		t.Fatalf("空 GOOS 必须被拒绝: code=%s err=%v", model.CodeOf(err), err)
 	}
 }

@@ -8,16 +8,15 @@ import (
 	"debug/pe"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"syscall"
-	"unicode/utf16"
 	"unsafe"
 
 	"github.com/orzlee/displayKvm/internal/controltools"
 	"github.com/orzlee/displayKvm/internal/model"
-	"github.com/orzlee/displayKvm/internal/settings"
+	"github.com/orzlee/displayKvm/internal/winsec"
 )
 
 const windowsRunPath = `Software\Microsoft\Windows\CurrentVersion\Run`
@@ -47,19 +46,61 @@ func (m *Manager) change(ctx context.Context, target Target, app string, enable 
 	return m.windowsRegistration().change(ctx, target, app, enable)
 }
 
-func (m *Manager) settingsLock() (io.Closer, error) {
-	if err := secureDirectory(filepath.Dir(m.profilePath()), m.env.UID, true, true); err != nil {
+func (m *Manager) settingsLock(ctx context.Context) (file io.Closer, result error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// 复用配置模块已有的Windows路径规范、私有锁目录和跨进程锁，不再建立
-	// 第二套锁协议。Writer只用于锁住档案路径，不把启动档案当完整业务文档保存。
-	store, err := settings.NewStore(settings.Options{Environment: func() (settings.Environment, error) {
-		return settings.Environment{ConfigDir: m.env.ConfigDir, UID: m.env.UID}, nil
-	}})
+	directory := filepath.Dir(m.profilePath())
+	directories, err := pinLoginWindowsDirectory(directory, true, true)
 	if err != nil {
 		return nil, err
 	}
-	return store.OpenWriter(context.Background(), m.profilePath())
+	var opened *os.File
+	defer func() {
+		result = errors.Join(result, closeLoginWindowsDirectories(directories))
+		if result != nil && opened != nil {
+			result = errors.Join(result, opened.Close())
+			file = nil
+		}
+	}()
+	sid, err := loginWindowsSID()
+	if err != nil {
+		return nil, err
+	}
+	attributes, release, err := loginWindowsSecurity(sid, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { result = errors.Join(result, release()) }()
+	lockPath := filepath.Join(directory, "startup.lock")
+	name, err := syscall.UTF16PtrFromString(lockPath)
+	if err != nil {
+		return nil, err
+	}
+	// 在已固定私有目录下独立锁定 startup.lock，避免 startup.json 异常连坐阻断 Disable/Enable(Desktop)；
+	// 显式传私有安全属性防止管理员令牌默认 Owner=Administrators 拒检，共享读写让并发句柄进入 LockFileEx。
+	handle, err := syscall.CreateFile(name, syscall.GENERIC_READ|syscall.GENERIC_WRITE|winsec.ReadControl, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE, attributes, syscall.OPEN_ALWAYS, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, loginWindowsFailure("无法安全打开Windows启动设置锁", err)
+	}
+	opened = os.NewFile(uintptr(handle), lockPath)
+	if err := checkLoginWindowsHandle(opened, sid, false, true); err != nil {
+		return nil, err
+	}
+	if err := winsec.TryLockFileExclusive(syscall.Handle(opened.Fd())); err != nil {
+		runtime.KeepAlive(opened)
+		return nil, model.NewError(model.CodeIO, "启动设置正被另一进程修改", err)
+	}
+	runtime.KeepAlive(opened)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stat, statErr := opened.Stat()
+	current, lstatErr := os.Lstat(lockPath)
+	if statErr != nil || lstatErr != nil || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(stat, current) {
+		return nil, model.NewError(model.CodePermissionDenied, "启动锁文件在加锁期间被替换", errors.Join(statErr, lstatErr))
+	}
+	return opened, nil
 }
 
 func (m *Manager) validateWindowsApp(app string, target Target, complete bool) (result error) {
@@ -94,29 +135,14 @@ func (m *Manager) validateWindowsApp(app string, target Target, complete bool) (
 		if imageErr != nil {
 			return errors.Join(model.NewError(model.CodeInvalidConfig, "同包程序必须是有效Windows PE文件："+program.name, imageErr), file.Close())
 		}
-		wantMachine := uint16(pe.IMAGE_FILE_MACHINE_AMD64)
-		if runtime.GOARCH == "arm64" {
-			wantMachine = pe.IMAGE_FILE_MACHINE_ARM64
-		} else if runtime.GOARCH == "386" {
-			wantMachine = pe.IMAGE_FILE_MACHINE_I386
-		}
-		if image.Machine != wantMachine || image.Characteristics&pe.IMAGE_FILE_DLL != 0 || image.Characteristics&pe.IMAGE_FILE_EXECUTABLE_IMAGE == 0 {
-			return errors.Join(model.NewError(model.CodeInvalidConfig, "同包程序架构或可执行类型不匹配："+program.name, nil), file.Close())
+		if err := validateWindowsPEHeader(image.FileHeader, runtime.GOARCH, program.name); err != nil {
+			return errors.Join(err, file.Close())
 		}
 		build, buildErr := buildinfo.Read(file)
 		if err := errors.Join(buildErr, file.Close()); err != nil {
 			return model.NewError(model.CodeInvalidConfig, "无法核实同包程序的真实Go入口："+program.name, err)
 		}
-		var goos, goarch string
-		for _, setting := range build.Settings {
-			switch setting.Key {
-			case "GOOS":
-				goos = setting.Value
-			case "GOARCH":
-				goarch = setting.Value
-			}
-		}
-		if err := program.validate(build.Path, goos, goarch, runtime.GOARCH); err != nil {
+		if err := validateBinaryBuildInfo(build, program.entry, "windows", runtime.GOARCH, program.name); err != nil {
 			return err
 		}
 	}
@@ -139,6 +165,7 @@ func openWindowsRun(write bool) (runKey, error) {
 		// 仅HKCU的两个本应用值；不枚举、不清理Run键，不写HKLM/RunOnce，
 		// 也不强制另一注册表架构视图而产生两份互不一致的登录项。
 		status, _, _ := proc.Call(uintptr(syscall.HKEY_CURRENT_USER), uintptr(unsafe.Pointer(path)), 0, 0, 0, syscall.KEY_QUERY_VALUE|syscall.KEY_SET_VALUE, 0, uintptr(unsafe.Pointer(&handle)), 0)
+		runtime.KeepAlive(path)
 		if status != 0 {
 			return nil, loginWindowsFailure("打开当前用户Run写入键失败", syscall.Errno(status))
 		}
@@ -163,29 +190,14 @@ func (key *windowsRunKey) Read(name string) (string, error) {
 	if kind != syscall.REG_SZ || size < 2 || size > maxStartupBytes || size%2 != 0 {
 		return "", model.NewError(model.CodePermissionDenied, "同名Run值不是本功能的明确REG_SZ命令", nil)
 	}
-	buffer := make([]uint16, size/2)
-	if err := syscall.RegQueryValueEx(key.handle, valueName, nil, &kind, (*byte)(unsafe.Pointer(&buffer[0])), &size); err != nil {
+	raw := make([]byte, size)
+	if err := syscall.RegQueryValueEx(key.handle, valueName, nil, &kind, &raw[0], &size); err != nil {
 		return "", loginWindowsFailure("读取本应用Run值失败", err)
 	}
-	if kind != syscall.REG_SZ || size < 2 || size%2 != 0 || int(size/2) > len(buffer) {
+	if kind != syscall.REG_SZ || int(size) > len(raw) {
 		return "", model.NewError(model.CodePermissionDenied, "Run值在读取期间改变类型或长度", nil)
 	}
-	buffer = buffer[:size/2]
-	if buffer[len(buffer)-1] != 0 {
-		return "", model.NewError(model.CodePermissionDenied, "Run值缺少字符串结束符", nil)
-	}
-	for _, character := range buffer[:len(buffer)-1] {
-		if character == 0 {
-			return "", model.NewError(model.CodePermissionDenied, "Run值包含隐藏的额外命令数据", nil)
-		}
-	}
-	command := syscall.UTF16ToString(buffer)
-	// 非法代理项不能在解码时静默变成替换字符，否则读回字符串看似相同，
-	// 实际注册表字节却可能属于另一条命令，破坏精确归属与写后核实。
-	if !slices.Equal(utf16.Encode([]rune(command)), buffer[:len(buffer)-1]) {
-		return "", model.NewError(model.CodePermissionDenied, "Run值包含无效UTF-16命令数据", nil)
-	}
-	return command, nil
+	return decodeWindowsRunUTF16(raw[:size])
 }
 
 func (key *windowsRunKey) Write(name, command string) error {
@@ -205,6 +217,8 @@ func (key *windowsRunKey) Write(name, command string) error {
 		return err
 	}
 	status, _, _ := proc.Call(uintptr(key.handle), uintptr(unsafe.Pointer(valueName)), 0, syscall.REG_SZ, uintptr(unsafe.Pointer(&value[0])), uintptr(len(value)*2))
+	runtime.KeepAlive(valueName)
+	runtime.KeepAlive(value)
 	if status != 0 {
 		return loginWindowsFailure("写入本应用Run值失败", syscall.Errno(status))
 	}
@@ -224,6 +238,7 @@ func (key *windowsRunKey) Delete(name string) error {
 		return err
 	}
 	status, _, _ := proc.Call(uintptr(key.handle), uintptr(unsafe.Pointer(valueName)))
+	runtime.KeepAlive(valueName)
 	if status != 0 && syscall.Errno(status) != syscall.ERROR_FILE_NOT_FOUND {
 		return loginWindowsFailure("删除本应用Run值失败", syscall.Errno(status))
 	}
@@ -236,5 +251,8 @@ func (key *windowsRunKey) Close() error {
 	}
 	handle := key.handle
 	key.handle = 0
-	return syscall.RegCloseKey(handle)
+	if err := syscall.RegCloseKey(handle); err != nil {
+		return loginWindowsFailure("关闭当前用户Run键失败", err)
+	}
+	return nil
 }
