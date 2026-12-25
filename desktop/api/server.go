@@ -527,7 +527,7 @@ func (s *Server) writeError(w http.ResponseWriter, fallbackStatus int, err error
 		resp.Code = model.CodeBackendUnavailable
 		resp.Retryable = true
 		status = http.StatusConflict
-	} else if status == 0 || (ae == nil && me != nil && me.Code != model.CodeInternal && me.Code != model.CodeIO && me.Code != model.CodeCanceled) {
+	} else if status == 0 || (status >= http.StatusInternalServerError && ae == nil && me != nil && me.Code != model.CodeInternal && me.Code != model.CodeIO && me.Code != model.CodeCanceled) {
 		// 仅在未指定兜底状态，或调用方传入兜底 5xx 但底层为非 CodeInternal/CodeIO/CodeCanceled 的结构化模型错误时，
 		// 由 statusForError 还原精确状态码（防止压扁客户端 4xx 或把 CodeIO 503 反向劣化为 500）。
 		status = statusForError(err)

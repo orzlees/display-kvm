@@ -54,6 +54,7 @@ type fakeClient struct {
 	hotReloadSeq     int
 	preparedData     map[model.RequestID]json.RawMessage
 	vcpGetErr        map[string]error
+	snapshotErr      error
 	inputTestErr     error
 	inputTestIgnore  bool
 	inputTestReqs    []model.ManagementInputTestRequest
@@ -158,6 +159,11 @@ func (f *fakeClient) Management(ctx context.Context, req model.ManagementRequest
 	switch req.Action {
 	case model.ManagementSnapshotAction:
 		f.mu.Lock()
+		if f.snapshotErr != nil {
+			err := f.snapshotErr
+			f.mu.Unlock()
+			return resp, err
+		}
 		var cfgBuf bytes.Buffer
 		_ = config.Encode(&cfgBuf, f.cfg)
 		rulesBytes, _ := json.Marshal(struct {
@@ -1125,5 +1131,47 @@ func TestWorkbenchSwitchConfirmAndSSE(t *testing.T) {
 	}
 	if !svc.Snapshot().Results[0].ManualConfirmed {
 		t.Fatal("expected manualConfirmed=true after confirm")
+	}
+}
+
+func TestWriteErrorPreservesExplicit4xxFallbackStatus(t *testing.T) {
+	srv, svc, fc, _, _, _ := newTestServer(t)
+
+	// 1. 409 fallback + *model.Error{Code: CodeNotFound} 必须保持 409，不能降级覆盖为 404。
+	fc.mu.Lock()
+	fc.devices = fc.devices[:1]
+	fc.mu.Unlock()
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("refresh failed: %v", err)
+	}
+	snap := svc.Snapshot()
+	switchRec := doJSON(t, srv, http.MethodPost, "/api/v1/switch", srv.Token(), map[string]any{
+		"kind": "group", "group_id": "desk", "target_id": "mac", "generation": snap.Generation,
+	})
+	if switchRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 preserved for CodeNotFound with 409 fallback, got %d: %s", switchRec.Code, switchRec.Body.String())
+	}
+	var switchErr api.ErrorResponse
+	if err := json.Unmarshal(switchRec.Body.Bytes(), &switchErr); err != nil {
+		t.Fatal(err)
+	}
+	if switchErr.Code != model.CodeNotFound {
+		t.Fatalf("expected code=%s, got %+v", model.CodeNotFound, switchErr)
+	}
+
+	// 2. 503 fallback + *model.Error{Code: CodeInvalidRequest} 仍应还原为 400。
+	fc.mu.Lock()
+	fc.snapshotErr = model.NewError(model.CodeInvalidRequest, "invalid snapshot request", nil)
+	fc.mu.Unlock()
+	rulesRec := doJSON(t, srv, http.MethodGet, "/api/v1/rules", "", nil)
+	if rulesRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 restored for CodeInvalidRequest with 503 fallback, got %d: %s", rulesRec.Code, rulesRec.Body.String())
+	}
+	var rulesErr api.ErrorResponse
+	if err := json.Unmarshal(rulesRec.Body.Bytes(), &rulesErr); err != nil {
+		t.Fatal(err)
+	}
+	if rulesErr.Code != model.CodeInvalidRequest {
+		t.Fatalf("expected code=%s, got %+v", model.CodeInvalidRequest, rulesErr)
 	}
 }
