@@ -385,15 +385,15 @@ func dispatchHostThemeChange(ctx context.Context, state ThemeState, onThemeChang
 
 func isTrayDaemonAction(kind string) bool {
 	switch kind {
-	case "start_daemon", "stop_daemon", "connect":
+	case "start_daemon", "stop_daemon", "connect", "refresh":
 		return true
 	default:
 		return false
 	}
 }
 
-// newTrayEntryActivator 构造托盘条目激活器，对 start_daemon/stop_daemon/connect
-// 施加非阻塞 atomic.Bool 单飞门禁，防止用户连点并发启停后台或重复连接。
+// newTrayEntryActivator 构造托盘条目激活器，对 start_daemon/stop_daemon/connect/refresh
+// 施加非阻塞 atomic.Bool 单飞门禁，防止用户连点并发启停后台、重复连接或连点刷新误报忙态弹窗。
 func newTrayEntryActivator(
 	ctx context.Context,
 	activate func(context.Context, tray.Entry) error,

@@ -313,8 +313,8 @@ func TestWindowLifecycleTraySingleFlightDropsDuplicateDaemonActions(t *testing.T
 		t.Fatal("首个 start_daemon 未启动")
 	}
 
-	// 在途阻塞期间，连点 start_daemon/stop_daemon/connect 必须立即被单飞门禁丢弃。
-	for _, dup := range []string{"start_daemon", "stop_daemon", "connect", "start_daemon"} {
+	// 在途阻塞期间，连点 start_daemon/stop_daemon/connect/refresh 必须立即被单飞门禁丢弃。
+	for _, dup := range []string{"start_daemon", "stop_daemon", "connect", "refresh", "start_daemon"} {
 		activate(tray.Entry{Kind: dup})
 	}
 
@@ -327,14 +327,63 @@ func TestWindowLifecycleTraySingleFlightDropsDuplicateDaemonActions(t *testing.T
 	}
 
 	if daemonCalls.Load() != 1 {
-		t.Fatalf("首调未结束前不得并发放行重复启停/连接：calls=%d", daemonCalls.Load())
+		t.Fatalf("首调未结束前不得并发放行重复启停/连接/刷新：calls=%d", daemonCalls.Load())
 	}
-	if logs.debugCount("忽略重复点击") < 4 {
+	if logs.debugCount("忽略重复点击") < 5 {
 		t.Fatalf("被单飞门禁丢弃的连点必须记录 slog.Debug：got=%d", logs.debugCount("忽略重复点击"))
 	}
 
-	// 释放首调后门禁自动解除，后续可再次执行并在报错时回调 onError 且不死锁门禁。
+	// 释放首调后门禁自动解除，验证 refresh 连点同样被单飞拦截且不误触发 onError 弹窗。
 	close(release)
+	refreshDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(refreshDeadline) {
+		activate(tray.Entry{Kind: "refresh"})
+		select {
+		case kind := <-started:
+			if kind != "refresh" {
+				t.Fatalf("释放后预期执行 refresh：got=%q", kind)
+			}
+			goto duringRefresh
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("首调结束后单飞门禁未释放，refresh 未执行")
+
+duringRefresh:
+	// release 已关闭，改用阻塞通道重测 refresh 连点场景：通过新激活器断言并发 refresh 零重入且零 onError。
+	refreshStarted := make(chan struct{}, 2)
+	refreshRelease := make(chan struct{})
+	var refreshCalls atomic.Int32
+	var refreshErrors atomic.Int32
+	activateRefresh := newTrayEntryActivator(
+		context.Background(),
+		func(_ context.Context, entry tray.Entry) error {
+			if entry.Kind == "refresh" {
+				refreshCalls.Add(1)
+				refreshStarted <- struct{}{}
+				<-refreshRelease
+			}
+			return nil
+		},
+		func(tray.Entry, error) {
+			refreshErrors.Add(1)
+		},
+	)
+	activateRefresh(tray.Entry{Kind: "refresh"})
+	select {
+	case <-refreshStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("首个 refresh 未启动")
+	}
+	for range 3 {
+		activateRefresh(tray.Entry{Kind: "refresh"})
+	}
+	close(refreshRelease)
+	if refreshCalls.Load() != 1 || refreshErrors.Load() != 0 {
+		t.Fatalf("并发 refresh 必须被单飞拦截且不得触发 onError：calls=%d errors=%d", refreshCalls.Load(), refreshErrors.Load())
+	}
+
+	// 继续验证失败返回后单飞门禁不泄漏锁。
 	failNext.Store(true)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -348,7 +397,7 @@ func TestWindowLifecycleTraySingleFlightDropsDuplicateDaemonActions(t *testing.T
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	t.Fatal("首调结束后单飞门禁未释放，stop_daemon 未执行")
+	t.Fatal("refresh 结束后单飞门禁未释放，stop_daemon 未执行")
 
 afterStop:
 	// 等待失败回调触发并确认下一次 connect 仍可执行（失败不泄漏锁）。

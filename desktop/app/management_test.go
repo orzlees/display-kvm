@@ -1073,6 +1073,41 @@ func TestManagementDeterministicRejectionKeepsConnectedAndNoOrphanCommit(t *test
 			}
 		})
 	}
+	// 负向：写操作 ApplyCommit / PrepareConfig 若后台返回 err == nil 但响应缺 Generation 等导致本地 Validate 失败，
+	// 不可被误判为确定性拒绝，必须置断连（Apply）并记录 CommitUnknown。
+	for _, action := range []model.ManagementAction{model.ManagementApplyCommit, model.ManagementPrepareConfig} {
+		t.Run(string(action)+"_InvalidResponseNotDeterministicRejection", func(t *testing.T) {
+			stub := &stubManagementClient{
+				cfgFn: func(int) (config.Config, error) { return cfg, nil },
+				managementFn: func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+					return model.ManagementResponse{}, nil // 缺 Generation，response.Validate() 返回 CodeInvalidRequest
+				},
+			}
+			svc := newConnectedStubService(t, stub)
+			req := model.ManagementRequest{
+				Action:             action,
+				ExpectedGeneration: "run-one",
+				CommitID:           "commit-run-one-badresp",
+			}
+			if action == model.ManagementPrepareConfig {
+				req.Data = json.RawMessage(`{"version":3}`)
+			}
+			_, err := svc.Management(context.Background(), req)
+			if model.CodeOf(err) != model.CodeInvalidRequest {
+				t.Fatalf("缺失 Generation 的伪成功回包应返回 CodeInvalidRequest，实际 %v", err)
+			}
+			svc.mu.Lock()
+			connected := svc.connected
+			commit := svc.managementCommit
+			svc.mu.Unlock()
+			if action == model.ManagementApplyCommit && connected {
+				t.Fatalf("ApplyCommit 收到非法回包后必须置断连，不可误判为确定性拒绝")
+			}
+			if commit == nil || commit.ID != "commit-run-one-badresp" || commit.Phase != model.CommitUnknown {
+				t.Fatalf("%s 收到非法回包后必须记录 CommitUnknown: %+v", action, commit)
+			}
+		})
+	}
 }
 
 func TestHotReloadSyncDeterministicRejectionAndCallerCancelBoundary(t *testing.T) {

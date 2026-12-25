@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/model"
@@ -854,6 +855,62 @@ func TestDaemonLauncherStartEarlyExitReportsBoundedStderr(t *testing.T) {
 
 		if err := launcher.Start(context.Background(), reconn); err != nil {
 			t.Fatalf("早退后终态 Reconnect 成功应返回 nil: %v", err)
+		}
+	})
+
+	t.Run("多字节UTF8跨越8KB截断边界不产生乱码", func(t *testing.T) {
+		// 3 字节中文字符重复后 8192 % 3 == 2，硬按字节切片必然在末尾留下 2 字节残缺码元。
+		zhStderr := strings.Repeat("错", daemonStderrMaxBytes/3+100)
+
+		buf := newBoundedStderrBuffer(daemonStderrMaxBytes)
+		// 模拟跨写边界：先写入前半段，再写入超出上限的后半段。
+		split := 100
+		if _, err := buf.Write([]byte(zhStderr[:split])); err != nil {
+			t.Fatalf("首次写入失败: %v", err)
+		}
+		if _, err := buf.Write([]byte(zhStderr[split:])); err != nil {
+			t.Fatalf("二次写入失败: %v", err)
+		}
+		gotBuf, gotTrunc := buf.Snapshot()
+		if !gotTrunc || len(gotBuf) > daemonStderrMaxBytes || !utf8.ValidString(gotBuf) || strings.ContainsRune(gotBuf, utf8.RuneError) {
+			t.Fatalf("boundedStderrBuffer 截断中文后必须保持合法 UTF-8: len=%d truncated=%v valid=%v", len(gotBuf), gotTrunc, utf8.ValidString(gotBuf))
+		}
+		if wantLen := (daemonStderrMaxBytes / 3) * 3; len(gotBuf) != wantLen {
+			t.Fatalf("截断后应回退至完整字符边界: got=%d want=%d", len(gotBuf), wantLen)
+		}
+
+		// 经 Start + formatDaemonEarlyExitError 端到端验证。
+		launcher, _ := setup(t)
+		reconn := &fakeReconnector{failCount: 100}
+		launcher.spawnWithExit = func(_, _ string, onExit func(daemonExitEvent)) error {
+			go func() {
+				time.Sleep(15 * time.Millisecond)
+				onExit(daemonExitEvent{
+					pid:       5150,
+					err:       errors.New("exit status 2"),
+					stderr:    zhStderr,
+					truncated: false,
+				})
+			}()
+			return nil
+		}
+		err := launcher.Start(context.Background(), reconn)
+		if model.CodeOf(err) != model.CodeDaemonUnavailable {
+			t.Fatalf("早退应返回 CodeDaemonUnavailable: %v", err)
+		}
+		msg := err.Error()
+		if !utf8.ValidString(msg) || strings.ContainsRune(msg, utf8.RuneError) {
+			t.Fatalf("早退错误消息含非法 UTF-8 或替换符: valid=%v", utf8.ValidString(msg))
+		}
+		if !strings.Contains(msg, "已截断至 8KB") {
+			t.Fatalf("早退错误应包含截断提示: %q", msg)
+		}
+
+		// 前部既有非法字节不得因尾部截断回退而被误删。
+		mixed := "\xff" + strings.Repeat("a", daemonStderrMaxBytes-3) + "中"
+		trimmed := trimIncompleteTrailingUTF8(mixed[:daemonStderrMaxBytes])
+		if len(trimmed) != daemonStderrMaxBytes-2 || !strings.HasPrefix(trimmed, "\xffaaa") {
+			t.Fatalf("trimIncompleteTrailingUTF8 应仅剥离尾部残缺码元: len=%d", len(trimmed))
 		}
 	})
 }

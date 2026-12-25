@@ -63,6 +63,9 @@ func (s *Service) Management(ctx context.Context, request model.ManagementReques
 	defer cancel()
 	defer stop()
 	response, err := client.Management(bounded, request)
+	// 先基于后台调用本身返回的错误判定确定性拒绝；若 err == nil 但本地 response.Validate() 失败，
+	// 说明请求已发出且回包契约非法，不得按“执行前确定性拒单”跳过断连与 CommitUnknown 保护。
+	daemonRejected := err != nil && isDeterministicDaemonRejection(err)
 	if err == nil {
 		err = response.Validate()
 	}
@@ -75,8 +78,8 @@ func (s *Service) Management(ctx context.Context, request model.ManagementReques
 	if err != nil {
 		s.message, s.messageError = messageForError(err), err
 		// 确定性业务拒绝表明后台在执行前已明确拒单，保持当前连接在线且不写入孤儿 CommitUnknown；
-		// 真实传输/超时/未决错误及调用方取消（写操作可能已发帧）仍须记录 CommitUnknown 并在 Apply 时置断连。
-		if !isDeterministicDaemonRejection(err) {
+		// 真实传输/超时/未决错误、调用方取消及回包契约非法仍须记录 CommitUnknown 并在 Apply 时置断连。
+		if !daemonRejected {
 			if request.Action == model.ManagementApplyCommit || request.Action == model.ManagementPrepareConfig || request.Action == model.ManagementPrepareRules || request.Action == model.ManagementPrepareCalibration || request.Action == model.ManagementPrepareSchedules {
 				s.managementCommit = &model.CommitStatus{ID: request.CommitID, Kind: request.Action, Phase: model.CommitUnknown, PreparedGeneration: request.ExpectedGeneration}
 				if request.Action == model.ManagementApplyCommit {

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	coreclient "github.com/orzlee/displayKvm/internal/client"
 	"github.com/orzlee/displayKvm/internal/loginstart"
@@ -435,8 +436,10 @@ func formatDaemonEarlyExitError(ev daemonExitEvent, reconnectErr error) error {
 	stderr := strings.TrimSpace(ev.stderr)
 	truncated := ev.truncated
 	if len(stderr) > daemonStderrMaxBytes {
-		stderr = strings.TrimSpace(stderr[:daemonStderrMaxBytes])
+		stderr = strings.TrimSpace(trimIncompleteTrailingUTF8(stderr[:daemonStderrMaxBytes]))
 		truncated = true
+	} else if truncated {
+		stderr = strings.TrimSpace(trimIncompleteTrailingUTF8(stderr))
 	}
 	cause := ev.err
 	if cause == nil {
@@ -607,10 +610,28 @@ func (b *boundedStderrBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// trimIncompleteTrailingUTF8 剥离按字节上限截断后尾部残留的不完整 UTF-8 码元，
+// 防止多字节字符（如中文）跨越 8KB 边界被硬切产生替换符 \ufffd，同时保留前部原有诊断文本。
+func trimIncompleteTrailingUTF8(s string) string {
+	for i := len(s) - 1; i >= 0 && len(s)-i < utf8.UTFMax; i-- {
+		if utf8.RuneStart(s[i]) {
+			if !utf8.FullRuneInString(s[i:]) {
+				return s[:i]
+			}
+			break
+		}
+	}
+	return s
+}
+
 func (b *boundedStderrBuffer) Snapshot() (string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return strings.TrimSpace(b.buf.String()), b.truncated
+	text := b.buf.String()
+	if b.truncated {
+		text = trimIncompleteTrailingUTF8(text)
+	}
+	return strings.TrimSpace(text), b.truncated
 }
 
 func spawnDetachedDaemon(binary, settingsPath string) error {
