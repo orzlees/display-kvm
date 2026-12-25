@@ -348,8 +348,11 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
 
     const { container } = render(<App initialPage="hotkeys" />);
 
+    // 懒加载首帧挂载时 Add Hotkey 按钮处于 disabled，需等待加载完成后再点击
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Add Hotkey' })).toBeTruthy();
+      const addBtn = screen.getByRole('button', { name: 'Add Hotkey' }) as HTMLButtonElement;
+      expect(addBtn.disabled).toBe(false);
+      expect(screen.getAllByRole('switch').length).toBeGreaterThan(0);
     });
 
     // 新增一条未保存热键，使草稿变脏
@@ -379,8 +382,11 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
 
     // 3. 切回 Hotkeys，修改现有热键（切换启用开关），通过「保存并离开」提交并跳转
     fireEvent.click(navButton('hotkeys'));
+    // 切回 Hotkeys 时同样需等待热键列表加载完成且按钮解除禁用
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Add Hotkey' })).toBeTruthy();
+      const addBtn = screen.getByRole('button', { name: 'Add Hotkey' }) as HTMLButtonElement;
+      expect(addBtn.disabled).toBe(false);
+      expect(screen.getAllByRole('switch').length).toBeGreaterThan(0);
     });
     const switches = screen.getAllByRole('switch');
     fireEvent.click(switches[0]);
