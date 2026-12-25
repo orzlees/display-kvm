@@ -20,6 +20,9 @@ var (
 	pInterfaceDetail   = setupapi.NewProc("SetupDiGetDeviceInterfaceDetailW")
 	pDeviceProperty    = setupapi.NewProc("SetupDiGetDeviceRegistryPropertyW")
 	pDestroyDeviceList = setupapi.NewProc("SetupDiDestroyDeviceInfoList")
+
+	// errSkipUSBDevice 隔离单设备缺失硬件属性或非标准虚拟接口，避免拖垮整机枚举。
+	errSkipUSBDevice = errors.New("skip unsupported or vanished Windows USB device")
 )
 
 type deviceInterfaceData struct {
@@ -68,9 +71,9 @@ func enumerateUSB(ctx context.Context) (devices []model.USBDevice, retErr error)
 		}
 		device, err := readUSBDevice(list, &data)
 		if err != nil {
-			// 枚举列表创建后设备仍可能被拔出。只把明确的PnP“设备已消失”
-			// 视为正常竞争；权限、属性损坏和其他IO错误必须使扫描失败。
-			if errors.Is(err, syscall.Errno(0xe000020b)) || errors.Is(err, syscall.Errno(1167)) || errors.Is(err, syscall.Errno(433)) {
+			// 枚举列表创建后设备仍可能被拔出，或存在缺硬件ID/非标准虚拟接口。
+			// 仅跳过明确的隔离哨兵及PnP“设备已消失”；权限、属性损坏和其他IO错误必须使扫描失败。
+			if errors.Is(err, errSkipUSBDevice) || errors.Is(err, syscall.Errno(0xe000020b)) || errors.Is(err, syscall.Errno(1167)) || errors.Is(err, syscall.Errno(433)) {
 				continue
 			}
 			return nil, err
@@ -123,13 +126,16 @@ func readUSBDevice(list uintptr, data *deviceInterfaceData) (model.USBDevice, er
 			return model.USBDevice{VendorID: vid, ProductID: pid, Path: path}, nil
 		}
 	}
-	return model.USBDevice{}, model.NewError(model.CodeIO, "Windows USB硬件属性没有有效VID/PID，不能构造可信设备身份", nil)
+	return model.USBDevice{}, errSkipUSBDevice
 }
 
 func readHardwareIDs(list uintptr, info *deviceInfoData) ([]string, error) {
 	var size, registryType uint32
 	ok, _, err := pDeviceProperty.Call(list, uintptr(unsafe.Pointer(info)), 1, uintptr(unsafe.Pointer(&registryType)), 0, 0, uintptr(unsafe.Pointer(&size))) // SPDRP_HARDWAREID
 	if ok != 0 || !errors.Is(err, syscall.Errno(122)) {
+		if ok == 0 && (errors.Is(err, syscall.Errno(13)) || errors.Is(err, syscall.Errno(1168))) { // ERROR_INVALID_DATA / ERROR_NOT_FOUND
+			return nil, errSkipUSBDevice
+		}
 		return nil, winError("SetupDiGetDeviceRegistryPropertyW查询长度", err)
 	}
 	if size < 4 || size > maxNativeBuffer || size%2 != 0 {
@@ -138,6 +144,9 @@ func readHardwareIDs(list uintptr, info *deviceInfoData) ([]string, error) {
 	buffer := make([]byte, int(size))
 	ok, _, err = pDeviceProperty.Call(list, uintptr(unsafe.Pointer(info)), 1, uintptr(unsafe.Pointer(&registryType)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)), uintptr(unsafe.Pointer(&size)))
 	if ok == 0 {
+		if errors.Is(err, syscall.Errno(13)) || errors.Is(err, syscall.Errno(1168)) { // ERROR_INVALID_DATA / ERROR_NOT_FOUND
+			return nil, errSkipUSBDevice
+		}
 		return nil, winError("SetupDiGetDeviceRegistryPropertyW读取硬件ID", err)
 	}
 	if registryType != 7 || size < 4 || size > uint32(len(buffer)) || size%2 != 0 { // REG_MULTI_SZ

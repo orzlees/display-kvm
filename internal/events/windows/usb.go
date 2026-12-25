@@ -113,6 +113,32 @@ func usbChanges(before, after []model.USBDevice) []usbChange {
 	return result
 }
 
+// preserveUSBPaths仅在在线设备路径大小写无关键匹配且VID/PID/Serial未变时，
+// 沿用首次发布的prev.Path字面量，防止后续拔出事件与状态表精确==匹配失配。
+// 同一路径身份变化或新插入设备保留当次已发布的cur.Path字面量。
+func preserveUSBPaths(previous, current []model.USBDevice) []model.USBDevice {
+	if len(previous) == 0 || len(current) == 0 {
+		return current
+	}
+	prevByKey := make(map[string]model.USBDevice, len(previous))
+	for _, device := range previous {
+		prevByKey[strings.ToLower(device.Path)] = device
+	}
+	result := make([]model.USBDevice, len(current))
+	copy(result, current)
+	for i := range result {
+		prev, ok := prevByKey[strings.ToLower(result[i].Path)]
+		if ok &&
+			strings.EqualFold(prev.Path, result[i].Path) &&
+			prev.VendorID == result[i].VendorID &&
+			prev.ProductID == result[i].ProductID &&
+			prev.Serial == result[i].Serial {
+			result[i].Path = prev.Path
+		}
+	}
+	return result
+}
+
 // 只解析SetupAPI的SPDRP_HARDWAREID标准USB标记，设备接口路径是系统不透明值，
 // 即使其中看似包含VID/PID或末尾端口字段，也不能据此推导序列号或硬件身份。
 func parseHardwareID(text string) (uint16, uint16, bool) {

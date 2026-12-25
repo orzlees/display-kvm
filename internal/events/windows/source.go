@@ -115,10 +115,10 @@ func (s *Source) Capabilities(ctx context.Context) ([]model.EventCapability, err
 		return boundary
 	}
 	return []model.EventCapability{
-		{Kind: model.EventUSBAdded, Available: available, Reason: reason("提供VID/PID和不透明路径，序列号未知；启动状态由Snapshot提供，极短暂插拔可能在存在状态扫描间合并"), FilterFields: []string{"usb.vendor_id", "usb.product_id", "usb.path"}},
-		{Kind: model.EventUSBRemoved, Available: available, Reason: reason("按设备路径对账移除；不依赖非唯一VID/PID或缺失序列号"), FilterFields: []string{"usb.vendor_id", "usb.product_id", "usb.path"}},
-		{Kind: model.EventSessionStarted, Available: available, Reason: reason("仅当前登录用户会话的真实登录；不将解锁、控制台或远程连接变化当作登录，不覆盖登录前运行")},
-		{Kind: model.EventResume, Available: available, Reason: reason("仅PBT_APMRESUMEAUTOMATIC低功耗恢复；不提供显示变化事件；实际注册失败由Run返回")},
+		{Kind: model.EventUSBAdded, Available: available, Reason: reason("提供VID/PID和不透明路径，序列号未知；启动状态由Snapshot提供，极短暂插拔可能在存在状态扫描间合并"), FilterFields: []string{"source", "usb.vendor_id", "usb.product_id", "usb.path"}},
+		{Kind: model.EventUSBRemoved, Available: available, Reason: reason("按设备路径对账移除；不依赖非唯一VID/PID或缺失序列号"), FilterFields: []string{"source", "usb.vendor_id", "usb.product_id", "usb.path"}},
+		{Kind: model.EventSessionStarted, Available: available, Reason: reason("仅当前登录用户会话的真实登录；不将解锁、控制台或远程连接变化当作登录，不覆盖登录前运行"), FilterFields: []string{"source"}},
+		{Kind: model.EventResume, Available: available, Reason: reason("仅PBT_APMRESUMEAUTOMATIC低功耗恢复；不提供显示变化事件；实际注册失败由Run返回"), FilterFields: []string{"source"}},
 		{Kind: model.EventCustom, Reason: "Windows系统订阅不提供自定义事件，应使用独立自定义来源"},
 		{Kind: model.EventTimer, Reason: "Windows系统订阅不提供定时事件，应使用独立定时来源"},
 	}, nil
@@ -314,6 +314,8 @@ func (s *Source) apply(ctx context.Context, watch subscription, out chan<- model
 					return err
 				}
 			}
+			// 仅在在线设备身份未变时沿用首次发布的Path字面量，避免大小写变化击穿精确匹配。
+			next.USBDevices = preserveUSBPaths(state.USBDevices, next.USBDevices)
 		}
 		*state = next
 	case noticeLogin:

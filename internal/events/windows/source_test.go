@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orzlee/displayKvm/internal/automation"
+	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -444,10 +446,20 @@ func TestCapabilitiesAndUnsupportedPlatform(t *testing.T) {
 			}
 		}
 	}
-	caps[0].FilterFields[0] = "mutated"
+	for i := 0; i < 4; i++ {
+		if len(caps[i].FilterFields) == 0 || caps[i].FilterFields[0] != "source" {
+			t.Fatalf("可用事件 %s 缺少source筛选字段: %+v", caps[i].Kind, caps[i])
+		}
+		caps[i].FilterFields[0] = "mutated"
+	}
 	again, err := s.Capabilities(context.Background())
-	if err != nil || again[0].FilterFields[0] != "usb.vendor_id" {
-		t.Fatal("能力目录泄漏了共享切片")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if len(again[i].FilterFields) == 0 || again[i].FilterFields[0] != "source" {
+			t.Fatalf("能力目录泄漏了共享切片: %+v", again[i])
+		}
 	}
 	probeErr := model.NewError(model.CodePermissionDenied, "denied", nil)
 	failed := newSource(&testPlatform{probeErr: probeErr}, nil)
@@ -474,5 +486,211 @@ func TestCapabilitiesAndUnsupportedPlatform(t *testing.T) {
 		if err := s.Run(context.Background(), make(chan model.Event)); model.CodeOf(err) != model.CodeBackendUnavailable {
 			t.Fatalf("非Windows缺少明确错误: %v", err)
 		}
+	}
+}
+
+func TestCapabilitiesAlignWithAutomationValidateRules(t *testing.T) {
+	s := newSource(&testPlatform{sub: testSub(baseline())}, nil)
+	caps, err := s.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKind := make(map[model.EventKind]model.EventCapability, len(caps))
+	for _, cap := range caps {
+		byKind[cap.Kind] = cap
+	}
+	wantFields := map[model.EventKind][]string{
+		model.EventUSBAdded:       {"source", "usb.vendor_id", "usb.product_id", "usb.path"},
+		model.EventUSBRemoved:     {"source", "usb.vendor_id", "usb.product_id", "usb.path"},
+		model.EventSessionStarted: {"source"},
+		model.EventResume:         {"source"},
+	}
+	for kind, want := range wantFields {
+		got, ok := byKind[kind]
+		if !ok || !got.Available || !reflect.DeepEqual(got.FilterFields, want) {
+			t.Fatalf("事件 %s 筛选字段与跨包契约不一致: got=%+v want=%v", kind, got, want)
+		}
+	}
+	cfg := config.Config{
+		Version:      config.CurrentVersion,
+		Displays:     []model.Display{{ID: "main", Name: "主屏"}},
+		InputSchemes: []model.InputScheme{{ID: "dp", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 15}},
+		Targets:      []model.Target{{ID: "pc", Inputs: []model.TargetInput{{DisplayID: "main", SchemeID: "dp"}}}},
+	}
+	vid, pid := uint16(0x1234), uint16(0x5678)
+	rules := []automation.Rule{
+		{
+			ID: "usb-add", Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventUSBAdded,
+				Source: "windows",
+				USB:    &automation.USBMatch{VendorID: &vid, ProductID: &pid, Path: `\\?\usb#vid_1234&pid_5678#port`},
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+		{
+			ID: "usb-rm", Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventUSBRemoved,
+				Source: "windows",
+				USB:    &automation.USBMatch{VendorID: &vid, ProductID: &pid, Path: `\\?\usb#vid_1234&pid_5678#port`},
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+		{
+			ID: "session-start", Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventSessionStarted,
+				Source: "windows",
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+		{
+			ID: "resume", Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventResume,
+				Source: "windows",
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+	}
+	if err := automation.ValidateRules(cfg, rules); err != nil {
+		t.Fatalf("按 Windows FilterFields 构造的规则未通过校验: %v", err)
+	}
+	for _, rule := range rules {
+		cap := byKind[rule.When.Kind]
+		allowed := make(map[string]bool, len(cap.FilterFields))
+		for _, field := range cap.FilterFields {
+			allowed[field] = true
+		}
+		if allowed["usb.serial"] {
+			t.Fatalf("事件 %s 不得声明 usb.serial", rule.When.Kind)
+		}
+		var used []string
+		if rule.When.Source != "" {
+			used = append(used, "source")
+		}
+		if rule.When.Name != "" {
+			used = append(used, "name")
+		}
+		if usb := rule.When.USB; usb != nil {
+			if usb.VendorID != nil {
+				used = append(used, "usb.vendor_id")
+			}
+			if usb.ProductID != nil {
+				used = append(used, "usb.product_id")
+			}
+			if usb.Serial != "" {
+				used = append(used, "usb.serial")
+			}
+			if usb.Path != "" {
+				used = append(used, "usb.path")
+			}
+		}
+		for key := range rule.When.Attributes {
+			used = append(used, "attributes."+key)
+		}
+		for _, field := range used {
+			if !allowed[field] {
+				t.Fatalf("规则 %s 使用字段 %s 未包含在能力 FilterFields=%v 中", rule.ID, field, cap.FilterFields)
+			}
+		}
+	}
+}
+
+func TestUSBPathCasePreservedAcrossScansAndRemoval(t *testing.T) {
+	initialA := model.USBDevice{VendorID: 1, ProductID: 2, Path: "OPAQUE-A"}
+	lowerA := model.USBDevice{VendorID: 1, ProductID: 2, Path: "opaque-a"}
+	initialB := model.USBDevice{VendorID: 3, ProductID: 4, Path: "MIXED-Case-B"}
+	lowerB := model.USBDevice{VendorID: 3, ProductID: 4, Path: "mixed-case-b"}
+	replacedB := model.USBDevice{VendorID: 3, ProductID: 5, Path: "mixed-case-b"}
+
+	sub := testSub(baseline(initialA))
+	scans := make(chan Snapshot, 6)
+	scans <- baseline(initialA)
+	scans <- baseline(lowerA)
+	scans <- baseline(lowerA, initialB)
+	scans <- baseline(model.USBDevice{VendorID: 1, ProductID: 2, Path: "Opaque-A"}, lowerB)
+	scans <- baseline(replacedB)
+	scans <- baseline()
+	sub.scan = func(ctx context.Context) (Snapshot, error) {
+		select {
+		case snapshot := <-scans:
+			return snapshot, nil
+		case <-ctx.Done():
+			return Snapshot{}, ctx.Err()
+		}
+	}
+	s, cancel, result, out := startTestSource(t, sub)
+	snap := awaitSnapshot(t, s)
+	if len(snap.USBDevices) != 1 || snap.USBDevices[0].Path != "OPAQUE-A" {
+		t.Fatalf("启动基线路径不符合预期: %+v", snap)
+	}
+
+	// 大小写抖动不得产生伪插拔事件。
+	sub.push(notification{kind: noticeUSB, observedAt: time.Unix(101, 0)})
+	sub.push(notification{kind: noticeResume, observedAt: time.Unix(102, 0)})
+	if event := nextEvent(t, out); event.Kind != model.EventResume {
+		t.Fatalf("路径大小写变化产生了伪插拔事件: %+v", event)
+	}
+
+	// 新增设备B（首次字面量为 MIXED-Case-B）。
+	sub.push(notification{kind: noticeUSB, observedAt: time.Unix(103, 0)})
+	addedB := nextEvent(t, out)
+	if addedB.Kind != model.EventUSBAdded || *addedB.USB != initialB {
+		t.Fatalf("新增设备B字面量错误: %+v", addedB)
+	}
+
+	// 再次仅改变大小写，不得产生伪插拔事件。
+	sub.push(notification{kind: noticeUSB, observedAt: time.Unix(104, 0)})
+	sub.push(notification{kind: noticeResume, observedAt: time.Unix(105, 0)})
+	if event := nextEvent(t, out); event.Kind != model.EventResume {
+		t.Fatalf("二次路径大小写变化产生了伪插拔事件: %+v", event)
+	}
+
+	// 移除A，并将同路径B替换为新PID（usbChanges按小写路径排序，故B先于A输出）：
+	// A和旧B拔出须保持首次发布字面量；新B插入须保留当次字面量。
+	sub.push(notification{kind: noticeUSB, observedAt: time.Unix(106, 0)})
+	rmB := nextEvent(t, out)
+	rmA := nextEvent(t, out)
+	addNewB := nextEvent(t, out)
+	if rmB.Kind != model.EventUSBRemoved || *rmB.USB != initialB {
+		t.Fatalf("旧设备B拔出路径未保持首次字面量: %+v usb=%+v", rmB, rmB.USB)
+	}
+	if rmA.Kind != model.EventUSBRemoved || *rmA.USB != initialA {
+		t.Fatalf("设备A拔出路径未保持首次字面量: %+v usb=%+v", rmA, rmA.USB)
+	}
+	if addNewB.Kind != model.EventUSBAdded || *addNewB.USB != replacedB {
+		t.Fatalf("身份变化后的设备B未保留当次发布字面量: %+v usb=%+v", addNewB, addNewB.USB)
+	}
+
+	// 移除新B，须与上一步已发布的 replacedB 字面量完全一致。
+	sub.push(notification{kind: noticeUSB, observedAt: time.Unix(107, 0)})
+	rmNewB := nextEvent(t, out)
+	if rmNewB.Kind != model.EventUSBRemoved || *rmNewB.USB != replacedB {
+		t.Fatalf("新设备B拔出路径未匹配其发布字面量: %+v usb=%+v", rmNewB, rmNewB.USB)
+	}
+
+	cancel()
+	awaitRun(t, result)
+}
+
+func TestPreserveUSBPathsEdgeCases(t *testing.T) {
+	if got := preserveUSBPaths(nil, []model.USBDevice{{VendorID: 1, Path: "a"}}); got[0].Path != "a" {
+		t.Fatalf("空previous应原样返回current: %+v", got)
+	}
+	if got := preserveUSBPaths([]model.USBDevice{{VendorID: 1, Path: "A"}}, nil); got != nil {
+		t.Fatalf("空current应原样返回: %+v", got)
+	}
+	// 相同路径、相同身份保留prev.Path。
+	prev := []model.USBDevice{{VendorID: 1, ProductID: 2, Serial: "S", Path: "OPAQUE-A"}}
+	cur := []model.USBDevice{{VendorID: 1, ProductID: 2, Serial: "S", Path: "opaque-a"}}
+	if got := preserveUSBPaths(prev, cur); got[0].Path != "OPAQUE-A" {
+		t.Fatalf("身份未变时应保留prev.Path: %+v", got)
+	}
+	// 相同路径、Serial不同则保留cur.Path。
+	curDiffSerial := []model.USBDevice{{VendorID: 1, ProductID: 2, Serial: "S2", Path: "opaque-a"}}
+	if got := preserveUSBPaths(prev, curDiffSerial); got[0].Path != "opaque-a" {
+		t.Fatalf("Serial变化时应保留cur.Path: %+v", got)
 	}
 }
