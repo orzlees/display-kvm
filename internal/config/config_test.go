@@ -3,6 +3,7 @@ package config_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -13,7 +14,7 @@ import (
 )
 
 func TestManagementLegacyConfigurationAndOptionalMetadata(t *testing.T) {
-	TestMigrationPreservesPerDisplayProtocolAndCalibration(t)
+	assertMigrationPreservesPerDisplayProtocolAndCalibration(t)
 	cfg, err := config.Load(strings.NewReader(validConfig))
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +125,8 @@ func TestConfigRejectsInvalidReferencesAndDuplicateIdentifiers(t *testing.T) {
 	}
 }
 
-func TestMigrationPreservesPerDisplayProtocolAndCalibration(t *testing.T) {
+func assertMigrationPreservesPerDisplayProtocolAndCalibration(t *testing.T) {
+	t.Helper()
 	// v1是本契约定义的兼容输入格式，不代表项目曾发布或存在真实旧配置。
 	legacy := `{
       "version":1,
@@ -159,6 +161,10 @@ func TestMigrationPreservesPerDisplayProtocolAndCalibration(t *testing.T) {
 	if _, err := config.Load(strings.NewReader(strings.Replace(legacy, `"lg_input_alt"`, `"future"`, 1))); model.CodeOf(err) != model.CodeUnsupportedProtocol {
 		t.Fatalf("迁移不能默默改写未知厂商协议：%v", err)
 	}
+}
+
+func TestMigrationPreservesPerDisplayProtocolAndCalibration(t *testing.T) {
+	assertMigrationPreservesPerDisplayProtocolAndCalibration(t)
 }
 
 func TestLoadRejectsUnsupportedMalformedOrOversizedConfiguration(t *testing.T) {
@@ -209,5 +215,146 @@ func TestConfigurationIOErrorsAreNotSilentlyIgnored(t *testing.T) {
 	cfg.Targets[0].Inputs[0].SchemeID = "missing"
 	if err := config.Encode(&untouched, cfg); err == nil || untouched.Len() != 0 {
 		t.Fatal("必须在写入任何字节前拒绝非法配置")
+	}
+}
+
+func makeBoundedConfig(displays, schemes, targets, groups, calibrations int) config.Config {
+	confirmed := time.Now().UTC()
+	cfg := config.Config{
+		Version:      config.CurrentVersion,
+		Displays:     make([]model.Display, displays),
+		InputSchemes: make([]model.InputScheme, schemes),
+		Targets:      make([]model.Target, targets),
+		Groups:       make([]model.Group, groups),
+		Calibrations: make([]config.CalibrationMetadata, calibrations),
+	}
+	for i := range cfg.Displays {
+		cfg.Displays[i] = model.Display{
+			ID:   model.DisplayID(fmt.Sprintf("display-%d", i)),
+			Name: fmt.Sprintf("屏 %d", i),
+		}
+	}
+	for i := range cfg.InputSchemes {
+		cfg.InputSchemes[i] = model.InputScheme{
+			ID:       model.SchemeID(fmt.Sprintf("scheme-%d", i)),
+			Protocol: model.ProtocolVCP,
+			VCPCode:  0x60,
+			Value:    17,
+		}
+	}
+	for i := range cfg.Targets {
+		cfg.Targets[i] = model.Target{
+			ID:   model.TargetID(fmt.Sprintf("target-%d", i)),
+			Name: fmt.Sprintf("目标 %d", i),
+			Inputs: []model.TargetInput{{
+				DisplayID: cfg.Displays[0].ID,
+				SchemeID:  cfg.InputSchemes[0].ID,
+			}},
+		}
+	}
+	for i := range cfg.Groups {
+		cfg.Groups[i] = model.Group{
+			ID:         model.GroupID(fmt.Sprintf("group-%d", i)),
+			Name:       fmt.Sprintf("分组 %d", i),
+			DisplayIDs: []model.DisplayID{cfg.Displays[0].ID},
+		}
+	}
+	for i := range cfg.Calibrations {
+		cfg.Calibrations[i] = config.CalibrationMetadata{
+			DisplayID:   cfg.Displays[i%displays].ID,
+			TargetID:    cfg.Targets[i/displays].ID,
+			PortName:    "HDMI 1",
+			Scheme:      cfg.InputSchemes[0],
+			Basis:       "manual",
+			ConfirmedAt: &confirmed,
+		}
+	}
+	return cfg
+}
+
+func TestConfigCapacityLimits(t *testing.T) {
+	// 与任务 01 导出的 model.MaxDisplays = 64 保持等值契约断言。
+	const wantMaxDisplays = 64
+	const wantMaxSchemes = 256
+	const wantMaxTargets = 256
+	const wantMaxGroups = 256
+	const wantMaxCalibrations = 1024
+
+	cases := []struct {
+		name  string
+		field string
+		build func(over bool) config.Config
+	}{
+		{
+			name:  "displays maxDisplays==64",
+			field: "displays",
+			build: func(over bool) config.Config {
+				n := wantMaxDisplays
+				if over {
+					n++
+				}
+				return makeBoundedConfig(n, 1, 1, 1, 0)
+			},
+		},
+		{
+			name:  "input_schemes 256",
+			field: "input_schemes",
+			build: func(over bool) config.Config {
+				n := wantMaxSchemes
+				if over {
+					n++
+				}
+				return makeBoundedConfig(1, n, 1, 1, 0)
+			},
+		},
+		{
+			name:  "targets 256",
+			field: "targets",
+			build: func(over bool) config.Config {
+				n := wantMaxTargets
+				if over {
+					n++
+				}
+				return makeBoundedConfig(1, 1, n, 1, 0)
+			},
+		},
+		{
+			name:  "groups 256",
+			field: "groups",
+			build: func(over bool) config.Config {
+				n := wantMaxGroups
+				if over {
+					n++
+				}
+				return makeBoundedConfig(1, 1, 1, n, 0)
+			},
+		},
+		{
+			name:  "calibrations 1024",
+			field: "calibrations",
+			build: func(over bool) config.Config {
+				n := wantMaxCalibrations
+				if over {
+					n++
+				}
+				return makeBoundedConfig(wantMaxDisplays, 1, 17, 1, n)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.build(false).Validate(); err != nil {
+				t.Fatalf("恰好达到上限应放行：%v", err)
+			}
+			err := tc.build(true).Validate()
+			if model.CodeOf(err) != model.CodeInvalidConfig {
+				t.Fatalf("超限+1 应返回 %s，得到：%v", model.CodeInvalidConfig, err)
+			}
+			var modelErr *model.Error
+			if !errors.As(err, &modelErr) || modelErr.Field != tc.field {
+				t.Fatalf("超限错误字段应为 %q，得到：%v", tc.field, err)
+			}
+		})
 	}
 }

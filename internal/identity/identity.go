@@ -10,6 +10,12 @@ import (
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
+const (
+	// maxDisplays 与 model.MaxDisplays 保持等值，避免步 1 并行任务产生跨包新增符号编译依赖。
+	maxDisplays = 64
+	maxDevices  = 128
+)
+
 // Resolution保留每个已配置显示器的结果。只有Error为nil且Device非nil时，
 // Device才是可交给后端的本次枚举对象；Candidates只供展示和人工选择，不能用于I/O。
 // 候选包括信息不足的兼容对象，以及人工路径上的冲突对象，不代表已确认物理身份。
@@ -48,17 +54,34 @@ func Resolve(displays []model.Display, devices []model.Device) ([]Resolution, er
 	// 必须先构造完整的双向候选关系，再判断任意一屏。人工绑定不删去其他屏的
 	// 硬件候选，否则两台同序列设备会在绑定第一台后被错误地按“剩余一台”自动认领。
 	// 缺席的逻辑屏也参与竞争检查，防止两条相同身份配置在仅剩一台设备时自动合并。
+	// 复用轻量下标缓冲先确定每屏真实候选数，再按精确容量独立分配结果切片：
+	// 既避免空提示宽匹配时多次 append 扩容复制，又保证不同 Resolution 不共享底层数组。
+	compatBuf := make([]int, 0, len(devices))
+	candBuf := make([]int, 0, len(devices))
 	for i, display := range displays {
 		results[i].DisplayID = display.ID
+		compatBuf = compatBuf[:0]
+		candBuf = candBuf[:0]
 		for j, device := range devices {
 			compatible, _ := compareHardware(display.Identity, device.Identity)
 			if compatible {
-				candidates[i] = append(candidates[i], j)
+				compatBuf = append(compatBuf, j)
 				claims[j]++
 			}
 			if compatible || display.Binding != nil && display.Binding.Path == device.Identity.Path {
-				results[i].Candidates = append(results[i].Candidates, device)
+				candBuf = append(candBuf, j)
 			}
+		}
+		if len(compatBuf) > 0 {
+			candidates[i] = make([]int, len(compatBuf))
+			copy(candidates[i], compatBuf)
+		}
+		if len(candBuf) > 0 {
+			matched := make([]model.Device, len(candBuf))
+			for k, idx := range candBuf {
+				matched[k] = devices[idx]
+			}
+			results[i].Candidates = matched
 		}
 	}
 	for i, display := range displays {
@@ -206,6 +229,17 @@ func Bind(displays []model.Display, devices []model.Device, id model.DisplayID, 
 // validateInputs在两个公开入口统一检查快照完整性，避免非法配置或重复的临时ID
 // 绕过一对一匹配。枚举路径重复属于逐屏歧义，不在这里把其他独立设备一并判失败。
 func validateInputs(displays []model.Display, devices []model.Device) error {
+	// 在构造去重映射和逐项校验前施加硬上限，限制最坏匹配矩阵为 64×128。
+	if len(displays) > maxDisplays {
+		classified := model.NewError(model.CodeInvalidConfig, fmt.Sprintf("显示器数量超过上限 %d", maxDisplays), nil)
+		classified.Field = "displays"
+		return classified
+	}
+	if len(devices) > maxDevices {
+		classified := model.NewError(model.CodeInvalidRequest, fmt.Sprintf("枚举设备数量超过上限 %d", maxDevices), nil)
+		classified.Field = "devices"
+		return classified
+	}
 	ids := make(map[model.DisplayID]bool, len(displays))
 	bindings := make(map[string]bool)
 	for i, display := range displays {

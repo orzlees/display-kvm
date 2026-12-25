@@ -17,6 +17,12 @@ import (
 const (
 	CurrentVersion = 3
 	MaxConfigBytes = 1 << 20
+	// maxDisplays 与 model.MaxDisplays 保持等值，避免步 1 并行任务产生跨包新增符号编译依赖。
+	maxDisplays     = 64
+	maxInputSchemes = 256
+	maxTargets      = 256
+	maxGroups       = 256
+	maxCalibrations = 1024
 )
 
 type Config struct {
@@ -49,6 +55,22 @@ type CalibrationMetadata struct {
 func (c Config) Validate() error {
 	if c.Version != CurrentVersion {
 		return model.NewError(model.CodeUnsupportedVersion, "配置不是当前版本，须通过Load迁移", nil)
+	}
+	// 在分配哈希表和逐项校验前拦截超限集合，避免异常大配置放大内存与校验耗时。
+	if len(c.Displays) > maxDisplays {
+		return configError("displays", fmt.Sprintf("显示器数量超过上限 %d", maxDisplays), nil)
+	}
+	if len(c.InputSchemes) > maxInputSchemes {
+		return configError("input_schemes", fmt.Sprintf("输入控制方案数量超过上限 %d", maxInputSchemes), nil)
+	}
+	if len(c.Targets) > maxTargets {
+		return configError("targets", fmt.Sprintf("目标数量超过上限 %d", maxTargets), nil)
+	}
+	if len(c.Groups) > maxGroups {
+		return configError("groups", fmt.Sprintf("分组数量超过上限 %d", maxGroups), nil)
+	}
+	if len(c.Calibrations) > maxCalibrations {
+		return configError("calibrations", fmt.Sprintf("校准依据数量超过上限 %d", maxCalibrations), nil)
 	}
 	displays := make(map[model.DisplayID]bool, len(c.Displays))
 	bindings := make(map[string]bool)

@@ -2,6 +2,8 @@ package identity
 
 import (
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -84,20 +86,20 @@ func TestResolveDuplicateOrMissingHardwareNeverMergesDisplays(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			// 克隆用例切片，避免原地翻转污染共享表驱动输入。
+			devices := slices.Clone(tc.devices)
 			for reverse := 0; reverse < 2; reverse++ {
-				results, err := Resolve(tc.displays, tc.devices)
+				results, err := Resolve(tc.displays, devices)
 				if err != nil || len(results) != len(tc.displays) {
 					t.Fatalf("歧义应保留逐屏结果：%+v，%v", results, err)
 				}
 				for _, result := range results {
 					requireUnavailable(t, result, model.CodeIdentityAmbiguous)
-					if len(result.Candidates) != len(tc.devices) {
+					if len(result.Candidates) != len(devices) {
 						t.Fatalf("不得隐去重复候选：%+v", result)
 					}
 				}
-				for i, j := 0, len(tc.devices)-1; i < j; i, j = i+1, j-1 {
-					tc.devices[i], tc.devices[j] = tc.devices[j], tc.devices[i]
-				}
+				slices.Reverse(devices)
 			}
 		})
 	}
@@ -388,5 +390,96 @@ func TestResolveEmptyConfigurationDoesNotAdoptEnumeratedUnknownDevices(t *testin
 	results, err := Resolve(nil, []model.Device{enumeratedDevice("one", "a", "serial-a")})
 	if err != nil || len(results) != 0 {
 		t.Fatalf("枚举设备不能自动创建逻辑屏：%+v，%v", results, err)
+	}
+}
+
+func makeEmptyHintDisplays(n int) []model.Display {
+	displays := make([]model.Display, n)
+	for i := range displays {
+		displays[i] = model.Display{ID: model.DisplayID("display-" + strconv.Itoa(i))}
+	}
+	return displays
+}
+
+func makeEmptyHintDevices(n int) []model.Device {
+	devices := make([]model.Device, n)
+	for i := range devices {
+		devices[i] = model.Device{BackendID: "dev-" + strconv.Itoa(i)}
+	}
+	return devices
+}
+
+func TestIdentityCapacityLimits(t *testing.T) {
+	// 与任务 01 导出的 model.MaxDisplays = 64 保持等值契约断言。
+	if maxDisplays != 64 {
+		t.Fatalf("maxDisplays 必须为 64，当前为 %d", maxDisplays)
+	}
+	if maxDevices != 128 {
+		t.Fatalf("maxDevices 必须为 128，当前为 %d", maxDevices)
+	}
+
+	displaysAtLimit := makeEmptyHintDisplays(maxDisplays)
+	devicesAtLimit := makeEmptyHintDevices(maxDevices)
+	results, err := Resolve(displaysAtLimit, devicesAtLimit)
+	if err != nil || len(results) != maxDisplays {
+		t.Fatalf("恰好达到上限 (64×128) 应放行：len=%d, err=%v", len(results), err)
+	}
+
+	devicesWithPath := slices.Clone(devicesAtLimit)
+	devicesWithPath[0].Identity.Path = "port-0"
+	if updated, err := Bind(displaysAtLimit, devicesWithPath, displaysAtLimit[0].ID, devicesWithPath[0].BackendID); err != nil || len(updated) != maxDisplays {
+		t.Fatalf("Bind 在恰好达到上限 (64×128) 时应放行：len=%d, err=%v", len(updated), err)
+	}
+
+	displaysOverLimit := makeEmptyHintDisplays(maxDisplays + 1)
+	if results, err := Resolve(displaysOverLimit, nil); results != nil || model.CodeOf(err) != model.CodeInvalidConfig {
+		t.Fatalf("超过显示器上限 1 应返回 %s：results=%v, err=%v", model.CodeInvalidConfig, results, err)
+	}
+	if updated, err := Bind(displaysOverLimit, devicesWithPath, displaysOverLimit[0].ID, devicesWithPath[0].BackendID); updated != nil || model.CodeOf(err) != model.CodeInvalidConfig {
+		t.Fatalf("Bind 超过显示器上限 1 应返回 %s：updated=%v, err=%v", model.CodeInvalidConfig, updated, err)
+	}
+
+	devicesOverLimit := makeEmptyHintDevices(maxDevices + 1)
+	if results, err := Resolve(displaysAtLimit[:1], devicesOverLimit); results != nil || model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("超过枚举设备上限 1 应返回 %s：results=%v, err=%v", model.CodeInvalidRequest, results, err)
+	}
+	if updated, err := Bind(displaysAtLimit[:1], devicesOverLimit, displaysAtLimit[0].ID, devicesOverLimit[0].BackendID); updated != nil || model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("Bind 超过枚举设备上限 1 应返回 %s：updated=%v, err=%v", model.CodeInvalidRequest, updated, err)
+	}
+}
+
+func TestResolveEmptyHintsDetachesCandidateSlices(t *testing.T) {
+	displays := makeEmptyHintDisplays(maxDisplays)
+	devices := makeEmptyHintDevices(maxDevices)
+	original := slices.Clone(devices)
+
+	results, err := Resolve(displays, devices)
+	if err != nil || len(results) != maxDisplays {
+		t.Fatalf("空提示满上限匹配应返回全部逐屏结果：len=%d, err=%v", len(results), err)
+	}
+
+	seenPtrs := make(map[uintptr]int, len(results))
+	for i, res := range results {
+		requireUnavailable(t, res, model.CodeIdentityAmbiguous)
+		if len(res.Candidates) != maxDevices || cap(res.Candidates) != maxDevices {
+			t.Fatalf("displays[%d] Candidates 应按精确容量分配：len=%d, cap=%d", i, len(res.Candidates), cap(res.Candidates))
+		}
+		ptr := reflect.ValueOf(res.Candidates).Pointer()
+		if prev, exists := seenPtrs[ptr]; exists {
+			t.Fatalf("displays[%d] 与 displays[%d] 的 Candidates 共享了底层切片指针", i, prev)
+		}
+		seenPtrs[ptr] = i
+	}
+
+	// 篡改其中一个 Resolution 的候选元素，不得污染其他 Resolution 或输入设备快照。
+	results[0].Candidates[0].BackendID = "mutated-backend"
+	results[0].Candidates[0].Identity.Path = "mutated-path"
+	if !reflect.DeepEqual(devices, original) {
+		t.Fatal("篡改 Candidates 不得影响输入枚举设备切片")
+	}
+	for i := 1; i < len(results); i++ {
+		if results[i].Candidates[0] != original[0] {
+			t.Fatalf("篡改 results[0].Candidates 污染了 results[%d].Candidates：%+v", i, results[i].Candidates[0])
+		}
 	}
 }
