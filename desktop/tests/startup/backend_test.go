@@ -178,11 +178,14 @@ func TestUnifiedSettingsConfirmedProfileWithStatusErrorStillReachesServiceEnable
 	// 核心在档案写入并读回后仍可能因另一项状态查询返回错误；不能把该错误
 	// 当作档案未保存，或阻断显式服务请求进入核心自己的再次校验。
 	result, err := backend.Save(context.Background(), startup.SaveRequest{ConfigPath: &path, ServiceEnabled: boolean(true), Expected: state})
-	if err != nil || !result.Configuration.Attempted || !result.Configuration.Succeeded || result.Configuration.Unknown || result.Configuration.Message != statusErr.Error() {
-		t.Fatalf("确认写入的证据和无关状态错误都应保留：result=%+v err=%v", result, err)
+	if err != nil || !result.Configuration.Attempted || !result.Configuration.Succeeded || result.Configuration.Unknown || result.Configuration.Message != "" || result.Configuration.Diagnostic != nil {
+		t.Fatalf("已确认写入的档案项应保持纯净成功：result=%+v err=%v", result, err)
 	}
-	if !result.Service.Attempted || !result.Service.Succeeded || result.Service.Unknown || !reflect.DeepEqual(manager.calls, []string{"profile", "enable:service"}) {
-		t.Fatalf("可信服务应独立进入Enable，不修改未请求的桌面项：calls=%v result=%+v", manager.calls, result)
+	if len(result.Problems) != 0 || len(result.Warnings) != 1 || result.Warnings[0].Field != "config_path" || result.Warnings[0].Message != statusErr.Error() {
+		t.Fatalf("跨目标状态错误应去重转记 Warnings 且不污染 Problems：result=%+v", result)
+	}
+	if !result.Service.Attempted || !result.Service.Succeeded || result.Service.Unknown || result.Service.Message != "" || result.Service.Diagnostic != nil || !reflect.DeepEqual(manager.calls, []string{"profile", "enable:service"}) {
+		t.Fatalf("可信服务应独立进入Enable并保持纯净成功，不修改未请求的桌面项：calls=%v result=%+v", manager.calls, result)
 	}
 	if manager.profile.Version != 2 || manager.profile.ConfigPath != path || manager.status.Desktop.Enabled == nil || !*manager.status.Desktop.Enabled {
 		t.Fatal("已确认档案应保留实际选择，未请求的桌面启动项必须保持原样")

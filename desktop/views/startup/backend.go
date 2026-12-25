@@ -70,6 +70,8 @@ type SaveResult struct {
 	Service       Outcome   `json:"service"`
 	Desktop       Outcome   `json:"desktop"`
 	Problems      []Problem `json:"problems,omitempty"`
+	Warnings      []Problem `json:"warnings,omitempty"`
+	Latest        *State    `json:"-"`
 }
 
 // Backend只操作以后登录使用的本地设置，不通过后台快照推断路径，
@@ -122,36 +124,10 @@ func (b *backend) Read(ctx context.Context) (State, error) {
 	// 核心返回汇总错误时仍保留逐项证据，例如服务参数损坏但桌面Enabled可信。
 	// 不能因一项失败丢弃另一项状态，否则连关闭正常桌面启动都被错误封锁。
 	status, statusErr := b.manager.Status(ctx)
-	state := State{Service: loginState(status.Service), Desktop: loginState(status.Desktop)}
-	profile, err := b.manager.Profile(ctx)
-	var profileErr error
-	switch {
-	case err == nil:
-		state.ConfigPath = profile.ConfigPath
-		state.ConfigKnown, state.ProfileExists = true, true
-	case errors.Is(err, os.ErrNotExist):
-		// 首次没有参数文件是可编辑状态；权限错误、格式损坏等不能当作首次安装，
-		// 更不能根据状态消息的文字猜测后用空白配置覆盖原文件。
-		state.ConfigKnown = true
-	default:
-		state.ConfigError = err.Error()
-		profileErr = err
-	}
-	// 文档保存会改变Ready和说明文字，但不会改变用户选择。版本只跟踪实际
-	// 可编辑值及其可信性，避免本次文件写成功后被自身状态变化误判为外部冲突；
-	// 文件内容的并发保护仍由独立Revision和存储锁负责，不能省略。
-	type itemVersion struct{ Supported, Known, Enabled bool }
-	encoded, err := json.Marshal(struct {
-		ConfigPath                 string
-		ConfigKnown, ProfileExists bool
-		Service, Desktop           itemVersion
-	}{state.ConfigPath, state.ConfigKnown, state.ProfileExists,
-		itemVersion{state.Service.Supported, state.Service.Known, state.Service.Enabled},
-		itemVersion{state.Desktop.Supported, state.Desktop.Known, state.Desktop.Enabled}})
+	state, profileErr, err := b.stateFromStatus(ctx, status)
 	if err != nil {
-		return state, fmt.Errorf("无法确认设置版本：%w", err)
+		return state, err
 	}
-	state.Version = fmt.Sprintf("%x", sha256.Sum256(encoded))
 	joinedErr := errors.Join(statusErr, profileErr)
 	if joinedErr != nil {
 		slog.Warn("读取本地开机自启与配置档案存在错误", "status_error", statusErr, "profile_error", profileErr)
@@ -165,6 +141,47 @@ func (b *backend) Read(ctx context.Context) (State, error) {
 	return state, joinedErr
 }
 
+// stateFromStatus 依据 Status 构造 State；已携带 status.Profile 时直接复用，
+// 避免再次调用 Profile(ctx) 触发冗余 launchctl 探测；为 nil 时回退调用兼容旧 stub。
+func (b *backend) stateFromStatus(ctx context.Context, status loginstart.Status) (State, error, error) {
+	state := State{Service: loginState(status.Service), Desktop: loginState(status.Desktop)}
+	var profileErr error
+	if status.Profile != nil {
+		state.ConfigPath = status.Profile.ConfigPath
+		state.ConfigKnown, state.ProfileExists = true, true
+	} else {
+		profile, err := b.manager.Profile(ctx)
+		switch {
+		case err == nil:
+			state.ConfigPath = profile.ConfigPath
+			state.ConfigKnown, state.ProfileExists = true, true
+		case errors.Is(err, os.ErrNotExist):
+			// 首次没有参数文件是可编辑状态；权限错误、格式损坏等不能当作首次安装，
+			// 更不能根据状态消息的文字猜测后用空白配置覆盖原文件。
+			state.ConfigKnown = true
+		default:
+			state.ConfigError = err.Error()
+			profileErr = err
+		}
+	}
+	// 文档保存会改变Ready和说明文字，但不会改变用户选择。版本只跟踪实际
+	// 可编辑值及其可信性，避免本次文件写成功后被自身状态变化误判为外部冲突；
+	// 文件内容的并发保护仍由独立Revision和存储锁负责，不能省略。
+	type itemVersion struct{ Supported, Known, Enabled bool }
+	encoded, err := json.Marshal(struct {
+		ConfigPath                 string
+		ConfigKnown, ProfileExists bool
+		Service, Desktop           itemVersion
+	}{state.ConfigPath, state.ConfigKnown, state.ProfileExists,
+		itemVersion{state.Service.Supported, state.Service.Known, state.Service.Enabled},
+		itemVersion{state.Desktop.Supported, state.Desktop.Known, state.Desktop.Enabled}})
+	if err != nil {
+		return state, profileErr, fmt.Errorf("无法确认设置版本：%w", err)
+	}
+	state.Version = fmt.Sprintf("%x", sha256.Sum256(encoded))
+	return state, profileErr, nil
+}
+
 func loginState(item loginstart.ItemStatus) LoginState {
 	state := LoginState{Supported: true, Known: item.Enabled != nil, Ready: item.Ready, Error: item.Message}
 	if item.Enabled != nil {
@@ -176,6 +193,10 @@ func loginState(item loginstart.ItemStatus) LoginState {
 func (b *backend) Save(ctx context.Context, request SaveRequest) (SaveResult, error) {
 	result := SaveResult{}
 	current, readErr := b.Read(ctx)
+	// 先以本次读取快照兜底，确保版本冲突早退、前置校验拦截或全跳过时 Latest 非空。
+	currentCopy := current
+	result.Latest = &currentCopy
+	var lastStatus *loginstart.Status
 	// 这是第一步写入前的乐观检查，用于拒绝已知过期页面。核心各操作分别加锁，
 	// 检查之后CLI仍可能操作，不能把多步保存描述成跨进程原子事务。
 	if request.Expected.Version != "" && current.Version != request.Expected.Version {
@@ -199,7 +220,18 @@ func (b *backend) Save(ctx context.Context, request SaveRequest) (SaveResult, er
 		if len(result.Problems) == 0 {
 			profile := loginstart.ServiceProfile{Version: 2, ConfigPath: *request.ConfigPath}
 			saved, saveErr := b.manager.SaveProfile(ctx, profile)
-			result.Configuration = outcome(saved, saveErr)
+			statusCopy := saved.Status
+			lastStatus = &statusCopy
+			// 仅当回读档案路径匹配期望，或旧 stub 未填充 Profile 且无读回错误消息时视为确认；
+			// 真实读回损坏（Profile==nil 且 ProfileMessage!=""）不得视为确认成功。
+			confirmed := (saved.Status.Profile != nil && saved.Status.Profile.ConfigPath == *request.ConfigPath) ||
+				(saved.Status.Profile == nil && saved.Status.ProfileMessage == "")
+			contradicted := saved.Status.Profile != nil && saved.Status.Profile.ConfigPath != *request.ConfigPath
+			var warn bool
+			result.Configuration, warn = resolveTargetOutcome(saved, saveErr, confirmed, contradicted)
+			if warn {
+				result.Warnings = appendWarning(result.Warnings, "config_path", saveErr)
+			}
 			if result.Configuration.Unknown || !result.Configuration.Succeeded {
 				slog.Warn("保存登录启动配置档案未确认成功",
 					"path", *request.ConfigPath,
@@ -256,7 +288,19 @@ func (b *backend) Save(ctx context.Context, request SaveRequest) (SaveResult, er
 		} else {
 			saved, saveErr = b.manager.Disable(ctx, item.target)
 		}
-		*item.result = outcome(saved, saveErr)
+		statusCopy := saved.Status
+		lastStatus = &statusCopy
+		actualItem := saved.Status.Desktop
+		if item.target == loginstart.Service {
+			actualItem = saved.Status.Service
+		}
+		confirmed := actualItem.Enabled != nil && *actualItem.Enabled == *item.desired
+		contradicted := actualItem.Enabled != nil && *actualItem.Enabled != *item.desired
+		var warn bool
+		*item.result, warn = resolveTargetOutcome(saved, saveErr, confirmed, contradicted)
+		if warn {
+			result.Warnings = appendWarning(result.Warnings, string(item.target), saveErr)
+		}
 		if item.result.Unknown || !item.result.Succeeded {
 			slog.Warn("变更开机自启状态未确认成功",
 				"target", item.target,
@@ -269,6 +313,16 @@ func (b *backend) Save(ctx context.Context, request SaveRequest) (SaveResult, er
 				"target", item.target,
 				"enabled", *item.desired,
 			)
+		}
+	}
+	if lastStatus != nil {
+		if latest, profileErr, err := b.stateFromStatus(ctx, *lastStatus); err == nil {
+			if profileErr != nil {
+				slog.Warn("保存后构建最新开机自启状态存在档案读取错误", "profile_error", profileErr)
+			}
+			result.Latest = &latest
+		} else {
+			slog.Warn("保存后确认最新设置版本失败", "error", err)
 		}
 	}
 	return result, nil
@@ -301,6 +355,47 @@ func (b *backend) SaveDocument(ctx context.Context, path string, document settin
 		slog.Warn("写入本地完整配置文档失败", "path", path, "error", err)
 	}
 	return result, err
+}
+
+// resolveTargetOutcome 隔离已确认目标的跨目标错误：
+//   - saved.Saved 为 nil/false 时沿用 outcome 语义；
+//   - *saved.Saved == true 且 confirmed 时返回纯净成功，err 非空交由调用方记入 Warnings（禁入 Problems，避免触发 409）；
+//   - *saved.Saved == true 但 !confirmed 时必须显式失败（Unknown = !contradicted），防止假成功绕过 HTTP 409。
+func resolveTargetOutcome(saved loginstart.Result, err error, confirmed, contradicted bool) (Outcome, bool) {
+	if saved.Saved == nil || !*saved.Saved {
+		return outcome(saved, err), false
+	}
+	if confirmed {
+		return Outcome{Attempted: true, Succeeded: true}, err != nil
+	}
+	value := Outcome{Attempted: true, Succeeded: false, Unknown: !contradicted}
+	if err != nil {
+		value.Message = err.Error()
+		value.Diagnostic = presentation.DiagnosticFromError(err)
+	} else if value.Unknown {
+		value.Message = "settings.error.system_unknown"
+	} else {
+		value.Message = "settings.error.system_unsaved"
+	}
+	return value, false
+}
+
+// appendWarning 按 Message 去重追加非阻断告警，保留首个触发步骤的 Field。
+func appendWarning(warnings []Problem, field string, err error) []Problem {
+	if err == nil {
+		return warnings
+	}
+	message := err.Error()
+	for _, existing := range warnings {
+		if existing.Message == message {
+			return warnings
+		}
+	}
+	return append(warnings, Problem{
+		Field:      field,
+		Message:    message,
+		Diagnostic: presentation.DiagnosticFromError(err),
+	})
 }
 
 func outcome(result loginstart.Result, err error) Outcome {
