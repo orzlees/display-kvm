@@ -2,17 +2,20 @@ package logging
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"net/url"
 	"reflect"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 )
 
 // RedactedValue 是敏感信息脱敏后的固定占位文本。
 const RedactedValue = "[REDACTED]"
 
-// maxRedactDepth 限制嵌套容器（map/slice/LogValuer）最大递归深度，防止自引用结构导致栈溢出。
+// maxRedactDepth 限制嵌套容器（map/slice/array/struct/pointer/LogValuer）最大递归深度，防止深层结构导致栈溢出。
 const maxRedactDepth = 16
 
 // 键名子串黑名单（统一小写匹配）。
@@ -117,6 +120,10 @@ func (h *RedactHandler) WithGroup(name string) slog.Handler {
 // redactAttr 递归脱敏单个 slog.Attr，全程透传 depth 以防 Group 与容器/LogValuer 互引用绕过深度限制。
 // 必须先调用 Value.Resolve() 展开自定义 slog.LogValuer，防止延迟求值对象把明文令牌绕过脱敏层直接交给底层 Handler。
 func redactAttr(a slog.Attr, forceRedact bool, depth int) slog.Attr {
+	return redactAttrWithStack(a, forceRedact, depth, nil)
+}
+
+func redactAttrWithStack(a slog.Attr, forceRedact bool, depth int, activePtrs map[uintptr]struct{}) slog.Attr {
 	if a.Equal(slog.Attr{}) {
 		return a
 	}
@@ -124,14 +131,23 @@ func redactAttr(a slog.Attr, forceRedact bool, depth int) slog.Attr {
 		return slog.String(a.Key, RedactedValue)
 	}
 
-	resolved := a.Value.Resolve()
 	sensitive := forceRedact || isSensitiveKey(a.Key)
+	if a.Value.Kind() == slog.KindLogValuer {
+		// 先拦截顶层 typed nil LogValuer，避免 a.Value.Resolve() 调用 nil 接收者触发 panic 与栈追踪泄漏。
+		if rv := reflect.ValueOf(a.Value.Any()); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			if sensitive {
+				return slog.String(a.Key, RedactedValue)
+			}
+			return slog.Any(a.Key, nil)
+		}
+	}
+	resolved := a.Value.Resolve()
 
 	if resolved.Kind() == slog.KindGroup {
 		groupAttrs := resolved.Group()
 		out := make([]slog.Attr, len(groupAttrs))
 		for i, child := range groupAttrs {
-			out[i] = redactAttr(child, sensitive, depth+1)
+			out[i] = redactAttrWithStack(child, sensitive, depth+1, activePtrs)
 		}
 		return slog.Attr{Key: a.Key, Value: slog.GroupValue(out...)}
 	}
@@ -140,10 +156,10 @@ func redactAttr(a slog.Attr, forceRedact bool, depth int) slog.Attr {
 		return slog.String(a.Key, RedactedValue)
 	}
 
-	return slog.Attr{Key: a.Key, Value: redactValue(resolved, depth)}
+	return slog.Attr{Key: a.Key, Value: redactValueWithStack(resolved, depth, activePtrs)}
 }
 
-func redactValue(v slog.Value, depth int) slog.Value {
+func redactValueWithStack(v slog.Value, depth int, activePtrs map[uintptr]struct{}) slog.Value {
 	if depth >= maxRedactDepth {
 		return slog.StringValue(RedactedValue)
 	}
@@ -151,25 +167,26 @@ func redactValue(v slog.Value, depth int) slog.Value {
 	case slog.KindString:
 		return slog.StringValue(redactString(v.String()))
 	case slog.KindAny:
-		return redactAnyValue(v, depth)
+		raw := v.Any()
+		if raw == nil {
+			return v
+		}
+		return slog.AnyValue(redactGoValueWithStack(raw, depth, activePtrs))
 	default:
 		return v
 	}
 }
 
-func redactAnyValue(v slog.Value, depth int) slog.Value {
-	raw := v.Any()
-	if raw == nil {
-		return v
-	}
-	redacted := redactGoValue(raw, depth)
-	return slog.AnyValue(redacted)
+// redactGoValue 递归脱敏任意常见 Go 容器与值类型（含 []string、[]any、[]byte、error、slog.LogValuer、
+// *url.URL/url.URL、fmt.Stringer、结构体、指针、数组、自定义字符串及自定义命名 map/slice 类型）。
+// 所有容器均返回新副本，绝不原地修改调用方传入的 map、slice 或 *url.URL。
+func redactGoValue(raw any, depth int) any {
+	return redactGoValueWithStack(raw, depth, nil)
 }
 
-// redactGoValue 递归脱敏任意常见 Go 容器与值类型（含 []string、[]any、[]byte、error、slog.LogValuer、
-// map[string]string、map[string][]string、map[string]any 及 http.Header 等自定义命名 map/slice 类型）。
-// 所有容器均返回新副本，绝不原地修改调用方传入的 map 或 slice。
-func redactGoValue(raw any, depth int) any {
+// redactGoValueWithStack 维护当前递归链路的指针祖先栈 activePtrs（进入登记、返回删除），
+// 以区分真正的循环引用与非循环 DAG 共享节点，避免误将同一对象第二次出现替换为 RedactedValue。
+func redactGoValueWithStack(raw any, depth int, activePtrs map[uintptr]struct{}) any {
 	if raw == nil {
 		return nil
 	}
@@ -177,11 +194,7 @@ func redactGoValue(raw any, depth int) any {
 		return RedactedValue
 	}
 
-	// 优先展开嵌套在 map/slice 中的 slog.LogValuer，防止延迟求值对象绕过脱敏层。
-	if lv, ok := raw.(slog.LogValuer); ok {
-		return redactResolvedLogValue(lv.LogValue().Resolve(), depth+1)
-	}
-
+	// 纯非指针快路径置于 reflect.ValueOf 之前，减少常见标量与内置容器的反射开销。
 	switch val := raw.(type) {
 	case string:
 		return redactString(val)
@@ -191,32 +204,84 @@ func redactGoValue(raw any, depth int) any {
 			return redacted
 		}
 		return val
-	case error:
-		s := val.Error()
-		if redacted := redactString(s); redacted != s {
-			return redacted
-		}
-		return val
+	case time.Time, time.Duration:
+		// 置于 fmt.Stringer 检查之前，保留 slog.JSONHandler 的 RFC3339 与原生时长格式。
+		return raw
+	case url.URL:
+		return redactURL(&val)
 	case []string:
 		return redactStringSlice(val)
 	case []any:
-		return redactAnySlice(val, depth+1)
+		return redactAnySlice(val, depth+1, activePtrs)
 	case map[string]string:
 		return redactStringMap(val)
 	case map[string][]string:
 		return redactStringSliceMap(val)
 	case map[string]any:
-		return redactAnyMap(val, depth+1)
+		return redactAnyMap(val, depth+1, activePtrs)
 	}
 
-	// 处理自定义命名 map/slice 类型（例如 http.Header、url.Values 或业务自定义字符串切片）。
 	rv := reflect.ValueOf(raw)
+	if rv.Kind() == reflect.Pointer {
+		// 必须在断言 slog.LogValuer/error/fmt.Stringer 之前拦截 typed nil 指针，防止 (*url.URL)(nil).String() 等 panic。
+		if rv.IsNil() {
+			return nil
+		}
+		// 零大小类型可能共享 runtime.zerobase 地址且不可能含字段构成环，仅对 Size() > 0 的指针判环。
+		if rv.Type().Elem().Size() > 0 {
+			addr := rv.Pointer()
+			if activePtrs != nil {
+				if _, seen := activePtrs[addr]; seen {
+					return RedactedValue
+				}
+			} else {
+				activePtrs = make(map[uintptr]struct{}, 4)
+			}
+			activePtrs[addr] = struct{}{}
+			defer delete(activePtrs, addr)
+		}
+	}
+
+	// 非 nil *time.Time 直接放行，避免被提升方法集命中的 fmt.Stringer 转为非 RFC3339 调试字符串。
+	if _, ok := raw.(*time.Time); ok {
+		return raw
+	}
+
+	// 优先展开嵌套在容器中的 slog.LogValuer，防止延迟求值对象绕过脱敏层。
+	if lv, ok := raw.(slog.LogValuer); ok {
+		return redactResolvedLogValue(lv.LogValue().Resolve(), depth+1, activePtrs)
+	}
+	if err, ok := raw.(error); ok {
+		s := err.Error()
+		if redacted := redactString(s); redacted != s {
+			return redacted
+		}
+		return err
+	}
+	// *url.URL 专有分支置于通用 fmt.Stringer 之前，先脱敏 userinfo 口令再走 redactString 处理查询参数。
+	if u, ok := raw.(*url.URL); ok {
+		return redactURL(u)
+	}
+	// 其余实现 fmt.Stringer 的类型统一输出脱敏后字符串，避免 JSONHandler 绕过 String() 直接序列化敏感导出字段。
+	if s, ok := raw.(fmt.Stringer); ok {
+		return redactString(s.String())
+	}
+
+	// 处理自定义命名类型与结构体/指针/定长数组。
 	switch rv.Kind() {
+	case reflect.String:
+		return redactString(rv.String())
+	case reflect.Pointer:
+		return redactGoValueWithStack(rv.Elem().Interface(), depth+1, activePtrs)
+	case reflect.Array:
+		return redactArray(raw, rv, depth+1, activePtrs)
+	case reflect.Struct:
+		return redactStruct(rv, depth+1, activePtrs)
 	case reflect.Map:
 		if rv.IsNil() || rv.Type().Key().Kind() != reflect.String {
 			return raw
 		}
-		return redactReflectStringMap(rv, depth+1)
+		return redactReflectStringMap(rv, depth+1, activePtrs)
 	case reflect.Slice:
 		if rv.IsNil() {
 			return raw
@@ -240,7 +305,7 @@ func redactGoValue(raw any, depth int) any {
 		if isPotentiallySensitiveKind(elemType.Kind()) {
 			dst := make([]any, rv.Len())
 			for i := 0; i < rv.Len(); i++ {
-				dst[i] = redactGoValue(rv.Index(i).Interface(), depth+1)
+				dst[i] = redactGoValueWithStack(rv.Index(i).Interface(), depth+1, activePtrs)
 			}
 			return dst
 		}
@@ -249,7 +314,104 @@ func redactGoValue(raw any, depth int) any {
 	return raw
 }
 
-func redactResolvedLogValue(v slog.Value, depth int) any {
+// redactURL 复制并脱敏 *url.URL 的 userinfo 口令后再执行 redactString 处理查询参数，防止明文口令绕过。
+func redactURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	redacted := u.Redacted()
+	if u.User != nil {
+		if _, hasPassword := u.User.Password(); hasPassword {
+			// 标准库 Redacted() 使用固定 "xxxxx" 占位且不改原对象；直接将 RedactedValue 传入 UserPassword 会被 URL 转义为 %5BREDACTED%5D。
+			prefixEnd := -1
+			if idx := strings.Index(redacted, "://"); idx >= 0 {
+				prefixEnd = idx + 3
+			} else if strings.HasPrefix(redacted, "//") {
+				prefixEnd = 2
+			}
+			if prefixEnd >= 0 {
+				rest := redacted[prefixEnd:]
+				if at := strings.IndexByte(rest, '@'); at >= 0 {
+					if colon := strings.LastIndexByte(rest[:at], ':'); colon >= 0 {
+						redacted = redacted[:prefixEnd+colon+1] + RedactedValue + rest[at:]
+					}
+				}
+			}
+		}
+	}
+	return redactString(redacted)
+}
+
+func redactArray(raw any, rv reflect.Value, depth int, activePtrs map[uintptr]struct{}) any {
+	elemType := rv.Type().Elem()
+	if elemType.Kind() == reflect.Uint8 {
+		buf := make([]byte, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			buf[i] = byte(rv.Index(i).Uint())
+		}
+		s := string(buf)
+		if redacted := redactString(s); redacted != s {
+			return redacted
+		}
+		return raw
+	}
+	if elemType.Kind() == reflect.String {
+		dst := make([]string, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			dst[i] = redactString(rv.Index(i).String())
+		}
+		return dst
+	}
+	if isPotentiallySensitiveKind(elemType.Kind()) {
+		dst := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			dst[i] = redactGoValueWithStack(rv.Index(i).Interface(), depth, activePtrs)
+		}
+		return dst
+	}
+	return raw
+}
+
+func redactStruct(rv reflect.Value, depth int, activePtrs map[uintptr]struct{}) map[string]any {
+	rt := rv.Type()
+	dst := make(map[string]any, rt.NumField())
+	redactStructFields(rv, dst, depth, activePtrs)
+	return dst
+}
+
+func redactStructFields(rv reflect.Value, dst map[string]any, depth int, activePtrs map[uintptr]struct{}) {
+	rt := rv.Type()
+	for i := 0; i < rt.NumField(); i++ {
+		field := rt.Field(i)
+		if !field.IsExported() {
+			// 匿名嵌入未导出结构体时，其内部导出字段会被 encoding/json 提升序列化，需安全展开避免泄漏。
+			if field.Anonymous && field.Type.Kind() == reflect.Struct {
+				if depth >= maxRedactDepth {
+					dst[field.Name] = RedactedValue
+					continue
+				}
+				redactStructFields(rv.Field(i), dst, depth+1, activePtrs)
+			}
+			continue
+		}
+		tag := field.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		jsonKey, _, _ := strings.Cut(tag, ",")
+		outKey := field.Name
+		if jsonKey != "" {
+			outKey = jsonKey
+		}
+		if isSensitiveKey(field.Name) || (jsonKey != "" && isSensitiveKey(jsonKey)) {
+			dst[outKey] = RedactedValue
+			continue
+		}
+		dst[outKey] = redactGoValueWithStack(rv.Field(i).Interface(), depth, activePtrs)
+	}
+}
+
+func redactResolvedLogValue(v slog.Value, depth int, activePtrs map[uintptr]struct{}) any {
 	if depth >= maxRedactDepth {
 		return RedactedValue
 	}
@@ -263,8 +425,8 @@ func redactResolvedLogValue(v slog.Value, depth int) any {
 			if a.Equal(slog.Attr{}) {
 				continue
 			}
-			// 严格透传 depth+1；redactAttr 已完成脱敏，非 Group 值直接取值避免重复递归脱敏。
-			cleaned := redactAttr(a, false, depth+1)
+			// 严格透传 depth+1 与 activePtrs；redactAttrWithStack 已完成脱敏，非 Group 值直接取值避免重复递归脱敏。
+			cleaned := redactAttrWithStack(a, false, depth+1, activePtrs)
 			if cleaned.Value.Kind() == slog.KindGroup {
 				dst[cleaned.Key] = groupValueToMap(cleaned.Value, depth+1)
 			} else {
@@ -273,7 +435,7 @@ func redactResolvedLogValue(v slog.Value, depth int) any {
 		}
 		return dst
 	case slog.KindAny:
-		return redactGoValue(v.Any(), depth+1)
+		return redactGoValueWithStack(v.Any(), depth+1, activePtrs)
 	default:
 		return v.Any()
 	}
@@ -318,13 +480,13 @@ func redactAllSliceEntries(n int) []string {
 	return dst
 }
 
-func redactAnySlice(src []any, depth int) []any {
+func redactAnySlice(src []any, depth int, activePtrs map[uintptr]struct{}) []any {
 	if src == nil {
 		return nil
 	}
 	dst := make([]any, len(src))
 	for i, item := range src {
-		dst[i] = redactGoValue(item, depth)
+		dst[i] = redactGoValueWithStack(item, depth, activePtrs)
 	}
 	return dst
 }
@@ -359,7 +521,7 @@ func redactStringSliceMap(src map[string][]string) map[string][]string {
 	return dst
 }
 
-func redactAnyMap(src map[string]any, depth int) map[string]any {
+func redactAnyMap(src map[string]any, depth int, activePtrs map[uintptr]struct{}) map[string]any {
 	if src == nil {
 		return nil
 	}
@@ -369,12 +531,12 @@ func redactAnyMap(src map[string]any, depth int) map[string]any {
 			dst[k] = RedactedValue
 			continue
 		}
-		dst[k] = redactGoValue(v, depth)
+		dst[k] = redactGoValueWithStack(v, depth, activePtrs)
 	}
 	return dst
 }
 
-func redactReflectStringMap(rv reflect.Value, depth int) any {
+func redactReflectStringMap(rv reflect.Value, depth int, activePtrs map[uintptr]struct{}) any {
 	elemType := rv.Type().Elem()
 	// http.Header / url.Values 等底层为 map[string][]string 的命名类型保持 map[string][]string 输出形态。
 	if elemType.Kind() == reflect.Slice && elemType.Elem().Kind() == reflect.String {
@@ -404,7 +566,7 @@ func redactReflectStringMap(rv reflect.Value, depth int) any {
 			dst[k] = RedactedValue
 			continue
 		}
-		dst[k] = redactGoValue(iter.Value().Interface(), depth)
+		dst[k] = redactGoValueWithStack(iter.Value().Interface(), depth, activePtrs)
 	}
 	return dst
 }
@@ -467,13 +629,34 @@ func splitKeySegments(key string) []string {
 }
 
 // redactString 对普通文本值与日志消息中的已知令牌模式执行稳定脱敏。
+// 先执行零假阴性特征字符短路：RedactedValue 不含任何触发特征字符，因此可基于原串一次性判定。
 func redactString(s string) string {
 	if s == "" {
 		return s
 	}
-	out := querySecretPattern.ReplaceAllString(s, "${1}"+RedactedValue)
-	out = inlineSecretKVPattern.ReplaceAllString(out, "${1}${2}${3}${4}"+RedactedValue)
-	out = bearerOrBasicPattern.ReplaceAllString(out, "${1} "+RedactedValue)
-	out = jwtPattern.ReplaceAllString(out, RedactedValue)
+	hasEqual := strings.IndexByte(s, '=') >= 0
+	hasColon := strings.IndexByte(s, ':') >= 0
+	hasQuerySep := hasEqual && (strings.IndexByte(s, '?') >= 0 || strings.IndexByte(s, '&') >= 0)
+	hasSpace := len(s) >= 7 && strings.IndexAny(s, " \t\n\r\f") >= 0
+	hasJWTHint := len(s) >= 29 && strings.Contains(s, "eyJ") && strings.IndexByte(s, '.') >= 0
+
+	if !hasEqual && !hasColon && !hasSpace && !hasJWTHint {
+		return s
+	}
+
+	out := s
+	if hasQuerySep {
+		out = querySecretPattern.ReplaceAllString(out, "${1}"+RedactedValue)
+	}
+	if hasEqual || hasColon {
+		out = inlineSecretKVPattern.ReplaceAllString(out, "${1}${2}${3}${4}"+RedactedValue)
+	}
+	// 用 b/B 而非 ASCII lowercase("basic") 过滤：Unicode SimpleFold 中 b/B 闭合互折叠，可避免漏掉含 ſ(U+017F) 的 (?i)basic。
+	if hasSpace && strings.IndexAny(out, "bB") >= 0 {
+		out = bearerOrBasicPattern.ReplaceAllString(out, "${1} "+RedactedValue)
+	}
+	if hasJWTHint {
+		out = jwtPattern.ReplaceAllString(out, RedactedValue)
+	}
 	return out
 }
