@@ -60,7 +60,7 @@ func NewStore(options Options) (*Store, error) {
 	}
 	env, err := environment()
 	if err != nil {
-		return nil, err
+		return nil, wrapManagedError("读取配置环境目录失败", err)
 	}
 	if env.ConfigDir == "" || !filepath.IsAbs(env.ConfigDir) {
 		return nil, model.NewError(model.CodePermissionDenied, "内部锁配置目录必须是绝对路径", nil)
@@ -86,7 +86,7 @@ func (s *Store) OpenWriter(ctx context.Context, path string) (*Writer, error) {
 	}
 	// 先拒绝危险目标；Read和Save各自校验完整文档，Save明确拒绝覆盖非法文档。
 	// 缺失目标只在Save拿到空Revision并再次核对后才允许创建。
-	if _, _, err := ReadManagedFile(path); err != nil {
+	if err := verifyManagedTarget(path); err != nil {
 		return nil, err
 	}
 	lock, err := acquireSettingsLock(ctx, s.environment, path)
@@ -137,7 +137,14 @@ func (w *Writer) Save(ctx context.Context, doc Document, expected Revision) (Sav
 	if exists {
 		// 只有有效完整文档可原位保存；即使调用者提供了目标文件的真实摘要，
 		// 也不能把裸业务配置、损坏文件或未来版本强行覆盖。
+		// 保留底层错误码（如 CodeUnsupportedVersion、CodeMessageTooLarge），不覆写为 CodeInvalidConfig。
 		if _, err := Load(bytes.NewReader(before)); err != nil {
+			var modelErr *model.Error
+			if errors.As(err, &modelErr) {
+				wrapped := model.NewError(modelErr.Code, "保存目标不是有效完整配置，不能覆盖", err)
+				wrapped.Field = modelErr.Field
+				return unchanged, wrapped
+			}
 			return unchanged, documentError("", "保存目标不是有效完整配置，不能覆盖", err)
 		}
 		if expected == "" || expected != revisionOf(before) {
@@ -195,17 +202,17 @@ func settingsPath(path string) (string, os.FileInfo, error) {
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return "", nil, err
+		return "", nil, wrapManagedError("解析配置路径失败", err)
 	}
 	// 目录别名规范为同一真实路径，避免经父目录符号链接绕过同一目标写锁。
 	// 末级文件绝不EvalSymlinks，必须留给安全读取边界明确拒绝。
 	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
 	if err != nil {
-		return "", nil, err
+		return "", nil, wrapManagedError("解析配置父目录真实路径失败", err)
 	}
 	info, err := os.Lstat(parent)
 	if err != nil {
-		return "", nil, err
+		return "", nil, wrapManagedError("读取配置父目录状态失败", err)
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return "", nil, model.NewError(model.CodePermissionDenied, "配置父路径必须是目录", nil)

@@ -718,3 +718,163 @@ func TestUnifiedSettingsDarwinLocalLockDirectorySafetyAndReadOnlyNoCreation(t *t
 		})
 	}
 }
+
+func TestUnifiedSettingsStorePreservesUnsupportedVersionAndCause(t *testing.T) {
+	store, root := unifiedStore(t)
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"unsupported_doc_version", `{"kind":"displaykvm-settings","version":99,"configuration":{"version":3},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`},
+		{"unsupported_config_version_with_legacy_field", `{"kind":"displaykvm-settings","version":1,"configuration":{"version":2,"legacy_field":true},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(root, tc.name+".json")
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ReadFile(path); model.CodeOf(err) != model.CodeUnsupportedVersion {
+				t.Fatalf("ReadFile应保留CodeUnsupportedVersion: got=%s err=%v", model.CodeOf(err), err)
+			}
+			writer, err := store.OpenWriter(context.Background(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			if _, err := writer.Read(); model.CodeOf(err) != model.CodeUnsupportedVersion {
+				t.Fatalf("Writer.Read应保留CodeUnsupportedVersion: got=%s err=%v", model.CodeOf(err), err)
+			}
+			digest := sha256.Sum256([]byte(tc.raw))
+			res, err := writer.Save(context.Background(), NewDocument(), Revision(hex.EncodeToString(digest[:])))
+			if model.CodeOf(err) != model.CodeUnsupportedVersion || res.Saved == nil || *res.Saved {
+				t.Fatalf("Writer.Save不得把CodeUnsupportedVersion覆写为CodeInvalidConfig: got=%s res=%+v err=%v", model.CodeOf(err), res, err)
+			}
+			var inner *model.Error
+			if !errors.As(errors.Unwrap(err), &inner) || inner.Code != model.CodeUnsupportedVersion {
+				t.Fatalf("Writer.Save应保留底层cause链: %v", err)
+			}
+			after, readErr := os.ReadFile(path)
+			if readErr != nil || string(after) != tc.raw {
+				t.Fatalf("拒绝覆盖后原文件不得变化: %v", readErr)
+			}
+		})
+	}
+}
+
+func TestUnifiedSettingsVerifyManagedTargetAndWriteAtomicTempFile(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("本测试使用POSIX符号链接与权限位")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyManagedTarget(filepath.Join(root, "missing.json")); err != nil {
+		t.Fatalf("缺失目标预检应放行: %v", err)
+	}
+	regular := filepath.Join(root, "regular.json")
+	if err := os.WriteFile(regular, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyManagedTarget(regular); err != nil {
+		t.Fatalf("普通单链接目标预检应放行: %v", err)
+	}
+	link := filepath.Join(root, "link.json")
+	if err := os.Symlink(regular, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyManagedTarget(link); model.CodeOf(err) != model.CodePermissionDenied {
+		t.Fatalf("符号链接预检应返回CodePermissionDenied: %v", err)
+	}
+	// SaveManagedFileWith 应保留底层 CodePermissionDenied 而非强转为 CodeIO。
+	persisted := SaveManagedFileWith(context.Background(), link, []byte("x"), AtomicManagedWrite)
+	if model.CodeOf(persisted.Err) != model.CodePermissionDenied {
+		t.Fatalf("SaveManagedFileWith应保留CodePermissionDenied: got=%s err=%v", model.CodeOf(persisted.Err), persisted.Err)
+	}
+
+	oversized := filepath.Join(root, "oversized.json")
+	f, err := os.Create(oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(model.MaxMessageBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyManagedTarget(oversized); model.CodeOf(err) != model.CodeMessageTooLarge {
+		t.Fatalf("超大目标预检应返回CodeMessageTooLarge: got=%s err=%v", model.CodeOf(err), err)
+	}
+
+	// writeAtomicTempFile 不得隐式创建父目录。
+	missingDir := filepath.Join(root, "no-such-dir")
+	err = writeAtomicTempFile(missingDir, ".tmp-*", filepath.Join(missingDir, "out.json"), []byte("data"), 0o600, nil)
+	if model.CodeOf(err) != model.CodeIO || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("缺失父目录应返回CodeIO并保留ErrNotExist cause: got=%s err=%v", model.CodeOf(err), err)
+	}
+	if _, statErr := os.Stat(missingDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("writeAtomicTempFile不得隐式MkdirAll: %v", statErr)
+	}
+
+	// onTempFile 在写入前（零字节）且 Chmod(0600) 后被调用；拒绝时先关闭后清理临时文件。
+	dst := filepath.Join(root, "hook.json")
+	hookErr := model.NewError(model.CodePermissionDenied, "钩子拒绝测试", nil)
+	var observedPath string
+	err = writeAtomicTempFile(root, ".hook-*", dst, []byte("payload"), 0o600, func(tmp *os.File) error {
+		observedPath = tmp.Name()
+		info, statErr := tmp.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if info.Size() != 0 {
+			t.Fatalf("onTempFile必须在写入前调用，实际大小=%d", info.Size())
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("Unix临时文件权限须为0600，实际=%o", info.Mode().Perm())
+		}
+		return hookErr
+	})
+	if !errors.Is(err, hookErr) || model.CodeOf(err) != model.CodePermissionDenied {
+		t.Fatalf("onTempFile错误未被原样保留: %v", err)
+	}
+	if observedPath == "" {
+		t.Fatal("onTempFile未被调用")
+	}
+	if _, statErr := os.Lstat(observedPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("onTempFile拒绝后临时文件未清理: %v", statErr)
+	}
+	if _, statErr := os.Lstat(dst); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("onTempFile拒绝后不应产生目标文件: %v", statErr)
+	}
+
+	// 正常写入并替换成功。
+	if err := writeAtomicTempFile(root, ".hook-*", dst, []byte("payload"), 0o600, nil); err != nil {
+		t.Fatalf("writeAtomicTempFile写入失败: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != "payload" {
+		t.Fatalf("writeAtomicTempFile落盘内容不符: got=%q err=%v", got, err)
+	}
+}
+
+func TestUnifiedSettingsWriterSavePostWriteSnapshotVerification(t *testing.T) {
+	store, root := unifiedStore(t)
+	path := filepath.Join(root, "settings.json")
+	writer, err := store.OpenWriter(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	doc := NewDocument()
+	// 模拟 write 阶段将文件替换为与 encoded 不同的内容且不报错，验证 Save 依赖写后核验与快照重读防退化。
+	writer.write = func(_ context.Context, target string, _ []byte) error {
+		return os.WriteFile(target, []byte(`{"tampered":true}`), 0o600)
+	}
+	res, err := writer.Save(context.Background(), doc, "")
+	if err == nil || res.Saved != nil || res.Snapshot != nil {
+		t.Fatalf("写后内容与预期不一致时必须报告未知且不返回快照: res=%+v err=%v", res, err)
+	}
+}

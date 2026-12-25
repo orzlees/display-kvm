@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/orzlee/displayKvm/internal/model"
 )
@@ -18,6 +19,76 @@ type PersistenceResult struct {
 
 func known(value bool) *bool { return &value }
 
+// wrapManagedError 将裸系统错误包装为 *model.Error 并保留完整 cause 链；
+// 若错误链中已存在 *model.Error，则原样返回以防覆写真实错误码。
+func wrapManagedError(message string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var modelErr *model.Error
+	if errors.As(err, &modelErr) {
+		return err
+	}
+	code := model.CodeIO
+	if errors.Is(err, os.ErrPermission) {
+		code = model.CodePermissionDenied
+	}
+	return model.NewError(code, message, err)
+}
+
+// preserveModelError 在需要补充上层上下文消息时保留底层 *model.Error 错误码与 cause 链，
+// 避免权限拒绝、版本不支持或体积超限被强转为通用 CodeIO 或 CodeInvalidConfig。
+func preserveModelError(fallback model.ErrorCode, message string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var modelErr *model.Error
+	if errors.As(err, &modelErr) {
+		return model.NewError(modelErr.Code, message, err)
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return model.NewError(model.CodePermissionDenied, message, err)
+	}
+	return model.NewError(fallback, message, err)
+}
+
+// verifyManagedTarget 对保存目标执行只读安全预检（拒绝符号链接、硬链接、非常规文件、
+// 读取期间换身与超过上限的普通文件），不读取文件内容到内存，用于替代丢弃式 ReadManagedFile 预读。
+func verifyManagedTarget(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return wrapManagedError("核验保存目标状态失败", err)
+	}
+	if !info.Mode().IsRegular() || !singleLink(info) {
+		return model.NewError(model.CodePermissionDenied, "保存目标必须为普通文件且不能是符号链接或硬链接", nil)
+	}
+	file, err := openManaged(path)
+	if err != nil {
+		return wrapManagedError("打开保存目标失败", err)
+	}
+	opened, statErr := file.Stat()
+	if statErr != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() || !singleLink(opened) {
+		return errors.Join(statErr, file.Close(), model.NewError(model.CodeIO, "保存目标在核验时已被替换", nil))
+	}
+	current, identityErr := os.Lstat(path)
+	if identityErr != nil {
+		return wrapManagedError("保存目标在核验时已被替换", errors.Join(identityErr, file.Close()))
+	}
+	if !os.SameFile(opened, current) || !current.Mode().IsRegular() || !singleLink(current) {
+		return errors.Join(file.Close(), model.NewError(model.CodeIO, "保存目标在核验时已被替换", nil))
+	}
+	if err := file.Close(); err != nil {
+		return wrapManagedError("关闭保存目标核验句柄失败", err)
+	}
+	if opened.Size() > model.MaxMessageBytes {
+		return model.NewError(model.CodeMessageTooLarge, "保存目标超过1MiB", nil)
+	}
+	return nil
+}
+
 // ReadManagedFile只接受普通文件，不跟随末级符号链接。保存结果由实际字节核验，
 // 不把Rename或Sync返回错误直接等同于“原文件未改变”。配置和规则共用这一边界。
 func ReadManagedFile(path string) ([]byte, bool, error) {
@@ -26,14 +97,14 @@ func ReadManagedFile(path string) ([]byte, bool, error) {
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, false, wrapManagedError("读取保存目标状态失败", err)
 	}
 	if !info.Mode().IsRegular() || !singleLink(info) {
 		return nil, true, model.NewError(model.CodePermissionDenied, "保存目标必须为普通文件且不能是符号链接或硬链接", nil)
 	}
 	file, err := openManaged(path)
 	if err != nil {
-		return nil, true, err
+		return nil, true, wrapManagedError("打开保存目标失败", err)
 	}
 	opened, statErr := file.Stat()
 	if statErr != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() || !singleLink(opened) {
@@ -47,7 +118,7 @@ func ReadManagedFile(path string) ([]byte, bool, error) {
 		identityErr = model.NewError(model.CodeIO, "保存目标在读取时已被替换", nil)
 	}
 	if err := errors.Join(readErr, identityErr, file.Close()); err != nil {
-		return nil, true, err
+		return nil, true, wrapManagedError("读取保存目标失败", err)
 	}
 	if len(data) > model.MaxMessageBytes {
 		return nil, true, model.NewError(model.CodeMessageTooLarge, "保存目标超过1MiB", nil)
@@ -68,14 +139,14 @@ func SaveManagedFileWith(ctx context.Context, path string, data []byte, write fu
 	}
 	before, existed, err := ReadManagedFile(path)
 	if err != nil {
-		return PersistenceResult{Err: model.NewError(model.CodeIO, "无法核对原保存目标", err)}
+		return PersistenceResult{Err: preserveModelError(model.CodeIO, "无法核对原保存目标", err)}
 	}
 	writeErr := write(ctx, path, data)
 	after, exists, readErr := ReadManagedFile(path)
 	result := PersistenceResult{Err: writeErr}
 	switch {
 	case readErr != nil:
-		result.Err = errors.Join(writeErr, model.NewError(model.CodeIO, "提交后无法核对实际文件，结果未知", readErr))
+		result.Err = errors.Join(writeErr, preserveModelError(model.CodeIO, "提交后无法核对实际文件，结果未知", readErr))
 	case exists && bytes.Equal(after, data):
 		result.Saved = known(true)
 	case exists == existed && bytes.Equal(after, before):
@@ -89,33 +160,82 @@ func SaveManagedFileWith(ctx context.Context, path string, data []byte, write fu
 	return result
 }
 
-func AtomicManagedWrite(ctx context.Context, path string, data []byte) (result error) {
-	if err := ctx.Err(); err != nil {
+// writeAtomicTempFile 是同包共享的原子临时文件写入骨架（供配置存储与历史存储复用）：
+// 1. 严禁隐式调用 os.MkdirAll，父目录须由调用方预先建立并核验；
+// 2. 在临时文件创建且非 Windows 下完成 tmp.Chmod(perm) 之后、tmp.Write(data) 之前调用
+//    onTempFile(tmp)，用于平台级打开态句柄核验（Unix 权限与非软链、Windows 句柄 DACL 与重解析点）；
+//    若拒绝则零字节落盘即先 Close 后 Remove；
+// 3. 任何失败路径严格先 Close 后 Remove（Windows 句柄未关闭前无法删除）。
+func writeAtomicTempFile(dir, pattern, dst string, data []byte, perm os.FileMode, onTempFile func(*os.File) error) error {
+	if err := verifyManagedTarget(dst); err != nil {
 		return err
 	}
-	directory := filepath.Dir(path)
-	file, err := os.CreateTemp(directory, ".displaykvm-save-*")
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		return model.NewError(model.CodeIO, "创建私有保存临时文件失败", err)
+		return wrapManagedError("创建私有保存临时文件失败", err)
 	}
-	temporary := file.Name()
-	defer os.Remove(temporary)
-	defer file.Close()
-	if n, err := file.Write(data); err != nil || n != len(data) {
-		return model.NewError(model.CodeIO, "写入保存临时文件失败", errors.Join(err, io.ErrShortWrite))
+	tmpPath := tmp.Name()
+	closed := false
+	cleanup := func() {
+		if !closed {
+			_ = tmp.Close()
+			closed = true
+		}
+		_ = os.Remove(tmpPath)
 	}
-	if err := file.Sync(); err != nil {
-		return model.NewError(model.CodeIO, "同步保存临时文件失败", err)
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(perm); err != nil {
+			cleanup()
+			return wrapManagedError("设置私有保存临时文件权限失败", err)
+		}
 	}
-	if err := file.Close(); err != nil {
-		return model.NewError(model.CodeIO, "关闭保存临时文件失败", err)
+	if onTempFile != nil {
+		if err := onTempFile(tmp); err != nil {
+			cleanup()
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			var modelErr *model.Error
+			if errors.As(err, &modelErr) {
+				return err
+			}
+			return preserveModelError(model.CodePermissionDenied, "核验私有保存临时文件失败", err)
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if n, err := tmp.Write(data); err != nil || n != len(data) {
+		cleanup()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return wrapManagedError("写入保存临时文件失败", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return wrapManagedError("同步保存临时文件失败", err)
+	}
+	closeErr := tmp.Close()
+	closed = true
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return wrapManagedError("关闭保存临时文件失败", closeErr)
 	}
 	// 替换前再次拒绝符号链接或非普通目标；不会为错误路径修权限或创建目录。
-	if _, _, err := ReadManagedFile(path); err != nil {
+	if err := verifyManagedTarget(dst); err != nil {
+		_ = os.Remove(tmpPath)
 		return err
 	}
-	return commitManagedTemporary(temporary, path)
+	if err := commitManagedTemporary(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func AtomicManagedWrite(ctx context.Context, path string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return writeAtomicTempFile(filepath.Dir(path), ".displaykvm-save-*", path, data, 0o600, func(*os.File) error {
+		return ctx.Err()
+	})
 }

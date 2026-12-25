@@ -3,6 +3,7 @@ package settings
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -36,33 +37,53 @@ func TestUnifiedSettingsDefaultsAndStrictDocument(t *testing.T) {
 		t.Fatalf("默认文档往返失败: %+v %v", loaded, err)
 	}
 	const valid = `{"kind":"displaykvm-settings","version":1,"configuration":{"version":3,"displays":[],"input_schemes":[],"targets":[],"groups":[]},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`
-	for name, raw := range map[string]string{
-		"未知根字段":      strings.Replace(valid, `"version":1`, `"version":1,"future":true`, 1),
-		"未知嵌套字段":     strings.Replace(valid, `"tool_path":""`, `"tool_path":"","future":true`, 1),
-		"未知业务字段":     strings.Replace(valid, `"groups":[]`, `"groups":[],"future":true`, 1),
-		"键名大小写别名":    strings.Replace(valid, `"kind":`, `"Kind":`, 1),
-		"重复根字段":      strings.Replace(valid, `"version":1`, `"version":1,"version":1`, 1),
-		"重复嵌套字段":     strings.Replace(valid, `"tool_path":""`, `"tool_path":"","tool_path":""`, 1),
-		"错误种类":       strings.Replace(valid, Kind, "other", 1),
-		"未来版本":       strings.Replace(valid, `"version":1`, `"version":2`, 1),
-		"配置版本不得隐式迁移": strings.Replace(valid, `"version":3`, `"version":2`, 1),
-		"缺少配置":       strings.Replace(valid, `"configuration":{"version":3,"displays":[],"input_schemes":[],"targets":[],"groups":[]},`, "", 1),
-		"空配置":        strings.Replace(valid, `{"version":3,"displays":[],"input_schemes":[],"targets":[],"groups":[]}`, "null", 1),
-		"缺少规则":       strings.Replace(valid, `"rules":[],`, "", 1),
-		"空规则":        strings.Replace(valid, `"rules":[]`, `"rules":null`, 1),
-		"缺少日程":       strings.Replace(valid, `"schedules":[],`, "", 1),
-		"空日程":        strings.Replace(valid, `"schedules":[]`, `"schedules":null`, 1),
-		"空运行配置":      strings.Replace(valid, `{"tool_path":""}`, "null", 1),
-		"缺少运行配置":     strings.Replace(valid, `,"runtime":{"tool_path":""}`, "", 1),
-		"缺少工具字段":     strings.Replace(valid, `"tool_path":""`, "", 1),
-		"空工具字段":      strings.Replace(valid, `"tool_path":""`, `"tool_path":null`, 1),
-		"额外对象":       valid + `{}`,
-		"非对象":        `null`,
-		"超限":         strings.Repeat(" ", MaxBytes+1),
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := Load(strings.NewReader(raw)); err == nil {
+	invalidCases := []struct {
+		name string
+		raw  string
+		code model.ErrorCode
+	}{
+		{"未知根字段", strings.Replace(valid, `"version":1`, `"version":1,"future":true`, 1), model.CodeInvalidConfig},
+		{"未知嵌套字段", strings.Replace(valid, `"tool_path":""`, `"tool_path":"","future":true`, 1), model.CodeInvalidConfig},
+		{"未知业务字段", strings.Replace(valid, `"groups":[]`, `"groups":[],"future":true`, 1), model.CodeInvalidConfig},
+		{"键名大小写别名", strings.Replace(valid, `"kind":`, `"Kind":`, 1), model.CodeInvalidConfig},
+		{"重复根字段", strings.Replace(valid, `"version":1`, `"version":1,"version":1`, 1), model.CodeInvalidConfig},
+		{"重复嵌套字段", strings.Replace(valid, `"tool_path":""`, `"tool_path":"","tool_path":""`, 1), model.CodeInvalidConfig},
+		{"错误种类", strings.Replace(valid, Kind, "other", 1), model.CodeInvalidConfig},
+		{"未来版本", strings.Replace(valid, `"version":1`, `"version":2`, 1), model.CodeUnsupportedVersion},
+		{"配置版本不得隐式迁移", strings.Replace(valid, `"version":3`, `"version":2`, 1), model.CodeUnsupportedVersion},
+		{"缺少配置", strings.Replace(valid, `"configuration":{"version":3,"displays":[],"input_schemes":[],"targets":[],"groups":[]},`, "", 1), model.CodeInvalidConfig},
+		{"空配置", strings.Replace(valid, `{"version":3,"displays":[],"input_schemes":[],"targets":[],"groups":[]}`, "null", 1), model.CodeInvalidConfig},
+		{"配置为数组", strings.Replace(valid, `{"version":3,"displays":[],"input_schemes":[],"targets":[],"groups":[]}`, "[]", 1), model.CodeInvalidConfig},
+		{"配置为字符串", strings.Replace(valid, `{"version":3,"displays":[],"input_schemes":[],"targets":[],"groups":[]}`, `"v3"`, 1), model.CodeInvalidConfig},
+		{"配置缺失version", strings.Replace(valid, `"version":3,`, "", 1), model.CodeInvalidConfig},
+		{"配置version为null", strings.Replace(valid, `"version":3`, `"version":null`, 1), model.CodeInvalidConfig},
+		{"配置version为字符串", strings.Replace(valid, `"version":3`, `"version":"2"`, 1), model.CodeInvalidConfig},
+		{"配置version为浮点", strings.Replace(valid, `"version":3`, `"version":2.5`, 1), model.CodeInvalidConfig},
+		{"配置version溢出", strings.Replace(valid, `"version":3`, `"version":99999999999999999999999`, 1), model.CodeInvalidConfig},
+		{"配置version大小写别名", strings.Replace(valid, `"version":3`, `"Version":2`, 1), model.CodeInvalidConfig},
+		{"缺少规则", strings.Replace(valid, `"rules":[],`, "", 1), model.CodeInvalidConfig},
+		{"空规则", strings.Replace(valid, `"rules":[]`, `"rules":null`, 1), model.CodeInvalidConfig},
+		{"缺少日程", strings.Replace(valid, `"schedules":[],`, "", 1), model.CodeInvalidConfig},
+		{"空日程", strings.Replace(valid, `"schedules":[]`, `"schedules":null`, 1), model.CodeInvalidConfig},
+		{"空运行配置", strings.Replace(valid, `{"tool_path":""}`, "null", 1), model.CodeInvalidConfig},
+		{"缺少运行配置", strings.Replace(valid, `,"runtime":{"tool_path":""}`, "", 1), model.CodeInvalidConfig},
+		{"缺少工具字段", strings.Replace(valid, `"tool_path":""`, "", 1), model.CodeInvalidConfig},
+		{"空工具字段", strings.Replace(valid, `"tool_path":""`, `"tool_path":null`, 1), model.CodeInvalidConfig},
+		{"额外对象", valid + `{}`, model.CodeInvalidConfig},
+		{"非对象", `null`, model.CodeInvalidConfig},
+		{"超限", strings.Repeat(" ", MaxBytes+1), model.CodeMessageTooLarge},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(strings.NewReader(tc.raw))
+			if err == nil {
 				t.Fatal("非法完整文档未被拒绝")
+			}
+			if got := model.CodeOf(err); got != tc.code {
+				t.Fatalf("错误码不匹配: got=%s want=%s err=%v", got, tc.code, err)
+			}
+			if tc.name == "配置版本不得隐式迁移" && strings.Contains(err.Error(), "Load迁移") {
+				t.Fatalf("内嵌配置版本错误文案不应误导为需通过Load迁移: %v", err)
 			}
 		})
 	}
@@ -109,18 +130,22 @@ func TestUnifiedSettingsCalibrationRemainsInsideConfiguration(t *testing.T) {
 }
 
 func TestUnifiedSettingsReusesBusinessValidationAndServiceReadiness(t *testing.T) {
-	for name, change := range map[string]func(*Document){
-		"业务引用":   func(d *Document) { d.Configuration.Targets[0].Inputs[0].SchemeID = "missing" },
-		"规则引用":   func(d *Document) { d.Rules[0].Action.TargetID = "missing" },
-		"规则条件":   func(d *Document) { d.Rules[0].When.Kind = "future" },
-		"日程时间":   func(d *Document) { d.Schedules[0].Time = "24:00" },
-		"日程时区":   func(d *Document) { d.Schedules[0].Timezone = "Local" },
-		"相对工具":   func(d *Document) { d.Runtime.ToolPath = "tool" },
-		"相对辅助工具": func(d *Document) { d.Runtime.BusctlPath = "busctl" },
-	} {
-		t.Run(name, func(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(*Document)
+	}{
+		{"业务引用", func(d *Document) { d.Configuration.Targets[0].Inputs[0].SchemeID = "missing" }},
+		{"规则引用", func(d *Document) { d.Rules[0].Action.TargetID = "missing" }},
+		{"规则条件", func(d *Document) { d.Rules[0].When.Kind = "future" }},
+		{"日程时间", func(d *Document) { d.Schedules[0].Time = "24:00" }},
+		{"日程时区", func(d *Document) { d.Schedules[0].Timezone = "Local" }},
+		{"相对工具", func(d *Document) { d.Runtime.ToolPath = "tool" }},
+		{"相对辅助工具", func(d *Document) { d.Runtime.BusctlPath = "busctl" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			doc := unifiedFixture(t)
-			change(&doc)
+			tc.change(&doc)
 			if err := doc.Validate(); err == nil {
 				t.Fatal("现有校验规则未被复用")
 			}
@@ -189,16 +214,20 @@ func TestUnifiedSettingsEncodeValidatesBeforeOutput(t *testing.T) {
 func TestUnifiedSettingsEmbeddedEmptyConfigurationAndNilListsUseExistingSemantics(t *testing.T) {
 	const prefix = `{"kind":"displaykvm-settings","version":1,"configuration":`
 	const suffix = `,"rules":[],"schedules":[],"runtime":{"tool_path":""}}`
-	for name, configuration := range map[string]string{
-		"缺省空列表":   `{"version":3}`,
-		"null空列表": `{"version":3,"displays":null,"input_schemes":null,"targets":null,"groups":null}`,
-	} {
-		t.Run(name, func(t *testing.T) {
+	emptyCases := []struct {
+		name          string
+		configuration string
+	}{
+		{"缺省空列表", `{"version":3}`},
+		{"null空列表", `{"version":3,"displays":null,"input_schemes":null,"targets":null,"groups":null}`},
+	}
+	for _, tc := range emptyCases {
+		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Config{Version: config.CurrentVersion}
 			if err := cfg.Validate(); err != nil {
 				t.Fatalf("原业务校验器应接受该空配置: %v", err)
 			}
-			doc, err := Load(strings.NewReader(prefix + configuration + suffix))
+			doc, err := Load(strings.NewReader(prefix + tc.configuration + suffix))
 			if err != nil || !reflect.DeepEqual(doc.Configuration, cfg) {
 				t.Fatalf("聚合文档不得加严既有空配置语义: %+v %v", doc, err)
 			}
@@ -224,16 +253,20 @@ func TestUnifiedSettingsEmbeddedEmptyConfigurationAndNilListsUseExistingSemantic
 }
 
 func TestUnifiedSettingsRejectsStandaloneConfigurationAndPartitions(t *testing.T) {
-	for name, raw := range map[string]string{
-		"configuration-v1": `{"version":1,"displays":[],"targets":[],"groups":[]}`,
-		"configuration-v2": `{"version":2,"displays":[],"input_schemes":[],"targets":[],"groups":[]}`,
-		"configuration-v3": `{"version":3,"displays":[],"input_schemes":[],"targets":[],"groups":[]}`,
-		"rules-only":       `{"version":1,"rules":[]}`,
-		"schedules-only":   `{"version":1,"schedules":[]}`,
-		"missing-kind":     `{"version":1,"configuration":{"version":3},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, err := Load(strings.NewReader(raw))
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"configuration-v1", `{"version":1,"displays":[],"targets":[],"groups":[]}`},
+		{"configuration-v2", `{"version":2,"displays":[],"input_schemes":[],"targets":[],"groups":[]}`},
+		{"configuration-v3", `{"version":3,"displays":[],"input_schemes":[],"targets":[],"groups":[]}`},
+		{"rules-only", `{"version":1,"rules":[]}`},
+		{"schedules-only", `{"version":1,"schedules":[]}`},
+		{"missing-kind", `{"version":1,"configuration":{"version":3},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(strings.NewReader(tc.raw))
 			var validation *model.Error
 			if !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig {
 				t.Fatalf("独立业务配置和分区文件必须统一报完整文档校验错误: %v", err)
@@ -288,18 +321,22 @@ func TestDesktopSettingsThemeHotkeysAndScheduleActionRoundTrip(t *testing.T) {
 func TestDesktopSettingsRejectsInvalidThemeHotkeysAndScheduleAction(t *testing.T) {
 	// JSON层严格拒绝desktop未知键、大小写别名和null扩展字段。
 	const base = `{"kind":"displaykvm-settings","version":1,"configuration":{"version":3,"displays":[{"id":"left","name":"","identity":{}}],"input_schemes":[{"id":"hdmi","protocol":"vcp","vcp_code":96,"value":17}],"targets":[{"id":"work","name":"","inputs":[{"display_id":"left","scheme_id":"hdmi"}]}],"groups":[]},"rules":[],"schedules":[],"runtime":{"tool_path":""},"desktop":`
-	for name, desktopJSON := range map[string]string{
-		"null_theme":    `{"language":"system","theme":null}`,
-		"null_hotkeys":  `{"language":"system","hotkeys":null}`,
-		"theme_alias":   `{"language":"system","Theme":"dark"}`,
-		"hotkeys_alias": `{"language":"system","Hotkeys":[]}`,
-		"unknown_field": `{"language":"system","theme":"dark","extra":1}`,
-		"bad_theme_str": `{"language":"system","theme":"sepia"}`,
-		"theme_case":    `{"language":"system","theme":"DARK"}`,
-		"bad_hk_key":    `{"language":"system","hotkeys":[{"id":"h1","enabled":true,"accelerator":"Ctrl+Alt+1","action":{"target_id":"work"},"extra":true}]}`,
-	} {
-		t.Run("json_"+name, func(t *testing.T) {
-			_, err := Load(strings.NewReader(base + desktopJSON + `}`))
+	jsonCases := []struct {
+		name        string
+		desktopJSON string
+	}{
+		{"null_theme", `{"language":"system","theme":null}`},
+		{"null_hotkeys", `{"language":"system","hotkeys":null}`},
+		{"theme_alias", `{"language":"system","Theme":"dark"}`},
+		{"hotkeys_alias", `{"language":"system","Hotkeys":[]}`},
+		{"unknown_field", `{"language":"system","theme":"dark","extra":1}`},
+		{"bad_theme_str", `{"language":"system","theme":"sepia"}`},
+		{"theme_case", `{"language":"system","theme":"DARK"}`},
+		{"bad_hk_key", `{"language":"system","hotkeys":[{"id":"h1","enabled":true,"accelerator":"Ctrl+Alt+1","action":{"target_id":"work"},"extra":true}]}`},
+	}
+	for _, tc := range jsonCases {
+		t.Run("json_"+tc.name, func(t *testing.T) {
+			_, err := Load(strings.NewReader(base + tc.desktopJSON + `}`))
 			var validation *model.Error
 			if !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig {
 				t.Fatalf("非法desktop JSON未被拒绝: %v", err)
@@ -308,78 +345,225 @@ func TestDesktopSettingsRejectsInvalidThemeHotkeysAndScheduleAction(t *testing.T
 	}
 
 	// Validate层校验主题枚举、热键合法性/规范化去重/动作引用、以及日程直连动作引用。
-	for name, mutate := range map[string]func(*Document){
-		"非法主题": func(d *Document) { d.Desktop.Theme = "auto" },
-		"空热键ID": func(d *Document) {
+	validateCases := []struct {
+		name   string
+		mutate func(*Document)
+	}{
+		{"非法主题", func(d *Document) { d.Desktop.Theme = "auto" }},
+		{"空热键ID", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "work"}}}
-		},
-		"重复热键ID": func(d *Document) {
+		}},
+		{"重复热键ID", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{
 				{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "work"}},
 				{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+2", Action: model.SwitchRequest{TargetID: "work"}},
 			}
-		},
-		"空快捷键": func(d *Document) {
+		}},
+		{"空快捷键", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "   ", Action: model.SwitchRequest{TargetID: "work"}}}
-		},
-		"控制字符快捷键": func(d *Document) {
+		}},
+		{"控制字符快捷键", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1\n", Action: model.SwitchRequest{TargetID: "work"}}}
-		},
-		"尾部加号快捷键": func(d *Document) {
+		}},
+		{"尾部加号快捷键", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+", Action: model.SwitchRequest{TargetID: "work"}}}
-		},
-		"仅修饰键": func(d *Document) {
+		}},
+		{"仅修饰键", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Shift", Action: model.SwitchRequest{TargetID: "work"}}}
-		},
-		"重复修饰键": func(d *Document) {
+		}},
+		{"重复修饰键", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Control+1", Action: model.SwitchRequest{TargetID: "work"}}}
-		},
-		"多主键": func(d *Document) {
+		}},
+		{"多主键", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+A+B", Action: model.SwitchRequest{TargetID: "work"}}}
-		},
-		"规范化重复_顺序与别名": func(d *Document) {
+		}},
+		{"规范化重复_顺序与别名", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{
 				{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "work"}},
 				{ID: "hk2", Enabled: true, Accelerator: "Option + Control + 1", Action: model.SwitchRequest{TargetID: "work"}},
 			}
-		},
-		"规范化重复_含停用项": func(d *Document) {
+		}},
+		{"规范化重复_含停用项", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{
 				{ID: "hk1", Enabled: true, Accelerator: "CommandOrControl+Shift+Esc", Action: model.SwitchRequest{TargetID: "work"}},
 				{ID: "hk2", Enabled: false, Accelerator: "shift+cmdorctrl+escape", Action: model.SwitchRequest{TargetID: "work"}},
 			}
-		},
-		"热键动作预置ID": func(d *Document) {
+		}},
+		{"热键动作预置ID", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{ID: "req-1", TargetID: "work"}}}
-		},
-		"热键动作目标不存在": func(d *Document) {
+		}},
+		{"热键动作目标不存在", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "missing"}}}
-		},
-		"热键动作分组不存在": func(d *Document) {
+		}},
+		{"热键动作分组不存在", func(d *Document) {
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "work", GroupID: "missing"}}}
-		},
-		"热键动作显示器未映射": func(d *Document) {
+		}},
+		{"热键动作显示器未映射", func(d *Document) {
 			d.Configuration.Displays = append(d.Configuration.Displays, model.Display{ID: "right"})
 			d.Desktop.Hotkeys = []HotkeyBinding{{ID: "hk1", Enabled: true, Accelerator: "Ctrl+Alt+1", Action: model.SwitchRequest{TargetID: "work", DisplayIDs: []model.DisplayID{"right"}}}}
-		},
-		"日程直连动作目标不存在": func(d *Document) {
+		}},
+		{"日程直连动作目标不存在", func(d *Document) {
 			d.Schedules[0].Action = &model.SwitchRequest{TargetID: "missing"}
-		},
-		"日程直连动作预置ID": func(d *Document) {
+		}},
+		{"日程直连动作预置ID", func(d *Document) {
 			d.Schedules[0].Action = &model.SwitchRequest{ID: "req-1", TargetID: "work"}
-		},
-		"停用日程直连动作显示器未映射": func(d *Document) {
+		}},
+		{"停用日程直连动作显示器未映射", func(d *Document) {
 			d.Configuration.Displays = append(d.Configuration.Displays, model.Display{ID: "right"})
 			d.Schedules[0].Enabled = false
 			d.Schedules[0].Action = &model.SwitchRequest{TargetID: "work", DisplayIDs: []model.DisplayID{"right"}}
-		},
-	} {
-		t.Run("validate_"+name, func(t *testing.T) {
+		}},
+	}
+	for _, tc := range validateCases {
+		t.Run("validate_"+tc.name, func(t *testing.T) {
 			doc := unifiedFixture(t)
-			mutate(&doc)
+			tc.mutate(&doc)
 			var validation *model.Error
 			if err := doc.Validate(); !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig {
 				t.Fatalf("非法配置未被Document.Validate拒绝: %v", err)
+			}
+		})
+	}
+}
+
+func TestUnifiedSettingsHistoryConstantsAndTwoPhaseVersionPriority(t *testing.T) {
+	if DefaultHistoryMaxSteps != model.HistoryDefaultMaxSteps ||
+		MinHistoryMaxSteps != model.HistoryMinMaxSteps ||
+		MaxHistoryMaxSteps != model.HistoryMaxMaxSteps {
+		t.Fatalf("settings历史步数常量必须复用model唯一真源: got=(%d,%d,%d) want=(%d,%d,%d)",
+			MinHistoryMaxSteps, DefaultHistoryMaxSteps, MaxHistoryMaxSteps,
+			model.HistoryMinMaxSteps, model.HistoryDefaultMaxSteps, model.HistoryMaxMaxSteps)
+	}
+
+	cases := []struct {
+		name string
+		raw  string
+		code model.ErrorCode
+	}{
+		{
+			name: "v2含废弃字段优先报UnsupportedVersion",
+			raw:  `{"kind":"displaykvm-settings","version":1,"configuration":{"version":2,"legacy_field":true,"displays":[]},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`,
+			code: model.CodeUnsupportedVersion,
+		},
+		{
+			name: "v4含未来字段优先报UnsupportedVersion",
+			raw:  `{"kind":"displaykvm-settings","version":1,"configuration":{"version":4,"future_field":{"nested":1}},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`,
+			code: model.CodeUnsupportedVersion,
+		},
+		{
+			name: "v3含未知字段仍报InvalidConfig",
+			raw:  `{"kind":"displaykvm-settings","version":1,"configuration":{"version":3,"future_field":true},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`,
+			code: model.CodeInvalidConfig,
+		},
+		{
+			name: "configuration为null报InvalidConfig",
+			raw:  `{"kind":"displaykvm-settings","version":1,"configuration":null,"rules":[],"schedules":[],"runtime":{"tool_path":""}}`,
+			code: model.CodeInvalidConfig,
+		},
+		{
+			name: "configuration.version为null报InvalidConfig",
+			raw:  `{"kind":"displaykvm-settings","version":1,"configuration":{"version":null},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`,
+			code: model.CodeInvalidConfig,
+		},
+		{
+			name: "v2且外层其他分区含未知字段仍报InvalidConfig",
+			raw:  `{"kind":"displaykvm-settings","version":1,"configuration":{"version":2,"legacy_field":true},"rules":[],"schedules":[],"runtime":{"tool_path":"","extra":1}}`,
+			code: model.CodeInvalidConfig,
+		},
+		{
+			name: "大小写并存_version3与Version2必返InvalidConfig",
+			raw:  `{"kind":"displaykvm-settings","version":1,"configuration":{"version":3,"Version":2},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`,
+			code: model.CodeInvalidConfig,
+		},
+		{
+			name: "大小写并存_version2与Version3优先返UnsupportedVersion",
+			raw:  `{"kind":"displaykvm-settings","version":1,"configuration":{"version":2,"Version":3},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`,
+			code: model.CodeUnsupportedVersion,
+		},
+		{
+			name: "大小写并存_version2与VersionNull优先返UnsupportedVersion",
+			raw:  `{"kind":"displaykvm-settings","version":1,"configuration":{"version":2,"Version":null},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`,
+			code: model.CodeUnsupportedVersion,
+		},
+		{
+			name: "大小写并存_version2与VERSIONBad优先返UnsupportedVersion",
+			raw:  `{"kind":"displaykvm-settings","version":1,"configuration":{"version":2,"VERSION":"bad"},"rules":[],"schedules":[],"runtime":{"tool_path":""}}`,
+			code: model.CodeUnsupportedVersion,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(strings.NewReader(tc.raw))
+			if err == nil {
+				t.Fatal("预期返回错误")
+			}
+			if got := model.CodeOf(err); got != tc.code {
+				t.Fatalf("错误码不匹配: got=%s want=%s err=%v", got, tc.code, err)
+			}
+			if tc.code == model.CodeUnsupportedVersion && strings.Contains(err.Error(), "Load迁移") {
+				t.Fatalf("错误文案不应误导需通过Load迁移: %v", err)
+			}
+		})
+	}
+
+	// 直接调用 Document.Validate() 校验内存构造的非 v3 配置同样返回定制文案。
+	doc := NewDocument()
+	doc.Configuration.Version = 2
+	err := doc.Validate()
+	if model.CodeOf(err) != model.CodeUnsupportedVersion || strings.Contains(err.Error(), "Load迁移") {
+		t.Fatalf("Document.Validate() 非v3应返回CodeUnsupportedVersion且不误导需通过Load迁移: %v", err)
+	}
+}
+
+func TestUnifiedSettingsHotkeysLimitAndRuntimePathSanitization(t *testing.T) {
+	makeHotkeys := func(n int) []HotkeyBinding {
+		items := make([]HotkeyBinding, 0, n)
+		for i := 0; i < n; i++ {
+			items = append(items, HotkeyBinding{
+				ID:          fmt.Sprintf("hk-%03d", i),
+				Enabled:     true,
+				Accelerator: fmt.Sprintf("Ctrl+Alt+K%03d", i),
+				Action:      model.SwitchRequest{TargetID: "work"},
+			})
+		}
+		return items
+	}
+	doc := unifiedFixture(t)
+	doc.Desktop.Hotkeys = makeHotkeys(maxHotkeys)
+	if err := doc.Validate(); err != nil {
+		t.Fatalf("恰好%d个热键应允许通过: %v", maxHotkeys, err)
+	}
+	doc.Desktop.Hotkeys = makeHotkeys(maxHotkeys + 1)
+	if err := doc.Validate(); model.CodeOf(err) != model.CodeInvalidConfig {
+		t.Fatalf("超过%d个热键必须被拒绝: %v", maxHotkeys, err)
+	}
+
+	absTool := filepath.Join(t.TempDir(), "tool")
+	runtimeCases := []struct {
+		name   string
+		mutate func(*Document)
+	}{
+		{"tool_path前导空白", func(d *Document) { d.Runtime.ToolPath = " " + absTool }},
+		{"tool_path尾随空白", func(d *Document) { d.Runtime.ToolPath = absTool + " " }},
+		{"tool_path含换行", func(d *Document) { d.Runtime.ToolPath = absTool + "\n" }},
+		{"tool_path含回车", func(d *Document) { d.Runtime.ToolPath = absTool + "\r" }},
+		{"tool_path含NUL", func(d *Document) { d.Runtime.ToolPath = absTool + "\x00" }},
+		{"busctl_path尾随空白", func(d *Document) { d.Runtime.BusctlPath = absTool + "\t" }},
+		{"busctl_path含换行", func(d *Document) { d.Runtime.BusctlPath = absTool + "\n" }},
+		{"udevadm_path前导空白", func(d *Document) { d.Runtime.UdevadmPath = " " + absTool }},
+		{"udevadm_path含回车", func(d *Document) { d.Runtime.UdevadmPath = absTool + "\r" }},
+		{"udevadm_path含NUL", func(d *Document) { d.Runtime.UdevadmPath = absTool + "\x00" }},
+	}
+	for _, tc := range runtimeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := unifiedFixture(t)
+			tc.mutate(&d)
+			var validation *model.Error
+			if err := d.Validate(); !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig {
+				t.Fatalf("非法runtime路径未被拒绝: %v", err)
+			}
+			if !strings.HasPrefix(validation.Field, "runtime.") {
+				t.Fatalf("错误字段应为runtime.*: got=%q", validation.Field)
 			}
 		})
 	}

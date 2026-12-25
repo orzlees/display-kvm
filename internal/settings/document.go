@@ -19,12 +19,14 @@ import (
 )
 
 const (
-	Kind                   = "displaykvm-settings"
-	Version                = 1
-	MaxBytes               = config.MaxConfigBytes
-	DefaultHistoryMaxSteps = 10
-	MinHistoryMaxSteps     = 0
-	MaxHistoryMaxSteps     = 50
+	Kind    = "displaykvm-settings"
+	Version = 1
+	MaxBytes = config.MaxConfigBytes
+	// 复用 internal/model 中的唯一真源常量，保留包内导出名以兼容既有调用方。
+	DefaultHistoryMaxSteps = model.HistoryDefaultMaxSteps
+	MinHistoryMaxSteps     = model.HistoryMinMaxSteps
+	MaxHistoryMaxSteps     = model.HistoryMaxMaxSteps
+	maxHotkeys             = 256
 )
 
 func intPtr(v int) *int { return &v }
@@ -135,6 +137,21 @@ type Document struct {
 	HistoryMaxSteps *int                 `json:"history_max_steps,omitempty"`
 }
 
+// documentEnvelope 与 Document 的全部 9 个顶层字段完全一致，仅将 Configuration 延后为
+// json.RawMessage，使阶段 1 能先严格校验其余分区与重复键，又避免 DisallowUnknownFields
+// 在识别 configuration.version != 3 前就把废弃或未来字段掩盖为 CodeInvalidConfig。
+type documentEnvelope struct {
+	Kind            string               `json:"kind"`
+	Version         int                  `json:"version"`
+	Configuration   json.RawMessage      `json:"configuration"`
+	Rules           []automation.Rule    `json:"rules"`
+	Schedules       []scheduler.Schedule `json:"schedules"`
+	Runtime         RuntimeSettings      `json:"runtime"`
+	Desktop         DesktopSettings      `json:"desktop"`
+	Logging         LoggingSettings      `json:"logging"`
+	HistoryMaxSteps *int                 `json:"history_max_steps,omitempty"`
+}
+
 // EffectiveHistoryMaxSteps 返回生效的配置历史保存步数；缺省或旧文档未填写时默认 10 步。
 func (d Document) EffectiveHistoryMaxSteps() int {
 	if d.HistoryMaxSteps == nil {
@@ -174,8 +191,8 @@ func Load(reader io.Reader) (Document, error) {
 	if len(data) > MaxBytes {
 		return Document{}, model.NewError(model.CodeMessageTooLarge, "完整配置超过1MiB", nil)
 	}
-	var doc Document
-	if err := model.DecodeJSON(data, &doc); err != nil {
+	var env documentEnvelope
+	if err := model.DecodeJSON(data, &env); err != nil {
 		return Document{}, documentError("", "完整配置JSON字段或结构无效", err)
 	}
 	// Go结构体解码会接受大小写别名，并将缺失/null标量化为零值。完整文档的
@@ -186,6 +203,36 @@ func Load(reader io.Reader) (Document, error) {
 	}
 	if _, err := documentFields(root["runtime"], []string{"tool_path"}, []string{"busctl_path", "udevadm_path"}); err != nil {
 		return Document{}, documentError("runtime", "运行工具字段无效", err)
+	}
+	if env.Kind != Kind {
+		return Document{}, documentError("kind", "不是DisplayKVM完整配置文档", nil)
+	}
+	if env.Version != Version {
+		return Document{}, model.NewError(model.CodeUnsupportedVersion, "只接受完整配置版本1", nil)
+	}
+	// 显式校验 configuration 为非空 JSON 对象，避免 null 或非对象被误报为版本不支持。
+	cfgRaw := bytes.TrimSpace(env.Configuration)
+	if len(cfgRaw) == 0 || cfgRaw[0] != '{' {
+		return Document{}, documentError("configuration", "configuration必须是非null对象", nil)
+	}
+	if err := probeConfigurationVersion(cfgRaw); err != nil {
+		return Document{}, err
+	}
+	// 阶段 2：确认 configuration.version == config.CurrentVersion 后，再执行严格递归解码。
+	var cfg config.Config
+	if err := model.DecodeJSON(cfgRaw, &cfg); err != nil {
+		return Document{}, documentError("configuration", "完整配置configuration字段或结构无效", err)
+	}
+	doc := Document{
+		Kind:            env.Kind,
+		Version:         env.Version,
+		Configuration:   cfg,
+		Rules:           env.Rules,
+		Schedules:       env.Schedules,
+		Runtime:         env.Runtime,
+		Desktop:         env.Desktop,
+		Logging:         env.Logging,
+		HistoryMaxSteps: env.HistoryMaxSteps,
 	}
 	// 新增桌面偏好前的完整文档没有desktop分区，只在内存补默认，不自动改写原件。
 	// 一旦显式提供分区，就必须给出有效语言；不能把{}或空字符串当作旧格式缺省，
@@ -231,6 +278,40 @@ func Load(reader io.Reader) (Document, error) {
 	return doc, nil
 }
 
+// probeConfigurationVersion 在阶段 2 严格解码前轻量探测精确小写的 configuration.version。
+// 仅合法的非当前整数版本立即返回 CodeUnsupportedVersion（明确说明不支持隐式迁移）；
+// 缺失、null、大小写别名、非整型或溢出值统一返回 CodeInvalidConfig。
+func probeConfigurationVersion(cfgRaw []byte) error {
+	var cfgFields map[string]json.RawMessage
+	if err := json.Unmarshal(cfgRaw, &cfgFields); err != nil || cfgFields == nil {
+		return documentError("configuration", "configuration必须是非null对象", err)
+	}
+	versionRaw, ok := cfgFields["version"]
+	if !ok {
+		return documentError("configuration.version", "configuration缺少必填字段version", nil)
+	}
+	trimmedVer := bytes.TrimSpace(versionRaw)
+	if len(trimmedVer) == 0 || bytes.Equal(trimmedVer, []byte("null")) {
+		return documentError("configuration.version", "configuration.version不能为null", nil)
+	}
+	var version *int
+	if err := json.Unmarshal(trimmedVer, &version); err != nil || version == nil {
+		return documentError("configuration.version", "configuration.version必须是有效整数", err)
+	}
+	if *version != config.CurrentVersion {
+		return unsupportedConfigurationVersionError(*version)
+	}
+	return nil
+}
+
+func unsupportedConfigurationVersionError(version int) error {
+	return model.NewError(
+		model.CodeUnsupportedVersion,
+		fmt.Sprintf("完整配置仅支持内嵌configuration版本%d，收到版本%d（不支持隐式迁移）", config.CurrentVersion, version),
+		nil,
+	)
+}
+
 // documentFields只补充文档根对象、运行工具和桌面设置对象的必填/非null与准确键名检查；重复键、
 // 深度及各业务类型的未知字段仍统一交给model.DecodeJSON，避免另建解析规则。
 func documentFields(data []byte, required, optional []string) (map[string]json.RawMessage, error) {
@@ -263,6 +344,9 @@ func (d Document) Validate() error {
 	if d.Version != Version {
 		return model.NewError(model.CodeUnsupportedVersion, "只接受完整配置版本1", nil)
 	}
+	if d.Configuration.Version != config.CurrentVersion {
+		return unsupportedConfigurationVersionError(d.Configuration.Version)
+	}
 	if err := d.Configuration.Validate(); err != nil {
 		return err
 	}
@@ -288,9 +372,20 @@ func (d Document) Validate() error {
 	if err := validateHotkeys(d.Configuration, d.Desktop.Hotkeys); err != nil {
 		return err
 	}
-	for field, path := range map[string]string{"tool_path": d.Runtime.ToolPath, "busctl_path": d.Runtime.BusctlPath, "udevadm_path": d.Runtime.UdevadmPath} {
-		if path != "" && (!filepath.IsAbs(path) || strings.IndexByte(path, 0) >= 0) {
-			return documentError("runtime."+field, "非空运行工具位置必须是绝对路径", nil)
+	runtimePaths := []struct {
+		field string
+		path  string
+	}{
+		{field: "tool_path", path: d.Runtime.ToolPath},
+		{field: "busctl_path", path: d.Runtime.BusctlPath},
+		{field: "udevadm_path", path: d.Runtime.UdevadmPath},
+	}
+	for _, item := range runtimePaths {
+		if item.path == "" {
+			continue
+		}
+		if strings.TrimSpace(item.path) != item.path || strings.ContainsAny(item.path, "\x00\r\n") || !filepath.IsAbs(item.path) {
+			return documentError("runtime."+item.field, "非空运行工具位置必须是有效绝对路径", nil)
 		}
 	}
 	// 内存直接构造的旧草稿可能未填写新增logging分区，仅在全零值时放行并交由Encode补齐默认；
@@ -311,6 +406,9 @@ func (d Document) Validate() error {
 // validateHotkeys对全部热键绑定（含已停用项）统一执行ID唯一性、规范化快捷键查重及动作引用核验，
 // 避免停用项在后续启用时突然暴露重复快捷键或失效目标。
 func validateHotkeys(cfg config.Config, hotkeys []HotkeyBinding) error {
+	if len(hotkeys) > maxHotkeys {
+		return documentError("desktop.hotkeys", fmt.Sprintf("快捷键绑定数量不能超过%d", maxHotkeys), nil)
+	}
 	seenIDs := make(map[string]bool, len(hotkeys))
 	seenAccelerators := make(map[string]bool, len(hotkeys))
 	for i, hk := range hotkeys {
