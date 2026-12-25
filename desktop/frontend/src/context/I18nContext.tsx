@@ -8,16 +8,40 @@ import {
   useRef,
   useState,
 } from 'react';
-import { ApiError, api } from '../lib/api';
+import { api, toApiError } from '../lib/api';
 import type { BootstrapResponse, I18nCatalog, LanguagePreference } from '../types/api';
 import { useToastActions } from './ToastContext';
 
-const DEFAULT_CATALOG: I18nCatalog = {
-  preference: 'system',
-  locale: 'en',
-  revision: 0,
-  messages: {},
-};
+const LOCALE_STORAGE_KEY = 'displaykvm-locale';
+
+function readCachedLocale(): 'zh-CN' | 'en' {
+  if (typeof window === 'undefined') return 'en';
+  try {
+    const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+    return saved === 'zh-CN' || saved === 'en' ? saved : 'en';
+  } catch {
+    return 'en';
+  }
+}
+
+function persistLocale(locale: unknown): void {
+  if (locale !== 'zh-CN' && locale !== 'en') return;
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+  } catch {
+    // ignore storage errors in sandboxed/private contexts
+  }
+}
+
+function createInitialCatalog(): I18nCatalog {
+  return {
+    preference: 'system',
+    locale: readCachedLocale(),
+    revision: 0,
+    messages: {},
+  };
+}
 
 export function normalizeLanguage(raw: unknown): LanguagePreference {
   if (raw === 'zh-CN' || raw === 'en' || raw === 'system') return raw;
@@ -61,18 +85,22 @@ export interface I18nProviderProps {
 
 export function I18nProvider({ children }: I18nProviderProps) {
   const { toast } = useToastActions();
-  const [catalog, setCatalog] = useState<I18nCatalog>(DEFAULT_CATALOG);
+  const [catalog, setCatalog] = useState<I18nCatalog>(createInitialCatalog);
   const [fallbackPreference, setFallbackPreference] = useState<unknown>(undefined);
 
   const catalogRef = useRef<I18nCatalog>(catalog);
   catalogRef.current = catalog;
   const bootstrapListenerRef = useRef<((data: BootstrapResponse) => void) | null>(null);
+  // 单调请求序号：丢弃慢返回的旧语言切换响应，防止乱序覆写新词典。
+  const languageRequestSeqRef = useRef(0);
 
-  // 同步文档语言属性
+  // 同步文档语言属性并持久化到本地缓存供首屏 index.html 读取
   useEffect(() => {
-    if (typeof document !== 'undefined' && catalog.locale) {
+    if (!catalog.locale) return;
+    if (typeof document !== 'undefined') {
       document.documentElement.lang = catalog.locale;
     }
+    persistLocale(catalog.locale);
   }, [catalog.locale]);
 
   const applyCatalog = useCallback((next: I18nCatalog | undefined) => {
@@ -81,6 +109,7 @@ export function I18nProvider({ children }: I18nProviderProps) {
       if (next.revision < prev.revision && prev.revision > 0) {
         return prev;
       }
+      catalogRef.current = next;
       return next;
     });
   }, []);
@@ -100,17 +129,25 @@ export function I18nProvider({ children }: I18nProviderProps) {
 
   const setLanguage = useCallback(
     async (nextLang: LanguagePreference) => {
+      const seq = ++languageRequestSeqRef.current;
       try {
         await api.updateSettings({ language: nextLang });
-        // 浏览器开发模式或宿主未触发事件时，通过重新拉取 bootstrap 确保词典同步
-        const refreshed = await api.bootstrap();
+        if (seq !== languageRequestSeqRef.current) {
+          return;
+        }
+        // 强制重新拉取 bootstrap，避开并发单飞缓存并同步更新工作台与快捷键文案。
+        const refreshed = await api.bootstrap({ force: true });
+        if (seq !== languageRequestSeqRef.current) {
+          return;
+        }
         bootstrapListenerRef.current?.(refreshed);
         setFallbackPreference(refreshed.language?.preference);
         applyCatalog(refreshed.i18n);
       } catch (err) {
-        const apiErr =
-          err instanceof ApiError ? err : new ApiError(0, { code: 'internal', error: String(err) });
-        toast({ title: apiErr.message, tone: 'danger' });
+        const apiErr = toApiError(err);
+        if (seq === languageRequestSeqRef.current) {
+          toast({ title: apiErr.message, tone: 'danger' });
+        }
         throw apiErr;
       }
     },

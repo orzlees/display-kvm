@@ -1,20 +1,84 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api } from '../../lib/api';
-import type { BootstrapResponse } from '../../types/api';
+import { useSyncedBaseline } from '../../hooks/useSyncedBaseline';
+import { ApiError, api } from '../../lib/api';
+import { DESKTOP_EVENTS, ensureWailsRuntime, type ResyncReason } from '../../lib/events';
+import type { BootstrapResponse, WorkbenchResponse } from '../../types/api';
 import {
   AppProvider,
   useApp,
   useDaemon,
   useI18n,
   useNavigation,
+  useNavigationGuardUI,
   useTheme,
   useToastActions,
   useToastState,
+  useUnsavedDraftGuard,
 } from '../AppContext';
+import { useDaemonActions } from '../DaemonContext';
 
-function createMockBootstrap(): BootstrapResponse {
-  return {
+class FakeEventSource {
+  static instances: FakeEventSource[] = [];
+  readonly url: string;
+  private listeners = new Map<string, Set<(ev: MessageEvent) => void>>();
+  onerror: ((ev: Event) => void) | null = null;
+  closed = false;
+
+  constructor(url: string) {
+    this.url = url;
+    FakeEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, listener: (ev: MessageEvent) => void) {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: string, listener: (ev: MessageEvent) => void) {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  emit(type: string, data: unknown) {
+    const event = { data: typeof data === 'string' ? data : JSON.stringify(data) } as MessageEvent;
+    for (const listener of this.listeners.get(type) ?? []) {
+      listener(event);
+    }
+  }
+
+  triggerError() {
+    this.onerror?.(new Event('error'));
+  }
+
+  close() {
+    this.closed = true;
+  }
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createMockBootstrap(overrides?: Partial<BootstrapResponse>): BootstrapResponse {
+  const base: BootstrapResponse = {
     token: 'tok-isolation',
     platform: 'darwin',
     theme: 'light',
@@ -74,6 +138,7 @@ function createMockBootstrap(): BootstrapResponse {
     },
     hotkeys: [],
   };
+  return { ...base, ...overrides };
 }
 
 interface CounterProp {
@@ -191,17 +256,145 @@ function LegacyAppConsumer() {
   );
 }
 
+function DirtyGuardHarness() {
+  const { activePage } = useNavigation();
+  const { pendingGuard, cancelPendingGuard, discardAndProceed } = useNavigationGuardUI();
+  useUnsavedDraftGuard({
+    id: 'test-draft',
+    dirty: true,
+    label: '草稿设置',
+    onSave: async () => true,
+    onDiscard: () => {},
+  });
+  return (
+    <div>
+      <span data-testid="guard-active-page">{activePage}</span>
+      <span data-testid="guard-pending">
+        {pendingGuard
+          ? `${pendingGuard.kind}:${pendingGuard.kind === 'page' ? pendingGuard.targetPage : 'action'}`
+          : 'none'}
+      </span>
+      <button type="button" data-testid="guard-cancel" onClick={cancelPendingGuard}>
+        Cancel
+      </button>
+      <button type="button" data-testid="guard-discard" onClick={discardAndProceed}>
+        Discard
+      </button>
+    </div>
+  );
+}
+
+function ActionsOnlyHarness({
+  onRender,
+  onResyncA,
+  onResyncB,
+}: {
+  onRender: () => void;
+  onResyncA: (reason: ResyncReason, revision?: number) => void;
+  onResyncB: (reason: ResyncReason, revision?: number) => void;
+}) {
+  onRender();
+  const { subscribeResync, setWorkbench } = useDaemonActions();
+  return (
+    <button
+      type="button"
+      data-testid="btn-bump-wb"
+      onClick={() => {
+        setWorkbench((prev) =>
+          prev ? { ...prev, view: { ...prev.view, revision: prev.view.revision + 1 } } : prev,
+        );
+      }}
+      ref={(el) => {
+        if (!el || el.dataset.bound) return;
+        el.dataset.bound = '1';
+        subscribeResync(onResyncA);
+        subscribeResync(onResyncB);
+      }}
+    >
+      Bump
+    </button>
+  );
+}
+
+function RevReaderHarness() {
+  const { workbench } = useDaemon();
+  return <span data-testid="wb-rev">{workbench?.view.revision ?? 0}</span>;
+}
+
+function StartHarness({
+  startRef,
+}: {
+  startRef: { current: (() => Promise<WorkbenchResponse | null>) | null };
+}) {
+  const { startDaemon } = useDaemonActions();
+  const { toasts } = useToastState();
+  startRef.current = () => startDaemon();
+  return <div data-testid="toast-titles">{toasts.map((t) => t.title).join('|')}</div>;
+}
+
+function FocusHarness({ stopRef }: { stopRef: { current: (() => Promise<boolean>) | null } }) {
+  const { daemon, workbench } = useDaemon();
+  const { stopDaemon } = useDaemonActions();
+  stopRef.current = () => stopDaemon({ silent: true });
+  return (
+    <div data-testid="focus-state">
+      {daemon.connected ? 'online' : 'offline'}:{workbench?.view.revision ?? 0}
+    </div>
+  );
+}
+
+function LangHarness({
+  switchRef,
+}: {
+  switchRef: { current: ((lang: 'zh-CN' | 'en') => Promise<void>) | null };
+}) {
+  const { locale, t, setLanguage } = useI18n();
+  const { hotkeys, workbench } = useDaemon();
+  switchRef.current = setLanguage;
+  return (
+    <div data-testid="lang-sync">
+      {locale}|{t('nav.workbench')}|{workbench?.view.summary}|{hotkeys.length}
+    </div>
+  );
+}
+
+function RetryHarness({ refreshRef }: { refreshRef: { current: (() => Promise<void>) | null } }) {
+  const { refresh } = useDaemonActions();
+  const { toasts } = useToastState();
+  refreshRef.current = refresh;
+  return (
+    <div>
+      {toasts.map((item) => (
+        <div key={item.id}>
+          <span>{item.title}</span>
+          {item.action ? (
+            <button type="button" data-testid="toast-retry" onClick={item.action.onClick}>
+              {item.action.label}
+            </button>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     window.localStorage.clear();
+    window.history.replaceState({}, '', '/');
+    FakeEventSource.instances = [];
+    vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource);
     vi.spyOn(api, 'bootstrap').mockResolvedValue(createMockBootstrap());
   });
 
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    delete window._wails;
+    delete window.wails;
   });
 
   it('触发与关闭 Toast 时，仅订阅其他状态或仅订阅 Toast 动作的组件额外渲染次数严格为 0', async () => {
@@ -361,5 +554,521 @@ describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
     expect(screen.getByTestId('legacy-summary').textContent).toBe('settings|zh-CN|light|on');
     expect(daemonRenders - baseDaemon).toBe(0);
     expect(themeRenders - baseTheme).toBe(0);
+  });
+
+  it('NavigationProvider 与 DaemonProvider 同时挂载回退 SSE 时全局 EventSource 构造次数严格为 1', async () => {
+    render(
+      <AppProvider initialPage="workbench">
+        <NavControls />
+        <DaemonConsumer onRender={() => {}} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+    });
+    expect(FakeEventSource.instances[0].url).toBe('/api/v1/events');
+  });
+
+  it('desktop:navigate 负载 {"route":"/startup/"} 无脏草稿时切换至 settings', async () => {
+    render(
+      <AppProvider initialPage="workbench">
+        <NavControls />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-page').textContent).toBe('workbench');
+    });
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_EVENTS.NAVIGATE, { detail: { route: '/startup/' } }),
+      );
+    });
+
+    expect(screen.getByTestId('active-page').textContent).toBe('settings');
+  });
+
+  it('有脏草稿时 desktop:navigate 与 popstate 均弹出守卫拦截不直跳，取消后回滚原路径', async () => {
+    render(
+      <AppProvider initialPage="workbench">
+        <DirtyGuardHarness />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('guard-active-page').textContent).toBe('workbench');
+    });
+
+    // desktop:navigate 被脏草稿拦截
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_EVENTS.NAVIGATE, { detail: { route: '/startup/' } }),
+      );
+    });
+    expect(screen.getByTestId('guard-active-page').textContent).toBe('workbench');
+    expect(screen.getByTestId('guard-pending').textContent).toBe('page:settings');
+
+    fireEvent.click(screen.getByTestId('guard-cancel'));
+    expect(screen.getByTestId('guard-pending').textContent).toBe('none');
+    expect(screen.getByTestId('guard-active-page').textContent).toBe('workbench');
+
+    // popstate 被脏草稿拦截，取消后 URL 回滚为 '/'
+    act(() => {
+      window.history.pushState({}, '', '/settings');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(screen.getByTestId('guard-active-page').textContent).toBe('workbench');
+    expect(screen.getByTestId('guard-pending').textContent).toBe('page:settings');
+
+    fireEvent.click(screen.getByTestId('guard-cancel'));
+    expect(window.location.pathname).toBe('/');
+    expect(screen.getByTestId('guard-active-page').textContent).toBe('workbench');
+
+    // 再次触发并放弃草稿后允许跳转
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_EVENTS.NAVIGATE, { detail: { route: '/startup/' } }),
+      );
+    });
+    fireEvent.click(screen.getByTestId('guard-discard'));
+    expect(screen.getByTestId('guard-active-page').textContent).toBe('settings');
+  });
+
+  it('settings:history 与 ready 经单连接 subscribeResync 多播通知多个订阅者，且 DaemonActionsContext 不随 workbench 更新重渲染', async () => {
+    const receivedA: Array<{ reason: ResyncReason; revision?: number }> = [];
+    const receivedB: Array<{ reason: ResyncReason; revision?: number }> = [];
+    let actionRenders = 0;
+
+    render(
+      <AppProvider initialPage="workbench">
+        <ActionsOnlyHarness
+          onRender={() => {
+            actionRenders += 1;
+          }}
+          onResyncA={(reason, revision) => receivedA.push({ reason, revision })}
+          onResyncB={(reason, revision) => receivedB.push({ reason, revision })}
+        />
+        <RevReaderHarness />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wb-rev').textContent).toBe('1');
+      expect(FakeEventSource.instances).toHaveLength(1);
+    });
+
+    const baseActionRenders = actionRenders;
+    fireEvent.click(screen.getByTestId('btn-bump-wb'));
+    expect(screen.getByTestId('wb-rev').textContent).toBe('2');
+    expect(actionRenders - baseActionRenders).toBe(0);
+
+    const es = FakeEventSource.instances[0];
+    vi.spyOn(api, 'getWorkbench').mockResolvedValue(createMockBootstrap().workbench);
+
+    act(() => {
+      es.emit(DESKTOP_EVENTS.READY, { revision: 2 });
+      es.emit(DESKTOP_EVENTS.SETTINGS_HISTORY, { action: 'save', revision: 3 });
+      es.emit(DESKTOP_EVENTS.SETTINGS_HISTORY, { action: 'resync' });
+    });
+
+    const expected = [
+      { reason: 'ready', revision: 2 },
+      { reason: 'history', revision: 3 },
+      { reason: 'overflow', revision: undefined },
+    ];
+    expect(receivedA).toEqual(expected);
+    expect(receivedB).toEqual(expected);
+  });
+
+  it('SSE desktop:theme 缺少 systemDark 时不覆写既有主题解析值', async () => {
+    const mq = {
+      matches: true,
+      media: '(prefers-color-scheme: dark)',
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(() => true),
+    };
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => mq),
+    );
+    vi.spyOn(api, 'bootstrap').mockResolvedValue(createMockBootstrap({ theme: 'system' }));
+
+    render(
+      <AppProvider initialPage="workbench">
+        <ThemeConsumer onRender={() => {}} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(screen.getByTestId('theme-box').textContent).toBe('system:dark');
+    });
+
+    act(() => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.THEME, { theme: 'system' });
+    });
+    expect(screen.getByTestId('theme-box').textContent).toBe('system:dark');
+
+    act(() => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.THEME, {
+        theme: 'system',
+        effective: 'dark',
+      });
+    });
+    expect(screen.getByTestId('theme-box').textContent).toBe('system:dark');
+
+    act(() => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.THEME, {
+        theme: 'system',
+        systemDark: false,
+      });
+    });
+    expect(screen.getByTestId('theme-box').textContent).toBe('system:light');
+  });
+
+  it('startDaemon 重入不返回强转伪对象且不弹成功提示', async () => {
+    const pendingStart = createDeferred<WorkbenchResponse>();
+    const startSpy = vi.spyOn(api, 'startDaemon').mockReturnValue(pendingStart.promise);
+    const startRef: { current: (() => Promise<WorkbenchResponse | null>) | null } = {
+      current: null,
+    };
+    let reentrantResult: WorkbenchResponse | null | undefined;
+
+    render(
+      <AppProvider initialPage="workbench">
+        <StartHarness startRef={startRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+    });
+
+    let firstPromise!: Promise<WorkbenchResponse | null>;
+    await act(async () => {
+      firstPromise = startRef.current?.() ?? Promise.resolve(null);
+      reentrantResult = await (startRef.current?.() ?? Promise.resolve(null));
+    });
+
+    expect(reentrantResult).toBeNull();
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('toast-titles').textContent).toBe('');
+
+    // 返回未连接快照时亦不得弹出成功提示
+    const offlineWb = createMockBootstrap().workbench;
+    offlineWb.view.connected = false;
+    await act(async () => {
+      pendingStart.resolve(offlineWb);
+      await firstPromise;
+    });
+    expect(screen.getByTestId('toast-titles').textContent).toBe('');
+  });
+
+  it('慢 focus 响应在 stopDaemon() 后返回或 view.revision 倒退时被丢弃', async () => {
+    const slowFocus = createDeferred<WorkbenchResponse>();
+    vi.spyOn(api, 'getWorkbench').mockReturnValue(slowFocus.promise);
+    vi.spyOn(api, 'stopDaemon').mockResolvedValue({
+      stopped: true,
+      message: 'Service Offline',
+      daemon: { connected: false, connecting: false, busy: false, message: 'Service Offline' },
+    });
+
+    const initialBoot = createMockBootstrap();
+    initialBoot.workbench.view.revision = 5;
+    vi.spyOn(api, 'bootstrap').mockResolvedValue(initialBoot);
+
+    const stopRef: { current: (() => Promise<boolean>) | null } = { current: null };
+
+    render(
+      <AppProvider initialPage="workbench">
+        <FocusHarness stopRef={stopRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('focus-state').textContent).toBe('online:5');
+      expect(FakeEventSource.instances).toHaveLength(1);
+    });
+
+    // SSE 推送 revision 倒退快照应被丢弃
+    const staleWb = createMockBootstrap().workbench;
+    staleWb.view.revision = 2;
+    act(() => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.STATE, staleWb);
+    });
+    expect(screen.getByTestId('focus-state').textContent).toBe('online:5');
+
+    // 先触发慢 focus 请求，再执行 stopDaemon 切离线，最后返回慢 focus 在线响应应被丢弃
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await act(async () => {
+      await stopRef.current?.();
+    });
+    expect(screen.getByTestId('focus-state').textContent).toBe('offline:5');
+
+    const staleOnlineWb = createMockBootstrap().workbench;
+    staleOnlineWb.view.connected = true;
+    staleOnlineWb.view.revision = 9;
+    await act(async () => {
+      slowFocus.resolve(staleOnlineWb);
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('focus-state').textContent).toBe('offline:5');
+  });
+
+  it('语言切换强制拉取 bootstrap 并同步 workbench 与 hotkeys，乱序旧响应被丢弃', async () => {
+    const firstBoot = createDeferred<BootstrapResponse>();
+    const secondBoot = createDeferred<BootstrapResponse>();
+    const updateSpy = vi.spyOn(api, 'updateSettings').mockResolvedValue({
+      revision: 2,
+      version: '1',
+      loaded: true,
+      uncertain: false,
+      file_unknown: false,
+      theme: 'light',
+      language: 'en',
+      config_path: '',
+      active_config_path: '',
+      config_known: true,
+      profile_exists: true,
+      unsaved_document: false,
+      document_available: true,
+      service: { supported: false, known: true, enabled: false },
+      desktop: { supported: false, known: true, enabled: false },
+      can_pick: false,
+      can_save_file: true,
+      can_save: true,
+    });
+    const bootstrapSpy = vi
+      .spyOn(api, 'bootstrap')
+      .mockResolvedValueOnce(createMockBootstrap())
+      .mockImplementationOnce(() => firstBoot.promise)
+      .mockImplementationOnce(() => secondBoot.promise);
+
+    const switchRef: { current: ((lang: 'zh-CN' | 'en') => Promise<void>) | null } = {
+      current: null,
+    };
+
+    render(
+      <AppProvider initialPage="workbench">
+        <LangHarness switchRef={switchRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('lang-sync').textContent).toBe('zh-CN|工作台||0');
+    });
+
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    await act(async () => {
+      p1 = switchRef.current?.('zh-CN') ?? Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(bootstrapSpy).toHaveBeenCalledTimes(2);
+    expect(bootstrapSpy).toHaveBeenNthCalledWith(2, { force: true });
+
+    await act(async () => {
+      p2 = switchRef.current?.('en') ?? Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(updateSpy).toHaveBeenCalledTimes(2);
+    expect(bootstrapSpy).toHaveBeenCalledTimes(3);
+    expect(bootstrapSpy).toHaveBeenNthCalledWith(3, { force: true });
+
+    const newBoot = createMockBootstrap({
+      language: { preference: 'en', locale: 'en', revision: 3, supported: ['zh-CN', 'en'] },
+      i18n: {
+        preference: 'en',
+        locale: 'en',
+        revision: 3,
+        messages: { 'nav.workbench': 'Workbench' },
+      },
+      hotkeys: [{ id: 'hk1', accelerator: 'Cmd+1', enabled: true, state: 'active' }],
+    });
+    newBoot.workbench.view.summary = 'English Ready';
+
+    await act(async () => {
+      secondBoot.resolve(newBoot);
+      await p2;
+    });
+    expect(screen.getByTestId('lang-sync').textContent).toBe('en|Workbench|English Ready|1');
+    expect(document.documentElement.lang).toBe('en');
+    expect(window.localStorage.getItem('displaykvm-locale')).toBe('en');
+
+    // 旧请求后返回不得覆写新语言与工作台
+    const oldBoot = createMockBootstrap({
+      language: { preference: 'zh-CN', locale: 'zh-CN', revision: 2, supported: ['zh-CN', 'en'] },
+      i18n: {
+        preference: 'zh-CN',
+        locale: 'zh-CN',
+        revision: 2,
+        messages: { 'nav.workbench': '旧工作台' },
+      },
+    });
+    oldBoot.workbench.view.summary = 'Stale';
+
+    await act(async () => {
+      firstBoot.resolve(oldBoot);
+      await p1;
+    });
+    expect(screen.getByTestId('lang-sync').textContent).toBe('en|Workbench|English Ready|1');
+  });
+
+  it('409 retryable:true 错误在 Toast 中附带重试动作按钮', async () => {
+    vi.spyOn(api, 'refresh')
+      .mockRejectedValueOnce(
+        new ApiError(409, { code: 'invalid_request', error: 'Device busy', retryable: true }),
+      )
+      .mockResolvedValueOnce(createMockBootstrap().workbench);
+
+    const refreshRef: { current: (() => Promise<void>) | null } = { current: null };
+
+    render(
+      <AppProvider initialPage="workbench">
+        <RetryHarness refreshRef={refreshRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+    });
+
+    await act(async () => {
+      await expect(refreshRef.current?.()).rejects.toThrow('Device busy');
+    });
+
+    expect(screen.getByTestId('toast-retry').textContent).toBe('Retry');
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('toast-retry'));
+    });
+    expect(api.refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it('ensureWailsRuntime 探测失败后清缓存允许后续重试', async () => {
+    window._wails = { environment: { OS: 'darwin' } };
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error('transient'))
+      .mockResolvedValueOnce(
+        new Response('', { status: 404, headers: { 'content-type': 'text/plain' } }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const first = await ensureWailsRuntime();
+    const second = await ensureWailsRuntime();
+    expect(first).toBe(false);
+    expect(second).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('Wails 原生通道订阅 settings:history 并经 subscribeResync 透传，且过期词典不污染 localStorage', async () => {
+    const wailsListeners = new Map<string, (ev: { name: string; data: unknown }) => void>();
+    window.wails = {
+      Events: {
+        On: vi.fn((name, cb) => {
+          wailsListeners.set(name, cb as (ev: { name: string; data: unknown }) => void);
+          return () => {
+            wailsListeners.delete(name);
+          };
+        }),
+      },
+    };
+
+    const resyncEvents: Array<{ reason: ResyncReason; revision?: number }> = [];
+    render(
+      <AppProvider initialPage="workbench">
+        <ActionsOnlyHarness
+          onRender={() => {}}
+          onResyncA={(reason, revision) => resyncEvents.push({ reason, revision })}
+          onResyncB={() => {}}
+        />
+        <I18nConsumer onRender={() => {}} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('i18n-box').textContent).toBe('zh-CN:工作台');
+    });
+    expect(FakeEventSource.instances).toHaveLength(0);
+    expect(window.localStorage.getItem('displaykvm-locale')).toBe('zh-CN');
+
+    act(() => {
+      wailsListeners.get(DESKTOP_EVENTS.SETTINGS_HISTORY)?.({
+        name: DESKTOP_EVENTS.SETTINGS_HISTORY,
+        data: { action: 'save', revision: 7 },
+      });
+      wailsListeners.get(DESKTOP_EVENTS.SETTINGS_HISTORY)?.({
+        name: DESKTOP_EVENTS.SETTINGS_HISTORY,
+        data: { action: 'resync' },
+      });
+    });
+    expect(resyncEvents).toEqual([
+      { reason: 'history', revision: 7 },
+      { reason: 'overflow', revision: undefined },
+    ]);
+
+    // 先接收 revision=3 的 en 词典，再收到过期 revision=2 的 zh-CN 词典时不得污染 localStorage
+    act(() => {
+      wailsListeners.get(DESKTOP_EVENTS.LANGUAGE)?.({
+        name: DESKTOP_EVENTS.LANGUAGE,
+        data: {
+          preference: 'en',
+          locale: 'en',
+          revision: 3,
+          messages: { 'nav.workbench': 'Workbench' },
+        },
+      });
+    });
+    expect(window.localStorage.getItem('displaykvm-locale')).toBe('en');
+
+    act(() => {
+      wailsListeners.get(DESKTOP_EVENTS.LANGUAGE)?.({
+        name: DESKTOP_EVENTS.LANGUAGE,
+        data: {
+          preference: 'zh-CN',
+          locale: 'zh-CN',
+          revision: 2,
+          messages: { 'nav.workbench': '旧工作台' },
+        },
+      });
+    });
+    expect(screen.getByTestId('i18n-box').textContent).toBe('en:Workbench');
+    expect(window.localStorage.getItem('displaykvm-locale')).toBe('en');
+  });
+
+  it('useSyncedBaseline 在 dirty=true 时静默更新基线而不覆写本地草稿', () => {
+    const { result, rerender } = renderHook(
+      ({ remote, dirty }) => useSyncedBaseline({ remote, dirty }),
+      {
+        initialProps: {
+          remote: { name: 'A' },
+          dirty: false,
+        },
+      },
+    );
+
+    act(() => {
+      result.current.setDraft({ name: 'Local Edit' });
+    });
+
+    rerender({ remote: { name: 'Remote B' }, dirty: true });
+    expect(result.current.baseline).toEqual({ name: 'Remote B' });
+    expect(result.current.draft).toEqual({ name: 'Local Edit' });
+    expect(result.current.remoteUpdated).toBe(true);
+    expect(result.current.isDirty).toBe(true);
+
+    act(() => {
+      result.current.acceptRemote();
+    });
+    expect(result.current.draft).toEqual({ name: 'Remote B' });
+    expect(result.current.remoteUpdated).toBe(false);
   });
 });

@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { subscribeNavigateEvent } from '../lib/events';
 import type { PageId } from '../types/api';
 
 const PAGE_ROUTES: Record<PageId, string> = {
@@ -30,6 +31,16 @@ export function resolvePageFromPath(pathname: string): PageId {
   if (clean === '/diagnostics') return 'diagnostics';
   if (clean === '/settings' || clean === '/startup') return 'settings';
   return 'workbench';
+}
+
+function normalizeRoutePath(route: string): string {
+  const trimmed = route.trim();
+  if (!trimmed) return '/';
+  try {
+    return new URL(trimmed, 'http://localhost').pathname;
+  } catch {
+    return trimmed.split(/[?#]/)[0] || '/';
+  }
 }
 
 export interface DraftGuardRegistration {
@@ -95,27 +106,41 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
   const guardsRef = useRef<Map<string, DraftGuardRegistration>>(new Map());
   const pendingGuardRef = useRef<PendingNavigationGuard | null>(pendingGuard);
   pendingGuardRef.current = pendingGuard;
+  // 同步 ref 锁，防止 React 批量提交前连点或外部事件在保存期内重入。
+  const savingBeforeLeaveRef = useRef(false);
+  // 记录取消 popstate 守卫时需要回写的原路径。
+  const rollbackPathRef = useRef<string | null>(null);
+  const lastCommittedPathRef = useRef<string>(
+    typeof window !== 'undefined' ? window.location.pathname : PAGE_ROUTES[activePage] || '/',
+  );
 
-  // 监听浏览器前进/后退或宿主 window.SetURL 导航
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const onPopState = () => {
-      setActivePage(resolvePageFromPath(window.location.pathname));
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+  const replaceHistoryPath = useCallback((page: PageId, path: string) => {
+    if (typeof window === 'undefined' || !window.history?.replaceState) return;
+    try {
+      window.history.replaceState({ page }, '', path);
+    } catch {
+      // ignore history restrictions in non-standard schemes
+    }
   }, []);
 
-  const commitPageChange = useCallback((page: PageId) => {
+  const commitPageChange = useCallback((page: PageId, opts?: { skipHistoryPush?: boolean }) => {
     setActivePage(page);
-    if (typeof window !== 'undefined' && window.history?.pushState) {
-      const targetPath = PAGE_ROUTES[page] || '/';
-      if (window.location.pathname !== targetPath) {
-        try {
-          window.history.pushState({ page }, '', targetPath);
-        } catch {
-          // ignore history restrictions in non-standard schemes
-        }
+    rollbackPathRef.current = null;
+    const targetPath = PAGE_ROUTES[page] || '/';
+    if (typeof window === 'undefined') {
+      lastCommittedPathRef.current = targetPath;
+      return;
+    }
+    if (opts?.skipHistoryPush) {
+      lastCommittedPathRef.current = window.location.pathname || targetPath;
+      return;
+    }
+    lastCommittedPathRef.current = targetPath;
+    if (window.history?.pushState && window.location.pathname !== targetPath) {
+      try {
+        window.history.pushState({ page }, '', targetPath);
+      } catch {
+        // ignore history restrictions in non-standard schemes
       }
     }
   }, []);
@@ -133,16 +158,26 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
     };
   }, []);
 
-  const navigate = useCallback(
-    (page: PageId) => {
+  const requestPageNavigation = useCallback(
+    (page: PageId, opts?: { fromPopState?: boolean }) => {
+      if (savingBeforeLeaveRef.current) {
+        if (opts?.fromPopState) {
+          replaceHistoryPath(activePageRef.current, lastCommittedPathRef.current);
+        }
+        return;
+      }
       if (page === activePageRef.current) {
+        if (opts?.fromPopState && typeof window !== 'undefined') {
+          lastCommittedPathRef.current = window.location.pathname;
+        }
         return;
       }
       const dirtyGuards = collectDirtyGuards();
       if (dirtyGuards.length === 0) {
-        commitPageChange(page);
+        commitPageChange(page, { skipHistoryPush: opts?.fromPopState });
         return;
       }
+      rollbackPathRef.current = opts?.fromPopState ? lastCommittedPathRef.current : null;
       setPendingGuard({
         kind: 'page',
         targetPage: page,
@@ -150,16 +185,44 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
         canSaveAll: dirtyGuards.every((g) => g.canSave !== false),
       });
     },
-    [collectDirtyGuards, commitPageChange],
+    [collectDirtyGuards, commitPageChange, replaceHistoryPath],
   );
+
+  const navigate = useCallback(
+    (page: PageId) => {
+      requestPageNavigation(page);
+    },
+    [requestPageNavigation],
+  );
+
+  // 统一拦截浏览器 popstate 与宿主 desktop:navigate 事件，确保均经过脏草稿门禁且不触发 SSE。
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      requestPageNavigation(resolvePageFromPath(window.location.pathname), {
+        fromPopState: true,
+      });
+    };
+    window.addEventListener('popstate', onPopState);
+    const unsubscribeNavigate = subscribeNavigateEvent((payload) => {
+      const targetPage = resolvePageFromPath(normalizeRoutePath(payload.route));
+      requestPageNavigation(targetPage);
+    });
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      unsubscribeNavigate();
+    };
+  }, [requestPageNavigation]);
 
   const requestGuardedAction = useCallback(
     (action: () => void) => {
+      if (savingBeforeLeaveRef.current) return;
       const dirtyGuards = collectDirtyGuards();
       if (dirtyGuards.length === 0) {
         action();
         return;
       }
+      rollbackPathRef.current = null;
       setPendingGuard({
         kind: 'action',
         onProceed: action,
@@ -171,15 +234,21 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
   );
 
   const cancelPendingGuard = useCallback(() => {
-    if (savingBeforeLeave) return;
+    if (savingBeforeLeaveRef.current) return;
+    const rollbackPath = rollbackPathRef.current;
+    rollbackPathRef.current = null;
+    if (rollbackPath) {
+      replaceHistoryPath(activePageRef.current, rollbackPath);
+    }
     setPendingGuard(null);
-  }, [savingBeforeLeave]);
+  }, [replaceHistoryPath]);
 
   const executePending = useCallback(
     (pending: PendingNavigationGuard) => {
       if (pending.kind === 'page') {
         commitPageChange(pending.targetPage);
       } else {
+        rollbackPathRef.current = null;
         pending.onProceed();
       }
     },
@@ -187,7 +256,7 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
   );
 
   const discardAndProceed = useCallback(() => {
-    if (savingBeforeLeave) return;
+    if (savingBeforeLeaveRef.current) return;
     const pending = pendingGuardRef.current;
     const dirtyGuards = collectDirtyGuards();
     for (const guard of dirtyGuards) {
@@ -197,10 +266,10 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
     if (pending) {
       executePending(pending);
     }
-  }, [savingBeforeLeave, collectDirtyGuards, executePending]);
+  }, [collectDirtyGuards, executePending]);
 
   const saveAndProceed = useCallback(async () => {
-    if (savingBeforeLeave) return;
+    if (savingBeforeLeaveRef.current) return;
     const pending = pendingGuardRef.current;
     if (!pending) return;
     const dirtyGuards = collectDirtyGuards();
@@ -209,12 +278,18 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
       executePending(pending);
       return;
     }
+    savingBeforeLeaveRef.current = true;
     setSavingBeforeLeave(true);
     try {
       for (const guard of dirtyGuards) {
         const saved = await guard.onSave();
         if (!saved) {
           // 任一草稿校验未通过或保存失败时留在当前页，关闭弹窗以便用户直接查看内联错误与 Toast。
+          const rollbackPath = rollbackPathRef.current;
+          rollbackPathRef.current = null;
+          if (rollbackPath) {
+            replaceHistoryPath(activePageRef.current, rollbackPath);
+          }
           setPendingGuard(null);
           return;
         }
@@ -222,9 +297,10 @@ export function NavigationProvider({ children, initialPage }: NavigationProvider
       setPendingGuard(null);
       executePending(pending);
     } finally {
+      savingBeforeLeaveRef.current = false;
       setSavingBeforeLeave(false);
     }
-  }, [savingBeforeLeave, collectDirtyGuards, executePending]);
+  }, [collectDirtyGuards, executePending, replaceHistoryPath]);
 
   const value = useMemo<NavigationContextValue>(
     () => ({ activePage, navigate, registerDraftGuard, requestGuardedAction }),

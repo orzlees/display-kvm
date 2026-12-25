@@ -8,12 +8,13 @@ import {
   useRef,
   useState,
 } from 'react';
-import { ApiError, api } from '../lib/api';
-import { subscribeDesktopEvents } from '../lib/events';
+import { type ApiError, api, isRetryableBusyError, toApiError } from '../lib/api';
+import { type ResyncReason, subscribeDesktopEvents } from '../lib/events';
 import type {
   AppView,
   BootstrapResponse,
   DaemonStatus,
+  ErrorCode,
   HotkeyStatus,
   WorkbenchResponse,
 } from '../types/api';
@@ -28,30 +29,79 @@ const DEFAULT_DAEMON: DaemonStatus = {
   message: '',
 };
 
+const FALLBACK_MESSAGES = {
+  daemonStarted: 'Background service started',
+  daemonStopped: 'Background service stopped',
+  daemonAlreadyStopped: 'Background service is already stopped',
+  daemonDisconnected: 'Service Offline',
+  internalError: 'The operation could not be completed. Check the diagnostic details.',
+  retry: 'Retry',
+} as const;
+
+export type ResyncListener = (reason: ResyncReason, revision?: number) => void;
+
 function isWorkbenchResponse(payload: WorkbenchResponse | AppView): payload is WorkbenchResponse {
   return typeof payload === 'object' && payload !== null && 'view' in payload;
 }
 
-export interface DaemonContextValue {
+/**
+ * 在 bootstrap 返回前依据 navigator 推断初始平台，避免 macOS 首帧标题栏安全区从 38px 跳变至 52px；
+ * bootstrap 返回后始终以服务端下发的 platform 无条件覆盖并同步至 ThemeContext。
+ */
+function inferInitialPlatform(): string {
+  if (typeof navigator === 'undefined') return 'unknown';
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const raw = (nav.userAgentData?.platform || nav.platform || nav.userAgent || '').toLowerCase();
+  if (raw.includes('mac') || raw.includes('darwin')) return 'darwin';
+  if (raw.includes('win')) return 'windows';
+  if (raw.includes('linux')) return 'linux';
+  return 'unknown';
+}
+
+function isViewStale(nextView: AppView | undefined, prevView: AppView | undefined): boolean {
+  if (!nextView || !prevView) return false;
+  if (typeof nextView.generation === 'number' && typeof prevView.generation === 'number') {
+    if (nextView.generation < prevView.generation) {
+      return true;
+    }
+    if (
+      nextView.generation === prevView.generation &&
+      typeof nextView.revision === 'number' &&
+      typeof prevView.revision === 'number' &&
+      nextView.revision < prevView.revision
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface DaemonActionsContextValue {
+  refresh: () => Promise<void>;
+  reconnect: (opts?: { silent?: boolean }) => Promise<WorkbenchResponse>;
+  startDaemon: (opts?: { silent?: boolean }) => Promise<WorkbenchResponse | null>;
+  stopDaemon: (opts?: { silent?: boolean }) => Promise<boolean>;
+  reloadBootstrap: (opts?: { notifyOnError?: boolean }) => Promise<void>;
+  setWorkbench: React.Dispatch<React.SetStateAction<WorkbenchResponse | null>>;
+  setHotkeys: React.Dispatch<React.SetStateAction<HotkeyStatus[]>>;
+  subscribeResync: (listener: ResyncListener) => () => void;
+}
+
+export interface DaemonContextValue extends DaemonActionsContextValue {
   loading: boolean;
+  reloading: boolean;
   error: ApiError | null;
   platform: string;
   bootstrap: BootstrapResponse | null;
   workbench: WorkbenchResponse | null;
   daemon: DaemonStatus;
   hotkeys: HotkeyStatus[];
-  refresh: () => Promise<void>;
-  reconnect: (opts?: { silent?: boolean }) => Promise<WorkbenchResponse>;
-  startDaemon: (opts?: { silent?: boolean }) => Promise<WorkbenchResponse>;
   startingDaemon: boolean;
-  stopDaemon: (opts?: { silent?: boolean }) => Promise<boolean>;
   stoppingDaemon: boolean;
-  reloadBootstrap: () => Promise<void>;
-  setWorkbench: React.Dispatch<React.SetStateAction<WorkbenchResponse | null>>;
-  setHotkeys: React.Dispatch<React.SetStateAction<HotkeyStatus[]>>;
 }
 
 const DaemonContext = createContext<DaemonContextValue | null>(null);
+const DaemonActionsContext = createContext<DaemonActionsContextValue | null>(null);
 
 export interface DaemonProviderProps {
   children: React.ReactNode;
@@ -59,74 +109,266 @@ export interface DaemonProviderProps {
 
 export function DaemonProvider({ children }: DaemonProviderProps) {
   const { toast } = useToastActions();
-  const { syncThemePreference, syncSystemDark } = useThemeSync();
+  const { syncThemePreference, syncSystemDark, syncPlatform } = useThemeSync();
   const { applyCatalog, syncFallbackPreference, getCatalog, registerBootstrapListener } =
     useI18nSync();
 
   const [loading, setLoading] = useState(true);
+  const [reloading, setReloading] = useState(false);
   const [startingDaemon, setStartingDaemon] = useState(false);
   const [stoppingDaemon, setStoppingDaemon] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
+  const [platform, setPlatform] = useState<string>(inferInitialPlatform);
   const [bootstrapData, setBootstrapData] = useState<BootstrapResponse | null>(null);
-  const [workbench, setWorkbench] = useState<WorkbenchResponse | null>(null);
+  const [workbench, setWorkbenchState] = useState<WorkbenchResponse | null>(null);
   const [hotkeys, setHotkeys] = useState<HotkeyStatus[]>([]);
 
   const workbenchRef = useRef<WorkbenchResponse | null>(workbench);
   workbenchRef.current = workbench;
-  // 互斥锁：确保 startDaemon 与 stopDaemon 不可重入，避免快速连点导致状态错乱
+  // 互斥锁：确保 startDaemon 与 stopDaemon 不可重入，并作为异步快照回填写屏障。
   const daemonTransitionRef = useRef<'start' | 'stop' | null>(null);
+  // 写屏障世代号：本地发起启停或停止落地时递增，使更早发出的 focus/补拉响应全部失效。
+  const workbenchEpochRef = useRef(0);
+  const syncSeqRef = useRef(0);
+  const bootstrapSeqRef = useRef(0);
+  const syncAbortRef = useRef<AbortController | null>(null);
+  const bootstrapAbortRef = useRef<AbortController | null>(null);
+  const initialLoadDoneRef = useRef(false);
+  const resyncListenersRef = useRef<Set<ResyncListener>>(new Set());
 
+  const applyServerPlatform = useCallback(
+    (nextPlatform: string | undefined) => {
+      const normalized = (nextPlatform || '').trim().toLowerCase() || 'unknown';
+      setPlatform(normalized);
+      if (normalized !== 'unknown') {
+        syncPlatform(normalized);
+      }
+    },
+    [syncPlatform],
+  );
+
+  const initialPlatformRef = useRef<string>(platform);
+
+  // 首帧若已通过 navigator 推断出平台，立即同步至 ThemeContext / dataset.platform 防跳变。
+  useEffect(() => {
+    if (initialPlatformRef.current !== 'unknown') {
+      syncPlatform(initialPlatformRef.current);
+    }
+  }, [syncPlatform]);
+
+  const applyWorkbenchSnapshot = useCallback(
+    (next: WorkbenchResponse | null, opts?: { force?: boolean }): boolean => {
+      if (!next) return false;
+      if (!opts?.force && isViewStale(next.view, workbenchRef.current?.view)) {
+        return false;
+      }
+      workbenchRef.current = next;
+      setWorkbenchState(next);
+      return true;
+    },
+    [],
+  );
+
+  const setWorkbench = useCallback<React.Dispatch<React.SetStateAction<WorkbenchResponse | null>>>(
+    (action) => {
+      setWorkbenchState((prev) => {
+        const next =
+          typeof action === 'function'
+            ? (action as (prevState: WorkbenchResponse | null) => WorkbenchResponse | null)(prev)
+            : action;
+        workbenchRef.current = next;
+        return next;
+      });
+    },
+    [],
+  );
+
+  const notifyErrorWithRetry = useCallback(
+    (err: unknown, retry: () => void, fallbackCode: ErrorCode = 'transport'): ApiError => {
+      const apiErr = toApiError(err, fallbackCode);
+      const action = isRetryableBusyError(apiErr)
+        ? {
+            label: getCatalog().messages['common.retry'] || FALLBACK_MESSAGES.retry,
+            onClick: retry,
+          }
+        : undefined;
+      toast({
+        title: apiErr.message,
+        tone: 'danger',
+        action,
+      });
+      return apiErr;
+    },
+    [getCatalog, toast],
+  );
+
+  const syncWorkbench = useCallback(() => {
+    if (daemonTransitionRef.current !== null) return;
+    syncAbortRef.current?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    syncAbortRef.current = controller;
+    const seq = ++syncSeqRef.current;
+    const epoch = workbenchEpochRef.current;
+
+    void api
+      .getWorkbench(controller?.signal)
+      .then((full) => {
+        if (
+          controller?.signal.aborted ||
+          seq !== syncSeqRef.current ||
+          epoch !== workbenchEpochRef.current ||
+          daemonTransitionRef.current !== null
+        ) {
+          return;
+        }
+        applyWorkbenchSnapshot(full);
+      })
+      .catch(() => {
+        // 后台聚焦/补拉失败静默忽略，不覆写既有视图状态。
+      })
+      .finally(() => {
+        if (syncAbortRef.current === controller) {
+          syncAbortRef.current = null;
+        }
+      });
+  }, [applyWorkbenchSnapshot]);
+
+  const subscribeResync = useCallback((listener: ResyncListener) => {
+    resyncListenersRef.current.add(listener);
+    return () => {
+      resyncListenersRef.current.delete(listener);
+    };
+  }, []);
+
+  // 语言切换强刷 bootstrap 后，同步更新工作台、快捷键与平台信息。
   useEffect(() => {
     registerBootstrapListener((refreshed) => {
       setBootstrapData(refreshed);
+      if (refreshed.workbench && daemonTransitionRef.current === null) {
+        applyWorkbenchSnapshot(refreshed.workbench, { force: true });
+      }
+      if (Array.isArray(refreshed.hotkeys)) {
+        setHotkeys(refreshed.hotkeys);
+      }
+      if (refreshed.platform) {
+        applyServerPlatform(refreshed.platform);
+      }
     });
     return () => registerBootstrapListener(null);
-  }, [registerBootstrapListener]);
+  }, [registerBootstrapListener, applyWorkbenchSnapshot, applyServerPlatform]);
 
-  const reloadBootstrap = useCallback(async () => {
-    try {
-      const data = await api.bootstrap();
-      setBootstrapData(data);
-      setWorkbench(data.workbench);
-      setHotkeys(data.hotkeys || []);
-      syncFallbackPreference(data.language?.preference);
-      applyCatalog(data.i18n);
-      syncThemePreference(data.theme);
-      setError(null);
-    } catch (err) {
-      const apiErr =
-        err instanceof ApiError ? err : new ApiError(0, { code: 'transport', error: String(err) });
-      setError(apiErr);
-    } finally {
-      setLoading(false);
-    }
-  }, [applyCatalog, syncFallbackPreference, syncThemePreference]);
+  const reloadBootstrap = useCallback(
+    async (opts?: { notifyOnError?: boolean }) => {
+      bootstrapAbortRef.current?.abort();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      bootstrapAbortRef.current = controller;
+      const seq = ++bootstrapSeqRef.current;
+      const epoch = workbenchEpochRef.current;
+      const isInitial = !initialLoadDoneRef.current;
+      initialLoadDoneRef.current = true;
 
-  // 首次挂载拉取 bootstrap，并建立事件订阅
+      if (!isInitial) {
+        setReloading(true);
+      }
+
+      try {
+        const data = await api.bootstrap(
+          isInitial ? { signal: controller?.signal } : { signal: controller?.signal, force: true },
+        );
+        if (
+          controller?.signal.aborted ||
+          seq !== bootstrapSeqRef.current ||
+          epoch !== workbenchEpochRef.current ||
+          daemonTransitionRef.current !== null
+        ) {
+          return;
+        }
+        setBootstrapData(data);
+        applyWorkbenchSnapshot(data.workbench, { force: true });
+        setHotkeys(data.hotkeys || []);
+        applyServerPlatform(data.platform);
+        syncFallbackPreference(data.language?.preference);
+        applyCatalog(data.i18n);
+        syncThemePreference(data.theme);
+        setError(null);
+      } catch (err) {
+        const apiErr = toApiError(err, 'transport');
+        if (
+          controller?.signal.aborted ||
+          seq !== bootstrapSeqRef.current ||
+          apiErr.code === 'canceled'
+        ) {
+          return;
+        }
+        setError(apiErr);
+        if (opts?.notifyOnError) {
+          notifyErrorWithRetry(
+            apiErr,
+            () => {
+              void reloadBootstrap({ notifyOnError: true });
+            },
+            'transport',
+          );
+        }
+      } finally {
+        if (bootstrapAbortRef.current === controller) {
+          bootstrapAbortRef.current = null;
+        }
+        if (seq === bootstrapSeqRef.current) {
+          setLoading(false);
+          setReloading(false);
+        }
+      }
+    },
+    [
+      applyCatalog,
+      applyServerPlatform,
+      applyWorkbenchSnapshot,
+      notifyErrorWithRetry,
+      syncFallbackPreference,
+      syncThemePreference,
+    ],
+  );
+
+  // 首次挂载拉取 bootstrap，并建立全局唯一桌面事件订阅。
   useEffect(() => {
     void reloadBootstrap();
 
     const unsubscribe = subscribeDesktopEvents({
       onState: (payload) => {
+        if (daemonTransitionRef.current !== null) return;
         if (isWorkbenchResponse(payload)) {
-          setWorkbench(payload);
+          applyWorkbenchSnapshot(payload);
         } else {
-          // 宿主原生回调可能仅发送 app.View，合并至现有 WorkbenchResponse 或回拉完整快照
-          setWorkbench((prev) => (prev ? { ...prev, view: payload } : prev));
-          void api
-            .getWorkbench()
-            .then((full) => setWorkbench(full))
-            .catch(() => {});
+          if (isViewStale(payload, workbenchRef.current?.view)) {
+            return;
+          }
+          // 宿主原生回调可能仅发送 app.View，先合并视图再回拉完整快照
+          setWorkbenchState((prev) => {
+            if (!prev || isViewStale(payload, prev.view)) return prev;
+            const next = { ...prev, view: payload };
+            workbenchRef.current = next;
+            return next;
+          });
+          syncWorkbench();
         }
       },
       onLanguage: (nextCatalog) => {
         applyCatalog(nextCatalog);
       },
       onTheme: (payload) => {
-        if (typeof payload.systemDark === 'boolean') {
-          syncSystemDark(payload.systemDark);
-        }
+        // 原样透传 systemDark/effective，缺字段时绝不使用 Boolean() 强转覆写既有 matchMedia 值。
+        const systemDark = typeof payload.systemDark === 'boolean' ? payload.systemDark : undefined;
+        const effective =
+          payload.effective === 'light' || payload.effective === 'dark'
+            ? payload.effective
+            : undefined;
         const pref = payload.preference ?? payload.theme;
+        if (systemDark !== undefined) {
+          syncSystemDark(systemDark);
+        } else if (pref === 'system' && effective !== undefined) {
+          syncSystemDark(effective === 'dark');
+        }
         if (pref) {
           syncThemePreference(pref);
         }
@@ -134,64 +376,94 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       onHotkeys: (statuses) => {
         setHotkeys(statuses);
       },
+      onResync: (reason, revision) => {
+        for (const listener of resyncListenersRef.current) {
+          listener(reason, revision);
+        }
+        if (reason === 'overflow' || reason === 'reconnect') {
+          syncWorkbench();
+        }
+      },
       onFocusSync: () => {
-        void api
-          .getWorkbench()
-          .then((full) => setWorkbench(full))
-          .catch(() => {});
+        syncWorkbench();
       },
     });
 
-    return unsubscribe;
-  }, [reloadBootstrap, applyCatalog, syncSystemDark, syncThemePreference]);
+    return () => {
+      unsubscribe();
+      syncAbortRef.current?.abort();
+      syncAbortRef.current = null;
+      bootstrapAbortRef.current?.abort();
+      bootstrapAbortRef.current = null;
+    };
+  }, [
+    reloadBootstrap,
+    applyCatalog,
+    applyWorkbenchSnapshot,
+    syncSystemDark,
+    syncThemePreference,
+    syncWorkbench,
+  ]);
 
   const refresh = useCallback(async () => {
     try {
       const next = await api.refresh();
-      setWorkbench(next);
+      applyWorkbenchSnapshot(next, { force: true });
       setError(null);
     } catch (err) {
-      const apiErr =
-        err instanceof ApiError ? err : new ApiError(0, { code: 'transport', error: String(err) });
-      toast({ title: apiErr.message, tone: 'danger' });
-      throw apiErr;
+      throw notifyErrorWithRetry(
+        err,
+        () => {
+          void refresh().catch(() => {});
+        },
+        'transport',
+      );
     }
-  }, [toast]);
+  }, [applyWorkbenchSnapshot, notifyErrorWithRetry]);
 
   const reconnect = useCallback(
     async (opts?: { silent?: boolean }): Promise<WorkbenchResponse> => {
       try {
         const next = await api.reconnect();
         if (next && typeof next === 'object' && 'view' in next && next.view) {
-          setWorkbench(next);
+          applyWorkbenchSnapshot(next, { force: true });
         }
         setError(null);
         return next;
       } catch (err) {
-        const apiErr =
-          err instanceof ApiError
-            ? err
-            : new ApiError(0, { code: 'transport', error: String(err) });
         if (!opts?.silent) {
-          toast({ title: apiErr.message, tone: 'danger' });
+          throw notifyErrorWithRetry(
+            err,
+            () => {
+              void reconnect(opts).catch(() => {});
+            },
+            'transport',
+          );
         }
-        throw apiErr;
+        throw toApiError(err, 'transport');
       }
     },
-    [toast],
+    [applyWorkbenchSnapshot, notifyErrorWithRetry],
   );
 
   const startDaemon = useCallback(
-    async (opts?: { silent?: boolean }): Promise<WorkbenchResponse> => {
+    async (opts?: { silent?: boolean }): Promise<WorkbenchResponse | null> => {
       if (daemonTransitionRef.current !== null) {
-        return workbenchRef.current as WorkbenchResponse;
+        return null;
       }
       daemonTransitionRef.current = 'start';
+      workbenchEpochRef.current += 1;
+      syncAbortRef.current?.abort();
+      syncAbortRef.current = null;
       setStartingDaemon(true);
       try {
         const next = await api.startDaemon();
-        if (next && typeof next === 'object' && 'view' in next && next.view) {
-          setWorkbench(next);
+        const hasValidView = Boolean(
+          next && typeof next === 'object' && 'view' in next && next.view,
+        );
+        if (hasValidView) {
+          workbenchEpochRef.current += 1;
+          applyWorkbenchSnapshot(next, { force: true });
           setBootstrapData((prev) =>
             prev
               ? {
@@ -208,26 +480,29 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
           );
         }
         setError(null);
-        if (!opts?.silent) {
-          const msg = getCatalog().messages['workbench.daemon_started'] || '后台服务已启动';
+        if (!opts?.silent && hasValidView && next.view.connected) {
+          const msg =
+            getCatalog().messages['workbench.daemon_started'] || FALLBACK_MESSAGES.daemonStarted;
           toast({ title: msg, tone: 'success', duration: 2600 });
         }
         return next;
       } catch (err) {
-        const apiErr =
-          err instanceof ApiError
-            ? err
-            : new ApiError(0, { code: 'transport', error: String(err) });
         if (!opts?.silent) {
-          toast({ title: apiErr.message, tone: 'danger' });
+          throw notifyErrorWithRetry(
+            err,
+            () => {
+              void startDaemon(opts).catch(() => {});
+            },
+            'transport',
+          );
         }
-        throw apiErr;
+        throw toApiError(err, 'transport');
       } finally {
         daemonTransitionRef.current = null;
         setStartingDaemon(false);
       }
     },
-    [getCatalog, toast],
+    [applyWorkbenchSnapshot, getCatalog, notifyErrorWithRetry, toast],
   );
 
   const stopDaemon = useCallback(
@@ -236,6 +511,9 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
         return false;
       }
       daemonTransitionRef.current = 'stop';
+      workbenchEpochRef.current += 1;
+      syncAbortRef.current?.abort();
+      syncAbortRef.current = null;
       setStoppingDaemon(true);
       try {
         const resp = await api.stopDaemon();
@@ -258,18 +536,23 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
         if (!isStopped) {
           if (!opts?.silent) {
             const msg =
-              resp?.message || getCatalog().messages['error.internal'] || '未能停止后台服务';
+              resp?.message ||
+              getCatalog().messages['error.internal'] ||
+              FALLBACK_MESSAGES.internalError;
             toast({ title: msg, tone: 'warning' });
           }
           return false;
         }
+
+        // 停止成功落地时再次推进世代号，彻底作废早先发出的慢 focus/补拉响应。
+        const stoppedEpoch = ++workbenchEpochRef.current;
 
         const offlineMessage =
           resp?.daemon?.message ||
           resp?.message ||
           returnedWorkbench?.view?.connectionMessage ||
           getCatalog().messages['nav.daemon_disconnected'] ||
-          '后台离线';
+          FALLBACK_MESSAGES.daemonDisconnected;
 
         const nextDaemon: DaemonStatus = resp?.daemon ?? {
           connected: false,
@@ -280,31 +563,35 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
         };
 
         if (returnedWorkbench) {
-          setWorkbench({
-            ...returnedWorkbench,
-            view: {
-              ...returnedWorkbench.view,
-              connected: false,
-              connecting: false,
-              busy: false,
+          applyWorkbenchSnapshot(
+            {
+              ...returnedWorkbench,
+              view: {
+                ...returnedWorkbench.view,
+                connected: false,
+                connecting: false,
+                busy: false,
+              },
             },
-          });
-        } else {
-          setWorkbench((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  view: {
-                    ...prev.view,
-                    connected: false,
-                    connecting: false,
-                    busy: false,
-                    connectionMessage: nextDaemon.message,
-                    connectionDiagnostic: nextDaemon.diagnostic,
-                  },
-                }
-              : prev,
+            { force: true },
           );
+        } else {
+          setWorkbenchState((prev) => {
+            if (!prev) return prev;
+            const next: WorkbenchResponse = {
+              ...prev,
+              view: {
+                ...prev.view,
+                connected: false,
+                connecting: false,
+                busy: false,
+                connectionMessage: nextDaemon.message,
+                connectionDiagnostic: nextDaemon.diagnostic,
+              },
+            };
+            workbenchRef.current = next;
+            return next;
+          });
         }
 
         setBootstrapData((prev) =>
@@ -322,19 +609,20 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
         );
         setError(null);
 
-        // 若后端未在 stop 响应中内联完整工作台快照，则后台刷新一次 bootstrap 以同步 start_commands 等离线信息；
-        // 仅当刷新结果同样为离线态且未发起新启动时应用，避免竞态或静态测试桩将离线态覆盖回在线。
+        // 若后端未在 stop 响应中内联完整工作台快照，后台刷新一次 bootstrap 同步 start_commands 等离线信息；
+        // 仅在世代号未变化且返回同样为离线态时应用，防止竞态覆盖在线态。
         if (!returnedWorkbench) {
           void api
-            .bootstrap()
+            .bootstrap({ force: true })
             .then((fresh) => {
               if (
+                stoppedEpoch === workbenchEpochRef.current &&
                 daemonTransitionRef.current === null &&
                 !fresh.daemon?.connected &&
                 !fresh.workbench?.view?.connected
               ) {
                 setBootstrapData(fresh);
-                setWorkbench(fresh.workbench);
+                applyWorkbenchSnapshot(fresh.workbench, { force: true });
                 setHotkeys(fresh.hotkeys || []);
               }
             })
@@ -343,18 +631,21 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
 
         if (!opts?.silent) {
           const msg = resp?.already_stopped
-            ? getCatalog().messages['workbench.daemon_already_stopped'] || '后台服务未在运行'
-            : getCatalog().messages['workbench.daemon_stopped'] || '后台服务已停止';
+            ? getCatalog().messages['workbench.daemon_already_stopped'] ||
+              FALLBACK_MESSAGES.daemonAlreadyStopped
+            : getCatalog().messages['workbench.daemon_stopped'] || FALLBACK_MESSAGES.daemonStopped;
           toast({ title: msg, tone: resp?.already_stopped ? 'info' : 'success', duration: 2600 });
         }
         return true;
       } catch (err) {
-        const apiErr =
-          err instanceof ApiError
-            ? err
-            : new ApiError(0, { code: 'transport', error: String(err) });
         if (!opts?.silent) {
-          toast({ title: apiErr.message, tone: 'danger' });
+          notifyErrorWithRetry(
+            err,
+            () => {
+              void stopDaemon(opts);
+            },
+            'transport',
+          );
         }
         return false;
       } finally {
@@ -362,7 +653,7 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
         setStoppingDaemon(false);
       }
     },
-    [getCatalog, toast],
+    [applyWorkbenchSnapshot, getCatalog, notifyErrorWithRetry, toast],
   );
 
   const daemon = useMemo<DaemonStatus>(() => {
@@ -378,49 +669,81 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
     return bootstrapData?.daemon || DEFAULT_DAEMON;
   }, [workbench, bootstrapData]);
 
+  const actionsValue = useMemo<DaemonActionsContextValue>(
+    () => ({
+      refresh,
+      reconnect,
+      startDaemon,
+      stopDaemon,
+      reloadBootstrap,
+      setWorkbench,
+      setHotkeys,
+      subscribeResync,
+    }),
+    [refresh, reconnect, startDaemon, stopDaemon, reloadBootstrap, setWorkbench, subscribeResync],
+  );
+
   const value = useMemo<DaemonContextValue>(
     () => ({
       loading,
+      reloading,
       error,
-      platform: bootstrapData?.platform || 'unknown',
+      platform,
       bootstrap: bootstrapData,
       workbench,
       daemon,
       hotkeys,
+      startingDaemon,
+      stoppingDaemon,
       refresh,
       reconnect,
       startDaemon,
-      startingDaemon,
       stopDaemon,
-      stoppingDaemon,
       reloadBootstrap,
       setWorkbench,
       setHotkeys,
+      subscribeResync,
     }),
     [
       loading,
+      reloading,
       error,
+      platform,
       bootstrapData,
       workbench,
       daemon,
       hotkeys,
+      startingDaemon,
+      stoppingDaemon,
       refresh,
       reconnect,
       startDaemon,
-      startingDaemon,
       stopDaemon,
-      stoppingDaemon,
       reloadBootstrap,
+      setWorkbench,
+      subscribeResync,
     ],
   );
 
-  return <DaemonContext.Provider value={value}>{children}</DaemonContext.Provider>;
+  return (
+    <DaemonActionsContext.Provider value={actionsValue}>
+      <DaemonContext.Provider value={value}>{children}</DaemonContext.Provider>
+    </DaemonActionsContext.Provider>
+  );
 }
 
 export function useDaemon(): DaemonContextValue {
   const ctx = useContext(DaemonContext);
   if (!ctx) {
     throw new Error('useDaemon must be used within DaemonProvider');
+  }
+  return ctx;
+}
+
+export function useDaemonActions(): DaemonActionsContextValue {
+  const ctx = useContext(DaemonActionsContext);
+  if (!ctx) {
+    throw new Error('useDaemonActions must be used within DaemonProvider');
   }
   return ctx;
 }
