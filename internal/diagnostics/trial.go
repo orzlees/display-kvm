@@ -159,9 +159,13 @@ func (t *Trial) Step(ctx context.Context, confirmed bool) (TrialProgress, error)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.running, t.cancel = false, nil
+	var explainedErr *model.Error
 	if err != nil {
-		result = model.SwitchResult{RequestID: request.ID, Error: explainError(err)}
+		explainedErr = explainError(err)
+		result = model.SwitchResult{RequestID: request.ID, Error: explainedErr}
 		t.stopped = true
+	} else {
+		result = explainSwitchResult(result)
 	}
 	t.results = append(t.results, result)
 	t.next++
@@ -174,12 +178,31 @@ func (t *Trial) Step(ctx context.Context, confirmed bool) (TrialProgress, error)
 		}
 	}
 	progress := t.progressLocked()
-	if err != nil {
-		slog.Warn("人工试切步骤执行失败", "request_id", request.ID, "target_id", request.TargetID, "step", progress.Next, "total", progress.Total, "error", err)
-	} else {
-		slog.Info("人工试切步骤执行完成", "request_id", request.ID, "target_id", request.TargetID, "step", progress.Next, "total", progress.Total, "stopped", progress.Stopped)
+	if explainedErr != nil {
+		slog.Warn("人工试切步骤执行失败", "request_id", request.ID, "target_id", request.TargetID, "step", progress.Next, "total", progress.Total, "code", explainedErr.Code, "error", explainedErr)
+		return progress, explainedErr
 	}
-	return progress, err
+	slog.Info("人工试切步骤执行完成", "request_id", request.ID, "target_id", request.TargetID, "step", progress.Next, "total", progress.Total, "stopped", progress.Stopped)
+	return progress, nil
+}
+
+// explainSwitchResult 对切屏结果中的顶层与逐屏错误统一执行脱敏，防止底层原因或不可用文本
+// 经 IPC/前端泄露；explainError 会保留原 Code 与 Unwrap() 链，并新建实例清零 Retryable。
+func explainSwitchResult(result model.SwitchResult) model.SwitchResult {
+	if result.Error != nil {
+		result.Error = explainError(result.Error)
+	}
+	if len(result.Displays) > 0 {
+		displays := make([]model.DisplayResult, len(result.Displays))
+		copy(displays, result.Displays)
+		for i := range displays {
+			if displays[i].Error != nil {
+				displays[i].Error = explainError(displays[i].Error)
+			}
+		}
+		result.Displays = displays
+	}
+	return result
 }
 
 // Stop只取消并阻止后续步骤，不清空历史、不把失败当成未发。停止时仍在途的

@@ -50,8 +50,9 @@ func (c *Calibration) Evidence() CalibrationEvidence {
 }
 
 func (s *Service) BeginCalibration(ctx context.Context, request CalibrationRequest) (*Calibration, error) {
-	if !model.ValidID(string(request.TargetID)) || strings.TrimSpace(request.PortName) == "" || len(request.PortName) > 256 {
-		return nil, model.NewError(model.CodeInvalidRequest, "人工校准需要有效目标ID和不超过256字节的非空端口名称", nil)
+	portName := strings.TrimSpace(request.PortName)
+	if !model.ValidID(string(request.DisplayID)) || !model.ValidID(string(request.TargetID)) || portName == "" || len(portName) > 256 || strings.ContainsAny(request.PortName, "\x00\r\n") {
+		return nil, model.NewError(model.CodeInvalidRequest, "人工校准需要有效显示器ID、目标ID和不超过256字节且不含控制字符的非空端口名称", nil)
 	}
 	if err := request.Scheme.Validate(); err != nil {
 		return nil, err
@@ -76,6 +77,13 @@ func (s *Service) BeginCalibration(ctx context.Context, request CalibrationReque
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, explainError(err)
+	}
+	// 仅在后端明确报告协议不支持时拦截；能力缺失或读取报错仍允许人工核对并走 BasisManual。
+	if diagnostic.ObservationIssue != nil && diagnostic.ObservationIssue.Code == model.CodeUnsupportedProtocol {
+		return nil, diagnostic.ObservationIssue
+	}
+	if diagnostic.CapabilityIssue == nil && len(diagnostic.Capabilities.Protocols) > 0 && !containsProtocol(diagnostic.Capabilities.Protocols, request.Scheme.Protocol) {
+		return nil, model.NewError(model.CodeUnsupportedProtocol, "当前显示器后端明确不支持所选输入协议", nil)
 	}
 	if diagnostic.InputConfidence == BasisReadback && *diagnostic.Observation.Value != request.Scheme.Value {
 		return nil, model.NewError(model.CodeInvalidRequest, "本次输入读回与人工填写值冲突，须核对当前端口后重新校准", nil)
@@ -102,15 +110,19 @@ func (s *Service) BeginCalibration(ctx context.Context, request CalibrationReque
 		}
 	}
 	if targetIndex < 0 {
-		updated.Targets = append(updated.Targets, model.Target{ID: request.TargetID, Name: request.PortName})
+		updated.Targets = append(updated.Targets, model.Target{ID: request.TargetID, Name: portName})
 		targetIndex = len(updated.Targets) - 1
 	}
 	// 现有目标可能覆盖多屏，不能为单屏端口改名而重命名整个目标；每屏人工名称
 	// 由校准依据单独保存，仅替换这一屏的映射，其他屏及分组保持原样。
 	target := &updated.Targets[targetIndex]
+	var oldSchemeID model.SchemeID
 	foundInput := false
 	for i, input := range target.Inputs {
 		if input.DisplayID == request.DisplayID {
+			if input.SchemeID != request.Scheme.ID {
+				oldSchemeID = input.SchemeID
+			}
 			target.Inputs[i].SchemeID = request.Scheme.ID
 			foundInput = true
 			break
@@ -118,6 +130,16 @@ func (s *Service) BeginCalibration(ctx context.Context, request CalibrationReque
 	}
 	if !foundInput {
 		target.Inputs = append(target.Inputs, model.TargetInput{DisplayID: request.DisplayID, SchemeID: request.Scheme.ID})
+	}
+	// 仅回收被本次校准替换且在全部 Targets 中已无引用的旧方案，避免留下孤儿方案或误删共用方案。
+	if oldSchemeID != "" && !schemeReferenced(updated.Targets, oldSchemeID) {
+		filtered := make([]model.InputScheme, 0, len(updated.InputSchemes))
+		for _, scheme := range updated.InputSchemes {
+			if scheme.ID != oldSchemeID {
+				filtered = append(filtered, scheme)
+			}
+		}
+		updated.InputSchemes = filtered
 	}
 	if err := updated.Validate(); err != nil {
 		return nil, err
@@ -127,7 +149,7 @@ func (s *Service) BeginCalibration(ctx context.Context, request CalibrationReque
 		basis = BasisReadback
 	}
 	return &Calibration{owner: s, cfg: updated, evidence: CalibrationEvidence{
-		DisplayID: request.DisplayID, TargetID: request.TargetID, PortName: request.PortName,
+		DisplayID: request.DisplayID, TargetID: request.TargetID, PortName: portName,
 		Scheme: request.Scheme, Basis: basis, Observation: copyObservation(diagnostic.Observation),
 		ObservationIssue: diagnostic.ObservationIssue,
 	}}, nil
@@ -145,8 +167,25 @@ func (s *Service) SaveCalibration(ctx context.Context, calibration *Calibration,
 	if err := ctx.Err(); err != nil {
 		return config.Config{}, explainError(err)
 	}
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
+		return config.Config{}, model.NewError(model.CodeBackendUnavailable, "旧配置已停用，不能重复保存或继续使用其他旧预览", nil)
+	}
+	s.mu.Unlock()
 	updated, err := copyConfig(calibration.cfg)
 	if err != nil {
+		return config.Config{}, err
+	}
+	// 在停用服务和关闭旧队列前，先用探测时间戳按 (DisplayID, TargetID) 幂等 upsert v3 元数据
+	// 并执行完整 Validate()（含 1024 上限等校验），避免校验失败却已不可逆地关闭旧队列。
+	probeAt := time.Now()
+	calibration.mu.Lock()
+	probeEvidence := copyEvidence(calibration.evidence)
+	calibration.mu.Unlock()
+	probeEvidence.ConfirmedAt = &probeAt
+	upsertCalibrationMetadata(&updated, probeEvidence)
+	if err := updated.Validate(); err != nil {
 		return config.Config{}, err
 	}
 	forWriter, err := copyConfig(updated)
@@ -171,8 +210,10 @@ func (s *Service) SaveCalibration(ctx context.Context, calibration *Calibration,
 	calibration.evidence.ConfirmedAt = &now
 	evidence := copyEvidence(calibration.evidence)
 	calibration.mu.Unlock()
+	upsertCalibrationMetadata(&updated, evidence)
+	upsertCalibrationMetadata(&forWriter, evidence)
 	if err := persist(ctx, forWriter, evidence); err != nil {
-		slog.Warn("保存显示器人工校准失败", "display_id", evidence.DisplayID, "target_id", evidence.TargetID, "error", err)
+		slog.Warn("保存显示器人工校准失败", "display_id", evidence.DisplayID, "target_id", evidence.TargetID, "code", model.CodeOf(err), "error", explainError(err))
 		return config.Config{}, model.NewError(model.CodeIO, "校准保存失败，旧队列已关闭，须核对实际配置后恢复；不会自动重试", err)
 	}
 	slog.Info("显示器人工校准已保存",
@@ -184,15 +225,70 @@ func (s *Service) SaveCalibration(ctx context.Context, calibration *Calibration,
 	return updated, nil
 }
 
+func containsProtocol(protocols []model.InputProtocol, target model.InputProtocol) bool {
+	for _, protocol := range protocols {
+		if protocol == target {
+			return true
+		}
+	}
+	return false
+}
+
+func schemeReferenced(targets []model.Target, id model.SchemeID) bool {
+	for _, target := range targets {
+		for _, input := range target.Inputs {
+			if input.SchemeID == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// upsertCalibrationMetadata 按 (DisplayID, TargetID) 幂等写入或替换 v3 校准依据，
+// 与 cmd/displaykvmd/runtime_commit.go 保持一致，避免重复追加触及 1024 上限。
+func upsertCalibrationMetadata(cfg *config.Config, evidence CalibrationEvidence) {
+	metadata := config.CalibrationMetadata{
+		DisplayID:        evidence.DisplayID,
+		TargetID:         evidence.TargetID,
+		PortName:         evidence.PortName,
+		Scheme:           evidence.Scheme,
+		Basis:            string(evidence.Basis),
+		Observation:      copyObservation(evidence.Observation),
+		ObservationIssue: copyModelError(evidence.ObservationIssue),
+		ConfirmedAt:      copyTime(evidence.ConfirmedAt),
+	}
+	found := false
+	for i, old := range cfg.Calibrations {
+		if old.DisplayID == metadata.DisplayID && old.TargetID == metadata.TargetID {
+			cfg.Calibrations[i] = metadata
+			found = true
+		}
+	}
+	if !found {
+		cfg.Calibrations = append(cfg.Calibrations, metadata)
+	}
+}
+
+func copyModelError(issue *model.Error) *model.Error {
+	if issue == nil {
+		return nil
+	}
+	copied := *issue
+	return &copied
+}
+
+func copyTime(at *time.Time) *time.Time {
+	if at == nil {
+		return nil
+	}
+	copied := *at
+	return &copied
+}
+
 func copyEvidence(evidence CalibrationEvidence) CalibrationEvidence {
 	evidence.Observation = copyObservation(evidence.Observation)
-	if evidence.ObservationIssue != nil {
-		issue := *evidence.ObservationIssue
-		evidence.ObservationIssue = &issue
-	}
-	if evidence.ConfirmedAt != nil {
-		at := *evidence.ConfirmedAt
-		evidence.ConfirmedAt = &at
-	}
+	evidence.ObservationIssue = copyModelError(evidence.ObservationIssue)
+	evidence.ConfirmedAt = copyTime(evidence.ConfirmedAt)
 	return evidence
 }

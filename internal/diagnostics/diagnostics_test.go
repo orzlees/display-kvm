@@ -3,7 +3,10 @@ package diagnostics
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -459,3 +462,394 @@ func TestA02ReportUsesAllowlistAndMasksIdentityInEverySection(t *testing.T) {
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("writer failed") }
+
+func TestInspectAndCalibrationRejectZeroValueObservation(t *testing.T) {
+	for _, withErr := range []bool{false, true} {
+		name := "no_err"
+		if withErr {
+			name = "with_err"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, _, _, _ := fixture(t, func(_ *config.Config, b *testBackend) {
+				b.read = func(context.Context) (model.InputObservation, error) {
+					zero := uint16(0)
+					obs := model.InputObservation{Value: &zero, ObservedAt: time.Now()}
+					if withErr {
+						return obs, model.NewError(model.CodeTransport, "secret-read-err", nil)
+					}
+					return obs, nil
+				}
+			})
+			diagnostic, err := s.Inspect(context.Background(), "screen", "hdmi")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diagnostic.Observation != nil || diagnostic.ObservationIssue == nil || diagnostic.InputConfidence != BasisUnknown {
+				t.Fatalf("0值输入观测不得视为有效读回或确认依据: %+v", diagnostic)
+			}
+			draft, err := s.BeginCalibration(context.Background(), calibrationRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			evidence := draft.Evidence()
+			if evidence.Basis != BasisManual || evidence.Observation != nil || evidence.ObservationIssue == nil {
+				t.Fatalf("0值读回应退回人工依据且不保留无效观测: %+v", evidence)
+			}
+		})
+	}
+}
+
+func TestBeginCalibrationProtocolPrecheckAndManualFallback(t *testing.T) {
+	t.Run("explicit_unsupported_capability_protocol", func(t *testing.T) {
+		s, _, b, _ := fixture(t, func(_ *config.Config, b *testBackend) {
+			b.caps = model.DeviceCapabilities{Protocols: []model.InputProtocol{model.ProtocolVCP}}
+		})
+		req := calibrationRequest()
+		req.Scheme = model.InputScheme{ID: "lg-alt", Protocol: model.ProtocolLGInputAlt, Value: 18}
+		if _, err := s.BeginCalibration(context.Background(), req); model.CodeOf(err) != model.CodeUnsupportedProtocol || b.writes != 0 {
+			t.Fatalf("后端明确不含目标协议时必须拒绝校准: %v", err)
+		}
+	})
+	t.Run("explicit_unsupported_observation_protocol", func(t *testing.T) {
+		s, _, _, _ := fixture(t, func(_ *config.Config, b *testBackend) {
+			b.capsErr = model.NewError(model.CodePermissionDenied, "secret-cap-err", nil)
+			b.read = func(context.Context) (model.InputObservation, error) {
+				return model.InputObservation{}, model.NewError(model.CodeUnsupportedProtocol, "secret-proto-err", nil)
+			}
+		})
+		_, err := s.BeginCalibration(context.Background(), calibrationRequest())
+		if model.CodeOf(err) != model.CodeUnsupportedProtocol || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("读回明确返回不支持协议时必须脱敏拦截: %v", err)
+		}
+	})
+	t.Run("capability_error_still_allows_manual", func(t *testing.T) {
+		s, _, _, _ := fixture(t, func(_ *config.Config, b *testBackend) {
+			b.capsErr = model.NewError(model.CodePermissionDenied, "secret-cap-err", nil)
+		})
+		draft, err := s.BeginCalibration(context.Background(), calibrationRequest())
+		if err != nil {
+			t.Fatalf("能力读取报错仍应允许人工校准: %v", err)
+		}
+		if draft.Evidence().Basis != BasisManual {
+			t.Fatalf("期望 BasisManual，实际: %+v", draft.Evidence())
+		}
+	})
+}
+
+func TestBeginCalibrationCleansOnlyUnreferencedOldScheme(t *testing.T) {
+	hasScheme := func(cfg config.Config, id model.SchemeID) bool {
+		for _, scheme := range cfg.InputSchemes {
+			if scheme.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	t.Run("remove_orphan", func(t *testing.T) {
+		s, _, _, _ := fixture(t, nil)
+		req := CalibrationRequest{
+			DisplayID: "screen",
+			TargetID:  "host",
+			PortName:  "新HDMI口",
+			Scheme:    model.InputScheme{ID: "hdmi-new", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 18},
+		}
+		draft, err := s.BeginCalibration(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated, err := s.SaveCalibration(context.Background(), draft, true, func(context.Context, config.Config, CalibrationEvidence) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasScheme(updated, "hdmi") || !hasScheme(updated, "hdmi-new") {
+			t.Fatalf("无引用的旧方案应被回收: %+v", updated.InputSchemes)
+		}
+	})
+	t.Run("keep_shared", func(t *testing.T) {
+		s, _, _, _ := fixture(t, func(cfg *config.Config, _ *testBackend) {
+			cfg.Targets = append(cfg.Targets, model.Target{
+				ID:     "second-host",
+				Name:   "第二主机",
+				Inputs: []model.TargetInput{{DisplayID: "screen", SchemeID: "hdmi"}},
+			})
+		})
+		req := CalibrationRequest{
+			DisplayID: "screen",
+			TargetID:  "host",
+			PortName:  "新HDMI口",
+			Scheme:    model.InputScheme{ID: "hdmi-new", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 18},
+		}
+		draft, err := s.BeginCalibration(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated, err := s.SaveCalibration(context.Background(), draft, true, func(context.Context, config.Config, CalibrationEvidence) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasScheme(updated, "hdmi") || !hasScheme(updated, "hdmi-new") {
+			t.Fatalf("被其他目标引用的旧方案必须保留: %+v", updated.InputSchemes)
+		}
+	})
+}
+
+func makeFullCalibrations(firstDisplay model.DisplayID, firstTarget model.TargetID) []config.CalibrationMetadata {
+	confirmedAt := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	items := make([]config.CalibrationMetadata, 0, 1024)
+	for i := range 1024 {
+		displayID := model.DisplayID(fmt.Sprintf("d-%d", i/256))
+		targetID := model.TargetID(fmt.Sprintf("t-%d", i%256))
+		if i == 0 {
+			displayID = firstDisplay
+			targetID = firstTarget
+		}
+		items = append(items, config.CalibrationMetadata{
+			DisplayID:   displayID,
+			TargetID:    targetID,
+			PortName:    "端口",
+			Scheme:      model.InputScheme{ID: "hdmi", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17},
+			Basis:       string(BasisManual),
+			ConfirmedAt: &confirmedAt,
+		})
+	}
+	return items
+}
+
+func TestSaveCalibrationValidatesBeforeRetiringAndClosingQueue(t *testing.T) {
+	t.Run("reject_over_1024_without_closing_queue", func(t *testing.T) {
+		s, _, _, _ := fixture(t, func(cfg *config.Config, _ *testBackend) {
+			cfg.Calibrations = makeFullCalibrations("d-0", "t-0")
+		})
+		draft, err := s.BeginCalibration(context.Background(), calibrationRequest())
+		if err != nil {
+			t.Fatal(err)
+		}
+		persisted := false
+		_, err = s.SaveCalibration(context.Background(), draft, true, func(context.Context, config.Config, CalibrationEvidence) error {
+			persisted = true
+			return nil
+		})
+		if model.CodeOf(err) != model.CodeInvalidConfig || persisted {
+			t.Fatalf("超过1024条校准依据必须前置失败且不调用保存回调: %v persisted=%v", err, persisted)
+		}
+		if draft.Evidence().ConfirmedAt != nil {
+			t.Fatal("前置校验失败不得写入 ConfirmedAt")
+		}
+		if _, err := s.queue.Enumerate(context.Background()); err != nil {
+			t.Fatalf("前置校验失败不得停用服务或关闭旧队列: %v", err)
+		}
+		if _, err := s.Inspect(context.Background(), "screen", ""); err != nil {
+			t.Fatalf("前置校验失败后服务应仍可用: %v", err)
+		}
+	})
+	t.Run("upsert_existing_at_1024_syncs_confirmed_at", func(t *testing.T) {
+		s, _, _, _ := fixture(t, func(cfg *config.Config, _ *testBackend) {
+			cfg.Calibrations = makeFullCalibrations("screen", "host")
+		})
+		req := CalibrationRequest{
+			DisplayID: "screen",
+			TargetID:  "host",
+			PortName:  " 更新端口 ",
+			Scheme:    model.InputScheme{ID: "hdmi-2", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 18},
+		}
+		draft, err := s.BeginCalibration(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var savedCfg config.Config
+		var savedEvidence CalibrationEvidence
+		updated, err := s.SaveCalibration(context.Background(), draft, true, func(_ context.Context, cfg config.Config, ev CalibrationEvidence) error {
+			savedCfg = cfg
+			savedEvidence = ev
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("幂等 upsert 已有 (DisplayID, TargetID) 应在1024条上限内成功: %v", err)
+		}
+		if len(updated.Calibrations) != 1024 || len(savedCfg.Calibrations) != 1024 {
+			t.Fatalf("upsert 不得增加长度: updated=%d saved=%d", len(updated.Calibrations), len(savedCfg.Calibrations))
+		}
+		if savedEvidence.ConfirmedAt == nil || updated.Calibrations[0].ConfirmedAt == nil || savedCfg.Calibrations[0].ConfirmedAt == nil {
+			t.Fatalf("ConfirmedAt 必须同步写入 evidence/forWriter/返回值")
+		}
+		if !updated.Calibrations[0].ConfirmedAt.Equal(*savedEvidence.ConfirmedAt) || !savedCfg.Calibrations[0].ConfirmedAt.Equal(*savedEvidence.ConfirmedAt) {
+			t.Fatalf("ConfirmedAt 不一致: ev=%v writer=%v ret=%v", savedEvidence.ConfirmedAt, savedCfg.Calibrations[0].ConfirmedAt, updated.Calibrations[0].ConfirmedAt)
+		}
+		if updated.Calibrations[0].PortName != "更新端口" || updated.Calibrations[0].Scheme.ID != "hdmi-2" {
+			t.Fatalf("upsert 元数据未更新: %+v", updated.Calibrations[0])
+		}
+	})
+	t.Run("save_failure_log_is_redacted", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		s, _, _, _ := fixture(t, nil)
+		draft, err := s.BeginCalibration(context.Background(), calibrationRequest())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sentinel := errors.New("secret-persist-token-detail")
+		_, err = s.SaveCalibration(context.Background(), draft, true, func(context.Context, config.Config, CalibrationEvidence) error {
+			return sentinel
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("返回值仍须保留错误链: %v", err)
+		}
+		logText := logBuf.String()
+		if strings.Contains(logText, "secret-persist-token-detail") || !strings.Contains(logText, `"code"`) {
+			t.Fatalf("校准落盘失败日志必须脱敏并记录错误码: %s", logText)
+		}
+	})
+}
+
+func TestExplainSwitchResultAndTrialStepRedaction(t *testing.T) {
+	sentinelTop := errors.New("secret-top-cause")
+	sentinelDisplay := errors.New("secret-display-cause")
+	topErr := model.NewError(model.CodeBackendUnavailable, "secret-top-reason", sentinelTop)
+	topErr.Retryable = true
+	displayErr := model.NewError(model.CodeUnreachable, "secret-display-unavailable-reason", sentinelDisplay)
+	displayErr.Retryable = true
+
+	input := model.SwitchResult{
+		RequestID: "req-1",
+		Error:     topErr,
+		Displays: []model.DisplayResult{{
+			DisplayID:    "screen",
+			State:        model.StateFailed,
+			DesiredValue: 17,
+			Error:        displayErr,
+		}},
+	}
+	got := explainSwitchResult(input)
+	if err := got.Validate(); err != nil {
+		t.Fatalf("脱敏后结果必须通过 Validate(): %v", err)
+	}
+	if got.Error == nil || got.Error.Code != model.CodeBackendUnavailable || got.Error.Retryable || strings.Contains(got.Error.Message, "secret") || !errors.Is(got.Error, sentinelTop) || errors.Unwrap(got.Error) != topErr {
+		t.Fatalf("顶层错误未正确脱敏/保码/保链/清 Retryable: %+v", got.Error)
+	}
+	dErr := got.Displays[0].Error
+	if dErr == nil || dErr.Code != model.CodeUnreachable || dErr.Retryable || strings.Contains(dErr.Message, "secret") || !errors.Is(dErr, sentinelDisplay) || errors.Unwrap(dErr) != displayErr {
+		t.Fatalf("逐屏错误未正确脱敏/保码/保链/清 Retryable: %+v", dErr)
+	}
+	if !input.Displays[0].Error.Retryable || !strings.Contains(input.Displays[0].Error.Message, "secret") {
+		t.Fatal("explainSwitchResult 不得原地改写输入切片")
+	}
+
+	t.Run("trial_step_err_nil_redacts_display_error", func(t *testing.T) {
+		writeCause := errors.New("secret-write-unavailable-cause")
+		s, _, _, _ := fixture(t, func(_ *config.Config, b *testBackend) {
+			b.write = func(context.Context) (model.WriteReceipt, error) {
+				err := model.NewError(model.CodeUnreachable, "secret-write-unavailable-reason", writeCause)
+				err.Retryable = true
+				return model.WriteReceipt{}, err
+			}
+		})
+		trial, err := s.PlanTrial(context.Background(), []model.SwitchRequest{{ID: "step-1", TargetID: "host"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		progress, err := trial.Step(context.Background(), true)
+		if err != nil {
+			t.Fatalf("队列已接受的失败步骤外层 err 应为 nil: %v", err)
+		}
+		if len(progress.Results) != 1 || len(progress.Results[0].Displays) != 1 {
+			t.Fatalf("缺少逐屏结果: %+v", progress)
+		}
+		if err := progress.Results[0].Validate(); err != nil {
+			t.Fatalf("Trial.Step 结果必须通过 Validate(): %v", err)
+		}
+		stepErr := progress.Results[0].Displays[0].Error
+		if stepErr == nil || stepErr.Code != model.CodeUnreachable || stepErr.Retryable || strings.Contains(stepErr.Message, "secret") {
+			t.Fatalf("Trial.Step 逐屏错误必须脱敏并清零 Retryable: %+v", stepErr)
+		}
+		if !errors.Is(stepErr, writeCause) {
+			t.Fatalf("Trial.Step 脱敏后必须保留底层错误链: %v", stepErr)
+		}
+	})
+}
+
+func TestPrevalidationOfDisplayIDAndPortName(t *testing.T) {
+	s, _, b, _ := fixture(t, nil)
+	if _, err := s.Inspect(context.Background(), "bad id!", ""); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("非法 DisplayID 必须返 CodeInvalidRequest: %v", err)
+	}
+	if _, err := s.Inspect(context.Background(), "screen", "bad scheme!"); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("非法 SchemeID 必须返 CodeInvalidRequest: %v", err)
+	}
+	if _, err := s.Inspect(context.Background(), "missing-screen", ""); model.CodeOf(err) != model.CodeNotFound {
+		t.Fatalf("合法但未配置的 DisplayID 必须返 CodeNotFound: %v", err)
+	}
+	if _, err := s.inspect(context.Background(), "bad id!", nil); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("inspect 内部入口非法 DisplayID 必须返 CodeInvalidRequest: %v", err)
+	}
+
+	req := calibrationRequest()
+	req.DisplayID = "bad id!"
+	if _, err := s.BeginCalibration(context.Background(), req); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("BeginCalibration 非法 DisplayID 必须返 CodeInvalidRequest: %v", err)
+	}
+	for _, badPort := range []string{"", "   \t  ", "HDMI\x001", "HDMI\n1", "HDMI\r1", "HDMI\r\n", strings.Repeat("a", 257)} {
+		req = calibrationRequest()
+		req.PortName = badPort
+		if _, err := s.BeginCalibration(context.Background(), req); model.CodeOf(err) != model.CodeInvalidRequest {
+			t.Fatalf("非法端口名称 %q 必须返 CodeInvalidRequest: %v", badPort, err)
+		}
+	}
+
+	req = calibrationRequest()
+	req.PortName = "  桌面HDMI口  "
+	draft, err := s.BeginCalibration(context.Background(), req)
+	if err != nil {
+		t.Fatalf("合法含首尾空白端口名称应通过: %v", err)
+	}
+	if draft.Evidence().PortName != "桌面HDMI口" || b.writes != 0 {
+		t.Fatalf("端口名称应归一化去首尾空白: %+v", draft.Evidence())
+	}
+	updated, err := s.SaveCalibration(context.Background(), draft, true, func(context.Context, config.Config, CalibrationEvidence) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Targets[1].Name != "桌面HDMI口" {
+		t.Fatalf("新建 Target.Name 应同步归一化: %+v", updated.Targets[1])
+	}
+}
+
+func TestEncodeReportSerializesEmptySlicesAsJSONArrays(t *testing.T) {
+	var emptyBuf bytes.Buffer
+	if err := EncodeReport(&emptyBuf, Report{}); err != nil {
+		t.Fatal(err)
+	}
+	var emptyDoc map[string]any
+	if err := json.Unmarshal(emptyBuf.Bytes(), &emptyDoc); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"diagnostics", "trials", "calibrations"} {
+		items, ok := emptyDoc[key].([]any)
+		if !ok || len(items) != 0 {
+			t.Fatalf("空报告字段 %s 应编码为 [] 而非 null: %s", key, emptyBuf.String())
+		}
+	}
+
+	var nestedBuf bytes.Buffer
+	if err := EncodeReport(&nestedBuf, Report{
+		Diagnostics: []Diagnostic{{Display: model.Display{ID: "screen"}, Capabilities: model.DeviceCapabilities{Protocols: []model.InputProtocol{"unknown"}}}},
+		Trials:      []model.SwitchResult{{RequestID: "req-1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var nestedDoc struct {
+		Diagnostics []map[string]any `json:"diagnostics"`
+		Trials      []map[string]any `json:"trials"`
+	}
+	if err := json.Unmarshal(nestedBuf.Bytes(), &nestedDoc); err != nil {
+		t.Fatal(err)
+	}
+	if protocols, ok := nestedDoc.Diagnostics[0]["protocols"].([]any); !ok || len(protocols) != 0 {
+		t.Fatalf("空 protocols 应编码为 []: %s", nestedBuf.String())
+	}
+	if displays, ok := nestedDoc.Trials[0]["displays"].([]any); !ok || len(displays) != 0 {
+		t.Fatalf("空 displays 应编码为 []: %s", nestedBuf.String())
+	}
+}

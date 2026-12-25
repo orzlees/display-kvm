@@ -91,8 +91,14 @@ func (s *Service) InspectBackend(ctx context.Context) (BackendDiagnostic, error)
 // Inspect在schemeID为空时只诊断身份和能力；非空时只读取明确配置的输入方案，
 // 不构造默认码、不遍历可能值。能力列表只说明协议，不能当成完整物理端口清单。
 func (s *Service) Inspect(ctx context.Context, id model.DisplayID, schemeID model.SchemeID) (Diagnostic, error) {
+	if !model.ValidID(string(id)) {
+		return Diagnostic{}, model.NewError(model.CodeInvalidRequest, "逻辑显示器ID格式无效", nil)
+	}
 	var selected *model.InputScheme
 	if schemeID != "" {
+		if !model.ValidID(string(schemeID)) {
+			return Diagnostic{}, model.NewError(model.CodeInvalidRequest, "输入方案ID格式无效", nil)
+		}
 		for _, scheme := range s.cfg.InputSchemes {
 			if scheme.ID == schemeID {
 				copy := scheme
@@ -117,6 +123,9 @@ func (s *Service) inspect(ctx context.Context, id model.DisplayID, scheme *model
 	diagnostic := Diagnostic{
 		InputConfidence: BasisUnknown,
 		Note:            "DDC不响应可能与OSD中的DDC/CI开关、权限、GPU、线缆或扩展坞通路有关，不能据此判定显示器硬件损坏。能力列表可能不完整，不能据此猜输入码或禁止全部人工校准。",
+	}
+	if !model.ValidID(string(id)) {
+		return diagnostic, model.NewError(model.CodeInvalidRequest, "逻辑显示器ID格式无效", nil)
 	}
 	found := false
 	for _, display := range s.cfg.Displays {
@@ -181,7 +190,8 @@ func (s *Service) inspect(ctx context.Context, id model.DisplayID, scheme *model
 	}
 	started := time.Now()
 	observation, readErr := s.queue.ReadInput(ctx, id, *scheme)
-	if observation.Value != nil && !observation.ObservedAt.IsZero() {
+	// 有效输入值范围为 1..65535，0 值读回不能视为有效观测或读回确认依据。
+	if observation.Value != nil && *observation.Value > 0 && !observation.ObservedAt.IsZero() {
 		diagnostic.Observation = copyObservation(&observation)
 	}
 	if readErr != nil {

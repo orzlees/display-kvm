@@ -69,7 +69,13 @@ func EncodeReport(writer io.Writer, report Report) error {
 		Diagnostics  []diagnosticView     `json:"diagnostics"`
 		Trials       []model.SwitchResult `json:"trials"`
 		Calibrations []calibrationView    `json:"calibrations"`
-	}{Redacted: true, Note: trialWarning}
+	}{
+		Redacted:     true,
+		Note:         trialWarning,
+		Diagnostics:  make([]diagnosticView, 0, len(report.Diagnostics)),
+		Trials:       make([]model.SwitchResult, 0, len(report.Trials)),
+		Calibrations: make([]calibrationView, 0, len(report.Calibrations)),
+	}
 	if report.Backend != nil {
 		output.Backend = &backendView{
 			Available: report.Backend.Available, DeviceCount: len(report.Backend.Devices), Issue: reportError(report.Backend.Issue),
@@ -79,7 +85,8 @@ func EncodeReport(writer io.Writer, report Report) error {
 		view := diagnosticView{
 			DisplayID: alias("display", string(diagnostic.Display.ID)), CandidateCount: len(diagnostic.Candidates),
 			CanCalibrate: diagnostic.CanCalibrate, BackendIssue: reportError(diagnostic.BackendIssue),
-			IdentityIssue: reportError(diagnostic.IdentityIssue), CanReadInput: diagnostic.Capabilities.CanReadInput,
+			IdentityIssue: reportError(diagnostic.IdentityIssue), Protocols: make([]model.InputProtocol, 0, len(diagnostic.Capabilities.Protocols)),
+			CanReadInput:    diagnostic.Capabilities.CanReadInput,
 			CapabilityIssue: reportError(diagnostic.CapabilityIssue), Observation: copyObservation(diagnostic.Observation),
 			ObservationIssue: reportError(diagnostic.ObservationIssue), InputConfidence: reportBasis(diagnostic.InputConfidence),
 		}
@@ -91,7 +98,11 @@ func EncodeReport(writer io.Writer, report Report) error {
 		output.Diagnostics = append(output.Diagnostics, view)
 	}
 	for _, result := range report.Trials {
-		view := model.SwitchResult{RequestID: model.RequestID(alias("request", string(result.RequestID))), Error: reportError(result.Error)}
+		view := model.SwitchResult{
+			RequestID: model.RequestID(alias("request", string(result.RequestID))),
+			Displays:  make([]model.DisplayResult, 0, len(result.Displays)),
+			Error:     reportError(result.Error),
+		}
 		for _, display := range result.Displays {
 			copy := display
 			copy.DisplayID = model.DisplayID(alias("display", string(display.DisplayID)))
