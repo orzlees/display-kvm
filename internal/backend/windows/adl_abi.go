@@ -40,6 +40,19 @@ type adlEDIDData struct {
 	Reserved                    [4]int32
 }
 
+// 双向数组长度断言让所有目标平台的编译直接核对真实 Go 布局；
+// 任一字段偏移或结构大小变化都会导致编译失败。
+var (
+	_ [1572 - unsafe.Sizeof(adlAdapterInfo{})]byte
+	_ [unsafe.Sizeof(adlAdapterInfo{}) - 1572]byte
+	_ [16 - unsafe.Sizeof(adlDisplayID{})]byte
+	_ [unsafe.Sizeof(adlDisplayID{}) - 16]byte
+	_ [552 - unsafe.Sizeof(adlDisplayInfo{})]byte
+	_ [unsafe.Sizeof(adlDisplayInfo{}) - 552]byte
+	_ [288 - unsafe.Sizeof(adlEDIDData{})]byte
+	_ [unsafe.Sizeof(adlEDIDData{}) - 288]byte
+)
+
 // 启动时也校验关键偏移，避免非测试构建因布局变化把驱动内存解读成另一结构。
 func validateADLABI() error {
 	var a adlAdapterInfo
@@ -64,7 +77,14 @@ func adlStatus(stage string, result uintptr) error {
 	if status == 0 {
 		return nil
 	}
-	return model.NewError(model.CodeTransport, fmt.Sprintf("%s失败：ADL状态%d", stage, status), nil)
+	code := model.CodeTransport
+	switch status {
+	// ADL_ERR_NOT_SUPPORTED (-8) 与 ADL_ERR_DISABLED_ADAPTER (-10) 表示当前输出/适配器不支持该操作，
+	// 归类为 CodeUnsupportedOperation，避免无 0x60 或禁用适配器被误报为传输故障阻断枚举。
+	case -8, -10:
+		code = model.CodeUnsupportedOperation
+	}
+	return model.NewError(code, fmt.Sprintf("%s失败：ADL状态%d", stage, status), nil)
 }
 
 func requireADLArchitecture(architecture string) error {

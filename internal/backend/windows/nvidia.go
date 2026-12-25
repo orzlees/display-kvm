@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -206,4 +207,49 @@ func nvapiStatus(stage string, result uintptr) error {
 	// NVAPI返回有符号状态码，不使用Win32的GetLastError/BOOL约定。保留阶段
 	// 和原始十进制码，避免把负返回值解释成成功或丢失驱动诊断。
 	return model.NewError(code, fmt.Sprintf("%s失败：NVAPI %d", stage, status), nil)
+}
+
+// readNVAPIEDIDPages 按 256 字节分页读取并校验版本、偏移、128B 对齐、maxLGEDIDBytes(4096) 上限
+// 与跨页 ID/Size 一致性，供非 Windows 宿主单测直接覆盖分页边界与变异检测。
+func readNVAPIEDIDPages(fetch func(offset uint32) (nvapiEDID, error)) ([]byte, error) {
+	expectedVersion := uint32(unsafe.Sizeof(nvapiEDID{})) | 3<<16
+	var result []byte
+	var size, id uint32
+	for offset := uint32(0); ; offset += 256 {
+		page, err := fetch(offset)
+		if err != nil {
+			return nil, err
+		}
+		if page.Version != expectedVersion || page.Offset != offset || page.Size < 128 || page.Size > maxLGEDIDBytes || page.Size%128 != 0 {
+			return nil, lgUnsupported("NVAPI EDID版本、分页偏移或完整长度无法核验")
+		}
+		if offset == 0 {
+			size, id = page.Size, page.ID
+		} else if page.Size != size || page.ID != id {
+			return nil, model.NewError(model.CodeUnreachable, "NVAPI EDID在分页读取期间已变化", nil)
+		}
+		// offset 以字节计，每页 256 字节；必须检查跨页 edidId 与总长度一致，
+		// 禁止截取基础块冒充完整 EDID 匹配，完整字节随后统一交由 validatedLGEDID（上限 4096B）核验。
+		count := size - offset
+		if count > uint32(len(page.Data)) {
+			count = uint32(len(page.Data))
+		}
+		result = append(result, page.Data[:count]...)
+		if uint32(len(result)) == size {
+			return result, nil
+		}
+	}
+}
+
+// parsePCIVendorID 从显卡 DeviceID（如 PCI\VEN_10DE&DEV_...）严格解析 16 位 PCI 厂商标识。
+func parsePCIVendorID(id string) (uint32, error) {
+	id = strings.ToUpper(id)
+	if !strings.HasPrefix(id, `PCI\VEN_`) || len(id) < 12 || (len(id) > 12 && id[12] != '&') {
+		return 0, lgUnsupported("活动GDI源没有可核验的PCI厂商标识")
+	}
+	value, err := strconv.ParseUint(id[8:12], 16, 16)
+	if err != nil {
+		return 0, model.NewError(model.CodeUnsupportedOperation, "活动GDI源PCI厂商标识无效", err)
+	}
+	return uint32(value), nil
 }

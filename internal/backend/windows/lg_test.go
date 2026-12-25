@@ -30,6 +30,34 @@ func TestLGFixedPacket(t *testing.T) {
 	}
 }
 
+func TestADLStatusClassification(t *testing.T) {
+	if err := adlStatus("ok", 0); err != nil {
+		t.Fatalf("ADL成功状态0被误判为错误：%v", err)
+	}
+	for _, tc := range []struct {
+		name     string
+		status   int32
+		wantCode model.ErrorCode
+		wantText string
+	}{
+		{"not-supported", -8, model.CodeUnsupportedOperation, "-8"},
+		{"disabled-adapter", -10, model.CodeUnsupportedOperation, "-10"},
+		{"generic-error", -1, model.CodeTransport, "-1"},
+		{"not-init", -2, model.CodeTransport, "-2"},
+		{"no-displays", -9, model.CodeTransport, "-9"},
+		{"other-negative", -11, model.CodeTransport, "-11"},
+		{"positive-status", 1, model.CodeTransport, "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := adlStatus("ADL_Test", uintptr(uint32(tc.status)))
+			requireCode(t, err, tc.wantCode)
+			if !strings.Contains(err.Error(), tc.wantText) {
+				t.Fatalf("ADL状态码缺失：got=%v want=%s", err, tc.wantText)
+			}
+		})
+	}
+}
+
 func TestADLPublicABILayout(t *testing.T) {
 	var a adlAdapterInfo
 	var d adlDisplayInfo

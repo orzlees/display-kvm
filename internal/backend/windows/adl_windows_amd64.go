@@ -20,9 +20,12 @@ type adlHeap struct {
 }
 
 var (
-	adlHeapOnce   sync.Once
-	adlNativeHeap *adlHeap
-	adlHeapErr    error
+	// 仅缓存成功初始化的原生堆句柄，瞬时失败不固化以便后续重试；
+	// 回调函数单独用 sync.Once 注册，避免耗尽 Go 有限的 Windows callback 槽位。
+	adlHeapMu       sync.Mutex
+	adlNativeHeap   *adlHeap
+	adlCallbackOnce sync.Once
+	adlCallback     uintptr
 )
 
 // 回调桩在进程内只创建一次，避免耗尽Go有限的Windows callback槽位。
@@ -38,35 +41,40 @@ func adlAllocate(size uintptr) uintptr {
 }
 
 func windowsADLHeap() (*adlHeap, error) {
-	adlHeapOnce.Do(func() {
-		kernel, err := winsec.NewSystemLazyDLL("kernel32.dll")
-		if err != nil {
-			adlHeapErr = nativeError("定位系统目录加载kernel32.dll", err)
-			return
+	adlHeapMu.Lock()
+	defer adlHeapMu.Unlock()
+	if adlNativeHeap != nil {
+		return adlNativeHeap, nil
+	}
+	kernel, err := winsec.NewSystemLazyDLL("kernel32.dll")
+	if err != nil {
+		code := model.CodeOf(nativeError("定位系统目录加载kernel32.dll", err))
+		return nil, model.NewError(code, "定位系统目录加载kernel32.dll失败", err)
+	}
+	getHeap, alloc, free := kernel.NewProc("GetProcessHeap"), kernel.NewProc("HeapAlloc"), kernel.NewProc("HeapFree")
+	for _, proc := range []*syscall.LazyProc{getHeap, alloc, free} {
+		if err := proc.Find(); err != nil {
+			// 保留系统基础 DLL 的 nativeError 既有错误码分类，仅剥离公共 Message 中的系统绝对路径。
+			code := model.CodeOf(nativeError("查找ADL原生堆入口", err))
+			return nil, model.NewError(code, "查找ADL原生堆入口失败："+proc.Name+"不可用", err)
 		}
-		getHeap, alloc, free := kernel.NewProc("GetProcessHeap"), kernel.NewProc("HeapAlloc"), kernel.NewProc("HeapFree")
-		for _, proc := range []*syscall.LazyProc{getHeap, alloc, free} {
-			if err := proc.Find(); err != nil {
-				adlHeapErr = nativeError("查找ADL原生堆入口", err)
-				return
-			}
-		}
-		heap, _, callErr := getHeap.Call()
-		if heap == 0 {
-			adlHeapErr = nativeBOOLResult("GetProcessHeap", heap, callErr)
-			return
-		}
-		adlNativeHeap = &adlHeap{heap: heap, alloc: alloc, free: free}
-		adlNativeHeap.callback = syscall.NewCallback(adlAllocate)
+	}
+	heap, _, callErr := getHeap.Call()
+	if heap == 0 {
+		return nil, nativeBOOLResult("GetProcessHeap", heap, callErr)
+	}
+	adlCallbackOnce.Do(func() {
+		adlCallback = syscall.NewCallback(adlAllocate)
 	})
-	return adlNativeHeap, adlHeapErr
+	adlNativeHeap = &adlHeap{heap: heap, alloc: alloc, free: free, callback: adlCallback}
+	return adlNativeHeap, nil
 }
 
 type windowsADLSession struct {
 	dll                                                             *syscall.DLL
 	heap                                                            *adlHeap
 	create, destroy, count, adapterInfo, displayInfo, edidData, ddc *syscall.Proc
-	createAttempted                                                 bool
+	created                                                         bool
 	closed                                                          bool
 }
 
@@ -77,7 +85,7 @@ func openPlatformADL() (result adlSession, err error) {
 	// 仅经 winsec 从真实系统目录绝对路径加载用户已安装的 AMD 驱动；不搜索当前目录/PATH，不下载或分发 SDK/DLL。
 	dll, err := winsec.LoadSystemDLL("atiadlxx.dll")
 	if err != nil {
-		return nil, model.NewError(model.CodeUnsupportedOperation, "已安装的AMD atiadlxx.dll不可用："+err.Error(), err)
+		return nil, model.NewError(model.CodeUnsupportedOperation, "已安装的AMD atiadlxx.dll不可用", err)
 	}
 	session := &windowsADLSession{dll: dll}
 	defer func() {
@@ -97,7 +105,7 @@ func openPlatformADL() (result adlSession, err error) {
 	for _, entry := range entries {
 		proc, findErr := dll.FindProc(entry.name)
 		if findErr != nil {
-			return nil, model.NewError(model.CodeUnsupportedOperation, "AMD驱动缺少"+entry.name+"："+findErr.Error(), findErr)
+			return nil, model.NewError(model.CodeUnsupportedOperation, "AMD驱动缺少"+entry.name, findErr)
 		}
 		*entry.destination = proc
 	}
@@ -105,11 +113,12 @@ func openPlatformADL() (result adlSession, err error) {
 	if err != nil {
 		return nil, err
 	}
-	session.createAttempted = true
 	status, _, _ := session.create.Call(session.heap.callback, 1)
 	if err = adlStatus("ADL_Main_Control_Create", status); err != nil {
 		return nil, err
 	}
+	// 仅在 Create 成功后置 created=true，避免初始化失败时误调 Destroy 越界销毁未建上下文。
+	session.created = true
 	return session, nil
 }
 
@@ -184,7 +193,7 @@ func (s *windowsADLSession) close() error {
 	}
 	s.closed = true
 	var err error
-	if s.createAttempted {
+	if s.created {
 		status, _, _ := s.destroy.Call()
 		err = adlStatus("ADL_Main_Control_Destroy", status)
 	}

@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/winsec"
 )
 
@@ -35,43 +36,59 @@ type winDeviceInstanceData struct {
 	Reserved       uintptr
 }
 
+// 双向数组长度断言在 Windows 32/64 位交叉编译期核对 SetupAPI 结构尺寸与指针字段偏移。
+var (
+	_ [(24 + unsafe.Sizeof(uintptr(0))) - unsafe.Sizeof(winDeviceInterfaceData{})]byte
+	_ [unsafe.Sizeof(winDeviceInterfaceData{}) - (24 + unsafe.Sizeof(uintptr(0)))]byte
+	_ [(24 + unsafe.Sizeof(uintptr(0))) - unsafe.Sizeof(winDeviceInstanceData{})]byte
+	_ [unsafe.Sizeof(winDeviceInstanceData{}) - (24 + unsafe.Sizeof(uintptr(0)))]byte
+	_ [24 - unsafe.Offsetof(winDeviceInterfaceData{}.Reserved)]byte
+	_ [unsafe.Offsetof(winDeviceInterfaceData{}.Reserved) - 24]byte
+	_ [24 - unsafe.Offsetof(winDeviceInstanceData{}.Reserved)]byte
+	_ [unsafe.Offsetof(winDeviceInstanceData{}.Reserved) - 24]byte
+)
+
 type winEDIDProcedures struct {
 	getClass, enumInterface, interfaceDetail, openKey, destroyList *syscall.LazyProc
 	queryValue, closeKey                                           *syscall.LazyProc
 }
 
 var (
-	winEDIDOnce     sync.Once
+	// 仅缓存成功绑定的系统入口，避免瞬时查找失败被永久固化。
+	winEDIDMu       sync.Mutex
 	winEDIDBindings *winEDIDProcedures
-	winEDIDErr      error
 )
 
 func windowsEDIDProcedures() (*winEDIDProcedures, error) {
-	winEDIDOnce.Do(func() {
-		setup, err := winsec.NewSystemLazyDLL("setupapi.dll")
-		if err != nil {
-			winEDIDErr = nativeError("定位系统目录加载setupapi.dll", err)
-			return
+	winEDIDMu.Lock()
+	defer winEDIDMu.Unlock()
+	if winEDIDBindings != nil {
+		return winEDIDBindings, nil
+	}
+	setup, err := winsec.NewSystemLazyDLL("setupapi.dll")
+	if err != nil {
+		code := model.CodeOf(nativeError("定位系统目录加载setupapi.dll", err))
+		return nil, model.NewError(code, "定位系统目录加载setupapi.dll失败", err)
+	}
+	registry, err := winsec.NewSystemLazyDLL("advapi32.dll")
+	if err != nil {
+		code := model.CodeOf(nativeError("定位系统目录加载advapi32.dll", err))
+		return nil, model.NewError(code, "定位系统目录加载advapi32.dll失败", err)
+	}
+	p := &winEDIDProcedures{
+		getClass: setup.NewProc("SetupDiGetClassDevsW"), enumInterface: setup.NewProc("SetupDiEnumDeviceInterfaces"),
+		interfaceDetail: setup.NewProc("SetupDiGetDeviceInterfaceDetailW"), openKey: setup.NewProc("SetupDiOpenDevRegKey"),
+		destroyList: setup.NewProc("SetupDiDestroyDeviceInfoList"), queryValue: registry.NewProc("RegQueryValueExW"), closeKey: registry.NewProc("RegCloseKey"),
+	}
+	for _, proc := range []*syscall.LazyProc{p.getClass, p.enumInterface, p.interfaceDetail, p.openKey, p.destroyList, p.queryValue, p.closeKey} {
+		if err := proc.Find(); err != nil {
+			// 保留系统基础 DLL 的 nativeError 既有错误码分类，仅剥离公共 Message 中的系统绝对路径。
+			code := model.CodeOf(nativeError("查找显示实例EDID入口 "+proc.Name, err))
+			return nil, model.NewError(code, "查找显示实例EDID入口 "+proc.Name+" 失败", err)
 		}
-		registry, err := winsec.NewSystemLazyDLL("advapi32.dll")
-		if err != nil {
-			winEDIDErr = nativeError("定位系统目录加载advapi32.dll", err)
-			return
-		}
-		p := &winEDIDProcedures{
-			getClass: setup.NewProc("SetupDiGetClassDevsW"), enumInterface: setup.NewProc("SetupDiEnumDeviceInterfaces"),
-			interfaceDetail: setup.NewProc("SetupDiGetDeviceInterfaceDetailW"), openKey: setup.NewProc("SetupDiOpenDevRegKey"),
-			destroyList: setup.NewProc("SetupDiDestroyDeviceInfoList"), queryValue: registry.NewProc("RegQueryValueExW"), closeKey: registry.NewProc("RegCloseKey"),
-		}
-		for _, proc := range []*syscall.LazyProc{p.getClass, p.enumInterface, p.interfaceDetail, p.openKey, p.destroyList, p.queryValue, p.closeKey} {
-			if err := proc.Find(); err != nil {
-				winEDIDErr = nativeError("查找显示实例EDID入口 "+proc.Name, err)
-				return
-			}
-		}
-		winEDIDBindings = p
-	})
-	return winEDIDBindings, winEDIDErr
+	}
+	winEDIDBindings = p
+	return winEDIDBindings, nil
 }
 
 func (windowsNativeAPI) openADL() (adlSession, error) { return openPlatformADL() }
@@ -124,6 +141,11 @@ func (windowsNativeAPI) monitorEDID(path string) (data []byte, err error) {
 	}
 	key, _, callErr := p.openKey.Call(set, uintptr(unsafe.Pointer(&matched)), 1, 0, 1, 1) // GLOBAL, DIREG_DEV, KEY_QUERY_VALUE
 	if key == ^uintptr(0) {
+		// ERROR_KEY_DOES_NOT_EXIST(0xE0000204)/ERROR_FILE_NOT_FOUND(2)/ERROR_PATH_NOT_FOUND(3)
+		// 视为显示实例缺少可读 EDID 键；保留 Errno(5) 等真实权限/传输故障。
+		if errors.Is(callErr, syscall.Errno(0xe0000204)) || errors.Is(callErr, syscall.Errno(2)) || errors.Is(callErr, syscall.Errno(3)) {
+			return nil, lgUnsupported("Windows显示实例缺少DIREG_DEV注册表键")
+		}
 		return nil, nativeBOOLResult("SetupDiOpenDevRegKey(DIREG_DEV)", 0, callErr)
 	}
 	defer func() {
@@ -171,8 +193,11 @@ func (p *winEDIDProcedures) readMonitorEDID(key uintptr) ([]byte, error) {
 	name := []uint16{'E', 'D', 'I', 'D', 0}
 	var kind, length uint32
 	status, _, _ := p.queryValue.Call(key, uintptr(unsafe.Pointer(&name[0])), 0, uintptr(unsafe.Pointer(&kind)), 0, uintptr(unsafe.Pointer(&length)))
-	if uint32(status) != 0 {
-		return nil, nativeError("RegQueryValueExW(EDID长度)", syscall.Errno(uint32(status)))
+	if errno := uint32(status); errno != 0 {
+		if errno == 2 || errno == 3 {
+			return nil, lgUnsupported("Windows显示实例缺少EDID值")
+		}
+		return nil, nativeError("RegQueryValueExW(EDID长度)", syscall.Errno(errno))
 	}
 	if kind != 3 || length < 128 || length > maxLGEDIDBytes || length%128 != 0 {
 		return nil, lgUnsupported("Windows实例EDID类型、完整长度或扩展块范围不受支持")
@@ -181,8 +206,11 @@ func (p *winEDIDProcedures) readMonitorEDID(key uintptr) ([]byte, error) {
 	capacity := length
 	status, _, _ = p.queryValue.Call(key, uintptr(unsafe.Pointer(&name[0])), 0, uintptr(unsafe.Pointer(&kind)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(unsafe.Pointer(&length)))
 	runtime.KeepAlive(buffer)
-	if uint32(status) != 0 {
-		return nil, nativeError("RegQueryValueExW(EDID内容)", syscall.Errno(uint32(status)))
+	if errno := uint32(status); errno != 0 {
+		if errno == 2 || errno == 3 {
+			return nil, lgUnsupported("Windows显示实例缺少EDID值")
+		}
+		return nil, nativeError("RegQueryValueExW(EDID内容)", syscall.Errno(errno))
 	}
 	if kind != 3 || length != capacity {
 		return nil, lgUnsupported("Windows实例EDID在读取期间发生变化")

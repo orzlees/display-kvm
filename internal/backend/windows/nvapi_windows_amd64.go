@@ -6,8 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"runtime"
-	"strconv"
-	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -51,14 +50,44 @@ type nvapiDisplayDevice struct {
 	DeviceKey   [128]uint16
 }
 
-func (windowsNativeAPI) displayVendor(gdi string) (uint32, error) {
+// 双向数组长度断言核对 DISPLAY_DEVICEW 固定 840 字节布局。
+var (
+	_ [840 - unsafe.Sizeof(nvapiDisplayDevice{})]byte
+	_ [unsafe.Sizeof(nvapiDisplayDevice{}) - 840]byte
+)
+
+var (
+	// 仅缓存成功查找到的 EnumDisplayDevicesW 入口，避免每次调用新建 LazyDLL("user32.dll")，
+	// 同时不固化瞬时查找失败。
+	enumDisplayDevicesMu   sync.Mutex
+	enumDisplayDevicesProc *syscall.LazyProc
+)
+
+func windowsEnumDisplayDevicesProc() (*syscall.LazyProc, error) {
+	enumDisplayDevicesMu.Lock()
+	defer enumDisplayDevicesMu.Unlock()
+	if enumDisplayDevicesProc != nil {
+		return enumDisplayDevicesProc, nil
+	}
 	user32, err := winsec.NewSystemLazyDLL("user32.dll")
 	if err != nil {
-		return 0, nativeError("定位系统目录加载user32.dll", err)
+		code := model.CodeOf(nativeError("定位系统目录加载user32.dll", err))
+		return nil, model.NewError(code, "定位系统目录加载user32.dll失败", err)
 	}
 	proc := user32.NewProc("EnumDisplayDevicesW")
 	if err := proc.Find(); err != nil {
-		return 0, nativeError("查找EnumDisplayDevicesW", err)
+		// 保留系统基础 DLL 的 nativeError 既有错误码分类，仅剥离公共 Message 中的系统绝对路径。
+		code := model.CodeOf(nativeError("查找EnumDisplayDevicesW", err))
+		return nil, model.NewError(code, "查找EnumDisplayDevicesW失败", err)
+	}
+	enumDisplayDevicesProc = proc
+	return enumDisplayDevicesProc, nil
+}
+
+func (windowsNativeAPI) displayVendor(gdi string) (uint32, error) {
+	proc, err := windowsEnumDisplayDevicesProc()
+	if err != nil {
+		return 0, err
 	}
 	var vendor uint32
 	matched := false
@@ -91,15 +120,11 @@ func (windowsNativeAPI) displayVendor(gdi string) (uint32, error) {
 		if err != nil {
 			return 0, err
 		}
-		id = strings.ToUpper(id)
-		if !strings.HasPrefix(id, `PCI\VEN_`) || len(id) < 12 || (len(id) > 12 && id[12] != '&') {
-			return 0, lgUnsupported("活动GDI源没有可核验的PCI厂商标识")
-		}
-		value, err := strconv.ParseUint(id[8:12], 16, 16)
+		value, err := parsePCIVendorID(id)
 		if err != nil {
-			return 0, model.NewError(model.CodeUnsupportedOperation, "活动GDI源PCI厂商标识无效", err)
+			return 0, err
 		}
-		vendor, matched = uint32(value), true
+		vendor, matched = value, true
 	}
 	if !matched {
 		return 0, lgUnsupported("活动GDI源没有对应Windows显卡")
@@ -124,7 +149,7 @@ func openPlatformNVAPI() (result nvapiSession, err error) {
 	// 不搜索当前目录/PATH，不附带 SDK/DLL，也不尝试其他架构的 nvapi.dll。
 	dll, err := winsec.LoadSystemDLL("nvapi64.dll")
 	if err != nil {
-		return nil, model.NewError(model.CodeUnsupportedOperation, "已安装的NVIDIA nvapi64.dll不可用："+err.Error(), err)
+		return nil, model.NewError(model.CodeUnsupportedOperation, "已安装的NVIDIA nvapi64.dll不可用", err)
 	}
 	session := &windowsNVAPISession{dll: dll}
 	defer func() {
@@ -134,7 +159,7 @@ func openPlatformNVAPI() (result nvapiSession, err error) {
 	}()
 	query, err := dll.FindProc("nvapi_QueryInterface")
 	if err != nil {
-		return nil, model.NewError(model.CodeUnsupportedOperation, "NVIDIA驱动缺少nvapi_QueryInterface："+err.Error(), err)
+		return nil, model.NewError(model.CodeUnsupportedOperation, "NVIDIA驱动缺少nvapi_QueryInterface", err)
 	}
 	var initialize uintptr
 	entries := []struct {
@@ -227,34 +252,15 @@ func (s *windowsNVAPISession) outputID(display uintptr) (uint32, error) {
 }
 
 func (s *windowsNVAPISession) edid(gpu uintptr, output uint32) ([]byte, error) {
-	var result []byte
-	var size, id uint32
-	for offset := uint32(0); ; offset += 256 {
+	return readNVAPIEDIDPages(func(offset uint32) (nvapiEDID, error) {
 		page := nvapiEDID{Version: uint32(unsafe.Sizeof(nvapiEDID{})) | 3<<16, Offset: offset}
 		status, _, _ := syscall.SyscallN(s.edidProc, gpu, uintptr(output), uintptr(unsafe.Pointer(&page)))
 		runtime.KeepAlive(page)
 		if err := nvapiStatus("NvAPI_GPU_GetEDID", status); err != nil {
-			return nil, err
+			return nvapiEDID{}, err
 		}
-		if page.Version != uint32(unsafe.Sizeof(page))|3<<16 || page.Offset != offset || page.Size < 128 || page.Size > 1024 || page.Size%128 != 0 {
-			return nil, lgUnsupported("NVAPI EDID版本、分页偏移或完整长度无法核验")
-		}
-		if offset == 0 {
-			size, id = page.Size, page.ID
-		} else if page.Size != size || page.ID != id {
-			return nil, model.NewError(model.CodeUnreachable, "NVAPI EDID在分页读取期间已变化", nil)
-		}
-		// offset 以字节计，每页 256 字节；必须检查跨页 edidId 与总长度一致，
-		// 禁止截取基础块冒充完整 EDID 匹配，完整字节随后统一交由 validatedLGEDID（上限 4096B）核验。
-		count := size - offset
-		if count > uint32(len(page.Data)) {
-			count = uint32(len(page.Data))
-		}
-		result = append(result, page.Data[:count]...)
-		if uint32(len(result)) == size {
-			return result, nil
-		}
-	}
+		return page, nil
+	})
 }
 
 func (s *windowsNVAPISession) writeI2C(gpu uintptr, output uint32, address byte, register, data []byte) error {

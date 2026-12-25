@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"unsafe"
 
 	"github.com/orzlee/displayKvm/internal/model"
 )
@@ -364,5 +365,161 @@ func TestNVIDIALGMultiExtensionEDID384And512(t *testing.T) {
 				t.Fatalf("NVIDIA多扩展块缺块或坏校验未拒写：receipt=%+v err=%v writes=%v", receipt, err, f.nv.writes)
 			}
 		})
+	}
+}
+
+func TestReadNVAPIEDIDPages(t *testing.T) {
+	expectedVersion := uint32(unsafe.Sizeof(nvapiEDID{})) | 3<<16
+
+	for _, tc := range []struct {
+		name       string
+		extensions int
+		wantPages  int
+	}{
+		{"128B", 0, 1},
+		{"1024B", 7, 4},
+		{"2048B", 15, 8},
+		{"4096B", 31, 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := testEDID(0x42, tc.extensions)
+			var offsets []uint32
+			got, err := readNVAPIEDIDPages(func(offset uint32) (nvapiEDID, error) {
+				offsets = append(offsets, offset)
+				page := nvapiEDID{
+					Version: expectedVersion,
+					Size:    uint32(len(full)),
+					ID:      0x1234,
+					Offset:  offset,
+				}
+				copy(page.Data[:], full[offset:])
+				return page, nil
+			})
+			if err != nil {
+				t.Fatalf("读取 %s NVAPI EDID 分页失败：%v", tc.name, err)
+			}
+			if !bytes.Equal(got, full) {
+				t.Fatalf("分页拼接内容不匹配：gotLen=%d wantLen=%d", len(got), len(full))
+			}
+			if len(offsets) != tc.wantPages {
+				t.Fatalf("分页请求次数不符：got=%d want=%d offsets=%v", len(offsets), tc.wantPages, offsets)
+			}
+			for i, off := range offsets {
+				if off != uint32(i*256) {
+					t.Fatalf("分页偏移不符：page=%d got=%d want=%d", i, off, i*256)
+				}
+			}
+			if _, err := validatedLGEDID(got); err != nil {
+				t.Fatalf("拼接后 EDID 未通过完整性校验：%v", err)
+			}
+		})
+	}
+
+	t.Run("fetch-error", func(t *testing.T) {
+		cause := errors.New("nvapi fetch failed")
+		_, err := readNVAPIEDIDPages(func(uint32) (nvapiEDID, error) {
+			return nvapiEDID{}, cause
+		})
+		if !errors.Is(err, cause) {
+			t.Fatalf("底层分页错误未透传：%v", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		pageFn   func(offset uint32) nvapiEDID
+		wantCode model.ErrorCode
+	}{
+		{
+			name: "bad-version",
+			pageFn: func(offset uint32) nvapiEDID {
+				return nvapiEDID{Version: expectedVersion - 1, Size: 128, ID: 1, Offset: offset}
+			},
+			wantCode: model.CodeUnsupportedOperation,
+		},
+		{
+			name: "bad-offset",
+			pageFn: func(offset uint32) nvapiEDID {
+				return nvapiEDID{Version: expectedVersion, Size: 512, ID: 1, Offset: 0}
+			},
+			wantCode: model.CodeUnsupportedOperation,
+		},
+		{
+			name: "size-too-small",
+			pageFn: func(offset uint32) nvapiEDID {
+				return nvapiEDID{Version: expectedVersion, Size: 64, ID: 1, Offset: offset}
+			},
+			wantCode: model.CodeUnsupportedOperation,
+		},
+		{
+			name: "size-over-4096",
+			pageFn: func(offset uint32) nvapiEDID {
+				return nvapiEDID{Version: expectedVersion, Size: maxLGEDIDBytes + 128, ID: 1, Offset: offset}
+			},
+			wantCode: model.CodeUnsupportedOperation,
+		},
+		{
+			name: "size-unaligned",
+			pageFn: func(offset uint32) nvapiEDID {
+				return nvapiEDID{Version: expectedVersion, Size: 130, ID: 1, Offset: offset}
+			},
+			wantCode: model.CodeUnsupportedOperation,
+		},
+		{
+			name: "cross-page-id-changed",
+			pageFn: func(offset uint32) nvapiEDID {
+				id := uint32(10)
+				if offset > 0 {
+					id = 11
+				}
+				return nvapiEDID{Version: expectedVersion, Size: 512, ID: id, Offset: offset}
+			},
+			wantCode: model.CodeUnreachable,
+		},
+		{
+			name: "cross-page-size-changed",
+			pageFn: func(offset uint32) nvapiEDID {
+				size := uint32(512)
+				if offset > 0 {
+					size = 768
+				}
+				return nvapiEDID{Version: expectedVersion, Size: size, ID: 10, Offset: offset}
+			},
+			wantCode: model.CodeUnreachable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := readNVAPIEDIDPages(func(offset uint32) (nvapiEDID, error) {
+				return tc.pageFn(offset), nil
+			})
+			requireCode(t, err, tc.wantCode)
+		})
+	}
+}
+
+func TestParsePCIVendorID(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		want uint32
+	}{
+		{`PCI\VEN_10DE&DEV_2684`, 0x10de},
+		{`pci\ven_1002&dev_744c`, 0x1002},
+		{`PCI\VEN_8086`, 0x8086},
+	} {
+		got, err := parsePCIVendorID(tc.id)
+		if err != nil || got != tc.want {
+			t.Fatalf("parsePCIVendorID(%q) got=0x%x err=%v want=0x%x", tc.id, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		`USB\VID_10DE&PID_1234`,
+		`PCI\VEN_10D`,
+		`PCI\VEN_10DEXDEV_1234`,
+		`PCI\VEN_10DG&DEV_1234`,
+		`PCI\VEN_+0DE&DEV_1234`,
+	} {
+		_, err := parsePCIVendorID(bad)
+		requireCode(t, err, model.CodeUnsupportedOperation)
 	}
 }
