@@ -1,4 +1,4 @@
-package tray_test
+package tray
 
 import (
 	"context"
@@ -10,7 +10,6 @@ import (
 
 	"github.com/orzlee/displayKvm/desktop/app"
 	"github.com/orzlee/displayKvm/desktop/i18n"
-	"github.com/orzlee/displayKvm/desktop/tray"
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/model"
 )
@@ -78,19 +77,19 @@ func connectedService(t *testing.T, withGroups bool) (*app.Service, *fakeClient)
 	return svc, fc
 }
 
-func findEntry(entries []tray.Entry, kind, label string) (tray.Entry, bool) {
+func findEntry(entries []Entry, kind, label string) (Entry, bool) {
 	for _, e := range entries {
 		if e.Kind == kind && (label == "" || e.Label == label) {
 			return e, true
 		}
 	}
-	return tray.Entry{}, false
+	return Entry{}, false
 }
 
 func TestGroupedTrayMenuStructureAndActions(t *testing.T) {
 	svc, fc := connectedService(t, true)
 	shown, quit, settingsOpened := 0, 0, 0
-	ctrl := tray.NewWithLanguage(svc, func() { shown++ }, func() { quit++ }, svc.Language())
+	ctrl := NewWithLanguage(svc, func() { shown++ }, func() { quit++ }, svc.Language())
 	ctrl.SetStartupAction(func() { settingsOpened++ })
 
 	menu := ctrl.Menu()
@@ -142,16 +141,16 @@ func TestGroupedTrayMenuStructureAndActions(t *testing.T) {
 	}
 
 	// 校验主窗口、设置、退出与拒绝非动作项
-	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "show"}); err != nil || shown != 1 {
+	if err := ctrl.Activate(context.Background(), Entry{Kind: "show"}); err != nil || shown != 1 {
 		t.Fatalf("打开主窗口动作失败：shown=%d err=%v", shown, err)
 	}
-	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "startup"}); err != nil || settingsOpened != 1 {
+	if err := ctrl.Activate(context.Background(), Entry{Kind: "startup"}); err != nil || settingsOpened != 1 {
 		t.Fatalf("打开设置动作失败：opened=%d err=%v", settingsOpened, err)
 	}
-	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "quit"}); err != nil || quit != 1 {
+	if err := ctrl.Activate(context.Background(), Entry{Kind: "quit"}); err != nil || quit != 1 {
 		t.Fatalf("退出动作失败：quit=%d err=%v", quit, err)
 	}
-	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "submenu"}); err == nil {
+	if err := ctrl.Activate(context.Background(), Entry{Kind: "submenu"}); err == nil {
 		t.Fatal("非叶节点 submenu 不得被当作可执行动作")
 	}
 
@@ -170,7 +169,7 @@ func TestGroupedTrayMenuStructureAndActions(t *testing.T) {
 
 func TestGroupedTrayMenuFallbackQuickDisplaysAndOfflineSafety(t *testing.T) {
 	svc, _ := connectedService(t, false)
-	ctrl := tray.NewWithLanguage(svc, nil, nil, svc.Language())
+	ctrl := NewWithLanguage(svc, nil, nil, svc.Language())
 	menu := ctrl.Menu()
 
 	quickDisplay := 0
@@ -187,7 +186,7 @@ func TestGroupedTrayMenuFallbackQuickDisplaysAndOfflineSafety(t *testing.T) {
 	}
 
 	// 离线/无服务控制器构造 Menu 和 Entries 均不崩溃
-	offline := tray.New(nil, nil, nil)
+	offline := New(nil, nil, nil)
 	if len(offline.Menu()) == 0 || len(offline.Entries()) == 0 {
 		t.Fatal("离线托盘控制器必须安全返回基础菜单项")
 	}
@@ -196,7 +195,7 @@ func TestGroupedTrayMenuFallbackQuickDisplaysAndOfflineSafety(t *testing.T) {
 func TestTrayDaemonStartStopMenuEntriesAndActions(t *testing.T) {
 	t.Run("在线态在刷新下方显示停止后台服务并可执行", func(t *testing.T) {
 		svc, _ := connectedService(t, false)
-		ctrl := tray.NewWithLanguage(svc, nil, nil, svc.Language())
+		ctrl := NewWithLanguage(svc, nil, nil, svc.Language())
 		started, stopped := 0, 0
 		ctrl.SetDaemonActions(
 			func(context.Context) error { started++; return nil },
@@ -234,7 +233,7 @@ func TestTrayDaemonStartStopMenuEntriesAndActions(t *testing.T) {
 		}
 		svc := app.NewWithLanguage(nil, lang)
 		defer svc.Close()
-		ctrl := tray.NewWithLanguage(svc, nil, nil, lang)
+		ctrl := NewWithLanguage(svc, nil, nil, lang)
 		started, stopped := 0, 0
 		ctrl.SetDaemonActions(
 			func(context.Context) error { started++; return nil },
@@ -265,11 +264,11 @@ func TestTrayDaemonStartStopMenuEntriesAndActions(t *testing.T) {
 		}
 
 		// 未注入回调时直接激活返回错误。
-		unwired := tray.NewWithLanguage(svc, nil, nil, lang)
-		if err := unwired.Activate(context.Background(), tray.Entry{Kind: "start_daemon"}); err == nil {
+		unwired := NewWithLanguage(svc, nil, nil, lang)
+		if err := unwired.Activate(context.Background(), Entry{Kind: "start_daemon"}); err == nil {
 			t.Fatal("未注入 startDaemon 时不应静默成功")
 		}
-		if err := unwired.Activate(context.Background(), tray.Entry{Kind: "stop_daemon"}); err == nil {
+		if err := unwired.Activate(context.Background(), Entry{Kind: "stop_daemon"}); err == nil {
 			t.Fatal("未注入 stopDaemon 时不应静默成功")
 		}
 	})
@@ -308,28 +307,28 @@ func TestTrayActivateStructuredLoggingLevels(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	svc, _ := connectedService(t, false)
-	ctrl := tray.NewWithLanguage(svc, func() {}, func() {}, svc.Language())
+	ctrl := NewWithLanguage(svc, func() {}, func() {}, svc.Language())
 	ctrl.SetDaemonActions(func(context.Context) error {
 		return errors.New("start daemon failed")
 	}, nil)
 
-	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "show"}); err != nil {
+	if err := ctrl.Activate(context.Background(), Entry{Kind: "show"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "refresh"}); err != nil {
+	if err := ctrl.Activate(context.Background(), Entry{Kind: "refresh"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "quit"}); err != nil {
+	if err := ctrl.Activate(context.Background(), Entry{Kind: "quit"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := len(handler.snapshot()); got != 0 {
 		t.Fatalf("默认 warn 级别下常规托盘动作不应产生日志噪音，实际=%d", got)
 	}
 
-	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "start_daemon"}); err == nil {
+	if err := ctrl.Activate(context.Background(), Entry{Kind: "start_daemon"}); err == nil {
 		t.Fatal("start_daemon 失败应返回错误")
 	}
-	if err := ctrl.Activate(context.Background(), tray.Entry{Kind: "unknown_kind"}); err == nil {
+	if err := ctrl.Activate(context.Background(), Entry{Kind: "unknown_kind"}); err == nil {
 		t.Fatal("未知托盘动作应返回错误")
 	}
 
@@ -342,4 +341,100 @@ func TestTrayActivateStructuredLoggingLevels(t *testing.T) {
 			t.Fatalf("托盘失败日志级别或消息不符: level=%v msg=%q", r.Level, r.Message)
 		}
 	}
+}
+
+func TestMenuCachesPreviewPerSelectionAndEntriesOrder(t *testing.T) {
+	t.Run("含屏组时单次 Menu 对同一 Selection 仅调用 1 次 Preview 且不跨调用缓存", func(t *testing.T) {
+		svc, _ := connectedService(t, true)
+		ctrl := NewWithLanguage(svc, func() {}, func() {}, svc.Language())
+		calls := make(map[app.Selection]int)
+		ctrl.previewFn = func(choice app.Selection) string {
+			calls[choice]++
+			return svc.Preview(choice)
+		}
+
+		_ = ctrl.Menu()
+		if len(calls) != 6 {
+			t.Fatalf("期望 6 个不同 Selection（2 屏组目标 + 4 单屏目标），实际=%d: %+v", len(calls), calls)
+		}
+		for choice, count := range calls {
+			if count != 1 {
+				t.Fatalf("单次 Menu 对 Selection %+v 应仅调用 1 次 Preview，实际=%d", choice, count)
+			}
+		}
+
+		// 第二次 Menu 不复用旧缓存，避免状态变化后显示陈旧可用性。
+		_ = ctrl.Menu()
+		for choice, count := range calls {
+			if count != 2 {
+				t.Fatalf("第二次 Menu 后 Selection %+v 应累计调用 2 次 Preview，实际=%d", choice, count)
+			}
+		}
+	})
+
+	t.Run("无屏组回退快速项时单次 Menu 同样仅调用 1 次 Preview", func(t *testing.T) {
+		svc, _ := connectedService(t, false)
+		ctrl := NewWithLanguage(svc, func() {}, func() {}, svc.Language())
+		calls := make(map[app.Selection]int)
+		ctrl.previewFn = func(choice app.Selection) string {
+			calls[choice]++
+			return svc.Preview(choice)
+		}
+
+		_ = ctrl.Menu()
+		if len(calls) != 4 {
+			t.Fatalf("期望 4 个不同单屏 Selection，实际=%d: %+v", len(calls), calls)
+		}
+		for choice, count := range calls {
+			if count != 1 {
+				t.Fatalf("单次 Menu（单屏回退）对 Selection %+v 应仅调用 1 次 Preview，实际=%d", choice, count)
+			}
+		}
+	})
+
+	t.Run("Entries 保持兼容签名、首项顺序及去重缓存", func(t *testing.T) {
+		svc, _ := connectedService(t, true)
+		ctrl := NewWithLanguage(svc, func() {}, func() {}, svc.Language())
+		ctrl.SetStartupAction(func() {})
+		calls := make(map[app.Selection]int)
+		ctrl.previewFn = func(choice app.Selection) string {
+			calls[choice]++
+			return svc.Preview(choice)
+		}
+
+		entries := ctrl.Entries()
+		// 期望顺序：show, status, 4 个 display switch, 2 个 group switch, connect, startup, quit。
+		wantKinds := []string{
+			"show", "status",
+			"switch", "switch", "switch", "switch",
+			"switch", "switch",
+			"connect", "startup", "quit",
+		}
+		if len(entries) != len(wantKinds) {
+			t.Fatalf("Entries 项数不符：want=%d got=%d entries=%+v", len(wantKinds), len(entries), entries)
+		}
+		for i, want := range wantKinds {
+			if entries[i].Kind != want {
+				t.Fatalf("Entries[%d].Kind 不符：want=%q got=%q", i, want, entries[i].Kind)
+			}
+		}
+		if entries[0].Label == "" || !entries[0].Enabled {
+			t.Fatalf("Entries[0] 必须为启用的主窗口入口：%+v", entries[0])
+		}
+		for i := 2; i <= 5; i++ {
+			if entries[i].Selection.Kind != "display" {
+				t.Fatalf("Entries[%d] 应为 display 项：%+v", i, entries[i])
+			}
+		}
+		for i := 6; i <= 7; i++ {
+			if entries[i].Selection.Kind != "group" {
+				t.Fatalf("Entries[%d] 应为 group 项：%+v", i, entries[i])
+			}
+		}
+		for choice, count := range calls {
+			if count != 1 {
+				t.Fatalf("单次 Entries 对 Selection %+v 应仅调用 1 次 Preview，实际=%d", choice, count)
+			}
+		}
+	})
 }

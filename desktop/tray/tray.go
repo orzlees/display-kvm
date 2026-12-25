@@ -29,6 +29,7 @@ type Controller struct {
 	startDaemon func(context.Context) error
 	stopDaemon  func(context.Context) error
 	language    *i18n.Manager
+	previewFn   func(app.Selection) string // 包内可选替身（默认调用 service.Preview），避免为单测暴露公共钩子
 }
 
 func New(service *app.Service, show, quit func()) *Controller {
@@ -79,33 +80,67 @@ func (c *Controller) statusLabel(v app.View, catalog i18n.Catalog) string {
 	return status
 }
 
+func (c *Controller) offlineMenu(catalog i18n.Catalog) []Entry {
+	return []Entry{
+		{Kind: "show", Label: catalog.Text("tray.show", nil), Enabled: true},
+		{Kind: "startup", Label: catalog.Text("tray.settings", nil), Enabled: c.startup != nil},
+		{Kind: "quit", Label: catalog.Text("tray.quit", nil), Enabled: true},
+	}
+}
+
+// cachedPreview 仅在单次菜单构建周期内复用相同 Selection 的 Preview 结果，
+// 消除快速切屏项与分组子菜单的重复加锁计算；不跨调用保留以防状态陈旧。
+func (c *Controller) cachedPreview(cache map[app.Selection]string, choice app.Selection) string {
+	if reason, ok := cache[choice]; ok {
+		return reason
+	}
+	var reason string
+	if c.previewFn != nil {
+		reason = c.previewFn(choice)
+	} else {
+		reason = c.service.Preview(choice)
+	}
+	cache[choice] = reason
+	return reason
+}
+
+func (c *Controller) buildSwitchEntry(catalog i18n.Catalog, cache map[app.Selection]string, choice app.Selection, baseLabel string) Entry {
+	reason := c.cachedPreview(cache, choice)
+	label := baseLabel
+	if reason != "" {
+		label = catalog.Text("tray.unavailable", map[string]string{"name": label})
+	}
+	return Entry{
+		Kind:      "switch",
+		Label:     label,
+		Enabled:   reason == "",
+		Selection: choice,
+	}
+}
+
 // Menu 返回分层分组的原生托盘菜单树：状态头 + 常用快速目标 + 「屏组」子菜单 + 「显示器」子菜单 + 刷新/主窗口/设置/退出。
 func (c *Controller) Menu() []Entry {
 	catalog := c.language.Snapshot()
 	if c.service == nil {
-		entries := []Entry{
-			{Kind: "show", Label: catalog.Text("tray.show", nil), Enabled: true},
-			{Kind: "startup", Label: catalog.Text("tray.settings", nil), Enabled: c.startup != nil},
-			{Kind: "quit", Label: catalog.Text("tray.quit", nil), Enabled: true},
-		}
-		return entries
+		return c.offlineMenu(catalog)
 	}
 
 	v := c.service.Snapshot()
+	cache := make(map[app.Selection]string)
 	entries := []Entry{
 		{Kind: "status", Label: c.statusLabel(v, catalog), Enabled: false},
 	}
 
 	// 顶层快速切屏项优先展示已就绪的屏组组合；若尚无可用屏组切屏，则回退展示少量可用单屏组合，
 	// 兼顾高频一键切换体验与托盘主菜单的清爽度。
-	quick := c.quickSwitchEntries(v)
+	quick := c.quickSwitchEntries(v, cache)
 	if len(quick) > 0 {
 		entries = append(entries, Entry{Kind: "separator"})
 		entries = append(entries, quick...)
 	}
 
-	groupsSubmenu := c.buildGroupsSubmenu(v, catalog)
-	displaysSubmenu := c.buildDisplaysSubmenu(v, catalog)
+	groupsSubmenu := c.buildGroupsSubmenu(v, catalog, cache)
+	displaysSubmenu := c.buildDisplaysSubmenu(v, catalog, cache)
 	if len(groupsSubmenu.Children) > 0 || len(displaysSubmenu.Children) > 0 {
 		entries = append(entries, Entry{Kind: "separator"})
 		if len(groupsSubmenu.Children) > 0 {
@@ -152,7 +187,7 @@ func (c *Controller) Menu() []Entry {
 	return entries
 }
 
-func (c *Controller) quickSwitchEntries(v app.View) []Entry {
+func (c *Controller) quickSwitchEntries(v app.View, cache map[app.Selection]string) []Entry {
 	if !v.Connected || len(v.Targets) == 0 {
 		return nil
 	}
@@ -160,7 +195,7 @@ func (c *Controller) quickSwitchEntries(v app.View) []Entry {
 	for _, group := range v.Groups {
 		for _, target := range v.Targets {
 			choice := app.Selection{Kind: "group", GroupID: model.GroupID(group.ID), TargetID: model.TargetID(target.ID), Generation: v.Generation}
-			if c.service.Preview(choice) == "" {
+			if c.cachedPreview(cache, choice) == "" {
 				quick = append(quick, Entry{
 					Kind:      "switch",
 					Label:     group.Name + " → " + target.Name,
@@ -179,7 +214,7 @@ func (c *Controller) quickSwitchEntries(v app.View) []Entry {
 	for _, display := range v.Displays {
 		for _, target := range v.Targets {
 			choice := app.Selection{Kind: "display", DisplayID: display.ID, TargetID: model.TargetID(target.ID), Generation: v.Generation}
-			if c.service.Preview(choice) == "" {
+			if c.cachedPreview(cache, choice) == "" {
 				quick = append(quick, Entry{
 					Kind:      "switch",
 					Label:     display.Name + " → " + target.Name,
@@ -195,117 +230,94 @@ func (c *Controller) quickSwitchEntries(v app.View) []Entry {
 	return quick
 }
 
-func (c *Controller) buildGroupsSubmenu(v app.View, catalog i18n.Catalog) Entry {
+func (c *Controller) buildTargetSubmenu(
+	catalog i18n.Catalog,
+	cache map[app.Selection]string,
+	title string,
+	targets []app.Option,
+	items []app.Option,
+	selectChoice func(itemID string, targetID model.TargetID) app.Selection,
+) Entry {
 	submenu := Entry{
 		Kind:    "submenu",
-		Label:   catalog.Text("targets.groups", nil),
-		Enabled: len(v.Groups) > 0,
+		Label:   title,
+		Enabled: len(items) > 0,
 	}
-	for _, group := range v.Groups {
-		groupItem := Entry{
+	for _, item := range items {
+		itemEntry := Entry{
 			Kind:    "submenu",
-			Label:   group.Name,
-			Enabled: len(v.Targets) > 0,
+			Label:   item.Name,
+			Enabled: len(targets) > 0,
 		}
-		if len(v.Targets) == 0 {
-			groupItem.Children = []Entry{{
+		if len(targets) == 0 {
+			itemEntry.Children = []Entry{{
 				Kind:    "status",
 				Label:   catalog.Text("targets.targets_empty", nil),
 				Enabled: false,
 			}}
 		} else {
-			for _, target := range v.Targets {
-				choice := app.Selection{Kind: "group", GroupID: model.GroupID(group.ID), TargetID: model.TargetID(target.ID), Generation: v.Generation}
-				reason := c.service.Preview(choice)
-				label := target.Name
-				if reason != "" {
-					label = catalog.Text("tray.unavailable", map[string]string{"name": label})
-				}
-				groupItem.Children = append(groupItem.Children, Entry{
-					Kind:      "switch",
-					Label:     label,
-					Enabled:   reason == "",
-					Selection: choice,
-				})
+			for _, target := range targets {
+				choice := selectChoice(item.ID, model.TargetID(target.ID))
+				itemEntry.Children = append(itemEntry.Children, c.buildSwitchEntry(catalog, cache, choice, target.Name))
 			}
 		}
-		submenu.Children = append(submenu.Children, groupItem)
+		submenu.Children = append(submenu.Children, itemEntry)
 	}
 	return submenu
 }
 
-func (c *Controller) buildDisplaysSubmenu(v app.View, catalog i18n.Catalog) Entry {
-	submenu := Entry{
-		Kind:    "submenu",
-		Label:   catalog.Text("overview.displays", nil),
-		Enabled: len(v.Displays) > 0,
+func (c *Controller) buildGroupsSubmenu(v app.View, catalog i18n.Catalog, cache map[app.Selection]string) Entry {
+	return c.buildTargetSubmenu(
+		catalog,
+		cache,
+		catalog.Text("targets.groups", nil),
+		v.Targets,
+		v.Groups,
+		func(itemID string, targetID model.TargetID) app.Selection {
+			return app.Selection{Kind: "group", GroupID: model.GroupID(itemID), TargetID: targetID, Generation: v.Generation}
+		},
+	)
+}
+
+func (c *Controller) buildDisplaysSubmenu(v app.View, catalog i18n.Catalog, cache map[app.Selection]string) Entry {
+	items := make([]app.Option, len(v.Displays))
+	for i, display := range v.Displays {
+		items[i] = app.Option{ID: string(display.ID), Name: display.Name}
 	}
-	for _, display := range v.Displays {
-		displayItem := Entry{
-			Kind:    "submenu",
-			Label:   display.Name,
-			Enabled: len(v.Targets) > 0,
-		}
-		if len(v.Targets) == 0 {
-			displayItem.Children = []Entry{{
-				Kind:    "status",
-				Label:   catalog.Text("targets.targets_empty", nil),
-				Enabled: false,
-			}}
-		} else {
-			for _, target := range v.Targets {
-				choice := app.Selection{Kind: "display", DisplayID: display.ID, TargetID: model.TargetID(target.ID), Generation: v.Generation}
-				reason := c.service.Preview(choice)
-				label := target.Name
-				if reason != "" {
-					label = catalog.Text("tray.unavailable", map[string]string{"name": label})
-				}
-				displayItem.Children = append(displayItem.Children, Entry{
-					Kind:      "switch",
-					Label:     label,
-					Enabled:   reason == "",
-					Selection: choice,
-				})
-			}
-		}
-		submenu.Children = append(submenu.Children, displayItem)
-	}
-	return submenu
+	return c.buildTargetSubmenu(
+		catalog,
+		cache,
+		catalog.Text("overview.displays", nil),
+		v.Targets,
+		items,
+		func(itemID string, targetID model.TargetID) app.Selection {
+			return app.Selection{Kind: "display", DisplayID: model.DisplayID(itemID), TargetID: targetID, Generation: v.Generation}
+		},
+	)
 }
 
 // Entries 保留扁平托盘项投影以兼容既有契约测试；原生托盘渲染使用分组的 Menu()。
 func (c *Controller) Entries() []Entry {
 	catalog := c.language.Snapshot()
 	if c.service == nil {
-		return []Entry{
-			{Kind: "show", Label: catalog.Text("tray.show", nil), Enabled: true},
-			{Kind: "startup", Label: catalog.Text("tray.settings", nil), Enabled: c.startup != nil},
-			{Kind: "quit", Label: catalog.Text("tray.quit", nil), Enabled: true},
-		}
+		return c.offlineMenu(catalog)
 	}
 	v := c.service.Snapshot()
-	entries := []Entry{{Kind: "show", Label: catalog.Text("tray.show", nil), Enabled: true}}
-	entries = append(entries, Entry{Kind: "status", Label: c.statusLabel(v, catalog)})
+	cache := make(map[app.Selection]string)
+	entries := []Entry{
+		{Kind: "show", Label: catalog.Text("tray.show", nil), Enabled: true},
+		{Kind: "status", Label: c.statusLabel(v, catalog)},
+	}
 	for _, display := range v.Displays {
 		for _, target := range v.Targets {
 			choice := app.Selection{Kind: "display", DisplayID: display.ID, TargetID: model.TargetID(target.ID), Generation: v.Generation}
-			reason := c.service.Preview(choice)
-			label := display.Name + " → " + target.Name
-			if reason != "" {
-				label = catalog.Text("tray.unavailable", map[string]string{"name": label})
-			}
-			entries = append(entries, Entry{Kind: "switch", Label: label, Enabled: reason == "", Selection: choice})
+			entries = append(entries, c.buildSwitchEntry(catalog, cache, choice, display.Name+" → "+target.Name))
 		}
 	}
 	for _, group := range v.Groups {
 		for _, target := range v.Targets {
 			choice := app.Selection{Kind: "group", GroupID: model.GroupID(group.ID), TargetID: model.TargetID(target.ID), Generation: v.Generation}
-			reason := c.service.Preview(choice)
-			label := group.Name + " → " + target.Name
-			if reason != "" {
-				label = catalog.Text("tray.unavailable", map[string]string{"name": label})
-			}
-			entries = append(entries, Entry{Kind: "switch", Label: label, Enabled: reason == "", Selection: choice})
+			entries = append(entries, c.buildSwitchEntry(catalog, cache, choice, group.Name+" → "+target.Name))
 		}
 	}
 	entries = append(entries,
