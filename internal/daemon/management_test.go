@@ -289,3 +289,228 @@ func TestRunEmbeddedLifecycleHandleDrainAndQueueClose(t *testing.T) {
 		t.Fatal("RunEmbedded退出后必须关闭唯一Queue")
 	}
 }
+
+type blockingSwitchQueue struct {
+	entered chan struct{}
+	release chan struct{}
+	err     error
+	once    sync.Once
+}
+
+func (q *blockingSwitchQueue) Switch(ctx context.Context, r model.SwitchRequest) (model.SwitchResult, error) {
+	q.once.Do(func() { close(q.entered) })
+	select {
+	case <-q.release:
+		return model.SwitchResult{RequestID: r.ID}, q.err
+	case <-ctx.Done():
+		return model.SwitchResult{}, ctx.Err()
+	}
+}
+func (*blockingSwitchQueue) Enumerate(context.Context) ([]model.Device, error) { return nil, nil }
+func (*blockingSwitchQueue) Close() error                                      { return nil }
+
+func TestDrainWaitsForAutomationSwitchWithoutPollutingDrainErr(t *testing.T) {
+	queue := &blockingSwitchQueue{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		err:     errors.New("business ddc write failed"),
+	}
+	service, err := New(queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.mu.Lock()
+	service.life = context.Background()
+	service.mu.Unlock()
+
+	switchDone := make(chan error, 1)
+	go func() {
+		_, err := service.switchRequest(context.Background(), model.SwitchRequest{ID: "auto-sw", TargetID: "desk"})
+		switchDone <- err
+	}()
+	select {
+	case <-queue.entered:
+	case <-time.After(time.Second):
+		t.Fatal("自动化切换未进入队列")
+	}
+
+	drained := make(chan error, 1)
+	go func() { drained <- service.Drain(context.Background()) }()
+
+	deadline := time.After(time.Second)
+	for {
+		service.mu.Lock()
+		draining := service.draining
+		inFlight := service.automationInFlight
+		service.mu.Unlock()
+		if draining && inFlight == 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("Drain 门禁或 automationInFlight 未建立: draining=%v inFlight=%d", draining, inFlight)
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// Drain must not finish while automation switch is still in flight.
+	select {
+	case err := <-drained:
+		t.Fatalf("在途自动化切换尚未结束就完成 Drain: %v", err)
+	default:
+	}
+
+	// ManagementTrialStop exemption stays strictly tied to d.responses > 0 (not automationInFlight).
+	stopReq := model.Request{
+		Operation: model.OperationManagement,
+		Management: &model.ManagementRequest{
+			Action:             model.ManagementTrialStop,
+			ExpectedGeneration: "gen-1",
+			SessionID:          "sess-1",
+		},
+	}
+	if resp := service.handle(context.Background(), stopReq); resp.Error == nil || resp.Error.Code != model.CodeBackendUnavailable {
+		t.Fatalf("d.responses==0 时 ManagementTrialStop 不应获豁免: %+v", resp)
+	}
+
+	// Release business error; Drain must succeed with nil (business error must NOT pollute d.drain.err).
+	close(queue.release)
+	if err := <-switchDone; err == nil {
+		t.Fatal("switchRequest 应保留业务错误")
+	}
+	select {
+	case err := <-drained:
+		if err != nil {
+			t.Fatalf("自动化业务错误污染了 Drain 结果: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("自动化切换结束后 Drain 未释放")
+	}
+	service.mu.Lock()
+	inFlight, gated := service.automationInFlight, service.draining
+	service.mu.Unlock()
+	if inFlight != 0 || !gated {
+		t.Fatalf("排空后状态异常: inFlight=%d gated=%v", inFlight, gated)
+	}
+}
+
+func TestDrainResponseAndAutomationFinishConcurrentlyWithoutDoubleClose(t *testing.T) {
+	queue := &blockingSwitchQueue{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	service, err := New(queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.mu.Lock()
+	service.life = context.Background()
+	service.responses = 1
+	service.mu.Unlock()
+
+	switchDone := make(chan struct{})
+	go func() {
+		defer close(switchDone)
+		_, _ = service.switchRequest(context.Background(), model.SwitchRequest{ID: "auto-race", TargetID: "desk"})
+	}()
+	<-queue.entered
+
+	drained := make(chan error, 1)
+	go func() { drained <- service.Drain(context.Background()) }()
+	deadline := time.After(time.Second)
+	for {
+		service.mu.Lock()
+		ready := service.drain != nil
+		service.mu.Unlock()
+		if ready {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("Drain 未建立")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		service.responseComplete(nil)
+	}()
+	go func() {
+		defer wg.Done()
+		close(queue.release)
+		<-switchDone
+	}()
+	wg.Wait()
+
+	select {
+	case err := <-drained:
+		if err != nil {
+			t.Fatalf("并发完成应无错释放 Drain: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("并发完成后 Drain 未释放")
+	}
+}
+
+func TestHandleAndEmitPayloadValidationGuards(t *testing.T) {
+	service, err := New(&fakeQueue{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.mu.Lock()
+	service.life = context.Background()
+	service.input = make(chan model.Event, 4)
+	service.consumers = 1
+	service.mu.Unlock()
+
+	sw := model.SwitchRequest{ID: "sw-1", TargetID: "desk"}
+	mgmt := model.ManagementRequest{Action: model.ManagementSnapshotAction}
+	ev := model.Event{ID: "ev-1", Kind: model.EventCustom, Source: "cli", Name: "desk", ObservedAt: time.Now()}
+
+	invalidCases := []struct {
+		name string
+		req  model.Request
+		code model.ErrorCode
+	}{
+		{"switch nil", model.Request{Operation: model.OperationSwitch}, model.CodeInvalidRequest},
+		{"switch with event", model.Request{Operation: model.OperationSwitch, Switch: &sw, Event: &ev}, model.CodeInvalidRequest},
+		{"switch with management", model.Request{Operation: model.OperationSwitch, Switch: &sw, Management: &mgmt}, model.CodeInvalidRequest},
+		{"switch id mismatch", model.Request{ID: "other", Operation: model.OperationSwitch, Switch: &sw}, model.CodeInvalidRequest},
+		{"management nil", model.Request{Operation: model.OperationManagement}, model.CodeInvalidRequest},
+		{"management with switch", model.Request{Operation: model.OperationManagement, Management: &mgmt, Switch: &sw}, model.CodeInvalidRequest},
+		{"emit nil", model.Request{Operation: model.OperationEmitEvent}, model.CodeInvalidRequest},
+		{"emit with switch", model.Request{Operation: model.OperationEmitEvent, Event: &ev, Switch: &sw}, model.CodeInvalidRequest},
+		{"enumerate with switch", model.Request{Operation: model.OperationEnumerate, Switch: &sw}, model.CodeInvalidRequest},
+		{"event caps with event", model.Request{Operation: model.OperationEventCapabilities, Event: &ev}, model.CodeInvalidRequest},
+		{"mgmt caps with mgmt", model.Request{Operation: model.OperationManagementCapabilities, Management: &mgmt}, model.CodeInvalidRequest},
+		{"unknown op", model.Request{Operation: model.Operation("bogus")}, model.CodeUnsupportedOperation},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := service.handle(context.Background(), tc.req)
+			if resp.Error == nil || resp.Error.Code != tc.code {
+				t.Fatalf("%s: 预期错误码 %s, 实际=%+v", tc.name, tc.code, resp)
+			}
+		})
+	}
+
+	// Non-custom event and malformed custom event are rejected by emit when consumers > 0.
+	usbEv := model.Event{ID: "u-1", Kind: model.EventUSBAdded, Source: "cli", ObservedAt: time.Now(), USB: &model.USBDevice{VendorID: 1}}
+	if err := service.emit(context.Background(), usbEv); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("有消费者时 emit 非 custom 应被拒绝: %v", err)
+	}
+	if err := service.emit(context.Background(), model.Event{Kind: model.EventCustom}); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("有消费者时 emit 非法 custom 应被拒绝: %v", err)
+	}
+	if err := service.emit(context.Background(), ev); err != nil {
+		t.Fatalf("合法 custom 事件应被接受: %v", err)
+	}
+
+	// Omitting Version/Token on handle remains compatible with existing unit tests.
+	if resp := service.handle(context.Background(), model.Request{Operation: model.OperationSwitch, Switch: &sw}); resp.Error != nil || resp.SwitchResult == nil {
+		t.Fatalf("省略 Version/Token 的合法 Switch 应兼容通过: %+v", resp)
+	}
+}

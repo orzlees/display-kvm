@@ -10,15 +10,28 @@ import (
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
+const maxScanPollWait = 32 * time.Millisecond
+
+var defaultProvidedKinds = []model.EventKind{
+	model.EventUSBAdded,
+	model.EventUSBRemoved,
+	model.EventSessionStarted,
+	model.EventResume,
+}
+
 // rescan串行执行临时来源轮次，防止同一来源同时打开多轮原生通知。任一来源失败
 // 都返回未知基线与错误，不把旧设备、零值或已知空列表冒充本次成功观测。
 func (d *Daemon) rescan(ctx context.Context) (Baseline, error) {
 	d.mu.Lock()
 	factories := append([]SourceFactory(nil), d.sources...)
-	life := d.life
+	life, draining := d.life, d.draining
 	if life != nil && life.Err() != nil {
 		d.mu.Unlock()
 		return Baseline{}, life.Err()
+	}
+	if draining {
+		d.mu.Unlock()
+		return Baseline{}, model.NewError(model.CodeBackendUnavailable, "后台正在排空，未执行补扫", nil)
 	}
 	d.active.Add(1)
 	d.mu.Unlock()
@@ -42,6 +55,7 @@ func (d *Daemon) rescan(ctx context.Context) (Baseline, error) {
 		return Baseline{}, model.NewError(model.CodeBackendUnavailable, "未注册可补扫的事件来源", nil)
 	}
 	var baseline Baseline
+	var minUSBAt, maxAnyAt time.Time
 	for _, factory := range factories {
 		source := factory()
 		if source == nil {
@@ -52,10 +66,15 @@ func (d *Daemon) rescan(ctx context.Context) (Baseline, error) {
 			slog.Warn("事件来源补扫失败", "source", source.Name(), "error", ipc.PublicError(err))
 			return Baseline{}, err
 		}
-		if value.ObservedAt.After(baseline.ObservedAt) {
-			baseline.ObservedAt = value.ObservedAt
+		if value.ObservedAt.After(maxAnyAt) {
+			maxAnyAt = value.ObservedAt
 		}
 		if value.USBKnown {
+			// 多源并存时仅以含 USB 能力的来源最早观测时间作基线水位，
+			// 避免后序无 USB 能力的来源抬高水位导致窗口内 USB 事件被误判 stale。
+			if minUSBAt.IsZero() || value.ObservedAt.Before(minUSBAt) {
+				minUSBAt = value.ObservedAt
+			}
 			baseline.USBKnown = true
 			baseline.USBDevices = append(baseline.USBDevices, value.USBDevices...)
 		}
@@ -66,6 +85,11 @@ func (d *Daemon) rescan(ctx context.Context) (Baseline, error) {
 			present := *value.SessionPresent
 			baseline.SessionPresent = &present
 		}
+	}
+	if baseline.USBKnown {
+		baseline.ObservedAt = minUSBAt
+	} else {
+		baseline.ObservedAt = maxAnyAt
 	}
 	slog.Debug("事件来源补扫完成",
 		"sources", len(factories),
@@ -102,18 +126,36 @@ func scanRound(ctx context.Context, source Source) (baseline Baseline, result er
 			result = errors.Join(result, remaining)
 		}
 	}()
+	value, err := waitSourceSnapshot(life, source, runDone)
+	if err != nil {
+		select {
+		case <-runDone:
+			if runError != nil {
+				return Baseline{}, errors.Join(err, runError)
+			}
+		default:
+		}
+		return Baseline{}, err
+	}
+	return value, nil
+}
+
+// waitSourceSnapshot 在 Run 协程并行启动后短退避等待 Snapshot 就绪（1ms 指数倍增封顶 32ms）。
+// 仅在 CodeBackendUnavailable 时重试，避免重连或补扫在来源尚未 active 时死锁或空转。
+func waitSourceSnapshot(ctx context.Context, source Source, runDone <-chan struct{}) (Baseline, error) {
+	wait := time.Millisecond
 	for {
-		if err := life.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return Baseline{}, err
 		}
-		value, err := source.Snapshot(life)
+		value, err := source.Snapshot(ctx)
 		if err == nil {
-			if err := life.Err(); err != nil {
+			if err := ctx.Err(); err != nil {
 				return Baseline{}, err
 			}
 			select {
 			case <-runDone:
-				return Baseline{}, model.NewError(model.CodeBackendUnavailable, "补扫来源已停止，基线不可用", runError)
+				return Baseline{}, model.NewError(model.CodeBackendUnavailable, "补扫来源已停止，基线不可用", nil)
 			default:
 			}
 			if value.ObservedAt.IsZero() {
@@ -131,15 +173,21 @@ func scanRound(ctx context.Context, source Source) (baseline Baseline, result er
 		if model.CodeOf(err) != model.CodeBackendUnavailable {
 			return Baseline{}, err
 		}
-		timer := time.NewTimer(time.Millisecond)
+		timer := time.NewTimer(wait)
 		select {
-		case <-life.Done():
+		case <-ctx.Done():
 			timer.Stop()
-			return Baseline{}, life.Err()
+			return Baseline{}, ctx.Err()
 		case <-runDone:
 			timer.Stop()
-			return Baseline{}, errors.Join(err, runError)
+			return Baseline{}, err
 		case <-timer.C:
+		}
+		if wait < maxScanPollWait {
+			wait *= 2
+			if wait > maxScanPollWait {
+				wait = maxScanPollWait
+			}
 		}
 	}
 }
@@ -169,19 +217,61 @@ func nonCancellation(err error) error {
 	return err
 }
 
+// providedFromCaps 识别事件来源实际提供的事件种类，排除 EventCustom/EventTimer。
+// 三端来源在子系统故障但 Capabilities 返回 err==nil 时仍会携带非空 FilterFields，
+// 静态不支持的种类则 Available==false 且 FilterFields 为空。若结果为空则兜底 4 类默认事件。
+func providedFromCaps(caps []model.EventCapability, probeErr error) map[model.EventKind]bool {
+	provided := make(map[model.EventKind]bool)
+	for _, capability := range caps {
+		if capability.Kind == model.EventCustom || capability.Kind == model.EventTimer {
+			continue
+		}
+		if capability.Available || len(capability.FilterFields) > 0 {
+			provided[capability.Kind] = true
+		}
+	}
+	if len(provided) == 0 {
+		for _, kind := range defaultProvidedKinds {
+			provided[kind] = true
+		}
+	}
+	return provided
+}
+
 func (d *Daemon) sourceFailed(index int, err error) {
 	slog.Warn("事件来源进入降级不可用状态", "source_index", index, "error", ipc.PublicError(err))
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	wasErr := d.sourceErrs[index] != nil
 	d.sourceErrs[index] = err
-	if len(d.caps[index]) == 0 {
-		for _, kind := range []model.EventKind{model.EventUSBAdded, model.EventUSBRemoved, model.EventSessionStarted, model.EventResume} {
-			d.caps[index] = append(d.caps[index], model.EventCapability{Kind: kind})
-		}
+	if len(d.provided) <= index {
+		grown := make([]map[model.EventKind]bool, index+1)
+		copy(grown, d.provided)
+		d.provided = grown
 	}
+	if len(d.caps[index]) == 0 {
+		provided := providedFromCaps(nil, err)
+		d.provided[index] = provided
+		for _, kind := range defaultProvidedKinds {
+			if provided[kind] {
+				d.caps[index] = append(d.caps[index], model.EventCapability{Kind: kind})
+			}
+		}
+	} else if len(d.provided[index]) == 0 {
+		d.provided[index] = providedFromCaps(d.caps[index], err)
+	}
+	provided := d.provided[index]
+	reason := "事件来源不可用：" + ipc.PublicError(err).Error()
 	for i := range d.caps[index] {
+		// 仅改写该来源实际提供的能力项，保留静态不支持项的原始说明。
+		if !provided[d.caps[index][i].Kind] {
+			continue
+		}
 		d.caps[index][i].Available = false
-		d.caps[index][i].Reason = "事件来源不可用：" + ipc.PublicError(err).Error()
+		d.caps[index][i].Reason = reason
+	}
+	if !wasErr {
+		d.broadcastSignalLocked(SourceDegraded)
 	}
 }
 
@@ -196,14 +286,31 @@ func (d *Daemon) eventCapabilities() []model.EventCapability {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	kinds := []model.EventKind{model.EventUSBAdded, model.EventUSBRemoved, model.EventSessionStarted, model.EventResume, model.EventCustom, model.EventTimer}
-	merged := make(map[model.EventKind]model.EventCapability)
+	merged := make(map[model.EventKind]model.EventCapability, len(kinds))
+	// 优先级：0=默认未注册，1=静态不支持，2=来源提供但故障/不可用，3=可用。
+	// 保证后序静态不支持项不会覆写前序来源的真实故障根因。
+	rank := make(map[model.EventKind]int, len(kinds))
 	for _, kind := range kinds {
 		merged[kind] = model.EventCapability{Kind: kind, Reason: "未注册提供此能力的事件来源"}
 	}
-	for _, caps := range d.caps {
+	for sourceIndex, caps := range d.caps {
+		var provided map[model.EventKind]bool
+		if sourceIndex < len(d.provided) {
+			provided = d.provided[sourceIndex]
+		}
 		for _, capability := range caps {
-			if capability.Validate() == nil && (capability.Available || !merged[capability.Kind].Available) {
+			if capability.Validate() != nil {
+				continue
+			}
+			candidateRank := 1
+			if capability.Available {
+				candidateRank = 3
+			} else if provided[capability.Kind] || len(capability.FilterFields) > 0 {
+				candidateRank = 2
+			}
+			if candidateRank > rank[capability.Kind] {
 				merged[capability.Kind] = capability
+				rank[capability.Kind] = candidateRank
 			}
 		}
 	}

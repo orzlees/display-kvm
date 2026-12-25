@@ -299,3 +299,579 @@ func TestNoAutomationDoesNotClaimCustomEventsAreConsumed(t *testing.T) {
 		t.Fatalf("没有消费者仍接受事件: %v", err)
 	}
 }
+
+type scriptedSource struct {
+	name       string
+	caps       []model.EventCapability
+	capsErr    error
+	runFn      func(ctx context.Context, out chan<- model.Event) error
+	snapshotFn func(ctx context.Context) (Baseline, error)
+}
+
+func (s *scriptedSource) Name() string {
+	if s.name == "" {
+		return "scripted"
+	}
+	return s.name
+}
+
+func (s *scriptedSource) Capabilities(context.Context) ([]model.EventCapability, error) {
+	return cloneCapabilities(s.caps), s.capsErr
+}
+
+func (s *scriptedSource) Run(ctx context.Context, out chan<- model.Event) error {
+	if s.runFn != nil {
+		return s.runFn(ctx, out)
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s *scriptedSource) Snapshot(ctx context.Context) (Baseline, error) {
+	if s.snapshotFn != nil {
+		return s.snapshotFn(ctx)
+	}
+	return Baseline{ObservedAt: time.Now(), USBKnown: true}, nil
+}
+
+func TestRescanMultiSourceUsesMinUSBObservedAtAndDrainingGate(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Second)
+	t5 := t0.Add(5 * time.Second)
+
+	d, err := New(&fakeQueue{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Source 0: USBKnown=true @ t1; Source 1: USBKnown=false @ t5 (must NOT lift USB watermark).
+	if err := d.RegisterEventSource(func() Source {
+		return &fakeSource{ready: make(chan struct{}), done: make(chan struct{}), value: Baseline{ObservedAt: t1, USBKnown: true, USBDevices: []model.USBDevice{{VendorID: 1}}}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RegisterEventSource(func() Source {
+		return &fakeSource{ready: make(chan struct{}), done: make(chan struct{}), value: Baseline{ObservedAt: t5, USBKnown: false}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.rescan(context.Background())
+	if err != nil {
+		t.Fatalf("补扫失败: %v", err)
+	}
+	if !got.USBKnown || !got.ObservedAt.Equal(t1) {
+		t.Fatalf("预期 minUSBAt=%v, 实际 usb_known=%v observed_at=%v", t1, got.USBKnown, got.ObservedAt)
+	}
+
+	// Two USBKnown sources: take earliest.
+	d2, _ := New(&fakeQueue{})
+	_ = d2.RegisterEventSource(func() Source {
+		return &fakeSource{ready: make(chan struct{}), done: make(chan struct{}), value: Baseline{ObservedAt: t1, USBKnown: true}}
+	})
+	_ = d2.RegisterEventSource(func() Source {
+		return &fakeSource{ready: make(chan struct{}), done: make(chan struct{}), value: Baseline{ObservedAt: t0, USBKnown: true}}
+	})
+	got2, err := d2.rescan(context.Background())
+	if err != nil || !got2.ObservedAt.Equal(t0) {
+		t.Fatalf("多 USB 源预期取最早=%v, 实际=%v err=%v", t0, got2.ObservedAt, err)
+	}
+
+	// No USBKnown sources: take maxAnyAt.
+	d3, _ := New(&fakeQueue{})
+	_ = d3.RegisterEventSource(func() Source {
+		return &fakeSource{ready: make(chan struct{}), done: make(chan struct{}), value: Baseline{ObservedAt: t0, USBKnown: false}}
+	})
+	_ = d3.RegisterEventSource(func() Source {
+		return &fakeSource{ready: make(chan struct{}), done: make(chan struct{}), value: Baseline{ObservedAt: t5, USBKnown: false}}
+	})
+	got3, err := d3.rescan(context.Background())
+	if err != nil || !got3.ObservedAt.Equal(t5) || got3.USBKnown {
+		t.Fatalf("无 USB 源预期取最大=%v, 实际=%+v err=%v", t5, got3, err)
+	}
+
+	// Draining gate rejects rescan with CodeBackendUnavailable.
+	d.mu.Lock()
+	d.life = context.Background()
+	d.draining = true
+	d.mu.Unlock()
+	if _, err := d.rescan(context.Background()); model.CodeOf(err) != model.CodeBackendUnavailable {
+		t.Fatalf("排空期间 rescan 应返 CodeBackendUnavailable, 实际: %v", err)
+	}
+
+	// Canceled life takes precedence over draining.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d.mu.Lock()
+	d.life = canceledCtx
+	d.mu.Unlock()
+	if _, err := d.rescan(context.Background()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("已取消 life 下 rescan 应返 context.Canceled, 实际: %v", err)
+	}
+}
+
+func TestProvidedCapsMergePreservesStaticUnsupportedAndFaultReason(t *testing.T) {
+	d, err := New(&fakeQueue{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.caps = make([][]model.EventCapability, 2)
+	d.provided = make([]map[model.EventKind]bool, 2)
+	d.sourceErrs = make([]error, 2)
+
+	// Source 0 returns err==nil with USBAdded unavailable (has FilterFields) + SessionStarted static unsupported (no FilterFields).
+	caps0 := []model.EventCapability{
+		{Kind: model.EventUSBAdded, Available: false, Reason: "udev权限不足", FilterFields: []string{"source"}},
+		{Kind: model.EventSessionStarted, Available: false, Reason: "macOS不支持会话事件"},
+	}
+	d.caps[0] = cloneCapabilities(caps0)
+	d.provided[0] = providedFromCaps(caps0, nil)
+	if !d.provided[0][model.EventUSBAdded] || d.provided[0][model.EventSessionStarted] {
+		t.Fatalf("providedFromCaps 识别错误: %+v", d.provided[0])
+	}
+
+	// Source 0 later hits runtime failure: only USBAdded should be rewritten; static SessionStarted stays untouched.
+	d.sourceFailed(0, errors.New("订阅中断"))
+	if d.caps[0][1].Reason != "macOS不支持会话事件" {
+		t.Fatalf("静态不支持说明被覆写: %q", d.caps[0][1].Reason)
+	}
+	if d.caps[0][0].Reason == "udev权限不足" || d.caps[0][0].Available {
+		t.Fatalf("提供能力的故障项未更新: %+v", d.caps[0][0])
+	}
+
+	// Source 1 statically does not provide USBAdded (empty FilterFields): must NOT overwrite source 0 fault reason.
+	caps1 := []model.EventCapability{
+		{Kind: model.EventUSBAdded, Available: false, Reason: "静态不支持USB"},
+	}
+	d.caps[1] = cloneCapabilities(caps1)
+	d.provided[1] = providedFromCaps(caps1, nil)
+	merged := d.eventCapabilities()
+	var usbCap model.EventCapability
+	for _, c := range merged {
+		if c.Kind == model.EventUSBAdded {
+			usbCap = c
+		}
+	}
+	if usbCap.Reason == "静态不支持USB" || usbCap.Available {
+		t.Fatalf("后序静态不支持覆写了前序真实故障根因: %+v", usbCap)
+	}
+
+	// Empty caps fallback includes all 4 default platform event kinds (excludes custom/timer).
+	fallback := providedFromCaps(nil, errors.New("probe failed"))
+	for _, kind := range []model.EventKind{model.EventUSBAdded, model.EventUSBRemoved, model.EventSessionStarted, model.EventResume} {
+		if !fallback[kind] {
+			t.Fatalf("空 caps 兜底缺少 %s: %+v", kind, fallback)
+		}
+	}
+	if fallback[model.EventCustom] || fallback[model.EventTimer] {
+		t.Fatalf("providedFromCaps 不应包含 custom/timer: %+v", fallback)
+	}
+
+	// Probe returning err==nil with invalid capability must NOT overwrite existing d.caps / d.provided.
+	dVal, _ := New(&fakeQueue{})
+	dVal.sourceBackoff = func(int) time.Duration { return time.Hour }
+	var calls atomic.Int32
+	_ = dVal.RegisterEventSource(func() Source {
+		n := calls.Add(1)
+		if n == 1 {
+			return &scriptedSource{
+				name: "bad-cap",
+				caps: []model.EventCapability{{Kind: model.EventUSBAdded, Available: false, Reason: ""}}, // fails Validate
+			}
+		}
+		return &scriptedSource{name: "bad-cap"}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- dVal.RunEmbedded(ctx) }()
+	select {
+	case <-dVal.Ready():
+	case <-time.After(time.Second):
+		t.Fatal("Ready 超时")
+	}
+	dVal.mu.Lock()
+	gotCap := dVal.caps[0]
+	gotProvided := dVal.provided[0]
+	dVal.mu.Unlock()
+	if len(gotCap) != 4 || !gotProvided[model.EventUSBAdded] || gotCap[0].Reason == "" {
+		t.Fatalf("非法 capability 探测结果应走 sourceFailed 兜底而非写入脏数据: caps=%+v provided=%+v", gotCap, gotProvided)
+	}
+	cancel()
+	<-done
+}
+
+func TestSendLatestSignalDoesNotDropRecoveredEdge(t *testing.T) {
+	ch := make(chan SourceSignal, 1)
+	sendLatestSignal(ch, SourceDegraded)
+	sendLatestSignal(ch, SourceRecovered)
+	select {
+	case got := <-ch:
+		if got != SourceRecovered {
+			t.Fatalf("期望最新边沿 SourceRecovered, 实际=%v", got)
+		}
+	default:
+		t.Fatal("信号通道意外为空")
+	}
+}
+
+func TestSourceSupervisionMalformedIsolationAndReconnectOrdering(t *testing.T) {
+	d, err := New(&fakeQueue{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.sourceBackoff = func(int) time.Duration { return 5 * time.Millisecond }
+
+	var attempt0 atomic.Int32
+	round1RunStarted := make(chan struct{})
+	round1Recovered := make(chan struct{})
+	var closeOnce sync.Once
+	_ = d.RegisterEventSource(func() Source {
+		n := attempt0.Add(1)
+		return &scriptedSource{
+			name: "flaky",
+			caps: []model.EventCapability{
+				{Kind: model.EventUSBAdded, Available: n >= 2, Reason: "初始故障", FilterFields: []string{"source"}},
+				{Kind: model.EventSessionStarted, Available: false, Reason: "静态不支持会话"},
+			},
+			runFn: func(ctx context.Context, out chan<- model.Event) error {
+				if n == 1 {
+					// Emit malformed event on round 0; must isolate only this source.
+					out <- model.Event{Kind: model.EventUSBAdded, Source: "flaky", ObservedAt: time.Now()}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				closeOnce.Do(func() { close(round1RunStarted) })
+				// After reconnect snapshot unblocks, emit a valid event.
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case out <- model.Event{ID: "valid-usb", Kind: model.EventUSBAdded, Source: "flaky", ObservedAt: time.Now(), USB: &model.USBDevice{VendorID: 1, ProductID: 2}}:
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			snapshotFn: func(ctx context.Context) (Baseline, error) {
+				if n >= 2 {
+					// Proves Run is started concurrently BEFORE Snapshot probe on reconnect.
+					select {
+					case <-round1RunStarted:
+					case <-ctx.Done():
+						return Baseline{}, ctx.Err()
+					}
+					select {
+					case <-round1Recovered:
+					default:
+						close(round1Recovered)
+					}
+				}
+				return Baseline{ObservedAt: time.Now(), USBKnown: true}, nil
+			},
+		}
+	})
+
+	// Healthy companion source must keep delivering events while source 0 is isolated.
+	_ = d.RegisterEventSource(func() Source {
+		return &scriptedSource{
+			name: "healthy",
+			caps: []model.EventCapability{{Kind: model.EventResume, Available: true, FilterFields: []string{"source"}}},
+			runFn: func(ctx context.Context, out chan<- model.Event) error {
+				select {
+				case out <- model.Event{ID: "wake-1", Kind: model.EventResume, Source: "healthy", ObservedAt: time.Now()}:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+	})
+
+	gotSignals := make([]SourceSignal, 0, 2)
+	var sigMu sync.Mutex
+	gotWake := make(chan struct{}, 1)
+	gotValidUSB := make(chan struct{}, 1)
+	var capturedSigCh <-chan SourceSignal
+	if err := d.RegisterAutomation(func(rt AutomationRuntime) (Automation, error) {
+		capturedSigCh = rt.SourceSignals
+		return automationFunc(func(ctx context.Context) error {
+			for {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case sig, ok := <-rt.SourceSignals:
+					if !ok {
+						return nil
+					}
+					sigMu.Lock()
+					gotSignals = append(gotSignals, sig)
+					sigMu.Unlock()
+				case ev := <-rt.Events:
+					if ev.ID == "wake-1" {
+						select {
+						case gotWake <- struct{}{}:
+						default:
+						}
+					}
+					if ev.ID == "valid-usb" {
+						select {
+						case gotValidUSB <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}
+		}), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.RunEmbedded(ctx) }()
+
+	select {
+	case <-gotWake:
+	case <-time.After(2 * time.Second):
+		t.Fatal("单源畸形事件拖垮了健康源")
+	}
+	select {
+	case <-gotValidUSB:
+	case <-time.After(2 * time.Second):
+		t.Fatal("畸形源未能重连恢复并投递有效事件")
+	}
+	// Verify static unsupported reason remained intact and USBAdded recovered to Available:true.
+	var usbCap, sessCap model.EventCapability
+	for _, c := range d.eventCapabilities() {
+		if c.Kind == model.EventUSBAdded {
+			usbCap = c
+		}
+		if c.Kind == model.EventSessionStarted {
+			sessCap = c
+		}
+	}
+	if !usbCap.Available {
+		t.Fatalf("重连成功后 USBAdded 应恢复 Available=true: %+v", usbCap)
+	}
+	if sessCap.Reason != "静态不支持会话" {
+		t.Fatalf("重连后静态不支持说明被破坏: %q", sessCap.Reason)
+	}
+
+	// Verify SourceDegraded & SourceRecovered signals arrived.
+	deadline := time.After(time.Second)
+	for {
+		sigMu.Lock()
+		n := len(gotSignals)
+		sigMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			sigMu.Lock()
+			t.Fatalf("未收到完整降级/恢复信号序列: %v", gotSignals)
+			sigMu.Unlock()
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("退出错误异常: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("后台未退出")
+	}
+	// Verify SourceSignals is closed strictly after workers.Wait() completes.
+	select {
+	case _, ok := <-capturedSigCh:
+		if ok {
+			t.Fatal("退出后信号通道未关闭")
+		}
+	default:
+		t.Fatal("退出后信号通道未关闭")
+	}
+	sigMu.Lock()
+	if gotSignals[0] != SourceDegraded || gotSignals[len(gotSignals)-1] != SourceRecovered {
+		t.Fatalf("信号顺序异常: %v", gotSignals)
+	}
+	sigMu.Unlock()
+}
+
+func TestInitialFailureSupervisesAndRecoveredOnlyWhenAllSourcesHealthy(t *testing.T) {
+	d, err := New(&fakeQueue{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.sourceBackoff = func(int) time.Duration { return 5 * time.Millisecond }
+
+	releaseSrc1 := make(chan struct{})
+	var a0, a1 atomic.Int32
+	_ = d.RegisterEventSource(func() Source {
+		n := a0.Add(1)
+		return &scriptedSource{
+			name: "src0",
+			caps: []model.EventCapability{{Kind: model.EventUSBAdded, Available: true, FilterFields: []string{"source"}}},
+			capsErr: func() error {
+				if n == 1 {
+					return errors.New("src0 init fail")
+				}
+				return nil
+			}(),
+		}
+	})
+	_ = d.RegisterEventSource(func() Source {
+		n := a1.Add(1)
+		return &scriptedSource{
+			name: "src1",
+			caps: []model.EventCapability{{Kind: model.EventResume, Available: true, FilterFields: []string{"source"}}},
+			capsErr: func() error {
+				if n == 1 {
+					return errors.New("src1 init fail")
+				}
+				<-releaseSrc1
+				return nil
+			}(),
+		}
+	})
+
+	signals := make(chan SourceSignal, 4)
+	if err := d.RegisterAutomation(func(rt AutomationRuntime) (Automation, error) {
+		return automationFunc(func(ctx context.Context) error {
+			for {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case sig, ok := <-rt.SourceSignals:
+					if !ok {
+						return nil
+					}
+					signals <- sig
+				}
+			}
+		}), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.RunEmbedded(ctx) }()
+
+	// Wait until Ready closes (must not hang on Snapshot or backoff).
+	select {
+	case <-d.Ready():
+	case <-time.After(time.Second):
+		t.Fatal("首轮失败阻塞了 Ready")
+	}
+
+	// Wait for src0 to recover while src1 is still blocked failing.
+	deadline := time.After(2 * time.Second)
+	for {
+		errs := d.SourceErrors()
+		if len(errs) == 2 && errs[0] == nil && errs[1] != nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("src0 未先行恢复或 src1 误恢复: %+v", errs)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	// Drain initial SourceDegraded and confirm NO SourceRecovered has arrived yet.
+	sawDegraded := false
+	for {
+		select {
+		case sig := <-signals:
+			if sig == SourceRecovered {
+				t.Fatal("仍有源故障时误广播了 SourceRecovered")
+			}
+			if sig == SourceDegraded {
+				sawDegraded = true
+			}
+		default:
+			goto checkedPartial
+		}
+	}
+checkedPartial:
+	if !sawDegraded {
+		t.Fatal("首轮失败未广播 SourceDegraded")
+	}
+
+	// Release src1; now both sources become healthy and SourceRecovered must arrive.
+	close(releaseSrc1)
+	select {
+	case sig := <-signals:
+		if sig != SourceRecovered {
+			t.Fatalf("全部源恢复后预期 SourceRecovered, 实际=%v", sig)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("全部源恢复后未广播 SourceRecovered")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("后台未退出")
+	}
+}
+
+func TestReadyDoesNotWaitForSnapshot(t *testing.T) {
+	d, err := New(&fakeQueue{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = d.RegisterEventSource(func() Source {
+		return &scriptedSource{
+			name: "slow-snap",
+			caps: []model.EventCapability{{Kind: model.EventUSBAdded, Available: true, FilterFields: []string{"source"}}},
+			snapshotFn: func(ctx context.Context) (Baseline, error) {
+				<-ctx.Done()
+				return Baseline{}, ctx.Err()
+			},
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.RunEmbedded(ctx) }()
+	select {
+	case <-d.Ready():
+	case <-time.After(time.Second):
+		t.Fatal("Ready 被 Snapshot 阻塞")
+	}
+	cancel()
+	<-done
+}
+
+func TestScanRoundBacksOffOnUnavailable(t *testing.T) {
+	var calls atomic.Int32
+	var timestamps []time.Time
+	var mu sync.Mutex
+	src := &scriptedSource{
+		name: "warming",
+		snapshotFn: func(context.Context) (Baseline, error) {
+			mu.Lock()
+			timestamps = append(timestamps, time.Now())
+			mu.Unlock()
+			if calls.Add(1) < 5 {
+				return Baseline{}, model.NewError(model.CodeBackendUnavailable, "尚未就绪", nil)
+			}
+			return Baseline{ObservedAt: time.Now(), USBKnown: true}, nil
+		},
+	}
+	got, err := scanRound(context.Background(), src)
+	if err != nil || !got.USBKnown {
+		t.Fatalf("scanRound 退避后应成功: %+v %v", got, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(timestamps) != 5 {
+		t.Fatalf("预期调用 5 次, 实际=%d", len(timestamps))
+	}
+	// Exponential backoff: 1ms + 2ms + 4ms + 8ms = 15ms minimum (allow generous scheduler slack >= 10ms).
+	total := timestamps[len(timestamps)-1].Sub(timestamps[0])
+	if total < 10*time.Millisecond {
+		t.Fatalf("scanRound 退避总耗时过短(%v)，疑似仍为固定1ms自旋", total)
+	}
+}

@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/events"
@@ -40,10 +42,24 @@ type Source interface {
 // 唤醒补扫不能复用长期监听实例的旧Snapshot，也不能并发重启同一个来源对象。
 type SourceFactory func() Source
 
+// SourceSignal 表示事件源监督状态边沿变化，供自动化层失效缓存或触发重扫。
+type SourceSignal uint8
+
+const (
+	SourceDegraded  SourceSignal = 1
+	SourceRecovered SourceSignal = 2
+)
+
+const (
+	defaultSourceRetryBase = 500 * time.Millisecond
+	defaultSourceRetryMax  = 30 * time.Second
+)
+
 type AutomationRuntime struct {
-	Events <-chan model.Event
-	Switch func(context.Context, model.SwitchRequest) (model.SwitchResult, error)
-	Rescan func(context.Context) (Baseline, error)
+	Events        <-chan model.Event
+	SourceSignals <-chan SourceSignal
+	Switch        func(context.Context, model.SwitchRequest) (model.SwitchResult, error)
+	Rescan        func(context.Context) (Baseline, error)
 }
 
 type Automation interface {
@@ -55,30 +71,38 @@ type Automation interface {
 type AutomationFactory func(AutomationRuntime) (Automation, error)
 
 type responseDrain struct {
-	done chan struct{}
-	err  error
+	done   chan struct{}
+	err    error
+	closed bool
 }
 
 type Daemon struct {
 	queue Queue
 	mu    sync.Mutex
 	// 注册表在Run前冻结；started不会复位，防止已关闭队列被同一后台再次使用。
-	started           bool
-	sources           []SourceFactory
-	automations       []AutomationFactory
-	caps              [][]model.EventCapability
-	sourceErrs        []error
-	life              context.Context
-	ready             chan struct{}
-	input             chan model.Event
-	consumers         int
-	scanGate          chan struct{}
-	active            sync.WaitGroup
-	management        ManagementHandler
-	capabilityOverlay func([]model.EventCapability) []model.EventCapability
-	draining          bool
-	responses         int
-	drain             *responseDrain
+	started            bool
+	sources            []SourceFactory
+	automations        []AutomationFactory
+	caps               [][]model.EventCapability
+	provided           []map[model.EventKind]bool
+	sourceErrs         []error
+	signalOutputs      []chan SourceSignal
+	life               context.Context
+	ready              chan struct{}
+	input              chan model.Event
+	consumers          int
+	scanGate           chan struct{}
+	active             sync.WaitGroup
+	management         ManagementHandler
+	capabilityOverlay  func([]model.EventCapability) []model.EventCapability
+	draining           bool
+	responses          int
+	automationInFlight int
+	drain              *responseDrain
+	// 未导出退避钩子：单测可注入毫秒级确定性退避，零值时使用默认 500ms..30s 与 ±20% 抖动。
+	retryBase     time.Duration
+	retryMax      time.Duration
+	sourceBackoff func(round int) time.Duration
 }
 
 func New(queue Queue) (*Daemon, error) {
@@ -142,7 +166,9 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 	d.life, d.input, d.consumers = life, make(chan model.Event, 64), len(d.automations)
 	factories := append([]SourceFactory(nil), d.sources...)
 	automationFactories := append([]AutomationFactory(nil), d.automations...)
-	d.caps, d.sourceErrs = make([][]model.EventCapability, len(factories)), make([]error, len(factories))
+	d.caps = make([][]model.EventCapability, len(factories))
+	d.provided = make([]map[model.EventKind]bool, len(factories))
+	d.sourceErrs = make([]error, len(factories))
 	d.mu.Unlock()
 	defer cancel()
 	defer func() {
@@ -162,10 +188,17 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 	}
 
 	outputs := make([]chan model.Event, len(automationFactories))
+	signalOutputs := make([]chan SourceSignal, len(automationFactories))
 	automations := make([]Automation, len(automationFactories))
 	for index, factory := range automationFactories {
 		outputs[index] = make(chan model.Event, 64)
-		runtime := AutomationRuntime{Events: outputs[index], Switch: d.switchRequest, Rescan: d.rescan}
+		signalOutputs[index] = make(chan SourceSignal, 1)
+		runtime := AutomationRuntime{
+			Events:        outputs[index],
+			SourceSignals: signalOutputs[index],
+			Switch:        d.switchRequest,
+			Rescan:        d.rescan,
+		}
 		automation, err := factory(runtime)
 		if err != nil {
 			return err
@@ -175,6 +208,9 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 		}
 		automations[index] = automation
 	}
+	d.mu.Lock()
+	d.signalOutputs = signalOutputs
+	d.mu.Unlock()
 	var workers sync.WaitGroup
 	failures := make(chan error, len(automations)+1)
 	cleanupFailures := make(chan error, len(automations)+len(factories))
@@ -223,10 +259,16 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 			}
 		}()
 	}
+	type initialSourceState struct {
+		source Source
+		failed bool
+	}
+	initial := make([]initialSourceState, len(factories))
 	for index, factory := range factories {
 		source := factory()
 		if source == nil {
 			d.sourceFailed(index, model.NewError(model.CodeBackendUnavailable, "事件来源工厂返回空实例", nil))
+			initial[index].failed = true
 			continue
 		}
 		probe, finish := context.WithTimeout(life, model.DefaultRequestTimeout)
@@ -239,26 +281,23 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 				}
 			}
 		}
-		d.mu.Lock()
-		d.caps[index] = cloneCapabilities(caps)
-		d.mu.Unlock()
 		if err != nil {
 			d.sourceFailed(index, err)
+			initial[index].failed = true
 			continue
 		}
+		d.mu.Lock()
+		d.caps[index] = cloneCapabilities(caps)
+		d.provided[index] = providedFromCaps(caps, nil)
+		d.mu.Unlock()
+		initial[index].source = source
+	}
+	for index, factory := range factories {
+		state := initial[index]
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			err := source.Run(life, d.input)
-			if life.Err() == nil {
-				if err == nil {
-					err = model.NewError(model.CodeBackendUnavailable, "事件来源意外停止", nil)
-				}
-				d.sourceFailed(index, err)
-			} else if remaining := nonCancellation(err); remaining != nil {
-				d.sourceFailed(index, remaining)
-				cleanupFailures <- remaining
-			}
+			d.superviseSource(life, index, factory, state.source, state.failed, cleanupFailures)
 		}()
 	}
 	if d.ready != nil {
@@ -293,6 +332,12 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 	for _, output := range outputs {
 		close(output)
 	}
+	d.mu.Lock()
+	d.signalOutputs = nil
+	d.mu.Unlock()
+	for _, signalOutput := range signalOutputs {
+		close(signalOutput)
+	}
 	close(cleanupFailures)
 	var cleanupError error
 	for err := range cleanupFailures {
@@ -324,7 +369,8 @@ func (d *Daemon) Drain(ctx context.Context) error {
 	}
 	batch := &responseDrain{done: make(chan struct{})}
 	d.draining, d.drain = true, batch
-	if d.responses == 0 {
+	if d.responses+d.automationInFlight == 0 {
+		batch.closed = true
 		close(batch.done)
 	}
 	d.mu.Unlock()
@@ -351,10 +397,43 @@ func (d *Daemon) responseComplete(err error) {
 	d.responses--
 	if d.drain != nil {
 		d.drain.err = errors.Join(d.drain.err, err)
-		if d.responses == 0 {
+		if !d.drain.closed && d.responses+d.automationInFlight == 0 {
+			d.drain.closed = true
 			close(d.drain.done)
 		}
 	}
+}
+
+func validateRequestPayload(request model.Request) error {
+	if request.Operation != model.OperationManagement && request.Management != nil {
+		return model.NewError(model.CodeInvalidRequest, "其他操作不能包含管理负载", nil)
+	}
+	switch request.Operation {
+	case model.OperationSwitch:
+		if request.Switch == nil || request.Event != nil {
+			return model.NewError(model.CodeInvalidRequest, "切换负载必须存在且不能包含其他操作负载", nil)
+		}
+		if request.ID != "" && request.Switch.ID != request.ID {
+			return model.NewError(model.CodeInvalidRequest, "切换负载关联ID与请求不一致", nil)
+		}
+		return request.Switch.Validate()
+	case model.OperationEnumerate, model.OperationEventCapabilities, model.OperationManagementCapabilities:
+		if request.Switch != nil || request.Event != nil {
+			return model.NewError(model.CodeInvalidRequest, "只读操作不接受其他负载", nil)
+		}
+	case model.OperationEmitEvent:
+		if request.Event == nil || request.Switch != nil {
+			return model.NewError(model.CodeInvalidRequest, "事件负载必须存在且不能包含其他操作负载", nil)
+		}
+	case model.OperationManagement:
+		if request.Management == nil || request.Switch != nil || request.Event != nil {
+			return model.NewError(model.CodeInvalidRequest, "管理操作需要独占管理负载", nil)
+		}
+		return request.Management.Validate()
+	default:
+		return model.NewError(model.CodeUnsupportedOperation, "不支持的后台操作", nil)
+	}
+	return nil
 }
 
 func (d *Daemon) handle(ctx context.Context, request model.Request) model.Response {
@@ -377,7 +456,8 @@ func (d *Daemon) handle(ctx context.Context, request model.Request) model.Respon
 			return response
 		}
 	}
-	if tracked {
+	payloadErr := validateRequestPayload(request)
+	if payloadErr == nil && tracked {
 		d.responses++
 		if !ipc.OnResponseComplete(ctx, d.responseComplete) {
 			// 直接调用处理器没有网络帧；必须在同步返回时清理，不能留下永不触发的计数。
@@ -385,6 +465,16 @@ func (d *Daemon) handle(ctx context.Context, request model.Request) model.Respon
 		}
 	}
 	d.mu.Unlock()
+	if payloadErr != nil {
+		pubErr := ipc.PublicError(payloadErr)
+		slog.Warn("守护进程拒绝非法请求负载",
+			"request_id", request.ID,
+			"operation", request.Operation,
+			"code", pubErr.Code,
+			"error", pubErr,
+		)
+		return model.Response{Version: model.ProtocolVersion, ID: request.ID, Operation: request.Operation, Error: pubErr}
+	}
 	slog.Debug("守护进程开始处理请求", "request_id", request.ID, "operation", request.Operation)
 	var err error
 	switch request.Operation {
@@ -479,8 +569,19 @@ func (d *Daemon) switchRequest(ctx context.Context, request model.SwitchRequest)
 		return model.SwitchResult{}, model.NewError(model.CodeBackendUnavailable, "后台尚未运行、正在排空或已经停止", nil)
 	}
 	d.active.Add(1)
+	d.automationInFlight++
 	d.mu.Unlock()
-	defer d.active.Done()
+	defer func() {
+		d.mu.Lock()
+		d.automationInFlight--
+		// 仅在排空计数归零时关闭完成通道，严禁将自动化切屏业务错误并入 d.drain.err 阻断热重载。
+		if d.drain != nil && !d.drain.closed && d.responses+d.automationInFlight == 0 {
+			d.drain.closed = true
+			close(d.drain.done)
+		}
+		d.mu.Unlock()
+		d.active.Done()
+	}()
 	operation, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(life, cancel)
 	defer stop()
@@ -504,6 +605,12 @@ func (d *Daemon) emit(ctx context.Context, event model.Event) error {
 	if life == nil || consumers == 0 || life.Err() != nil || draining {
 		return model.NewError(model.CodeBackendUnavailable, "后台尚未接入自动化消费者，未接受自定义事件", nil)
 	}
+	if event.Kind != model.EventCustom {
+		return model.NewError(model.CodeInvalidRequest, "外部入口只接受自定义事件", nil)
+	}
+	if err := event.Validate(); err != nil {
+		return err
+	}
 	select {
 	case <-life.Done():
 		return life.Err()
@@ -511,6 +618,252 @@ func (d *Daemon) emit(ctx context.Context, event model.Event) error {
 		return ctx.Err()
 	case input <- cloneEvent(event):
 		return nil
+	}
+}
+
+// sendLatestSignal 在单槽信号通道上抽旧写新，保证不阻塞且不丢失最新状态边沿。
+// 调用方须持有 d.mu 且保证 ch 在 workers.Wait() 之前不会被关闭。
+func sendLatestSignal(ch chan SourceSignal, sig SourceSignal) {
+	if ch == nil {
+		return
+	}
+	for {
+		select {
+		case ch <- sig:
+			return
+		default:
+		}
+		select {
+		case <-ch:
+		default:
+		}
+	}
+}
+
+func (d *Daemon) broadcastSignalLocked(sig SourceSignal) {
+	for _, ch := range d.signalOutputs {
+		sendLatestSignal(ch, sig)
+	}
+}
+
+func (d *Daemon) allSourcesHealthyLocked() bool {
+	for _, err := range d.sourceErrs {
+		if err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *Daemon) sourceRecovered(index int, caps []model.EventCapability, aborted *atomic.Bool) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if aborted != nil && aborted.Load() {
+		return false
+	}
+	d.caps[index] = cloneCapabilities(caps)
+	d.provided[index] = providedFromCaps(caps, nil)
+	wasErr := d.sourceErrs[index] != nil
+	d.sourceErrs[index] = nil
+	if wasErr && d.allSourcesHealthyLocked() {
+		d.broadcastSignalLocked(SourceRecovered)
+	}
+	return true
+}
+
+func (d *Daemon) nextSourceBackoff(round int) time.Duration {
+	d.mu.Lock()
+	fn := d.sourceBackoff
+	base, max := d.retryBase, d.retryMax
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(round)
+	}
+	if base <= 0 {
+		base = defaultSourceRetryBase
+	}
+	if max <= 0 {
+		max = defaultSourceRetryMax
+	}
+	if max < base {
+		max = base
+	}
+	delay := base
+	for i := 1; i < round && delay < max; i++ {
+		if delay > max/2 {
+			delay = max
+			break
+		}
+		delay *= 2
+	}
+	// ±20% 抖动避免多事件源同步重连产生惊群。
+	jittered := time.Duration(float64(delay) * (0.8 + rand.Float64()*0.4))
+	if jittered <= 0 {
+		return time.Millisecond
+	}
+	return jittered
+}
+
+func (d *Daemon) superviseSource(life context.Context, index int, factory SourceFactory, initialSource Source, initialFailed bool, cleanupFailures chan<- error) {
+	round := 0
+	if initialFailed {
+		round = 1
+	}
+	for {
+		if life.Err() != nil {
+			return
+		}
+		var source Source
+		var caps []model.EventCapability
+		if round == 0 {
+			// 首轮探测已同步成功，直接复用已构造实例以保持轮次计数一致。
+			source = initialSource
+		} else {
+			wait := d.nextSourceBackoff(round)
+			timer := time.NewTimer(wait)
+			select {
+			case <-life.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			source = factory()
+			if source == nil {
+				d.sourceFailed(index, model.NewError(model.CodeBackendUnavailable, "事件来源工厂返回空实例", nil))
+				round++
+				continue
+			}
+			probe, finish := context.WithTimeout(life, model.DefaultRequestTimeout)
+			var err error
+			caps, err = source.Capabilities(probe)
+			finish()
+			if err == nil {
+				for _, capability := range caps {
+					if err = capability.Validate(); err != nil {
+						break
+					}
+				}
+			}
+			if err != nil {
+				if life.Err() != nil {
+					return
+				}
+				d.sourceFailed(index, err)
+				round++
+				continue
+			}
+		}
+
+		sourceCtx, cancelSource := context.WithCancel(life)
+		srcOut := make(chan model.Event, 64)
+		runDone := make(chan struct{})
+		var runErr error
+		go func() {
+			defer close(runDone)
+			runErr = source.Run(sourceCtx, srcOut)
+		}()
+		var aborted atomic.Bool
+		forwardSrcDone := make(chan struct{})
+		go func() {
+			defer close(forwardSrcDone)
+			for {
+				select {
+				case <-sourceCtx.Done():
+					return
+				case event, ok := <-srcOut:
+					if !ok {
+						return
+					}
+					if err := event.Validate(); err != nil {
+						// 单源畸形事件仅隔离该来源并进退避重连，严禁取消守护进程主 life。
+						slog.Error("事件来源产生非法事件，仅隔离该来源并进入退避重连",
+							"source_index", index,
+							"source", event.Source,
+							"kind", event.Kind,
+							"error", ipc.PublicError(err),
+						)
+						aborted.Store(true)
+						d.sourceFailed(index, model.NewError(model.CodeInvalidRequest, "事件来源产生非法事件，已隔离等待重连", err))
+						cancelSource()
+						// 排空缓冲直至 Run 退出，防止来源在响应取消前阻塞写 srcOut。
+						for {
+							select {
+							case <-runDone:
+								return
+							case <-srcOut:
+							}
+						}
+					}
+					select {
+					case d.input <- cloneEvent(event):
+					case <-sourceCtx.Done():
+						return
+					}
+				}
+			}
+		}()
+
+		var connectedAt time.Time
+		if round >= 1 {
+			// 重连轮次必须先并发起 Run 与 srcOut 转发，再短退避探 Snapshot，防止先调 Snapshot 死锁。
+			probe, finish := context.WithTimeout(sourceCtx, model.DefaultRequestTimeout)
+			_, snapErr := waitSourceSnapshot(probe, source, runDone)
+			finish()
+			if snapErr != nil || aborted.Load() {
+				cancelSource()
+				<-runDone
+				close(srcOut)
+				<-forwardSrcDone
+				if life.Err() != nil {
+					if remaining := nonCancellation(runErr); remaining != nil {
+						d.sourceFailed(index, remaining)
+						cleanupFailures <- remaining
+					}
+					return
+				}
+				if !aborted.Load() {
+					failErr := snapErr
+					if remaining := nonCancellation(runErr); remaining != nil {
+						failErr = errors.Join(failErr, remaining)
+					}
+					if failErr == nil {
+						failErr = model.NewError(model.CodeBackendUnavailable, "事件来源重连探测失败", nil)
+					}
+					d.sourceFailed(index, failErr)
+				}
+				round++
+				continue
+			}
+			if d.sourceRecovered(index, caps, &aborted) {
+				connectedAt = time.Now()
+			}
+		} else {
+			connectedAt = time.Now()
+		}
+
+		<-runDone
+		cancelSource()
+		close(srcOut)
+		<-forwardSrcDone
+
+		if life.Err() != nil {
+			if remaining := nonCancellation(runErr); remaining != nil {
+				d.sourceFailed(index, remaining)
+				cleanupFailures <- remaining
+			}
+			return
+		}
+		if !aborted.Load() {
+			if runErr == nil {
+				runErr = model.NewError(model.CodeBackendUnavailable, "事件来源意外停止", nil)
+			}
+			d.sourceFailed(index, runErr)
+		}
+		if !connectedAt.IsZero() && time.Since(connectedAt) >= defaultSourceRetryMax {
+			round = 1
+		} else {
+			round++
+		}
 	}
 }
 
