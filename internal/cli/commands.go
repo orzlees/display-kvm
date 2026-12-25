@@ -93,7 +93,7 @@ func (r *runner) status(ctx context.Context, args []string) outcome {
 		return result
 	}
 	// 管理快照、最近规则记录与--probe实时探测均为增强信息：仅在旧版后台明确返回
-	// unsupported_operation（或规则记录暂不可用）时平滑降级保留基础状态；超时、取消及
+	// unsupported_operation（或规则记录暂不可用/跨热重载代过期）时平滑降级保留基础状态；超时、取消及
 	// 其他真实错误必须透传，避免掩盖故障返回ExitOK。
 	snap, snapErr := managementSnapshot(ctx, c)
 	if snapErr != nil {
@@ -117,7 +117,11 @@ func (r *runner) status(ctx context.Context, args []string) outcome {
 		})
 		if recErr != nil {
 			code := model.CodeOf(recErr)
-			if ctx.Err() != nil || (code != model.CodeUnsupportedOperation && code != model.CodeBackendUnavailable) {
+			var modelErr *model.Error
+			// 并发热重载跨越 reloadDone 屏障时，可选的规则记录查询可能因运行代过期返回 expected_generation；
+			// 仅在 ctx 未结束时按增强信息平滑降级忽略 LastRecord，仍透传超时、取消及其他非降级错误。
+			isStaleGeneration := code == model.CodeInvalidRequest && errors.As(recErr, &modelErr) && modelErr != nil && modelErr.Field == "expected_generation"
+			if ctx.Err() != nil || (code != model.CodeUnsupportedOperation && code != model.CodeBackendUnavailable && !isStaleGeneration) {
 				result := failure(recErr)
 				result.data = data
 				return result

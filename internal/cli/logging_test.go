@@ -129,6 +129,8 @@ func TestCLILogDirOnlyLogsErrorAndRejectsInvalidLogFlags(t *testing.T) {
 		{"bad_level_postfix", []string{"help", "--json", "--log-level", "trace"}, "log-level"},
 		{"empty_dir_prefix", []string{"--json", "--log-dir", "   ", "help"}, "log-dir"},
 		{"empty_dir_postfix", []string{"help", "--json", "--log-dir", "   "}, "log-dir"},
+		{"relative_dir_prefix", []string{"--json", "--log-dir", "./logs", "help"}, "log-dir"},
+		{"relative_dir_postfix", []string{"help", "--json", "--log-dir", "./logs"}, "log-dir"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out, errBuf bytes.Buffer
@@ -231,9 +233,22 @@ func TestCLILogDirPreInitPreventsOfflineSideEffectsAndClassifiesErrors(t *testin
 			}, "log-level"},
 			{"prefix_blank_dir", func(p string) []string { return []string{"--json", "--log-dir", "   ", "config", "new", "--file", p} }, "log-dir"},
 			{"postfix_blank_dir", func(p string) []string { return []string{"--json", "config", "new", "--file", p, "--log-dir", "   "} }, "log-dir"},
+			{"prefix_relative_dir", func(p string) []string {
+				return []string{"--json", "--log-dir", "./rel-logs", "config", "new", "--file", p}
+			}, "log-dir"},
+			{"postfix_relative_dir", func(p string) []string {
+				return []string{"--json", "config", "new", "--file", p, "--log-dir", "./rel-logs"}
+			}, "log-dir"},
+			{"postfix_level_and_relative_dir", func(p string) []string {
+				return []string{"--json", "config", "new", "--file", p, "--log-level", "info", "--log-dir", "./rel-logs"}
+			}, "log-dir"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				target := filepath.Join(isolatedTmp, tc.name+".json")
+				subTmp := t.TempDir()
+				t.Setenv("TMPDIR", subTmp)
+				t.Setenv("TEMP", subTmp)
+				t.Setenv("TMP", subTmp)
+				target := filepath.Join(subTmp, tc.name+".json")
 				var out, errBuf bytes.Buffer
 				code := Run(context.Background(), tc.args(target), Options{Stdout: &out, Stderr: &errBuf})
 				var env Envelope
@@ -245,6 +260,13 @@ func TestCLILogDirPreInitPreventsOfflineSideEffectsAndClassifiesErrors(t *testin
 				}
 				if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
 					t.Fatalf("非法日志参数仍创建了配置文件: statErr=%v", statErr)
+				}
+				defaultLogPath := filepath.Join(subTmp, "displaykvm", "logs", "displaykvm.log")
+				if _, statErr := os.Stat(defaultLogPath); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("非法日志参数不应创建默认临时日志文件: %s statErr=%v", defaultLogPath, statErr)
+				}
+				if _, statErr := os.Stat("./rel-logs"); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("相对路径 --log-dir 不应创建目录: statErr=%v", statErr)
 				}
 			})
 		}

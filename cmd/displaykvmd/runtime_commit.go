@@ -211,10 +211,12 @@ func projectCalibrationConfig(base config.Config, evidence diagnostics.Calibrati
 	if !foundMeta {
 		updated.Calibrations = append(updated.Calibrations, metadata)
 	}
-	if err := sanitizeAndValidateCalibrations(&updated); err != nil {
+	// 与 diagnostics.Service.SaveCalibration 预检顺序保持一致：先对未裁剪副本执行
+	// updated.Validate()（含 1024 上限等校验），防止 Prepare 放行后 Apply 关闭旧运行代才失败。
+	if err := updated.Validate(); err != nil {
 		return config.Config{}, err
 	}
-	if err := updated.Validate(); err != nil {
+	if err := sanitizeAndValidateCalibrations(&updated); err != nil {
 		return config.Config{}, err
 	}
 	return updated, nil

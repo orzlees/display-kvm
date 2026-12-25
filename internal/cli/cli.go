@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -102,8 +103,8 @@ func (f cliLogDirFlag) String() string { return f.r.logDir }
 
 func (f cliLogDirFlag) Set(value string) error {
 	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
-		flagErr := model.NewError(model.CodeInvalidConfig, "日志目录不能为空且不能包含控制字符", nil)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") || !filepath.IsAbs(trimmed) {
+		flagErr := model.NewError(model.CodeInvalidConfig, "日志目录必须为非空绝对路径且不能包含控制字符", nil)
 		flagErr.Field = "log-dir"
 		f.r.logFlagErr = flagErr
 		return flagErr
@@ -426,7 +427,7 @@ func publicError(err error) *model.Error {
 }
 
 func (r *runner) finish(command string, result outcome) int {
-	if r.loggingRequested() {
+	if r.loggingRequested() && r.logFlagErr == nil {
 		if err := r.ensureLogger(); err != nil {
 			if result.err == nil && result.code == ExitOK {
 				result = failure(err)

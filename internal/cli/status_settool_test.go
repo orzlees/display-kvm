@@ -120,7 +120,7 @@ func TestStatusEnhancedFieldsAndGracefulDegradation(t *testing.T) {
 		}
 	})
 
-	t.Run("rule_records 遇超时或取消透传错误并保留基础 data，遇 unsupported/unavailable 降级", func(t *testing.T) {
+	t.Run("rule_records 遇超时或取消及非降级错误透传并保留基础 data，遇 unsupported/unavailable/expected_generation 降级", func(t *testing.T) {
 		for _, tc := range []struct {
 			name      string
 			cancelCtx bool
@@ -131,6 +131,9 @@ func TestStatusEnhancedFieldsAndGracefulDegradation(t *testing.T) {
 			{"canceled", true, context.Canceled, ExitCanceled},
 			{"unsupported", false, model.NewError(model.CodeUnsupportedOperation, "不支持记录", nil), ExitOK},
 			{"unavailable", false, model.NewError(model.CodeBackendUnavailable, "引擎暂不可用", nil), ExitOK},
+			{"stale_generation", false, &model.Error{Code: model.CodeInvalidRequest, Field: "expected_generation", Message: "草稿运行代已过期"}, ExitOK},
+			{"stale_generation_canceled", true, &model.Error{Code: model.CodeInvalidRequest, Field: "expected_generation", Message: "草稿运行代已过期"}, ExitUsage},
+			{"other_invalid_request", false, &model.Error{Code: model.CodeInvalidRequest, Field: "limit", Message: "参数无效"}, ExitUsage},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())

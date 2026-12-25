@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -1766,6 +1767,73 @@ func TestManagementCalibrationPruneAndEvidenceValidation(t *testing.T) {
 		}
 		if len(actual3.Document.Configuration.Calibrations) != 0 {
 			t.Fatalf("重建同名目标不应复用已清理的旧校准: %+v", actual3.Document.Configuration.Calibrations)
+		}
+	})
+
+	t.Run("1024条含孤儿初始校准在PrepareCalibration阶段拒绝且不关闭运行代", func(t *testing.T) {
+		m, cfg, rules, root, physical := managementFixture(t)
+		physical.mu.Lock()
+		physical.value = 18
+		physical.mu.Unlock()
+		confirmedAt := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		cfg.Calibrations = make([]config.CalibrationMetadata, 1024)
+		for i := range cfg.Calibrations {
+			cfg.Calibrations[i] = config.CalibrationMetadata{
+				DisplayID:   model.DisplayID(fmt.Sprintf("orphan-%d", i)),
+				TargetID:    "orphan-target",
+				PortName:    "HDMI",
+				Scheme:      cfg.InputSchemes[0],
+				Basis:       string(diagnostics.BasisManual),
+				ConfirmedAt: &confirmedAt,
+			}
+		}
+		conn, snapshot := managementStart(t, m, cfg, rules, root)
+		m.mu.Lock()
+		roundBefore := m.current
+		m.mu.Unlock()
+
+		laptopScheme := model.InputScheme{ID: "hdmi-laptop", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 18}
+		beginData, err := json.Marshal(model.ManagementCalibrationBeginData{
+			DisplayID: "left",
+			TargetID:  "laptop",
+			PortName:  "HDMI-Laptop",
+			Scheme:    laptopScheme,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preview, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementCalibrationBegin,
+			ExpectedGeneration: snapshot.Generation,
+			Data:               beginData,
+		})
+		if err != nil || preview.Session == nil {
+			t.Fatalf("1024条含孤儿初始校准下构造预览失败: resp=%+v err=%v", preview, err)
+		}
+		commitID, err := client.NewCommitID(snapshot.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementPrepareCalibration,
+			ExpectedGeneration: snapshot.Generation,
+			CommitID:           commitID,
+			SessionID:          preview.Session.ID,
+			Confirmed:          true,
+		})
+		if model.CodeOf(err) != model.CodeInvalidConfig {
+			t.Fatalf("1024条含孤儿初始校准追加第1025条应在 PrepareCalibration 被 CodeInvalidConfig 拒绝，得到: %v", err)
+		}
+
+		// 原运行代未被关闭，仍可正常提供快照与业务服务。
+		m.mu.Lock()
+		stillSame := m.current == roundBefore && !roundBefore.closing
+		m.mu.Unlock()
+		if !stillSame {
+			t.Fatal("PrepareCalibration 拒绝后不得关闭原运行代")
+		}
+		if snapAfter, err := conn.Management(context.Background(), model.ManagementRequest{Action: model.ManagementSnapshotAction}); err != nil || snapAfter.Generation != snapshot.Generation {
+			t.Fatalf("原运行代应保持在线可用: resp=%+v err=%v", snapAfter, err)
 		}
 	})
 }
