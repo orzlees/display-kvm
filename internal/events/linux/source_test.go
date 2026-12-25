@@ -15,6 +15,7 @@ import (
 
 	"github.com/orzlee/displayKvm/internal/automation"
 	"github.com/orzlee/displayKvm/internal/config"
+	"github.com/orzlee/displayKvm/internal/daemon"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -853,4 +854,191 @@ func TestSnapshotWaitsBeforeFirstRunAndFailsAfterExit(t *testing.T) {
 	if _, err := s.Snapshot(context.Background()); err == nil {
 		t.Fatal("Run 结束后 Snapshot 必须立即返错")
 	}
+}
+
+func TestAdvanceObservedAtClampsAndPreservesMonotonic(t *testing.T) {
+	s := testSource(t, usbRunner(newFakeSubscription(), func(context.Context) ([]byte, error) { return nil, nil }))
+	base := time.Now()
+	got := s.advanceObservedAt(base)
+	if !got.Equal(base) || !strings.Contains(got.String(), "m=") {
+		t.Fatalf("首次推进应保留原始单调时间: got=%v base=%v", got, base)
+	}
+	// 早于或等于当前水位时必须推进 1ns 且保留单调时钟读数（不剥离 m=）。
+	for _, stale := range []time.Time{base.Add(-time.Second), base} {
+		next := s.advanceObservedAt(stale)
+		want := got.Add(time.Nanosecond)
+		if !next.Equal(want) || !strings.Contains(next.String(), "m=") {
+			t.Fatalf("滞后时间 %v 应钳制到 %v 并保留单调读数，实际: %v", stale, want, next)
+		}
+		got = next
+	}
+	// 零值按当前时刻推进且仍严格晚于当前水位。
+	afterZero := s.advanceObservedAt(time.Time{})
+	if !afterZero.After(got) || !strings.Contains(afterZero.String(), "m=") {
+		t.Fatalf("零值时间应单调递增且保留单调读数: prev=%v next=%v", got, afterZero)
+	}
+	// 真正更晚的观测时间保持原值。
+	future := afterZero.Add(5 * time.Millisecond)
+	if next := s.advanceObservedAt(future); !next.Equal(future) || !strings.Contains(next.String(), "m=") {
+		t.Fatalf("更晚观测时间应保持原值: got=%v want=%v", next, future)
+	}
+}
+
+func TestReconnectQueuedRemoveAfterDeltaNotStaleInAutomation(t *testing.T) {
+	first, second := newFakeSubscription(), newFakeSubscription()
+	var starts, scans atomic.Int32
+	r := usbRunner(first, func(context.Context) ([]byte, error) {
+		if scans.Add(1) == 1 {
+			return []byte(usbDatabase), nil
+		}
+		return []byte(strings.ReplaceAll(usbDatabase, "original", "new-round")), nil
+	})
+	r.startFn = func(context.Context, string, []string, readyMode) (subscription, error) {
+		if starts.Add(1) == 1 {
+			return first, nil
+		}
+		return second, nil
+	}
+	s := testSource(t, r)
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan model.Event)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, out) }()
+
+	// 首轮建立基线（含 original）。
+	baselineSnap := awaitSnapshot(t, s)
+	if !baselineSnap.USBKnown || len(baselineSnap.USBDevices) != 1 || baselineSnap.USBDevices[0].Serial != "original" {
+		t.Fatalf("首轮基线异常: %+v", baselineSnap)
+	}
+
+	// 断连触发重连轮；在无缓冲 out 尚未被消费前向 second.lines 注入同路径真实 remove。
+	first.terminate(model.NewError(model.CodeTransport, "连接断开", nil))
+	deadline := time.Now().Add(time.Second)
+	for starts.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if starts.Load() != 2 {
+		t.Fatal("未进入第二轮重连订阅")
+	}
+	awaitSnapshot(t, s)
+	// 此时主协程阻塞在重连差分 usb_removed(original) 发送上；提前注入同路径 remove(new-round)
+	// 并等待其被 pump 读走入队，确保其采样时间早于后续 usb_added(new-round) 的发送时刻。
+	for _, line := range []string{
+		"UDEV  [99.1] remove /devices/usb1/1-2 (usb)",
+		"ACTION=remove",
+		"DEVPATH=/devices/usb1/1-2",
+		"SUBSYSTEM=usb",
+		"DEVTYPE=usb_device",
+		"",
+	} {
+		second.lines <- line
+	}
+	for len(second.lines) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	// 留出极短调度窗口让 attachUdev 完成 time.Now() 采样并入队，同时慢消费者仍未读取 out。
+	time.Sleep(10 * time.Millisecond)
+
+	readEvent := func(label string) model.Event {
+		select {
+		case e := <-out:
+			return e
+		case <-time.After(time.Second):
+			t.Fatalf("未收到 %s", label)
+			return model.Event{}
+		}
+	}
+	removedOld := readEvent("重连差分 usb_removed(original)")
+	addedNew := readEvent("重连差分 usb_added(new-round)")
+	removedNew := readEvent("实时 usb_removed(new-round)")
+
+	if removedOld.Kind != model.EventUSBRemoved || removedOld.USB == nil || removedOld.USB.Serial != "original" {
+		t.Fatalf("重连移除差分不符: %+v", removedOld)
+	}
+	if addedNew.Kind != model.EventUSBAdded || addedNew.USB == nil || addedNew.USB.Serial != "new-round" {
+		t.Fatalf("重连新增差分不符: %+v", addedNew)
+	}
+	if removedNew.Kind != model.EventUSBRemoved || removedNew.USB == nil || removedNew.USB.Serial != "new-round" {
+		t.Fatalf("实时移除事件不符: %+v", removedNew)
+	}
+	if !removedOld.ObservedAt.After(baselineSnap.ObservedAt) ||
+		!addedNew.ObservedAt.After(removedOld.ObservedAt) ||
+		!removedNew.ObservedAt.After(addedNew.ObservedAt) {
+		t.Fatalf("事件时间戳未严格单调递增: baseline=%v removedOld=%v addedNew=%v removedNew=%v",
+			baselineSnap.ObservedAt, removedOld.ObservedAt, addedNew.ObservedAt, removedNew.ObservedAt)
+	}
+	for _, ev := range []model.Event{removedOld, addedNew, removedNew} {
+		if err := ev.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 将首轮基线与三条真实事件顺序送入 automation.Engine，验证不被判定为 stale 或触发 rescan_required。
+	engineEvents := make(chan model.Event, 4)
+	switched := make(chan model.SwitchRequest, 2)
+	rescanned := make(chan struct{}, 2)
+	cfg := config.Config{
+		Version:      config.CurrentVersion,
+		Displays:     []model.Display{{ID: "main", Name: "主屏"}},
+		InputSchemes: []model.InputScheme{{ID: "dp", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 15}},
+		Targets:      []model.Target{{ID: "pc", Inputs: []model.TargetInput{{DisplayID: "main", SchemeID: "dp"}}}},
+	}
+	rules := []automation.Rule{
+		{
+			ID:      "on-new-round-removed",
+			Enabled: true,
+			When: automation.Condition{
+				Kind:   model.EventUSBRemoved,
+				Source: "linux",
+				USB:    &automation.USBMatch{Serial: "new-round", Path: "/devices/usb1/1-2"},
+			},
+			Action: model.SwitchRequest{TargetID: "pc"},
+		},
+	}
+	engine, err := automation.New(daemon.AutomationRuntime{
+		Events: engineEvents,
+		Rescan: func(context.Context) (daemon.Baseline, error) {
+			rescanned <- struct{}{}
+			return daemon.Baseline{
+				ObservedAt: baselineSnap.ObservedAt,
+				USBKnown:   baselineSnap.USBKnown,
+				USBDevices: append([]model.USBDevice(nil), baselineSnap.USBDevices...),
+			}, nil
+		},
+		Switch: func(_ context.Context, req model.SwitchRequest) (model.SwitchResult, error) {
+			switched <- req
+			return model.SwitchResult{RequestID: req.ID}, nil
+		},
+	}, cfg, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engCtx, engCancel := context.WithCancel(context.Background())
+	engDone := make(chan error, 1)
+	go func() { engDone <- engine.Run(engCtx) }()
+	select {
+	case <-rescanned:
+	case <-time.After(time.Second):
+		t.Fatal("automation.Engine 未完成首轮基线补扫")
+	}
+	engineEvents <- removedOld
+	engineEvents <- addedNew
+	engineEvents <- removedNew
+	select {
+	case req := <-switched:
+		if req.TargetID != "pc" {
+			t.Fatalf("规则动作目标不符: %+v", req)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("automation.Engine 未执行实时 usb_removed(new-round) 规则，可能被判为 stale")
+	}
+	for _, rec := range engine.Records() {
+		if rec.Decision.Reason == "stale" || rec.Decision.Reason == "rescan_required" {
+			t.Fatalf("事件流触发意外丢弃/重扫: %+v", rec)
+		}
+	}
+	engCancel()
+	<-engDone
+	cancel()
+	<-done
 }

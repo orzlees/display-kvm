@@ -56,6 +56,8 @@ func loginWindowsFailure(message string, err error) error {
 	code := model.CodeIO
 	if errors.Is(err, winsec.ErrSecurityViolation) || errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
 		code = model.CodePermissionDenied
+	} else if errors.Is(err, os.ErrNotExist) {
+		code = model.CodeNotFound
 	}
 	return model.NewError(code, message, err)
 }

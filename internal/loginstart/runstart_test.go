@@ -2,10 +2,12 @@ package loginstart
 
 import (
 	"context"
+	"debug/buildinfo"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -38,22 +40,32 @@ func TestLoginStartRunProgramsRejectRenamedRolesAndWrongPlatforms(t *testing.T) 
 		{"displaykvmd.exe", "github.com/orzlee/displayKvm/cmd/displaykvmd"},
 		{"displaykvm-cli.exe", "github.com/orzlee/displayKvm/cmd/displaykvm"},
 	}
+	makeInfo := func(entry, goos, goarch string) *buildinfo.BuildInfo {
+		var settings []debug.BuildSetting
+		if goos != "" {
+			settings = append(settings, debug.BuildSetting{Key: "GOOS", Value: goos})
+		}
+		if goarch != "" {
+			settings = append(settings, debug.BuildSetting{Key: "GOARCH", Value: goarch})
+		}
+		return &buildinfo.BuildInfo{Path: entry, Settings: settings}
+	}
 	for index, program := range runPrograms {
 		if program.name != want[index].name || program.entry != want[index].entry {
 			t.Fatalf("Windows候选包角色映射改变: %+v", program)
 		}
-		if err := program.validate(want[index].entry, "windows", "amd64", "amd64"); err != nil {
+		if err := validateBinaryBuildInfo(makeInfo(want[index].entry, "windows", "amd64"), program.entry, "windows", "amd64", program.name); err != nil {
 			t.Fatal(err)
 		}
 		for _, role := range want {
 			if role.entry != program.entry {
-				if err := program.validate(role.entry, "windows", "amd64", "amd64"); err == nil {
+				if err := validateBinaryBuildInfo(makeInfo(role.entry, "windows", "amd64"), program.entry, "windows", "amd64", program.name); err == nil {
 					t.Fatalf("接受重命名角色%s作为%s", role.entry, program.name)
 				}
 			}
 		}
 		for _, platform := range []struct{ goos, arch string }{{"darwin", "amd64"}, {"windows", "arm64"}, {"", ""}} {
-			if err := program.validate(program.entry, platform.goos, platform.arch, "amd64"); err == nil {
+			if err := validateBinaryBuildInfo(makeInfo(program.entry, platform.goos, platform.arch), program.entry, "windows", "amd64", program.name); err == nil {
 				t.Fatalf("接受错误/缺失构建平台: %+v", platform)
 			}
 		}

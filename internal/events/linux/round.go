@@ -247,7 +247,7 @@ func (s *Source) scan(r *eventRound) (baselineState, error) {
 	return state, nil
 }
 
-func (s *Source) baselineScan(ctx context.Context, r *eventRound) (baselineState, []observation, error) {
+func (s *Source) baselineScan(ctx context.Context, r *eventRound) (baselineState, []observation, time.Time, error) {
 	done := make(chan scanResult, 1)
 	r.wg.Add(1)
 	go func() {
@@ -267,16 +267,16 @@ func (s *Source) baselineScan(ctx context.Context, r *eventRound) (baselineState
 	for {
 		select {
 		case <-ctx.Done():
-			return state, nil, ctx.Err()
+			return state, nil, time.Time{}, ctx.Err()
 		case err := <-r.errors:
-			return state, nil, err
+			return state, nil, time.Time{}, err
 		case value := <-r.queue:
 			if err := appendObservation(value); err != nil {
-				return state, nil, err
+				return state, nil, time.Time{}, err
 			}
 		case result := <-done:
 			if result.err != nil {
-				return state, nil, result.err
+				return state, nil, time.Time{}, result.err
 			}
 			state = result.state
 			goto scanned
@@ -288,21 +288,21 @@ scanned:
 		select {
 		case barrier <- ack:
 		case <-ctx.Done():
-			return state, nil, ctx.Err()
+			return state, nil, time.Time{}, ctx.Err()
 		case err := <-r.errors:
-			return state, nil, err
+			return state, nil, time.Time{}, err
 		}
 		for {
 			select {
 			case <-ack:
 				goto next
 			case <-ctx.Done():
-				return state, nil, ctx.Err()
+				return state, nil, time.Time{}, ctx.Err()
 			case err := <-r.errors:
-				return state, nil, err
+				return state, nil, time.Time{}, err
 			case value := <-r.queue:
 				if err := appendObservation(value); err != nil {
-					return state, nil, err
+					return state, nil, time.Time{}, err
 				}
 			}
 		}
@@ -311,16 +311,19 @@ scanned:
 	for {
 		select {
 		case err := <-r.errors:
-			return state, nil, err
+			return state, nil, time.Time{}, err
 		case value := <-r.queue:
 			if err := appendObservation(value); err != nil {
-				return state, nil, err
+				return state, nil, time.Time{}, err
 			}
 		default:
 			goto reconciled
 		}
 	}
 reconciled:
+	// 锚定队列排空时刻作为重连差分基准时间，避免后续慢消费者阻塞期间采样的新时间
+	// 越过已提前入队的实时事件，导致下游 automation 按 stale 静默丢弃真实变化。
+	reconciledAt := time.Now()
 	resumes := make([]observation, 0)
 	for _, value := range buffer {
 		if value.usb != nil && value.usb.kind == model.EventUSBRemoved {
@@ -330,13 +333,13 @@ reconciled:
 			continue
 		}
 		if _, err := s.apply(r, state, value); err != nil {
-			return state, nil, err
+			return state, nil, time.Time{}, err
 		}
 		if value.signal.kind == model.EventResume {
 			resumes = append(resumes, value)
 		}
 	}
-	return state, resumes, nil
+	return state, resumes, reconciledAt, nil
 }
 
 func (s *Source) apply(r *eventRound, state baselineState, value observation) (*model.Event, error) {
@@ -488,24 +491,21 @@ func applyEventToDelivered(delivered *baselineState, event *model.Event) {
 	}
 }
 
-func (s *Source) nextObservedAt() time.Time {
-	now := time.Now()
-	// 保持单调递增（不调用 .UTC() 剥离单调时钟），防同路径换设备触发同刻 rescan_required。
-	if !s.lastObservedAt.IsZero() && !now.After(s.lastObservedAt) {
-		now = s.lastObservedAt.Add(time.Nanosecond)
+func (s *Source) advanceObservedAt(at time.Time) time.Time {
+	if at.IsZero() {
+		at = time.Now()
 	}
-	s.lastObservedAt = now
-	return now
-}
-
-func (s *Source) recordObservedAt(at time.Time) {
-	if at.After(s.lastObservedAt) {
-		s.lastObservedAt = at
+	// 保持单调递增（不调用 .UTC() 剥离单调时钟），防重连差分与已入队实时事件交界
+	// 触发下游 automation stale 丢事件或同刻 rescan_required。
+	if !s.lastObservedAt.IsZero() && !at.After(s.lastObservedAt) {
+		at = s.lastObservedAt.Add(time.Nanosecond)
 	}
+	s.lastObservedAt = at
+	return at
 }
 
 func (s *Source) consumeRound(ctx context.Context, r *eventRound, out chan<- model.Event, delivered *baselineState, allowScanRetry bool) (*baselineState, error, bool) {
-	state, pending, err := s.baselineScan(ctx, r)
+	state, pending, reconciledAt, err := s.baselineScan(ctx, r)
 	if err != nil {
 		return delivered, err, allowScanRetry
 	}
@@ -533,7 +533,7 @@ func (s *Source) consumeRound(ctx context.Context, r *eventRound, out chan<- mod
 		for _, delta := range deltas {
 			event := model.Event{
 				Source:     s.Name(),
-				ObservedAt: s.nextObservedAt(),
+				ObservedAt: s.advanceObservedAt(reconciledAt),
 				Kind:       delta.kind,
 			}
 			if delta.isSession {
@@ -586,6 +586,8 @@ func (s *Source) consumeRound(ctx context.Context, r *eventRound, out chan<- mod
 			}
 			continue
 		}
+		event.ObservedAt = s.advanceObservedAt(event.ObservedAt)
+		event.ID = fmt.Sprintf("linux-%d-%d", event.ObservedAt.UnixNano(), s.sequence)
 		slog.Debug("Linux事件来源投递系统事件",
 			"source", s.Name(),
 			"event_id", event.ID,
@@ -597,7 +599,6 @@ func (s *Source) consumeRound(ctx context.Context, r *eventRound, out chan<- mod
 		case err := <-r.errors:
 			return delivered, err, true
 		case out <- *event:
-			s.recordObservedAt(event.ObservedAt)
 			applyEventToDelivered(delivered, event)
 		}
 	}

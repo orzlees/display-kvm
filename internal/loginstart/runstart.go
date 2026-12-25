@@ -41,15 +41,6 @@ var runPrograms = [...]runProgram{
 	{"displaykvm-cli.exe", "github.com/orzlee/displayKvm/cmd/displaykvm", ""},
 }
 
-// Go主模块路径在三个程序间可能相同，只有入口Path能区分GUI、daemon与CLI。
-// 同时核对构建平台，避免登记同名但来自其它系统或架构的候选文件。
-func (program runProgram) validate(entry, goos, goarch, currentArch string) error {
-	if entry != program.entry || goos != "windows" || goarch != currentArch {
-		return model.NewError(model.CodeInvalidConfig, "同包程序角色或构建平台不匹配："+program.name, nil)
-	}
-	return nil
-}
-
 func runAppPath(app string) (string, error) {
 	// Run字符串不是shell脚本，但环境变量、控制字符和引号仍会使持久引用不明确。
 	// 包路径只允许明确的本地文件/目录；不接受可执行文件后附加参数的伪路径。
