@@ -1,6 +1,7 @@
 package presentation
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -44,5 +45,81 @@ func TestI18nResultProjectionDoesNotPromoteInvalidObservation(t *testing.T) {
 	ApplyResultWithCatalog(&row, model.DisplayResult{State: model.StateUnknown, SentAt: &zero, Observation: &model.InputObservation{}}, manager.Snapshot())
 	if row.SentAt != nil || row.Observation != nil || row.State != "unknown" {
 		t.Fatal("语言投影不能把无效时间或空观测提升为有效证据")
+	}
+}
+
+func TestApplyResultStateFailedUsesInternalErrorDetail(t *testing.T) {
+	for _, pref := range []string{"zh-CN", "en"} {
+		manager, err := i18n.New(pref, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalog := manager.Snapshot()
+		row := ResultView{DisplayID: "left"}
+		ApplyResultWithCatalog(&row, model.DisplayResult{DisplayID: "left", State: model.StateFailed}, catalog)
+		if row.Label != catalog.Text("app.result.failed", nil) || row.Tone != "error" {
+			t.Fatalf("%s StateFailed 标签或色调不符: %+v", pref, row)
+		}
+		if row.Detail != catalog.Text("error.internal", nil) {
+			t.Fatalf("%s StateFailed 无 Error 时应使用 error.internal，得到 %q", pref, row.Detail)
+		}
+		if row.Detail == catalog.Text("app.result.unknown_detail", nil) {
+			t.Fatalf("%s StateFailed 不得再误用 unknown_detail", pref)
+		}
+	}
+
+	// 旧入口 ApplyResult 同样使用 error.internal 中文文案，并在有 Error 时保留原始 Message。
+	zhMgr, err := i18n.New("zh-CN", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var noErrRow ResultView
+	ApplyResult(&noErrRow, model.DisplayResult{DisplayID: "left", State: model.StateFailed})
+	if noErrRow.Detail != zhMgr.Snapshot().Text("error.internal", nil) || noErrRow.Tone != "error" {
+		t.Fatalf("ApplyResult 无 Error 时文案不符: %+v", noErrRow)
+	}
+	var withErrRow ResultView
+	ApplyResult(&withErrRow, model.DisplayResult{
+		DisplayID: "left",
+		State:     model.StateFailed,
+		Error:     model.NewError(model.CodeUnreachable, "显示器无响应", nil),
+	})
+	if withErrRow.Detail != "显示器无响应" || withErrRow.Diagnostic == nil || withErrRow.Diagnostic.Code != model.CodeUnreachable {
+		t.Fatalf("ApplyResult 带 Error 时应保留原始消息与诊断: %+v", withErrRow)
+	}
+}
+
+func TestApplyResultConcurrentSafe(t *testing.T) {
+	zhMgr, err := i18n.New("zh-CN", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFailedDetail := zhMgr.Snapshot().Text("error.internal", nil)
+	var wg sync.WaitGroup
+	errs := make(chan string, 16)
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				var failed ResultView
+				ApplyResult(&failed, model.DisplayResult{DisplayID: "left", State: model.StateFailed})
+				if failed.Detail != wantFailedDetail || failed.Tone != "error" {
+					errs <- "StateFailed detail mismatch: " + failed.Detail
+					return
+				}
+				var confirmed ResultView
+				ApplyResult(&confirmed, model.DisplayResult{DisplayID: "left", State: model.StateConfirmed})
+				if confirmed.Tone != "success" {
+					errs <- "StateConfirmed tone mismatch: " + confirmed.Tone
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Error(msg)
 	}
 }

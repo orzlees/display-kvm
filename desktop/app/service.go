@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"reflect"
 	"sync"
@@ -53,6 +54,8 @@ type Service struct {
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	changes              chan struct{}
+	nextSubID            uint64
+	subscribers          map[uint64]chan struct{}
 	managementGeneration model.RuntimeGeneration
 	managementSnapshot   *model.ManagementSnapshot
 	managementCommit     *model.CommitStatus
@@ -68,11 +71,39 @@ func New(connect Connector) *Service {
 // 通道不关闭，避免原生宿主退出时把零值通知误当成无限更新；生命周期由宿主取消。
 func (s *Service) Changes() <-chan struct{} { return s.changes }
 
+// SubscribeChanges 注册一个独立的状态变更通知通道，避免多消费端共享单缓冲通道时互相抢占。
+// 订阅通道容量为 1 且永不关闭；返回的取消函数幂等，仅从活跃订阅表中摘除当前监听者。
+func (s *Service) SubscribeChanges() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.mu.Lock()
+	if s.subscribers == nil {
+		s.subscribers = make(map[uint64]chan struct{})
+	}
+	s.nextSubID++
+	id := s.nextSubID
+	s.subscribers[id] = ch
+	s.mu.Unlock()
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			delete(s.subscribers, id)
+			s.mu.Unlock()
+		})
+	}
+}
+
 func (s *Service) changedLocked() {
 	s.revision++
 	select {
 	case s.changes <- struct{}{}:
 	default:
+	}
+	for _, ch := range s.subscribers {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -142,6 +173,8 @@ func (s *Service) HotReloadSync(ctx context.Context) error {
 	if err == nil {
 		err = cfg.Validate()
 	}
+	// configOK 仅在首尾本地配置读取与校验均通过时为真，防止本地配置损坏/权限错被误判为后台确定性拒绝。
+	configOK := err == nil
 	var devices []model.Device
 	if err == nil {
 		devices, err = current.Enumerate(bounded)
@@ -149,7 +182,10 @@ func (s *Service) HotReloadSync(ctx context.Context) error {
 	if err == nil {
 		var after config.Config
 		after, err = current.Configuration()
-		if err == nil && !reflect.DeepEqual(cfg, after) {
+		if err != nil {
+			configOK = false
+		} else if !reflect.DeepEqual(cfg, after) {
+			configOK = false
 			err = s.languageError("app.connection.config_changed", nil)
 		}
 	}
@@ -192,6 +228,15 @@ func (s *Service) HotReloadSync(ctx context.Context) error {
 		return s.languageError("app.closed", nil)
 	}
 	if err != nil {
+		callerCanceled := (errors.Is(err, context.Canceled) || model.CodeOf(err) == model.CodeCanceled) &&
+			errors.Is(ctx.Err(), context.Canceled) && s.ctx.Err() == nil
+		if configOK && (callerCanceled || isDeterministicDaemonRejection(err)) {
+			// 只读热同步遇后台确定性拒绝或调用方主动取消时保持现有连接与原连接状态，
+			// 不改写 connectionMessage/connectionError，避免 Connected==true 与连接诊断矛盾。
+			s.message, s.messageError = messageForError(err), err
+			s.changedLocked()
+			return err
+		}
 		s.connected = false
 		s.connectionMessage, s.connectionError = messageForError(err), err
 		s.message, s.messageError = i18n.Message{Key: "app.load.failed"}, nil
@@ -525,6 +570,17 @@ func (s *Service) runSwitch(client Client, expected config.Config, request model
 			}
 		}
 	}
+	if !valid && isDeterministicDaemonRejection(err) {
+		// 后台执行前明确拒绝：保留现有连接在线，逐屏标记未发送失败并暴露顶层业务拒绝诊断。
+		for i := range s.results {
+			s.results[i].State, s.results[i].Tone = "failed", "error"
+			s.results[i].label, s.results[i].detail, s.results[i].reason = i18n.Message{Key: "app.result.failed"}, i18n.Message{Key: "app.switch.not_sent"}, err
+		}
+		s.summary = i18n.Message{Key: "app.summary.failed"}
+		s.message, s.messageError = messageForError(err), err
+		s.changedLocked()
+		return
+	}
 	for i := range s.results {
 		row := &s.results[i]
 		row.State, row.Tone = "unknown", "notice"
@@ -538,7 +594,7 @@ func (s *Service) runSwitch(client Client, expected config.Config, request model
 			}
 		}
 	}
-	if err != nil || !valid {
+	if (err != nil && !isDeterministicDaemonRejection(err)) || !valid {
 		s.connected = false
 		s.connectionMessage, s.connectionError = i18n.Message{Key: "app.connection.incomplete"}, err
 	}
@@ -568,6 +624,8 @@ func (s *Service) runSwitch(client Client, expected config.Config, request model
 	s.message, s.messageError = i18n.Message{Key: "app.switch.readback_notice"}, nil
 	if result.Error != nil {
 		s.message, s.messageError = messageForError(result.Error), result.Error
+	} else if err != nil {
+		s.message, s.messageError = messageForError(err), err
 	}
 	s.changedLocked()
 }
@@ -597,6 +655,9 @@ func (s *Service) SetAppearance(mode string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.appearance == mode {
+		return nil
+	}
 	s.appearance = mode
 	s.changedLocked()
 	return nil

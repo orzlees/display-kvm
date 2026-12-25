@@ -682,3 +682,612 @@ func TestManagementServiceUpdateSettingsAndDevicesSnapshotState(t *testing.T) {
 	close(server.stepRelease)
 	<-stepDone
 }
+
+type stubManagementClient struct {
+	mu              sync.Mutex
+	cfgFn           func(call int) (config.Config, error)
+	cfgCalls        int
+	enumerateFn     func(ctx context.Context) ([]model.Device, error)
+	switchFn        func(ctx context.Context, req model.SwitchRequest) (model.SwitchResult, error)
+	managementFn    func(ctx context.Context, req model.ManagementRequest) (model.ManagementResponse, error)
+}
+
+func (c *stubManagementClient) Configuration() (config.Config, error) {
+	c.mu.Lock()
+	c.cfgCalls++
+	call := c.cfgCalls
+	fn := c.cfgFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(call)
+	}
+	return config.Config{}, nil
+}
+
+func (c *stubManagementClient) Enumerate(ctx context.Context) ([]model.Device, error) {
+	c.mu.Lock()
+	fn := c.enumerateFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return []model.Device{{BackendID: "physical", Name: "左屏", Identity: model.IdentityHints{Manufacturer: "ABC", Serial: "one", Path: "/dev/i2c-1"}}}, nil
+}
+
+func (c *stubManagementClient) Switch(ctx context.Context, req model.SwitchRequest) (model.SwitchResult, error) {
+	c.mu.Lock()
+	fn := c.switchFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return model.SwitchResult{RequestID: req.ID}, nil
+}
+
+func (c *stubManagementClient) Management(ctx context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+	c.mu.Lock()
+	fn := c.managementFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return model.ManagementResponse{Generation: "run-one"}, nil
+}
+
+func validTestConfig(t *testing.T) config.Config {
+	t.Helper()
+	obsVal := uint16(17)
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := config.Config{
+		Version: config.CurrentVersion,
+		Displays: []model.Display{
+			{
+				ID:       "left",
+				Name:     "左屏",
+				Identity: model.IdentityHints{Manufacturer: "ABC", Serial: "one"},
+				Binding:  &model.Binding{Path: "/dev/i2c-1"},
+			},
+		},
+		InputSchemes: []model.InputScheme{
+			{ID: "hdmi", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17},
+		},
+		Targets: []model.Target{
+			{
+				ID:     "work",
+				Name:   "工作机",
+				Inputs: []model.TargetInput{{DisplayID: "left", SchemeID: "hdmi"}},
+			},
+		},
+		Groups: []model.Group{
+			{ID: "desk", Name: "桌面组", DisplayIDs: []model.DisplayID{"left"}},
+		},
+		Calibrations: []config.CalibrationMetadata{
+			{
+				DisplayID:        "left",
+				TargetID:         "work",
+				PortName:         "HDMI-1",
+				Scheme:           model.InputScheme{ID: "hdmi", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 17},
+				Basis:            "readback",
+				Observation:      &model.InputObservation{Value: &obsVal, ObservedAt: now},
+				ObservationIssue: model.NewError(model.CodeUnreachable, "历史读回异常", nil),
+				ConfirmedAt:      &now,
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("测试配置无效: %v", err)
+	}
+	return cfg
+}
+
+func newConnectedStubService(t *testing.T, stub *stubManagementClient) *Service {
+	t.Helper()
+	svc := New(func() (Client, error) { return stub, nil })
+	t.Cleanup(svc.Close)
+	if err := svc.Reconnect(context.Background()); err != nil {
+		t.Fatalf("Reconnect 失败: %v", err)
+	}
+	return svc
+}
+
+func TestServiceSubscribeChangesMulticastAndIdempotentCancel(t *testing.T) {
+	svc := New(nil)
+	defer svc.Close()
+
+	sub1, cancel1 := svc.SubscribeChanges()
+	defer cancel1()
+	sub2, cancel2 := svc.SubscribeChanges()
+	defer cancel2()
+	legacy := svc.Changes()
+
+	if err := svc.SetAppearance("dark"); err != nil {
+		t.Fatal(err)
+	}
+	for name, ch := range map[string]<-chan struct{}{"legacy": legacy, "sub1": sub1, "sub2": sub2} {
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("%s 未收到首次状态变更通知", name)
+		}
+	}
+
+	// 幂等重复取消 sub1：不 panic、不关闭通道、后续不再接收通知。
+	cancel1()
+	cancel1()
+	select {
+	case _, ok := <-sub1:
+		if !ok {
+			t.Fatal("取消订阅不得关闭通知通道")
+		}
+		t.Fatal("取消订阅后不应收到伪通知")
+	default:
+	}
+
+	if err := svc.SetAppearance("light"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case _, ok := <-sub1:
+		if !ok {
+			t.Fatal("已取消通道被意外关闭")
+		}
+		t.Fatal("已取消订阅者不应继续收到后续通知")
+	default:
+	}
+	for name, ch := range map[string]<-chan struct{}{"legacy": legacy, "sub2": sub2} {
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("活跃订阅者 %s 在另一订阅取消后未收到通知", name)
+		}
+	}
+
+	// 并发高频订阅/取消/外观切换，-race 下零数据竞争。
+	var wg sync.WaitGroup
+	modes := []string{"system", "dark", "light"}
+	for worker := 0; worker < 6; worker++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 60; i++ {
+				ch, cancel := svc.SubscribeChanges()
+				_ = svc.SetAppearance(modes[(id+i)%len(modes)])
+				select {
+				case <-ch:
+				default:
+				}
+				cancel()
+				cancel()
+			}
+		}(worker)
+	}
+	wg.Wait()
+}
+
+func TestServiceSetAppearanceIdempotentNoRevisionBump(t *testing.T) {
+	svc := New(nil)
+	defer svc.Close()
+
+	sub, cancel := svc.SubscribeChanges()
+	defer cancel()
+
+	// 初始为 system，重复设置 system 不应递增 revision 也不触发通知。
+	before := svc.Snapshot().Revision
+	if err := svc.SetAppearance("system"); err != nil {
+		t.Fatalf("幂等 SetAppearance(system) 失败: %v", err)
+	}
+	if after := svc.Snapshot().Revision; after != before {
+		t.Fatalf("同值 SetAppearance 不应递增 revision: before=%d after=%d", before, after)
+	}
+	select {
+	case <-sub:
+		t.Fatal("同值 SetAppearance 不应触发 SubscribeChanges 通知")
+	default:
+	}
+
+	// 切换到 dark 应递增 revision 并触发通知；再次设置 dark 幂等早返回。
+	if err := svc.SetAppearance("dark"); err != nil {
+		t.Fatal(err)
+	}
+	mid := svc.Snapshot().Revision
+	if mid != before+1 {
+		t.Fatalf("变更 SetAppearance 应递增 revision: before=%d mid=%d", before, mid)
+	}
+	select {
+	case <-sub:
+	default:
+		t.Fatal("变更 SetAppearance 应触发通知")
+	}
+
+	if err := svc.SetAppearance("dark"); err != nil {
+		t.Fatal(err)
+	}
+	if after := svc.Snapshot().Revision; after != mid {
+		t.Fatalf("重复设置 dark 不应递增 revision: mid=%d after=%d", mid, after)
+	}
+	select {
+	case <-sub:
+		t.Fatal("重复设置 dark 不应触发通知")
+	default:
+	}
+}
+
+func TestServiceConfigSnapshotDeepCopyIsolatesNestedPointers(t *testing.T) {
+	cfg := validTestConfig(t)
+	stub := &stubManagementClient{
+		cfgFn: func(int) (config.Config, error) { return cfg, nil },
+	}
+	svc := newConnectedStubService(t, stub)
+
+	snap1, _, ok := svc.ConfigSnapshot()
+	if !ok {
+		t.Fatal("已连接服务 ConfigSnapshot 应返回 ok=true")
+	}
+	// 篡改返回快照中的全部切片与嵌套指针。
+	snap1.Displays[0].Name = "被篡改"
+	snap1.Displays[0].Binding.Path = "/dev/mutated"
+	snap1.InputSchemes[0].Value = 999
+	snap1.Targets[0].Inputs[0].SchemeID = "mutated"
+	snap1.Groups[0].DisplayIDs[0] = "mutated"
+	*snap1.Calibrations[0].Observation.Value = 999
+	snap1.Calibrations[0].ObservationIssue.Message = "被篡改错误"
+	mutatedTime := time.Unix(12345, 0).UTC()
+	*snap1.Calibrations[0].ConfirmedAt = mutatedTime
+
+	snap2, _, ok := svc.ConfigSnapshot()
+	if !ok {
+		t.Fatal("二次 ConfigSnapshot 应返回 ok=true")
+	}
+	if snap2.Displays[0].Name != "左屏" || snap2.Displays[0].Binding == nil || snap2.Displays[0].Binding.Path != "/dev/i2c-1" {
+		t.Fatalf("Displays 或 Binding 指针被污染: %+v", snap2.Displays[0])
+	}
+	if snap2.InputSchemes[0].Value != 17 {
+		t.Fatalf("InputSchemes 切片被污染: %+v", snap2.InputSchemes[0])
+	}
+	if snap2.Targets[0].Inputs[0].SchemeID != "hdmi" {
+		t.Fatalf("Targets[0].Inputs 切片被污染: %+v", snap2.Targets[0].Inputs)
+	}
+	if snap2.Groups[0].DisplayIDs[0] != "left" {
+		t.Fatalf("Groups[0].DisplayIDs 切片被污染: %+v", snap2.Groups[0].DisplayIDs)
+	}
+	if snap2.Calibrations[0].Observation == nil || snap2.Calibrations[0].Observation.Value == nil || *snap2.Calibrations[0].Observation.Value != 17 {
+		t.Fatalf("Calibrations[0].Observation.Value 嵌套指针被污染: %+v", snap2.Calibrations[0].Observation)
+	}
+	if snap2.Calibrations[0].ObservationIssue == nil || snap2.Calibrations[0].ObservationIssue.Message != "历史读回异常" {
+		t.Fatalf("Calibrations[0].ObservationIssue 指针被污染: %+v", snap2.Calibrations[0].ObservationIssue)
+	}
+	if snap2.Calibrations[0].ConfirmedAt == nil || snap2.Calibrations[0].ConfirmedAt.Equal(mutatedTime) {
+		t.Fatalf("Calibrations[0].ConfirmedAt 指针被污染: %+v", snap2.Calibrations[0].ConfirmedAt)
+	}
+}
+
+func TestManagementDeterministicRejectionKeepsConnectedAndNoOrphanCommit(t *testing.T) {
+	cfg := validTestConfig(t)
+	deterministicCases := []struct {
+		name string
+		err  *model.Error
+	}{
+		{name: "BackendUnavailable_NonRetryable", err: &model.Error{Code: model.CodeBackendUnavailable, Message: "后台排空中", Retryable: false}},
+		{name: "BackendUnavailable_Retryable", err: &model.Error{Code: model.CodeBackendUnavailable, Message: "后台换代中", Retryable: true}},
+		{name: "InvalidRequest", err: model.NewError(model.CodeInvalidRequest, "参数错误", nil)},
+		{name: "InvalidConfig", err: model.NewError(model.CodeInvalidConfig, "配置冲突", nil)},
+		{name: "UnsupportedOperation", err: model.NewError(model.CodeUnsupportedOperation, "不支持", nil)},
+		{name: "NotFound", err: model.NewError(model.CodeNotFound, "提交不存在", nil)},
+		{name: "PermissionDenied", err: model.NewError(model.CodePermissionDenied, "权限不足", nil)},
+		{name: "UnsupportedVersion", err: model.NewError(model.CodeUnsupportedVersion, "版本不支持", nil)},
+		{name: "UnsupportedProtocol", err: model.NewError(model.CodeUnsupportedProtocol, "协议不支持", nil)},
+		{name: "IdentityAmbiguous", err: model.NewError(model.CodeIdentityAmbiguous, "身份冲突", nil)},
+	}
+
+	for _, tc := range deterministicCases {
+		for _, action := range []model.ManagementAction{model.ManagementApplyCommit, model.ManagementPrepareConfig} {
+			t.Run(tc.name+"_"+string(action), func(t *testing.T) {
+				stub := &stubManagementClient{
+					cfgFn: func(int) (config.Config, error) { return cfg, nil },
+					managementFn: func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+						return model.ManagementResponse{}, tc.err
+					},
+				}
+				svc := newConnectedStubService(t, stub)
+				req := model.ManagementRequest{
+					Action:             action,
+					ExpectedGeneration: "run-one",
+					CommitID:           "commit-run-one-01",
+				}
+				if action == model.ManagementPrepareConfig {
+					req.Data = json.RawMessage(`{"version":3}`)
+				}
+				if _, err := svc.Management(context.Background(), req); !errors.Is(err, tc.err) {
+					t.Fatalf("期望返回确定性拒绝 %v，实际 %v", tc.err, err)
+				}
+				svc.mu.Lock()
+				connected := svc.connected
+				commit := svc.managementCommit
+				svc.mu.Unlock()
+				if !connected {
+					t.Fatalf("%s 下确定性拒绝 %s 不得置断连接", action, tc.name)
+				}
+				if commit != nil {
+					t.Fatalf("%s 下确定性拒绝 %s 不得写孤儿 CommitUnknown: %+v", action, tc.name, commit)
+				}
+				view := svc.Snapshot()
+				if view.ConnectionDiagnostic != nil {
+					t.Fatalf("确定性拒绝不得污染 ConnectionDiagnostic: %+v", view.ConnectionDiagnostic)
+				}
+				if view.MessageDiagnostic == nil || view.MessageDiagnostic.Code != tc.err.Code {
+					t.Fatalf("MessageDiagnostic 应保留拒绝错误码 %s，实际 %+v", tc.err.Code, view.MessageDiagnostic)
+				}
+			})
+		}
+	}
+
+	// 负向：写操作 ApplyCommit 遇调用方 ctx.Canceled 或线缆 CodeCanceled，因可能已发帧必须置断连且写 CommitUnknown。
+	for _, tc := range []struct {
+		name string
+		call func(ctx context.Context) (model.ManagementResponse, error)
+		ctx  func() context.Context
+	}{
+		{
+			name: "CallerContextCanceled",
+			ctx: func() context.Context {
+				c, cancel := context.WithCancel(context.Background())
+				cancel()
+				return c
+			},
+			call: func(ctx context.Context) (model.ManagementResponse, error) {
+				return model.ManagementResponse{}, context.Canceled
+			},
+		},
+		{
+			name: "WireCodeCanceled",
+			ctx:  context.Background,
+			call: func(ctx context.Context) (model.ManagementResponse, error) {
+				return model.ManagementResponse{}, &model.Error{Code: model.CodeCanceled, Message: "请求已取消"}
+			},
+		},
+	} {
+		t.Run("ApplyCommit_"+tc.name, func(t *testing.T) {
+			stub := &stubManagementClient{
+				cfgFn: func(int) (config.Config, error) { return cfg, nil },
+				managementFn: func(ctx context.Context, _ model.ManagementRequest) (model.ManagementResponse, error) {
+					return tc.call(ctx)
+				},
+			}
+			svc := newConnectedStubService(t, stub)
+			if _, err := svc.Management(tc.ctx(), model.ManagementRequest{
+				Action:             model.ManagementApplyCommit,
+				ExpectedGeneration: "run-one",
+				CommitID:           "commit-run-one-cancel",
+			}); err == nil {
+				t.Fatal("取消应返回错误")
+			}
+			svc.mu.Lock()
+			connected := svc.connected
+			commit := svc.managementCommit
+			svc.mu.Unlock()
+			if connected {
+				t.Fatalf("%s 写操作取消必须置断连", tc.name)
+			}
+			if commit == nil || commit.ID != "commit-run-one-cancel" || commit.Phase != model.CommitUnknown {
+				t.Fatalf("%s 写操作取消必须记录 CommitUnknown: %+v", tc.name, commit)
+			}
+		})
+	}
+}
+
+func TestHotReloadSyncDeterministicRejectionAndCallerCancelBoundary(t *testing.T) {
+	cfg := validTestConfig(t)
+
+	t.Run("configOK且后台确定性拒绝保持在线且无连接诊断", func(t *testing.T) {
+		stub := &stubManagementClient{
+			cfgFn: func(int) (config.Config, error) { return cfg, nil },
+			managementFn: func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+				return model.ManagementResponse{}, &model.Error{Code: model.CodeBackendUnavailable, Message: "后台排空中", Retryable: true}
+			},
+		}
+		svc := newConnectedStubService(t, stub)
+		err := svc.HotReloadSync(context.Background())
+		if model.CodeOf(err) != model.CodeBackendUnavailable {
+			t.Fatalf("期望 CodeBackendUnavailable，实际 %v", err)
+		}
+		view := svc.Snapshot()
+		if !view.Connected || view.ConnectionDiagnostic != nil {
+			t.Fatalf("HotReloadSync 确定性拒绝应保持在线且无 ConnectionDiagnostic: connected=%v connDiag=%+v", view.Connected, view.ConnectionDiagnostic)
+		}
+		if view.MessageDiagnostic == nil || view.MessageDiagnostic.Code != model.CodeBackendUnavailable {
+			t.Fatalf("MessageDiagnostic 应记录拒绝诊断: %+v", view.MessageDiagnostic)
+		}
+	})
+
+	t.Run("configOK且调用方取消返回线缆CodeCanceled保持在线且无连接诊断", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		stub := &stubManagementClient{
+			cfgFn: func(int) (config.Config, error) { return cfg, nil },
+			managementFn: func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+				cancel()
+				return model.ManagementResponse{}, &model.Error{Code: model.CodeCanceled, Message: "客户端取消"}
+			},
+		}
+		svc := newConnectedStubService(t, stub)
+		err := svc.HotReloadSync(ctx)
+		if model.CodeOf(err) != model.CodeCanceled {
+			t.Fatalf("期望 CodeCanceled，实际 %v", err)
+		}
+		view := svc.Snapshot()
+		if !view.Connected || view.ConnectionDiagnostic != nil {
+			t.Fatalf("调用方取消 HotReloadSync 应保持在线且无 ConnectionDiagnostic: connected=%v connDiag=%+v", view.Connected, view.ConnectionDiagnostic)
+		}
+		if view.MessageDiagnostic == nil || view.MessageDiagnostic.Code != model.CodeCanceled {
+			t.Fatalf("MessageDiagnostic 应记录 CodeCanceled: %+v", view.MessageDiagnostic)
+		}
+	})
+
+	t.Run("本地配置读取或校验异常(!configOK)必须置断连", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			cfgFn func(call int) (config.Config, error)
+		}{
+			{
+				name: "HeadPermissionDenied",
+				cfgFn: func(call int) (config.Config, error) {
+					if call <= 2 {
+						return cfg, nil
+					}
+					return config.Config{}, model.NewError(model.CodePermissionDenied, "无权读取本地配置", nil)
+				},
+			},
+			{
+				name: "HeadInvalidConfig",
+				cfgFn: func(call int) (config.Config, error) {
+					if call <= 2 {
+						return cfg, nil
+					}
+					return config.Config{Version: 999}, nil
+				},
+			},
+			{
+				name: "TailPermissionDenied",
+				cfgFn: func(call int) (config.Config, error) {
+					// Reconnect 调 2 次，HotReloadSync 首部第 3 次成功、尾部第 4 次失败。
+					if call == 4 {
+						return config.Config{}, model.NewError(model.CodePermissionDenied, "尾部配置不可读", nil)
+					}
+					return cfg, nil
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stub := &stubManagementClient{cfgFn: tc.cfgFn}
+				svc := newConnectedStubService(t, stub)
+				if err := svc.HotReloadSync(context.Background()); err == nil {
+					t.Fatal("期望本地配置异常返回错误")
+				}
+				view := svc.Snapshot()
+				if view.Connected || view.ConnectionDiagnostic == nil {
+					t.Fatalf("%s 本地配置异常必须置断连并附 ConnectionDiagnostic: connected=%v connDiag=%+v", tc.name, view.Connected, view.ConnectionDiagnostic)
+				}
+			})
+		}
+	})
+
+	t.Run("未取消ctx下遇CodeTimeout或CodeTransport或无故CodeCanceled必须置断连", func(t *testing.T) {
+		for _, errCase := range []*model.Error{
+			model.NewError(model.CodeTimeout, "内部超时", nil),
+			model.NewError(model.CodeTransport, "传输断开", nil),
+			model.NewError(model.CodeCanceled, "未取消上下文下的后台取消", nil),
+		} {
+			t.Run(string(errCase.Code), func(t *testing.T) {
+				stub := &stubManagementClient{
+					cfgFn: func(int) (config.Config, error) { return cfg, nil },
+					enumerateFn: func(context.Context) ([]model.Device, error) {
+						return nil, errCase
+					},
+				}
+				// Reconnect 先正常枚举，之后切为故障枚举。
+				var failEnum bool
+				stub.enumerateFn = func(context.Context) ([]model.Device, error) {
+					if failEnum {
+						return nil, errCase
+					}
+					return []model.Device{{BackendID: "physical", Name: "左屏", Identity: model.IdentityHints{Manufacturer: "ABC", Serial: "one"}}}, nil
+				}
+				svc := newConnectedStubService(t, stub)
+				failEnum = true
+				if err := svc.HotReloadSync(context.Background()); err == nil {
+					t.Fatal("期望失败")
+				}
+				view := svc.Snapshot()
+				if view.Connected || view.ConnectionDiagnostic == nil {
+					t.Fatalf("未取消 ctx 下 %s 必须置断连: connected=%v connDiag=%+v", errCase.Code, view.Connected, view.ConnectionDiagnostic)
+				}
+			})
+		}
+	})
+}
+
+func TestRunSwitchDeterministicRejectionVsCanceledAndTransport(t *testing.T) {
+	cfg := validTestConfig(t)
+
+	waitSwitchDone := func(t *testing.T, svc *Service, sub <-chan struct{}) View {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			view := svc.Snapshot()
+			if !view.Busy {
+				return view
+			}
+			select {
+			case <-sub:
+			case <-deadline:
+				t.Fatal("等待 runSwitch 结束超时")
+			}
+		}
+	}
+
+	t.Run("确定性拒绝保持在线并写齐逐屏failed四元组与顶层诊断", func(t *testing.T) {
+		rejectErr := &model.Error{Code: model.CodeBackendUnavailable, Message: "后台正在排空切换队列", Retryable: true}
+		stub := &stubManagementClient{
+			cfgFn: func(int) (config.Config, error) { return cfg, nil },
+			switchFn: func(context.Context, model.SwitchRequest) (model.SwitchResult, error) {
+				return model.SwitchResult{}, rejectErr
+			},
+		}
+		svc := newConnectedStubService(t, stub)
+		sub, cancel := svc.SubscribeChanges()
+		defer cancel()
+
+		gen := svc.Snapshot().Generation
+		if err := svc.BeginSwitch(Selection{Kind: "display", DisplayID: "left", TargetID: "work", Generation: gen}); err != nil {
+			t.Fatalf("BeginSwitch 启动失败: %v", err)
+		}
+		view := waitSwitchDone(t, svc, sub)
+		if !view.Connected || view.ConnectionDiagnostic != nil {
+			t.Fatalf("确定性拒绝后必须保持 Connected=true 且无 ConnectionDiagnostic: connected=%v connDiag=%+v", view.Connected, view.ConnectionDiagnostic)
+		}
+		if len(view.Results) != 1 {
+			t.Fatalf("期望 1 条逐屏结果，实际 %d", len(view.Results))
+		}
+		row := view.Results[0]
+		if row.State != "failed" || row.Tone != "error" || row.Diagnostic == nil || row.Diagnostic.Code != model.CodeBackendUnavailable {
+			t.Fatalf("逐屏四元组或诊断不符: %+v", row)
+		}
+		if view.MessageDiagnostic == nil || view.MessageDiagnostic.Code != model.CodeBackendUnavailable {
+			t.Fatalf("顶层 MessageDiagnostic 应暴露 CodeBackendUnavailable（不得被 readback_notice 吞掉）: %+v", view.MessageDiagnostic)
+		}
+	})
+
+	t.Run("取消或传输失败必须置断连且保留unknown状态", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "ContextCanceled", err: context.Canceled},
+			{name: "WireCodeCanceled", err: &model.Error{Code: model.CodeCanceled, Message: "切换已取消"}},
+			{name: "CodeTransport", err: model.NewError(model.CodeTransport, "连接断开", nil)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stub := &stubManagementClient{
+					cfgFn: func(int) (config.Config, error) { return cfg, nil },
+					switchFn: func(context.Context, model.SwitchRequest) (model.SwitchResult, error) {
+						return model.SwitchResult{}, tc.err
+					},
+				}
+				svc := newConnectedStubService(t, stub)
+				sub, cancel := svc.SubscribeChanges()
+				defer cancel()
+
+				gen := svc.Snapshot().Generation
+				if err := svc.BeginSwitch(Selection{Kind: "display", DisplayID: "left", TargetID: "work", Generation: gen}); err != nil {
+					t.Fatalf("BeginSwitch 启动失败: %v", err)
+				}
+				view := waitSwitchDone(t, svc, sub)
+				if view.Connected || view.ConnectionDiagnostic == nil {
+					t.Fatalf("%s 必须置断连并附 ConnectionDiagnostic: connected=%v connDiag=%+v", tc.name, view.Connected, view.ConnectionDiagnostic)
+				}
+				if len(view.Results) != 1 || view.Results[0].State != "unknown" {
+					t.Fatalf("%s 下无法证明未发送，逐屏状态必须为 unknown: %+v", tc.name, view.Results)
+				}
+			})
+		}
+	})
+}

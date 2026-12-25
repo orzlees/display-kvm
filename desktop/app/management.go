@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 
@@ -73,16 +74,20 @@ func (s *Service) Management(ctx context.Context, request model.ManagementReques
 	}
 	if err != nil {
 		s.message, s.messageError = messageForError(err), err
-		if request.Action == model.ManagementApplyCommit || request.Action == model.ManagementPrepareConfig || request.Action == model.ManagementPrepareRules || request.Action == model.ManagementPrepareCalibration || request.Action == model.ManagementPrepareSchedules {
-			s.managementCommit = &model.CommitStatus{ID: request.CommitID, Kind: request.Action, Phase: model.CommitUnknown, PreparedGeneration: request.ExpectedGeneration}
-			if request.Action == model.ManagementApplyCommit {
-				s.managementCommit.Kind = ""
+		// 确定性业务拒绝表明后台在执行前已明确拒单，保持当前连接在线且不写入孤儿 CommitUnknown；
+		// 真实传输/超时/未决错误及调用方取消（写操作可能已发帧）仍须记录 CommitUnknown 并在 Apply 时置断连。
+		if !isDeterministicDaemonRejection(err) {
+			if request.Action == model.ManagementApplyCommit || request.Action == model.ManagementPrepareConfig || request.Action == model.ManagementPrepareRules || request.Action == model.ManagementPrepareCalibration || request.Action == model.ManagementPrepareSchedules {
+				s.managementCommit = &model.CommitStatus{ID: request.CommitID, Kind: request.Action, Phase: model.CommitUnknown, PreparedGeneration: request.ExpectedGeneration}
+				if request.Action == model.ManagementApplyCommit {
+					s.managementCommit.Kind = ""
+				}
 			}
-		}
-		// Apply已可能被后台接受，不能把断连改写成保存失败，更不能自动重发。
-		if request.Action == model.ManagementApplyCommit {
-			s.connected = false
-			s.connectionMessage, s.connectionError = i18n.Message{Key: "app.management.pending_query"}, err
+			// Apply已可能被后台接受，不能把断连改写成保存失败，更不能自动重发。
+			if request.Action == model.ManagementApplyCommit {
+				s.connected = false
+				s.connectionMessage, s.connectionError = i18n.Message{Key: "app.management.pending_query"}, err
+			}
 		}
 	} else {
 		if s.managementGeneration != "" && s.managementGeneration != response.Generation {
@@ -254,15 +259,96 @@ func (s *Service) ConfigSnapshot() (config.Config, uint64, bool) {
 	if !s.connected {
 		return config.Config{}, s.generation, false
 	}
-	data, err := json.Marshal(s.cfg)
-	if err != nil {
-		return config.Config{}, s.generation, false
+	return cloneConfig(s.cfg), s.generation, true
+}
+
+// isDeterministicDaemonRejection 判定错误是否属于后台在执行前明确拒绝的结构化协议错误。
+// 对齐 desktop/api/commit_pipeline.go 确定性拒绝白名单，严禁包含 CodeCanceled/context.Canceled
+// 或真实传输/超时/未决类错误，防止写操作可能已发帧时误跳过断连与 CommitUnknown 保护。
+func isDeterministicDaemonRejection(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
 	}
-	var cloned config.Config
-	if err := json.Unmarshal(data, &cloned); err != nil {
-		return config.Config{}, s.generation, false
+	var classified *model.Error
+	if !errors.As(err, &classified) || classified == nil {
+		return false
 	}
-	return cloned, s.generation, true
+	switch classified.Code {
+	case model.CodeBackendUnavailable,
+		model.CodeInvalidRequest,
+		model.CodeInvalidConfig,
+		model.CodeUnsupportedOperation,
+		model.CodeNotFound,
+		model.CodePermissionDenied,
+		model.CodeUnsupportedVersion,
+		model.CodeUnsupportedProtocol,
+		model.CodeIdentityAmbiguous:
+		return true
+	default:
+		return false
+	}
+}
+
+// cloneConfig 显式深拷贝配置切片与全部嵌套指针，避免 ConfigSnapshot 频繁 JSON 往返编解码开销。
+func cloneConfig(cfg config.Config) config.Config {
+	cloned := cfg
+	if cfg.Displays != nil {
+		cloned.Displays = make([]model.Display, len(cfg.Displays))
+		copy(cloned.Displays, cfg.Displays)
+		for i := range cloned.Displays {
+			if cfg.Displays[i].Binding != nil {
+				binding := *cfg.Displays[i].Binding
+				cloned.Displays[i].Binding = &binding
+			}
+		}
+	}
+	if cfg.InputSchemes != nil {
+		cloned.InputSchemes = make([]model.InputScheme, len(cfg.InputSchemes))
+		copy(cloned.InputSchemes, cfg.InputSchemes)
+	}
+	if cfg.Targets != nil {
+		cloned.Targets = make([]model.Target, len(cfg.Targets))
+		copy(cloned.Targets, cfg.Targets)
+		for i := range cloned.Targets {
+			if cfg.Targets[i].Inputs != nil {
+				cloned.Targets[i].Inputs = make([]model.TargetInput, len(cfg.Targets[i].Inputs))
+				copy(cloned.Targets[i].Inputs, cfg.Targets[i].Inputs)
+			}
+		}
+	}
+	if cfg.Groups != nil {
+		cloned.Groups = make([]model.Group, len(cfg.Groups))
+		copy(cloned.Groups, cfg.Groups)
+		for i := range cloned.Groups {
+			if cfg.Groups[i].DisplayIDs != nil {
+				cloned.Groups[i].DisplayIDs = make([]model.DisplayID, len(cfg.Groups[i].DisplayIDs))
+				copy(cloned.Groups[i].DisplayIDs, cfg.Groups[i].DisplayIDs)
+			}
+		}
+	}
+	if cfg.Calibrations != nil {
+		cloned.Calibrations = make([]config.CalibrationMetadata, len(cfg.Calibrations))
+		copy(cloned.Calibrations, cfg.Calibrations)
+		for i := range cloned.Calibrations {
+			if cfg.Calibrations[i].Observation != nil {
+				obs := *cfg.Calibrations[i].Observation
+				if obs.Value != nil {
+					value := *obs.Value
+					obs.Value = &value
+				}
+				cloned.Calibrations[i].Observation = &obs
+			}
+			if cfg.Calibrations[i].ObservationIssue != nil {
+				issue := *cfg.Calibrations[i].ObservationIssue
+				cloned.Calibrations[i].ObservationIssue = &issue
+			}
+			if cfg.Calibrations[i].ConfirmedAt != nil {
+				confirmedAt := *cfg.Calibrations[i].ConfirmedAt
+				cloned.Calibrations[i].ConfirmedAt = &confirmedAt
+			}
+		}
+	}
+	return cloned
 }
 
 // ManagementGeneration 返回当前已记录的后台管理运行代（尚未读取管理快照时为空）。

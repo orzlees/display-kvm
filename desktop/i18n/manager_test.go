@@ -250,3 +250,79 @@ func TestLocaleCatalogKeysAreSymmetricAndComplete(t *testing.T) {
 		}
 	}
 }
+
+func TestI18nSubscribeChangesMulticastAndIdempotentCancel(t *testing.T) {
+	manager, err := New("system", []string{"zh-CN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub1, cancel1 := manager.SubscribeChanges()
+	defer cancel1()
+	sub2, cancel2 := manager.SubscribeChanges()
+	defer cancel2()
+	legacy := manager.Changes()
+
+	// 1. 首次切换：原有 Changes() 与全部活跃订阅者均须收到通知。
+	if err := manager.SetPreference("en"); err != nil {
+		t.Fatal(err)
+	}
+	for name, ch := range map[string]<-chan struct{}{"legacy": legacy, "sub1": sub1, "sub2": sub2} {
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("%s 未收到首次语言变更通知", name)
+		}
+	}
+
+	// 2. 幂等重复取消 sub1 不得 panic 且不得关闭通道，后续变更不再向 sub1 投递。
+	cancel1()
+	cancel1()
+	select {
+	case _, ok := <-sub1:
+		if !ok {
+			t.Fatal("取消订阅不得关闭订阅通道")
+		}
+		t.Fatal("取消后不应产生额外通知")
+	default:
+	}
+
+	if err := manager.SetPreference("zh-CN"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case _, ok := <-sub1:
+		if !ok {
+			t.Fatal("已取消订阅通道被意外关闭")
+		}
+		t.Fatal("已取消订阅者不应继续收到变更通知")
+	default:
+	}
+	for name, ch := range map[string]<-chan struct{}{"legacy": legacy, "sub2": sub2} {
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("活跃订阅者 %s 在其他订阅取消后未收到通知", name)
+		}
+	}
+
+	// 3. 并发高频订阅/重复取消/切换语言，-race 下无数据竞争或死锁。
+	var wg sync.WaitGroup
+	for worker := 0; worker < 6; worker++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			prefs := []string{"system", "zh-CN", "en"}
+			for i := 0; i < 60; i++ {
+				ch, cancel := manager.SubscribeChanges()
+				_ = manager.SetPreference(prefs[(id+i)%len(prefs)])
+				select {
+				case <-ch:
+				default:
+				}
+				cancel()
+				cancel()
+			}
+		}(worker)
+	}
+	wg.Wait()
+}

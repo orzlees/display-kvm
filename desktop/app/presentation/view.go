@@ -3,6 +3,7 @@ package presentation
 
 import (
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/orzlee/displayKvm/desktop/i18n"
@@ -101,14 +102,24 @@ type View struct {
 	BlockedDiagnostic    *Diagnostic     `json:"blockedDiagnostic,omitempty"`
 }
 
+// defaultZhCatalog 缓存默认只读 zh-CN 词典，避免旧入口 ApplyResult 每次调用重建语言管理器。
+// 该快照仅在包内用于只读 Text 查询，禁止外部获取或修改其 Messages 映射。
+var defaultZhCatalog = sync.OnceValues(func() (i18n.Catalog, error) {
+	manager, err := i18n.New("zh-CN", nil)
+	if err != nil {
+		return i18n.Catalog{}, err
+	}
+	return manager.Snapshot(), nil
+})
+
 // ApplyResult只接受已通过契约校验的结果；发送、读回、画面确认始终是独立证据。
 func ApplyResult(row *ResultView, result model.DisplayResult) {
 	// 旧调用入口保留中文结果契约；生产页面显式传共享Catalog，避免另作语言决策。
-	manager, err := i18n.New("zh-CN", nil)
+	catalog, err := defaultZhCatalog()
 	if err != nil {
 		panic(err)
 	}
-	ApplyResultWithCatalog(row, result, manager.Snapshot())
+	ApplyResultWithCatalog(row, result, catalog)
 	if result.Error != nil {
 		row.Detail = result.Error.Message
 	}
@@ -138,7 +149,7 @@ func ApplyResultWithCatalog(row *ResultView, result model.DisplayResult, catalog
 	case model.StateUnknown:
 		row.Label, row.Detail, row.Tone = catalog.Text("app.result.unknown", nil), catalog.Text("app.result.unknown_detail", nil), "notice"
 	case model.StateFailed:
-		row.Label, row.Detail, row.Tone = catalog.Text("app.result.failed", nil), catalog.Text("app.result.unknown_detail", nil), "error"
+		row.Label, row.Detail, row.Tone = catalog.Text("app.result.failed", nil), catalog.Text("error.internal", nil), "error"
 	}
 	if result.Error != nil {
 		message := MessageForError(result.Error)

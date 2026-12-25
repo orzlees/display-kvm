@@ -20,7 +20,8 @@ func NewWithLanguage(connect Connector, language *i18n.Manager) *Service {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{connect: connect, language: language, ctx: ctx, cancel: cancel, changes: make(chan struct{}, 1),
-		selection: Selection{Kind: "display"}, appearance: "system", connectionMessage: i18n.Message{Key: "app.connection.disconnected"}}
+		subscribers: make(map[uint64]chan struct{}),
+		selection:   Selection{Kind: "display"}, appearance: "system", connectionMessage: i18n.Message{Key: "app.connection.disconnected"}}
 }
 
 func (s *Service) Language() *i18n.Manager { return s.language }

@@ -22,6 +22,8 @@ type Manager struct {
 	revision     uint64
 	catalogs     map[string]map[string]string
 	changes      chan struct{}
+	nextSubID    uint64
+	subscribers  map[uint64]chan struct{}
 }
 
 func New(preference string, preferred []string) (*Manager, error) {
@@ -29,7 +31,8 @@ func New(preference string, preferred []string) (*Manager, error) {
 		return nil, fmt.Errorf("invalid language preference %q", preference)
 	}
 	manager := &Manager{preference: preference, systemLocale: "en", revision: 1,
-		catalogs: make(map[string]map[string]string, 2), changes: make(chan struct{}, 1)}
+		catalogs: make(map[string]map[string]string, 2), changes: make(chan struct{}, 1),
+		subscribers: make(map[uint64]chan struct{})}
 	// 首个支持项决定语言，不能因为列表中后面出现中文就覆盖前面的英文。
 	// preferred仅在初始化时读取；调用者后续改写切片不会改变已确认的系统语言。
 	for _, preferredLanguage := range preferred {
@@ -100,7 +103,35 @@ func (m *Manager) SetPreference(preference string) error {
 	case m.changes <- struct{}{}:
 	default:
 	}
+	for _, ch := range m.subscribers {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 
 func (m *Manager) Changes() <-chan struct{} { return m.changes }
+
+// SubscribeChanges 注册独立的语言变更通知通道，供多消费端并发接收且互不抢占。
+// 订阅通道容量为 1 且永不关闭；返回的取消函数幂等，仅从订阅表中摘除当前监听者。
+func (m *Manager) SubscribeChanges() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	m.mu.Lock()
+	if m.subscribers == nil {
+		m.subscribers = make(map[uint64]chan struct{})
+	}
+	m.nextSubID++
+	id := m.nextSubID
+	m.subscribers[id] = ch
+	m.mu.Unlock()
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			m.mu.Lock()
+			delete(m.subscribers, id)
+			m.mu.Unlock()
+		})
+	}
+}
