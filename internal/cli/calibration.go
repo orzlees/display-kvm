@@ -56,6 +56,9 @@ func (r *runner) beginCalibration(ctx context.Context, args []string) outcome {
 	if evidence.DisplayID != payload.DisplayID || evidence.TargetID != payload.TargetID || evidence.PortName != payload.PortName || evidence.Scheme != payload.Scheme {
 		return failure(model.NewError(model.CodeTransport, "校准证据与人工填写参数不符，未Prepare或保存", nil))
 	}
+	if evidence.Scheme.Protocol == model.ProtocolLGInputAlt && (evidence.Basis == diagnostics.BasisReadback || evidence.Observation != nil) {
+		return failure(model.NewError(model.CodeTransport, "lg_input_alt协议不支持可靠输入读回，拒绝readback或观测依据，未Prepare或保存", nil))
+	}
 	return outcome{data: managementData{Response: response, Note: calibrationWarning + " 当前只生成预览、未保存、未生效。核对证据后使用calibrate prepare --generation及--session --confirm"}}
 }
 

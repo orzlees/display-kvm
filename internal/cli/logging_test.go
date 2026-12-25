@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/orzlee/displayKvm/internal/logging"
+	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -117,15 +119,20 @@ func TestCLILogDirOnlyLogsErrorAndRejectsInvalidLogFlags(t *testing.T) {
 		t.Fatalf("错误日志未写入预期记录: %s", string(data))
 	}
 
-	// 非法参数返回 ExitUsage 并输出结构化错误。
-	for name, args := range map[string][]string{
-		"bad_level_prefix":  {"--json", "--log-level", "verbose", "help"},
-		"bad_level_postfix": {"help", "--json", "--log-level", "trace"},
-		"empty_dir":         {"--json", "--log-dir", "   ", "help"},
+	// 非法参数返回 ExitUsage 并输出带 code/field 的结构化错误。
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		wantField string
+	}{
+		{"bad_level_prefix", []string{"--json", "--log-level", "verbose", "help"}, "log-level"},
+		{"bad_level_postfix", []string{"help", "--json", "--log-level", "trace"}, "log-level"},
+		{"empty_dir_prefix", []string{"--json", "--log-dir", "   ", "help"}, "log-dir"},
+		{"empty_dir_postfix", []string{"help", "--json", "--log-dir", "   "}, "log-dir"},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			var out, errBuf bytes.Buffer
-			gotCode := Run(context.Background(), args, Options{Stdout: &out, Stderr: &errBuf})
+			gotCode := Run(context.Background(), tc.args, Options{Stdout: &out, Stderr: &errBuf})
 			if gotCode != ExitUsage {
 				t.Fatalf("非法日志参数应返回 ExitUsage(%d): got=%d out=%s", ExitUsage, gotCode, out.String())
 			}
@@ -133,6 +140,129 @@ func TestCLILogDirOnlyLogsErrorAndRejectsInvalidLogFlags(t *testing.T) {
 			if err := json.Unmarshal(out.Bytes(), &errEnv); err != nil || errEnv.OK || errEnv.Error == nil {
 				t.Fatalf("非法参数 --json 输出异常: err=%v raw=%q", err, out.String())
 			}
+			if errEnv.Error.Code != model.CodeInvalidConfig || errEnv.Error.Field != tc.wantField {
+				t.Fatalf("非法日志参数错误分类失真: got=%+v wantField=%s", errEnv.Error, tc.wantField)
+			}
 		})
 	}
+}
+
+func TestCLILogDirPreInitPreventsOfflineSideEffectsAndClassifiesErrors(t *testing.T) {
+	isolatedTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", isolatedTmp)
+	t.Setenv("TEMP", isolatedTmp)
+	t.Setenv("TMP", isolatedTmp)
+
+	realDir := filepath.Join(isolatedTmp, "real-log-target")
+	if err := os.MkdirAll(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	unsafeLink := filepath.Join(isolatedTmp, "symlink-log-dir")
+	if err := os.Symlink(realDir, unsafeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("config_new_postfix_unsafe_log_dir", func(t *testing.T) {
+		target := filepath.Join(isolatedTmp, "should-not-exist-1.json")
+		var out, errBuf bytes.Buffer
+		code := Run(context.Background(), []string{"--json", "config", "new", "--file", target, "--log-dir", unsafeLink}, Options{Stdout: &out, Stderr: &errBuf})
+		var env Envelope
+		if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+			t.Fatalf("JSON 解析失败: %v raw=%q", err, out.String())
+		}
+		if code != ExitFailure || env.OK || env.Command != "config new" || env.Error == nil || env.Error.Code != model.CodePermissionDenied {
+			t.Fatalf("后置不安全 --log-dir 错误码或 command 异常: code=%d env=%+v", code, env)
+		}
+		if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("后置不安全 --log-dir 未在写盘前拦截: statErr=%v", statErr)
+		}
+	})
+
+	t.Run("startup_configure_postfix_unsafe_log_dir", func(t *testing.T) {
+		cfgFile := filepath.Join(isolatedTmp, "existing.json")
+		var out, errBuf bytes.Buffer
+		code := Run(context.Background(), []string{"--json", "startup", "configure", "--config", cfgFile, "--log-dir", unsafeLink}, Options{
+			Stdout: &out,
+			Stderr: &errBuf,
+			NewLoginStart: func() (*loginstart.Manager, error) {
+				t.Fatal("后置不安全 --log-dir 不应触达 NewLoginStart")
+				return nil, nil
+			},
+		})
+		var env Envelope
+		if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+			t.Fatalf("JSON 解析失败: %v raw=%q", err, out.String())
+		}
+		if code != ExitFailure || env.OK || env.Command != "startup configure" || env.Error == nil || env.Error.Code != model.CodePermissionDenied {
+			t.Fatalf("startup configure 后置不安全 --log-dir 异常: code=%d env=%+v", code, env)
+		}
+	})
+
+	t.Run("prefix_valid_level_and_postfix_unsafe_log_dir_reconfigure", func(t *testing.T) {
+		target := filepath.Join(isolatedTmp, "should-not-exist-2.json")
+		var out, errBuf bytes.Buffer
+		code := Run(context.Background(), []string{"--json", "--log-level", "info", "config", "new", "--file", target, "--log-dir", unsafeLink}, Options{Stdout: &out, Stderr: &errBuf})
+		var env Envelope
+		if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+			t.Fatalf("JSON 解析失败: %v raw=%q", err, out.String())
+		}
+		if code != ExitFailure || env.OK || env.Command != "config new" || env.Error == nil || env.Error.Code != model.CodePermissionDenied {
+			t.Fatalf("Reconfigure 不安全 --log-dir 异常: code=%d env=%+v", code, env)
+		}
+		if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("Reconfigure 不安全 --log-dir 未在写盘前拦截: statErr=%v", statErr)
+		}
+	})
+
+	t.Run("config_new_invalid_log_flags_no_file_created", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			args      func(string) []string
+			wantField string
+		}{
+			{"prefix_bad_level", func(p string) []string {
+				return []string{"--json", "--log-level", "verbose", "config", "new", "--file", p}
+			}, "log-level"},
+			{"postfix_bad_level", func(p string) []string {
+				return []string{"--json", "config", "new", "--file", p, "--log-level", "verbose"}
+			}, "log-level"},
+			{"prefix_blank_dir", func(p string) []string { return []string{"--json", "--log-dir", "   ", "config", "new", "--file", p} }, "log-dir"},
+			{"postfix_blank_dir", func(p string) []string { return []string{"--json", "config", "new", "--file", p, "--log-dir", "   "} }, "log-dir"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				target := filepath.Join(isolatedTmp, tc.name+".json")
+				var out, errBuf bytes.Buffer
+				code := Run(context.Background(), tc.args(target), Options{Stdout: &out, Stderr: &errBuf})
+				var env Envelope
+				if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+					t.Fatalf("JSON 解析失败: %v raw=%q", err, out.String())
+				}
+				if code != ExitUsage || env.OK || env.Error == nil || env.Error.Code != model.CodeInvalidConfig || env.Error.Field != tc.wantField {
+					t.Fatalf("非法日志参数结果不符: code=%d env=%+v wantField=%s", code, env, tc.wantField)
+				}
+				if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("非法日志参数仍创建了配置文件: statErr=%v", statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("classifyCLILogError_sentinels", func(t *testing.T) {
+		for _, tc := range []struct {
+			err  error
+			want model.ErrorCode
+		}{
+			{logging.ErrUnsafePath, model.CodePermissionDenied},
+			{os.ErrPermission, model.CodePermissionDenied},
+			{logging.ErrInvalidConfig, model.CodeInvalidConfig},
+			{errors.New("disk full"), model.CodeIO},
+		} {
+			if got := model.CodeOf(classifyCLILogError("msg", tc.err)); got != tc.want {
+				t.Fatalf("错误映射不符: err=%v got=%s want=%s", tc.err, got, tc.want)
+			}
+		}
+	})
 }

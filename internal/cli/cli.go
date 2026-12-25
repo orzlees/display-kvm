@@ -71,11 +71,14 @@ type runner struct {
 	logDir      string
 	logLevelSet bool
 	logDirSet   bool
+	logFlagErr  *model.Error
 	logManager  *logging.Manager
 }
 
 // cliLogLevelFlag 与 cliLogDirFlag 在 flag.FlagSet.Parse 阶段同步校验前置或后置的日志参数，
 // 既兼容全部既有子命令的 r.flags() 习惯，又保证 CLI 未显式传参时绝不创建任何日志文件。
+// flag.FlagSet.Parse 会用 %v 格式化 Set 错误从而抹除 *model.Error 错误链，因此同时将
+// 分类错误记录在 r.logFlagErr，供 parseFailure 优先保留退出码与字段信息。
 type cliLogLevelFlag struct{ r *runner }
 
 func (f cliLogLevelFlag) String() string { return f.r.logLevel }
@@ -83,7 +86,10 @@ func (f cliLogLevelFlag) String() string { return f.r.logLevel }
 func (f cliLogLevelFlag) Set(value string) error {
 	norm, err := logging.NormalizeLevel(value)
 	if err != nil {
-		return err
+		flagErr := model.NewError(model.CodeInvalidConfig, "无效的日志等级；仅支持debug、info、warn、error", err)
+		flagErr.Field = "log-level"
+		f.r.logFlagErr = flagErr
+		return flagErr
 	}
 	f.r.logLevel = norm
 	f.r.logLevelSet = true
@@ -97,7 +103,10 @@ func (f cliLogDirFlag) String() string { return f.r.logDir }
 func (f cliLogDirFlag) Set(value string) error {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
-		return errors.New("日志目录不能为空且不能包含控制字符")
+		flagErr := model.NewError(model.CodeInvalidConfig, "日志目录不能为空且不能包含控制字符", nil)
+		flagErr.Field = "log-dir"
+		f.r.logFlagErr = flagErr
+		return flagErr
 	}
 	f.r.logDir = trimmed
 	f.r.logDirSet = true
@@ -245,7 +254,11 @@ func Run(ctx context.Context, args []string, opts Options) int {
 	case "startup":
 		command, result = r.startup(ctx, remaining[1:])
 	case "event":
-		command = "event emit"
+		if len(remaining) < 2 {
+			command = "event"
+		} else {
+			command = "event " + remaining[1]
+		}
 		result = r.emit(ctx, remaining[1:])
 	case "calibrate":
 		command, result = r.calibrate(ctx, remaining[1:])
@@ -271,6 +284,19 @@ func (r *runner) loggingRequested() bool {
 	return r.logLevelSet || r.logDirSet
 }
 
+// classifyCLILogError 将 logging 包导出哨兵与系统权限错误统一映射为稳定的公共错误码，
+// 供 Reconfigure 与 New 共用，避免路径安全或配置错误退化为笼统的 CodeIO。
+func classifyCLILogError(message string, err error) error {
+	code := model.CodeIO
+	switch {
+	case errors.Is(err, logging.ErrUnsafePath), errors.Is(err, os.ErrPermission):
+		code = model.CodePermissionDenied
+	case errors.Is(err, logging.ErrInvalidConfig):
+		code = model.CodeInvalidConfig
+	}
+	return model.NewError(code, message, err)
+}
+
 func (r *runner) ensureLogger() error {
 	if !r.loggingRequested() {
 		return nil
@@ -287,14 +313,14 @@ func (r *runner) ensureLogger() error {
 	}
 	if r.logManager != nil {
 		if err := r.logManager.Reconfigure(cfg); err != nil {
-			return model.NewError(model.CodeIO, "更新临时CLI日志配置失败", err)
+			return classifyCLILogError("更新临时CLI日志配置失败", err)
 		}
 		return nil
 	}
 	// Fallback 设为 io.Discard，确保任何日志写入异常绝不向 Stdout/Stderr 输出杂讯污染 --json 外壳。
 	mgr, err := logging.New(cfg, logging.WithFallbackWriter(io.Discard))
 	if err != nil {
-		return model.NewError(model.CodeIO, "初始化临时CLI日志失败", err)
+		return classifyCLILogError("初始化临时CLI日志失败", err)
 	}
 	r.logManager = mgr
 	return nil
@@ -314,12 +340,27 @@ func parse(fs *flag.FlagSet, args []string) error {
 	if len(fs.Args()) != 0 {
 		return usageError("arguments", "命令不接受额外的位置参数")
 	}
+	// root.Parse 会在子命令名处停止；在此于任何离线写盘或连接副作用前初始化后置日志参数。
+	if entry := fs.Lookup("log-dir"); entry != nil {
+		if logFlag, ok := entry.Value.(cliLogDirFlag); ok && logFlag.r != nil {
+			if err := logFlag.r.ensureLogger(); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
 func (r *runner) parseFailure(err error) outcome {
 	if errors.Is(err, flag.ErrHelp) {
 		return outcome{data: usage}
+	}
+	if r.logFlagErr != nil {
+		return failure(r.logFlagErr)
+	}
+	var classified *model.Error
+	if errors.As(err, &classified) && classified != nil {
+		return failure(classified)
 	}
 	return failure(usageError("arguments", "命令参数无效；使用help查看用法"))
 }

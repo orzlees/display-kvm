@@ -88,6 +88,79 @@ func TestStatusEnhancedFieldsAndGracefulDegradation(t *testing.T) {
 			t.Fatalf("旧后台降级结果不符: %+v", data)
 		}
 	})
+
+	t.Run("snapshot 非 unsupported 错误透传退出码并保留基础 data", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code model.ErrorCode
+			want int
+		}{
+			{"timeout", model.CodeTimeout, ExitTimeout},
+			{"backend_unavailable", model.CodeBackendUnavailable, ExitFailure},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := &fakeClient{
+					cfg: cfg,
+					managementFn: func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
+						return model.ManagementResponse{}, model.NewError(tc.code, "快照失败", nil)
+					},
+				}
+				got := invoke(context.Background(), f, "--json", "status")
+				if got.code != tc.want {
+					t.Fatalf("status 错误退出码失真: got=%d want=%d out=%s", got.code, tc.want, got.out)
+				}
+				var data statusData
+				if err := json.Unmarshal(decodeEnvelope(t, got.out)["data"], &data); err != nil {
+					t.Fatal(err)
+				}
+				if data.Daemon != "reachable" || data.Configuration == nil {
+					t.Fatalf("错误响应未保留基础 status data: %+v", data)
+				}
+			})
+		}
+	})
+
+	t.Run("rule_records 遇超时或取消透传错误并保留基础 data，遇 unsupported/unavailable 降级", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			cancelCtx bool
+			err       error
+			want      int
+		}{
+			{"timeout", false, model.NewError(model.CodeTimeout, "记录查询超时", nil), ExitTimeout},
+			{"canceled", true, context.Canceled, ExitCanceled},
+			{"unsupported", false, model.NewError(model.CodeUnsupportedOperation, "不支持记录", nil), ExitOK},
+			{"unavailable", false, model.NewError(model.CodeBackendUnavailable, "引擎暂不可用", nil), ExitOK},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				f := &fakeClient{
+					cfg: cfg,
+					managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+						if req.Action == model.ManagementSnapshotAction {
+							return customSnapshotResponse(t, testGeneration, cfg, "", true), nil
+						}
+						if tc.cancelCtx {
+							cancel()
+						}
+						return model.ManagementResponse{}, tc.err
+					},
+				}
+				got := invoke(ctx, f, "--json", "status")
+				if got.code != tc.want {
+					t.Fatalf("status rule_records 退出码失真: got=%d want=%d out=%s", got.code, tc.want, got.out)
+				}
+				var data statusData
+				if err := json.Unmarshal(decodeEnvelope(t, got.out)["data"], &data); err != nil {
+					t.Fatal(err)
+				}
+				if data.Daemon != "reachable" || data.Generation != testGeneration || data.LastRecord != nil {
+					t.Fatalf("基础 data 未保留或记录异常: %+v", data)
+				}
+			})
+		}
+	})
 }
 
 func TestConfigSetToolPartialUpdatesPreserveOmittedFlagsAndDesktopSettings(t *testing.T) {

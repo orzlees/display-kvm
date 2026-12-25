@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/orzlee/displayKvm/internal/model"
 )
@@ -155,7 +156,11 @@ func (r *runner) applyCommit(ctx context.Context, domain string, expectedKind mo
 	}
 	response, err := managementCall(ctx, c, request)
 	if err == nil {
-		return commitOutcome(response, request.CommitID, nil, "Apply只发送一次；saved和effective须分别核对，取消不回滚已发生的保存或设备动作")
+		response, err = r.awaitCommitTerminal(ctx, c, request.CommitID, response)
+		if err == nil {
+			return commitOutcome(response, request.CommitID, nil, "Apply只发送一次；saved和effective须分别核对，取消不回滚已发生的保存或设备动作")
+		}
+		return commitOutcome(response, request.CommitID, err, "Apply已受理但等待终态时中断；未重发Apply。请保留此CommitID仅用"+domain+" query --commit查询状态")
 	}
 	// Apply断连后只查询相同ID；不能把传输错误解释为保存失败，更不能重发Apply。
 	// 原context可能已被取消，单独限时的只读查询用于尽可能保留已发生的副作用证据。
@@ -166,6 +171,77 @@ func (r *runner) applyCommit(ctx context.Context, domain string, expectedKind mo
 		return commitOutcome(latest, request.CommitID, nil, "Apply未取得完整应答，随后仅查询同一CommitID；未重发Apply。请保留此ID继续查询")
 	}
 	return commitOutcome(response, request.CommitID, err, "Apply应答和后续查询均未取得确定结果；保存/生效状态未知。仅用"+domain+" query --commit查询此ID，勿重发Apply")
+}
+
+// awaitCommitTerminal 在 Apply 返回非终态（applying/saving/saved）后退避只读轮询同一
+// CommitID 直至到达终态或上下文结束；中断/超时始终保留最后已知 CommitStatus，绝不重发 Apply。
+func (r *runner) awaitCommitTerminal(ctx context.Context, c Client, id model.RequestID, initial model.ManagementResponse) (model.ManagementResponse, error) {
+	latest := initial
+	if latest.Commit == nil || latest.Commit.ID != id || latest.Commit.Error != nil {
+		return latest, nil
+	}
+	if !isNonTerminalApplyPhase(latest.Commit.Phase) {
+		return latest, nil
+	}
+	pollCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		pollCtx, cancel = context.WithTimeout(ctx, model.MaxRequestTimeout+model.ResponseTimeout)
+		defer cancel()
+	}
+	pollDelays := [...]time.Duration{
+		0,
+		20 * time.Millisecond,
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		150 * time.Millisecond,
+		250 * time.Millisecond,
+		400 * time.Millisecond,
+	}
+	for attempt := 0; ; attempt++ {
+		if err := pollCtx.Err(); err != nil {
+			return latest, err
+		}
+		delay := pollDelays[len(pollDelays)-1]
+		if attempt < len(pollDelays) {
+			delay = pollDelays[attempt]
+		}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-pollCtx.Done():
+				timer.Stop()
+				return latest, pollCtx.Err()
+			case <-timer.C:
+			}
+		}
+		stResp, err := managementCall(pollCtx, c, model.ManagementRequest{
+			Action:   model.ManagementCommitStatus,
+			CommitID: id,
+		})
+		if err != nil {
+			if pollCtx.Err() != nil {
+				return latest, pollCtx.Err()
+			}
+			return latest, err
+		}
+		if stResp.Commit == nil || stResp.Commit.ID != id {
+			return latest, model.NewError(model.CodeTransport, "后台未返回相同CommitID的状态；不能推断保存或生效", nil)
+		}
+		latest = stResp
+		if latest.Commit.Error != nil || !isNonTerminalApplyPhase(latest.Commit.Phase) {
+			return latest, nil
+		}
+	}
+}
+
+func isNonTerminalApplyPhase(phase model.CommitPhase) bool {
+	switch phase {
+	case model.CommitApplying, model.CommitSaving, model.CommitSaved:
+		return true
+	default:
+		return false
+	}
 }
 
 // submitPrepare统一规则与日程文档的两阶段Prepare提交流程：先在客户端预生成CommitID，

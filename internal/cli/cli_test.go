@@ -442,3 +442,32 @@ func TestOutputFailureDoesNotRetryAction(t *testing.T) {
 		t.Fatalf("输出失败发生重发或误报: %d %s", code, stderr.String())
 	}
 }
+
+func TestMissingSubcommandJSONCommandAndPositionalErrorPreserved(t *testing.T) {
+	for _, tc := range []struct {
+		args        []string
+		wantCommand string
+		wantMsg     string
+	}{
+		{[]string{"--json", "config"}, "config", "必须指定config"},
+		{[]string{"--json", "event"}, "event", "event emit"},
+		{[]string{"--json", "config", "bad"}, "config bad", "未知配置命令"},
+		{[]string{"--json", "event", "bad"}, "event bad", "event emit"},
+		{[]string{"--json", "list", "extra"}, "list", "命令不接受额外的位置参数"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			f := &fakeClient{cfg: fixtureConfig()}
+			got := invoke(context.Background(), f, tc.args...)
+			if got.code != ExitUsage || got.dials != 0 {
+				t.Fatalf("参数错误退出码或连接异常: %+v", got)
+			}
+			var env Envelope
+			if err := json.Unmarshal([]byte(got.out), &env); err != nil {
+				t.Fatalf("JSON 解析失败: %v out=%s", err, got.out)
+			}
+			if env.OK || env.Command != tc.wantCommand || env.Error == nil || !strings.Contains(env.Error.Message, tc.wantMsg) {
+				t.Fatalf("外壳 command 或错误文案不符: got=%+v wantCmd=%s wantMsg=%s", env, tc.wantCommand, tc.wantMsg)
+			}
+		})
+	}
+}

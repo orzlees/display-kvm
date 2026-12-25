@@ -225,3 +225,30 @@ func TestUnifiedSettingsCLIStartupFormats(t *testing.T) {
 		t.Fatalf("拒绝裸配置时改变了原启动选择: %+v %v", profile, err)
 	}
 }
+
+func TestConfigRejectsConfigDirFlag(t *testing.T) {
+	store, root := unifiedCLIStore(t)
+	existing := filepath.Join(root, "settings.json")
+	if code, res := unifiedCLI(t, store, "config", "new", "--file", existing); code != ExitOK || !res.OK {
+		t.Fatalf("准备测试配置失败: %d %+v", code, res)
+	}
+	newTarget := filepath.Join(root, "must-not-create.json")
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"check", []string{"--config-dir", root, "config", "check", "--file", existing}},
+		{"new", []string{"--config-dir", root, "config", "new", "--file", newTarget}},
+		{"set-tool", []string{"--config-dir", root, "config", "set-tool", "--file", existing, "--tool", filepath.Join(root, "tool")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, env := unifiedCLI(t, store, tc.args...)
+			if code != ExitUsage || env.OK || env.Error == nil || env.Error.Field != "config-dir" {
+				t.Fatalf("config %s 未拒绝 --config-dir: code=%d env=%+v", tc.name, code, env)
+			}
+		})
+	}
+	if _, err := os.Stat(newTarget); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("拒绝 --config-dir 后仍创建了文件: %v", err)
+	}
+}

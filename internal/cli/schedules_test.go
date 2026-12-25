@@ -62,6 +62,8 @@ func TestSchedulesListPrepareApplyAndQuery(t *testing.T) {
 	}
 
 	// 1. schedules list 返回直连动作、状态与 timer
+	applyCalls := 0
+	statusAfterApply := 0
 	f := &fakeClient{
 		cfg: cfg,
 		managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
@@ -73,9 +75,17 @@ func TestSchedulesListPrepareApplyAndQuery(t *testing.T) {
 			case model.ManagementPrepareSchedules:
 				return schedCommit(model.CommitAccepted), nil
 			case model.ManagementCommitStatus:
-				return schedCommit(model.CommitAccepted), nil
-			case model.ManagementApplyCommit:
+				if applyCalls == 0 {
+					return schedCommit(model.CommitAccepted), nil
+				}
+				statusAfterApply++
+				if statusAfterApply < 3 {
+					return schedCommit(model.CommitApplying), nil
+				}
 				return schedCommit(model.CommitApplied), nil
+			case model.ManagementApplyCommit:
+				applyCalls++
+				return schedCommit(model.CommitApplying), nil
 			default:
 				t.Fatalf("未预期动作: %s", req.Action)
 				return model.ManagementResponse{}, nil
@@ -118,14 +128,14 @@ func TestSchedulesListPrepareApplyAndQuery(t *testing.T) {
 		t.Fatalf("非法直连动作未被 prepare 拦截: %+v", got)
 	}
 
-	// 4. 正常 prepare -> apply -> query
+	// 4. 正常 prepare -> apply（异步轮询收敛） -> query
 	prepRes := invoke(context.Background(), f, "--json", "schedules", "prepare", "--file", validFile)
 	if prepRes.code != ExitOK || !strings.Contains(prepRes.out, string(testCommitID)) {
 		t.Fatalf("schedules prepare 失败: %+v", prepRes)
 	}
 	applyRes := invoke(context.Background(), f, "--json", "schedules", "apply", "--generation", string(testGeneration), "--commit", string(testCommitID), "--confirm")
-	if applyRes.code != ExitOK {
-		t.Fatalf("schedules apply 失败: %+v", applyRes)
+	if applyRes.code != ExitOK || applyCalls != 1 || statusAfterApply != 3 || string(decodeEnvelope(t, applyRes.out)["ok"]) != "true" {
+		t.Fatalf("schedules apply 异步收敛失败: code=%d apply=%d polls=%d out=%s", applyRes.code, applyCalls, statusAfterApply, applyRes.out)
 	}
 	fQuery := &fakeClient{managementFn: func(context.Context, model.ManagementRequest) (model.ManagementResponse, error) {
 		return schedCommit(model.CommitApplied), nil

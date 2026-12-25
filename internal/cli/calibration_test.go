@@ -158,6 +158,45 @@ func TestCalibrationBeginRejectsConflictingEvidence(t *testing.T) {
 	}
 }
 
+func TestCalibrationBeginRejectsLGInputAltReadbackOrObservation(t *testing.T) {
+	val := uint16(1)
+	lgArgs := []string{"--json", "calibrate", "begin", "--display", "left", "--target", "work", "--port-name", "HDMI 1", "--scheme", "lg-hdmi", "--protocol", "lg_input_alt", "--value", "1"}
+	for _, tc := range []struct {
+		name  string
+		basis diagnostics.EvidenceBasis
+		obs   *model.InputObservation
+		want  int
+	}{
+		{"readback_basis", diagnostics.BasisReadback, nil, ExitFailure},
+		{"non_nil_observation", diagnostics.BasisManual, &model.InputObservation{Value: &val, ObservedAt: fixedTime}, ExitFailure},
+		{"manual_without_observation", diagnostics.BasisManual, nil, ExitOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeClient{managementFn: func(_ context.Context, request model.ManagementRequest) (model.ManagementResponse, error) {
+				if request.Action == model.ManagementSnapshotAction {
+					return snapshotResponse(t), nil
+				}
+				var payload model.ManagementCalibrationBeginData
+				if err := model.DecodeJSON(request.Data, &payload); err != nil {
+					t.Fatal(err)
+				}
+				return sessionResponse(t, diagnostics.CalibrationEvidence{
+					DisplayID:   payload.DisplayID,
+					TargetID:    payload.TargetID,
+					PortName:    payload.PortName,
+					Scheme:      payload.Scheme,
+					Basis:       tc.basis,
+					Observation: tc.obs,
+				}, nil), nil
+			}}
+			got := invoke(context.Background(), f, lgArgs...)
+			if got.code != tc.want {
+				t.Fatalf("lg_input_alt 校准证据校验错误: got=%d want=%d out=%s", got.code, tc.want, got.out)
+			}
+		})
+	}
+}
+
 func TestCalibrationPrepareGeneratesIDBeforeSendAndNeverApplies(t *testing.T) {
 	f := &fakeClient{managementFn: func(_ context.Context, request model.ManagementRequest) (model.ManagementResponse, error) {
 		if request.Action != model.ManagementPrepareCalibration || request.ExpectedGeneration != testGeneration || request.CommitID != testCommitID || request.SessionID != "session-test" || !request.Confirmed || len(request.Data) != 0 {

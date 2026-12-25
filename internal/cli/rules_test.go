@@ -154,6 +154,8 @@ func TestRulesPrepareApplyAndQueryLifecycle(t *testing.T) {
 		return model.ManagementResponse{Generation: testGeneration, Commit: c}
 	}
 
+	applyCalls := 0
+	statusAfterApply := 0
 	f := &fakeClient{
 		cfg: cfg,
 		managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
@@ -163,9 +165,17 @@ func TestRulesPrepareApplyAndQueryLifecycle(t *testing.T) {
 			case model.ManagementPrepareRules:
 				return rulesCommit(model.CommitAccepted), nil
 			case model.ManagementCommitStatus:
-				return rulesCommit(model.CommitAccepted), nil
-			case model.ManagementApplyCommit:
+				if applyCalls == 0 {
+					return rulesCommit(model.CommitAccepted), nil
+				}
+				statusAfterApply++
+				if statusAfterApply < 3 {
+					return rulesCommit(model.CommitApplying), nil
+				}
 				return rulesCommit(model.CommitApplied), nil
+			case model.ManagementApplyCommit:
+				applyCalls++
+				return rulesCommit(model.CommitApplying), nil
 			default:
 				t.Fatalf("未预期动作: %s", req.Action)
 				return model.ManagementResponse{}, nil
@@ -185,8 +195,8 @@ func TestRulesPrepareApplyAndQueryLifecycle(t *testing.T) {
 	}
 
 	applyRes := invoke(context.Background(), f, "--json", "rules", "apply", "--generation", string(testGeneration), "--commit", string(testCommitID), "--confirm")
-	if applyRes.code != ExitOK {
-		t.Fatalf("rules apply 失败: %+v", applyRes)
+	if applyRes.code != ExitOK || applyCalls != 1 || statusAfterApply != 3 || string(decodeEnvelope(t, applyRes.out)["ok"]) != "true" {
+		t.Fatalf("rules apply 异步收敛失败: code=%d apply=%d polls=%d out=%s", applyRes.code, applyCalls, statusAfterApply, applyRes.out)
 	}
 
 	// 用 schedules apply 去提交 prepare_rules 类型必须被拒绝

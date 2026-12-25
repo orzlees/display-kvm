@@ -20,7 +20,7 @@ func (r *runner) settingsStore() (*settings.Store, error) {
 
 func (r *runner) configuration(ctx context.Context, args []string) (string, outcome) {
 	if len(args) == 0 {
-		return "config check", failure(usageError("command", "必须指定config check、new或set-tool"))
+		return "config", failure(usageError("command", "必须指定config check、new或set-tool"))
 	}
 	command := "config " + args[0]
 	switch args[0] {
@@ -42,6 +42,9 @@ func (r *runner) configuration(ctx context.Context, args []string) (string, outc
 	}
 	if err := parse(fs, args[1:]); err != nil {
 		return command, r.parseFailure(err)
+	}
+	if r.directory != "" {
+		return command, failure(usageError("config-dir", "config不接受IPC配置目录参数，离线操作请通过--file指定配置文件"))
 	}
 	if path == "" {
 		return command, failure(usageError("file", "必须显式指定配置目标文件"))

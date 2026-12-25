@@ -92,11 +92,12 @@ func (r *runner) status(ctx context.Context, args []string) outcome {
 		result.data = data
 		return result
 	}
-	// 管理快照、最近规则记录与--probe实时探测均为增强信息：若对接旧版后台或后台暂不
-	// 支持对应管理动作，平滑降级保留基础状态并给出说明，不破坏既有status退出码与字段。
+	// 管理快照、最近规则记录与--probe实时探测均为增强信息：仅在旧版后台明确返回
+	// unsupported_operation（或规则记录暂不可用）时平滑降级保留基础状态；超时、取消及
+	// 其他真实错误必须透传，避免掩盖故障返回ExitOK。
 	snap, snapErr := managementSnapshot(ctx, c)
 	if snapErr != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || model.CodeOf(snapErr) != model.CodeUnsupportedOperation {
 			result := failure(snapErr)
 			result.data = data
 			return result
@@ -110,14 +111,20 @@ func (r *runner) status(ctx context.Context, args []string) outcome {
 	timer := snap.Snapshot.Timer
 	data.Timer = &timer
 	if snap.Snapshot.EngineAvailable {
-		if recResp, recErr := managementCall(ctx, c, model.ManagementRequest{
+		recResp, recErr := managementCall(ctx, c, model.ManagementRequest{
 			Action:             model.ManagementRuleRecords,
 			ExpectedGeneration: snap.Generation,
-		}); recErr == nil {
-			if records, decErr := decodeJSONSlice[automation.Record](recResp.Data); decErr == nil && len(records) > 0 {
-				latest := records[len(records)-1]
-				data.LastRecord = &latest
+		})
+		if recErr != nil {
+			code := model.CodeOf(recErr)
+			if ctx.Err() != nil || (code != model.CodeUnsupportedOperation && code != model.CodeBackendUnavailable) {
+				result := failure(recErr)
+				result.data = data
+				return result
 			}
+		} else if records, decErr := decodeJSONSlice[automation.Record](recResp.Data); decErr == nil && len(records) > 0 {
+			latest := records[len(records)-1]
+			data.LastRecord = &latest
 		}
 	}
 	if *probe {
@@ -219,6 +226,9 @@ func (r *runner) checkConfig(args []string) outcome {
 	if err := parse(fs, args[1:]); err != nil {
 		return r.parseFailure(err)
 	}
+	if r.directory != "" {
+		return failure(usageError("config-dir", "config不接受IPC配置目录参数，离线操作请通过--file指定配置文件"))
+	}
 	if *file == "" {
 		return failure(usageError("file", "配置检查必须显式指定--file"))
 	}
@@ -264,6 +274,9 @@ func (r *runner) emit(ctx context.Context, args []string) outcome {
 	fs.Var(&attributes, "attribute", "事件属性KEY=VALUE，可重复")
 	if err := parse(fs, args[1:]); err != nil {
 		return r.parseFailure(err)
+	}
+	if r.directory != "" {
+		return failure(usageError("config-dir", "config不接受IPC配置目录参数，离线操作请通过--file指定配置文件"))
 	}
 	event := model.Event{ID: "cli-validation", Kind: model.EventCustom, Source: "cli", ObservedAt: r.opts.Now(), Name: *name}
 	if len(attributes) != 0 {

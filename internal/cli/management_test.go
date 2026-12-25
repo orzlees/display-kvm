@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/orzlee/displayKvm/internal/model"
 )
@@ -35,19 +36,113 @@ func TestApplyRequiresConfirmationBeforeAnyClientCall(t *testing.T) {
 }
 
 func TestApplyOnlyAfterMatchingAcceptedCalibration(t *testing.T) {
+	statusCalls := 0
+	applyCalls := 0
 	f := &fakeClient{managementFn: func(_ context.Context, request model.ManagementRequest) (model.ManagementResponse, error) {
 		if request.Action == model.ManagementCommitStatus {
-			return commitResponse(model.CommitAccepted), nil
+			statusCalls++
+			switch statusCalls {
+			case 1:
+				return commitResponse(model.CommitAccepted), nil
+			case 2:
+				return commitResponse(model.CommitApplying), nil
+			case 3:
+				return commitResponse(model.CommitSaving), nil
+			default:
+				return commitResponse(model.CommitApplied), nil
+			}
 		}
 		if request.Action != model.ManagementApplyCommit || !request.Confirmed || request.ExpectedGeneration != testGeneration || request.CommitID != testCommitID {
 			t.Fatalf("Apply参数被改写: %+v", request)
 		}
-		return commitResponse(model.CommitApplied), nil
+		applyCalls++
+		return commitResponse(model.CommitApplying), nil
 	}}
 	got := invoke(context.Background(), f, "--json", "calibrate", "apply", "--generation", string(testGeneration), "--commit", string(testCommitID), "--confirm")
-	if got.code != ExitOK || len(f.managementRequests) != 2 || f.managementRequests[0].Action != model.ManagementCommitStatus || f.managementRequests[1].Action != model.ManagementApplyCommit {
-		t.Fatalf("Apply顺序错误: %+v %+v", got, f.managementRequests)
+	if got.code != ExitOK || applyCalls != 1 || statusCalls != 4 || len(f.managementRequests) != 5 || f.managementRequests[0].Action != model.ManagementCommitStatus || f.managementRequests[1].Action != model.ManagementApplyCommit {
+		t.Fatalf("Apply顺序或异步轮询收敛错误: code=%d apply=%d status=%d reqs=%+v out=%s", got.code, applyCalls, statusCalls, f.managementRequests, got.out)
 	}
+}
+
+func TestApplyPollInterruptPreservesLastCommitWithoutResend(t *testing.T) {
+	t.Run("timeout", func(t *testing.T) {
+		applyCalls := 0
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		f := &fakeClient{managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			if req.Action == model.ManagementCommitStatus {
+				if applyCalls == 0 {
+					return commitResponse(model.CommitAccepted), nil
+				}
+				return commitResponse(model.CommitApplying), nil
+			}
+			applyCalls++
+			return commitResponse(model.CommitApplying), nil
+		}}
+		got := invoke(ctx, f, "--json", "calibrate", "apply", "--generation", string(testGeneration), "--commit", string(testCommitID), "--confirm")
+		if got.code != ExitTimeout || applyCalls != 1 || !strings.Contains(got.out, string(testCommitID)) || !strings.Contains(got.out, string(model.CommitApplying)) {
+			t.Fatalf("轮询超时未保留原CommitID与最后状态: code=%d apply=%d out=%s", got.code, applyCalls, got.out)
+		}
+	})
+
+	t.Run("transport_error", func(t *testing.T) {
+		applyCalls := 0
+		f := &fakeClient{managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			if req.Action == model.ManagementCommitStatus {
+				if applyCalls == 0 {
+					return commitResponse(model.CommitAccepted), nil
+				}
+				return model.ManagementResponse{}, model.NewError(model.CodeTransport, "连接中断", nil)
+			}
+			applyCalls++
+			return commitResponse(model.CommitSaving), nil
+		}}
+		got := invoke(context.Background(), f, "--json", "calibrate", "apply", "--generation", string(testGeneration), "--commit", string(testCommitID), "--confirm")
+		if got.code != ExitFailure || applyCalls != 1 || !strings.Contains(got.out, string(testCommitID)) || !strings.Contains(got.out, string(model.CommitSaving)) {
+			t.Fatalf("轮询断连未保留原CommitID与最后状态: code=%d apply=%d out=%s", got.code, applyCalls, got.out)
+		}
+	})
+
+	t.Run("context_canceled", func(t *testing.T) {
+		applyCalls := 0
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f := &fakeClient{managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			if req.Action == model.ManagementCommitStatus {
+				if applyCalls == 0 {
+					return commitResponse(model.CommitAccepted), nil
+				}
+				cancel()
+				return model.ManagementResponse{}, context.Canceled
+			}
+			applyCalls++
+			return commitResponse(model.CommitSaved), nil
+		}}
+		got := invoke(ctx, f, "--json", "calibrate", "apply", "--generation", string(testGeneration), "--commit", string(testCommitID), "--confirm")
+		if got.code != ExitCanceled || applyCalls != 1 || !strings.Contains(got.out, string(testCommitID)) || !strings.Contains(got.out, string(model.CommitSaved)) {
+			t.Fatalf("轮询取消未保留原CommitID与最后状态: code=%d apply=%d out=%s", got.code, applyCalls, got.out)
+		}
+	})
+
+	t.Run("mismatched_commit_id", func(t *testing.T) {
+		applyCalls := 0
+		f := &fakeClient{managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			if req.Action == model.ManagementCommitStatus {
+				if applyCalls == 0 {
+					return commitResponse(model.CommitAccepted), nil
+				}
+				bad := commitResponse(model.CommitApplied)
+				bad.Commit.ID = "other-commit"
+				return bad, nil
+			}
+			applyCalls++
+			return commitResponse(model.CommitApplying), nil
+		}}
+		got := invoke(context.Background(), f, "--json", "calibrate", "apply", "--generation", string(testGeneration), "--commit", string(testCommitID), "--confirm")
+		if got.code != ExitFailure || applyCalls != 1 || !strings.Contains(got.out, string(testCommitID)) || !strings.Contains(got.out, string(model.CommitApplying)) {
+			t.Fatalf("轮询返回不匹配CommitID未保留最后已知状态: code=%d apply=%d out=%s", got.code, applyCalls, got.out)
+		}
+	})
 }
 
 func TestApplyNeverResendsSavedFailedUnknownOrInFlightCommit(t *testing.T) {
