@@ -133,20 +133,52 @@ func (c *Client) Management(ctx context.Context, request model.ManagementRequest
 	return *response.Management, nil
 }
 
+// historyPollTimeout 在调用方未提供 context deadline 时兜底限制历史提交轮询时长，
+// 防止后台持续返回非终态时无限轮询或退避耗尽后误报成功。
+var historyPollTimeout = model.DefaultRequestTimeout
+
+// callManagementJSON 统一收敛管理 RPC 的可选负载序列化、调用、响应解码与校验。
+// 仅在 payload != nil 时执行 json.Marshal，保持无负载请求（含 CleanLogs(ctx, nil)）的 Data == nil 线缆零差异；
+// 序列化失败统一包装为 model.CodeInvalidRequest，避免裸返标准库错误。
+func callManagementJSON[T interface{ Validate() error }](
+	ctx context.Context,
+	c *Client,
+	action model.ManagementAction,
+	payload any,
+	decodeErrMsg string,
+) (T, model.ManagementResponse, error) {
+	var zero T
+	var data json.RawMessage
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return zero, model.ManagementResponse{}, model.NewError(model.CodeInvalidRequest, "管理请求负载序列化失败", err)
+		}
+		data = encoded
+	}
+	resp, err := c.Management(ctx, model.ManagementRequest{
+		Action: action,
+		Data:   data,
+	})
+	if err != nil {
+		return zero, model.ManagementResponse{}, err
+	}
+	var out T
+	if err := model.DecodeJSON(resp.Data, &out); err != nil {
+		return zero, model.ManagementResponse{}, model.NewError(model.CodeInvalidRequest, decodeErrMsg, err)
+	}
+	if err := out.Validate(); err != nil {
+		return zero, model.ManagementResponse{}, err
+	}
+	return out, resp, nil
+}
+
 // LoggingState 查询后台当前生效的日志配置、解析目录与活跃日志路径。
 func (c *Client) LoggingState(ctx context.Context) (model.ManagementLoggingState, error) {
-	resp, err := c.Management(ctx, model.ManagementRequest{Action: model.ManagementLoggingGet})
-	if err != nil {
-		return model.ManagementLoggingState{}, err
-	}
-	var state model.ManagementLoggingState
-	if err := model.DecodeJSON(resp.Data, &state); err != nil {
-		return model.ManagementLoggingState{}, model.NewError(model.CodeInvalidRequest, "后台日志状态响应格式无效", err)
-	}
-	if err := state.Validate(); err != nil {
-		return model.ManagementLoggingState{}, err
-	}
-	return state, nil
+	state, _, err := callManagementJSON[model.ManagementLoggingState](
+		ctx, c, model.ManagementLoggingGet, nil, "后台日志状态响应格式无效",
+	)
+	return state, err
 }
 
 // UpdateLogging 通过后台唯一写锁协同原子保存日志配置并热切换后台日志参数（不重启运行代）。
@@ -154,25 +186,10 @@ func (c *Client) UpdateLogging(ctx context.Context, cfg model.ManagementLoggingC
 	if err := cfg.Validate(); err != nil {
 		return model.ManagementLoggingState{}, err
 	}
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return model.ManagementLoggingState{}, err
-	}
-	resp, err := c.Management(ctx, model.ManagementRequest{
-		Action: model.ManagementLoggingSet,
-		Data:   data,
-	})
-	if err != nil {
-		return model.ManagementLoggingState{}, err
-	}
-	var state model.ManagementLoggingState
-	if err := model.DecodeJSON(resp.Data, &state); err != nil {
-		return model.ManagementLoggingState{}, model.NewError(model.CodeInvalidRequest, "后台日志更新响应格式无效", err)
-	}
-	if err := state.Validate(); err != nil {
-		return model.ManagementLoggingState{}, err
-	}
-	return state, nil
+	state, _, err := callManagementJSON[model.ManagementLoggingState](
+		ctx, c, model.ManagementLoggingSet, cfg, "后台日志更新响应格式无效",
+	)
+	return state, err
 }
 
 // CleanLogs 触发后台立即清理当前生效日志目录下的受控白名单归档（displaykvmd / desktop）。
@@ -181,44 +198,26 @@ func (c *Client) CleanLogs(ctx context.Context, retentionDays *int) (model.Manag
 	if err := req.Validate(); err != nil {
 		return model.ManagementLoggingCleanResult{}, err
 	}
-	var data json.RawMessage
+	// 仅在 retentionDays != nil 时传递负载，保持 CleanLogs(ctx, nil) 的 Data == nil 线缆契约。
+	var payload any
 	if retentionDays != nil {
-		encoded, err := json.Marshal(req)
-		if err != nil {
-			return model.ManagementLoggingCleanResult{}, err
-		}
-		data = encoded
+		payload = req
 	}
-	resp, err := c.Management(ctx, model.ManagementRequest{
-		Action: model.ManagementLoggingClean,
-		Data:   data,
-	})
-	if err != nil {
-		return model.ManagementLoggingCleanResult{}, err
-	}
-	var result model.ManagementLoggingCleanResult
-	if err := model.DecodeJSON(resp.Data, &result); err != nil {
-		return model.ManagementLoggingCleanResult{}, model.NewError(model.CodeInvalidRequest, "后台日志清理响应格式无效", err)
-	}
-	if err := result.Validate(); err != nil {
-		return model.ManagementLoggingCleanResult{}, err
-	}
-	return result, nil
+	result, _, err := callManagementJSON[model.ManagementLoggingCleanResult](
+		ctx, c, model.ManagementLoggingClean, payload, "后台日志清理响应格式无效",
+	)
+	return result, err
 }
 
 // HistoryList 查询后台当前配置改动历史列表与保存步数配置。
 func (c *Client) HistoryList(ctx context.Context) (model.ManagementHistoryListResponse, error) {
-	resp, err := c.Management(ctx, model.ManagementRequest{Action: model.ManagementHistoryList})
+	out, _, err := callManagementJSON[model.ManagementHistoryListResponse](
+		ctx, c, model.ManagementHistoryList, nil, "后台配置历史列表响应格式无效",
+	)
 	if err != nil {
 		return model.ManagementHistoryListResponse{}, err
 	}
-	var out model.ManagementHistoryListResponse
-	if err := model.DecodeJSON(resp.Data, &out); err != nil {
-		return model.ManagementHistoryListResponse{}, model.NewError(model.CodeInvalidRequest, "后台配置历史列表响应格式无效", err)
-	}
-	if err := out.Validate(); err != nil {
-		return model.ManagementHistoryListResponse{}, err
-	}
+	// 保留空切片归一化，避免 JSON null 反序列化后调用方判空或再序列化语义漂移。
 	if out.Items == nil {
 		out.Items = []model.ManagementHistoryEntry{}
 	}
@@ -231,34 +230,21 @@ func (c *Client) HistorySetConfig(ctx context.Context, maxSteps int) (model.Mana
 	if err := cfg.Validate(); err != nil {
 		return model.ManagementHistoryConfig{}, err
 	}
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return model.ManagementHistoryConfig{}, err
-	}
-	resp, err := c.Management(ctx, model.ManagementRequest{
-		Action: model.ManagementHistorySetConfig,
-		Data:   data,
-	})
-	if err != nil {
-		return model.ManagementHistoryConfig{}, err
-	}
-	var out model.ManagementHistoryConfig
-	if err := model.DecodeJSON(resp.Data, &out); err != nil {
-		return model.ManagementHistoryConfig{}, model.NewError(model.CodeInvalidRequest, "后台配置历史步数响应格式无效", err)
-	}
-	if err := out.Validate(); err != nil {
-		return model.ManagementHistoryConfig{}, err
-	}
-	return out, nil
+	out, _, err := callManagementJSON[model.ManagementHistoryConfig](
+		ctx, c, model.ManagementHistorySetConfig, cfg, "后台配置历史步数响应格式无效",
+	)
+	return out, err
 }
 
 // HistoryUndo 触发后台一键撤销上一步配置变更，并等待全量热重载提交进入终态。
 func (c *Client) HistoryUndo(ctx context.Context) (model.ManagementHistoryActionResult, error) {
-	resp, err := c.Management(ctx, model.ManagementRequest{Action: model.ManagementHistoryUndo})
+	result, resp, err := callManagementJSON[model.ManagementHistoryActionResult](
+		ctx, c, model.ManagementHistoryUndo, nil, "后台历史回退响应格式无效",
+	)
 	if err != nil {
 		return model.ManagementHistoryActionResult{}, err
 	}
-	return c.decodeAndSettleHistoryAction(ctx, resp)
+	return c.settleHistoryAction(ctx, resp, result)
 }
 
 // HistoryRestore 触发后台按快照 ID 回退到指定历史版本，并等待全量热重载提交进入终态。
@@ -267,33 +253,27 @@ func (c *Client) HistoryRestore(ctx context.Context, snapshotID string) (model.M
 	if err := req.Validate(); err != nil {
 		return model.ManagementHistoryActionResult{}, err
 	}
-	data, err := json.Marshal(req)
+	result, resp, err := callManagementJSON[model.ManagementHistoryActionResult](
+		ctx, c, model.ManagementHistoryRestore, req, "后台历史回退响应格式无效",
+	)
 	if err != nil {
 		return model.ManagementHistoryActionResult{}, err
 	}
-	resp, err := c.Management(ctx, model.ManagementRequest{
-		Action: model.ManagementHistoryRestore,
-		Data:   data,
-	})
-	if err != nil {
-		return model.ManagementHistoryActionResult{}, err
-	}
-	return c.decodeAndSettleHistoryAction(ctx, resp)
+	return c.settleHistoryAction(ctx, resp, result)
 }
 
-func (c *Client) decodeAndSettleHistoryAction(ctx context.Context, resp model.ManagementResponse) (model.ManagementHistoryActionResult, error) {
-	var result model.ManagementHistoryActionResult
-	if err := model.DecodeJSON(resp.Data, &result); err != nil {
-		return model.ManagementHistoryActionResult{}, model.NewError(model.CodeInvalidRequest, "后台历史回退响应格式无效", err)
-	}
-	if err := result.Validate(); err != nil {
-		return model.ManagementHistoryActionResult{}, err
-	}
+func (c *Client) settleHistoryAction(ctx context.Context, resp model.ManagementResponse, result model.ManagementHistoryActionResult) (model.ManagementHistoryActionResult, error) {
 	if resp.Commit == nil || resp.Commit.ID == "" {
 		if result.Generation == "" {
 			result.Generation = resp.Generation
 		}
 		return result, nil
+	}
+	pollCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		pollCtx, cancel = context.WithTimeout(ctx, historyPollTimeout)
+		defer cancel()
 	}
 	commit := *resp.Commit
 	pollDelays := [...]time.Duration{
@@ -305,24 +285,49 @@ func (c *Client) decodeAndSettleHistoryAction(ctx context.Context, resp model.Ma
 		250 * time.Millisecond,
 		400 * time.Millisecond,
 	}
-	for _, delay := range pollDelays {
-		if commit.Phase == model.CommitApplied || commit.Phase == model.CommitFailed {
-			break
+	for attempt := 0; ; attempt++ {
+		switch commit.Phase {
+		case model.CommitApplied:
+			if commit.EffectiveGeneration != "" {
+				result.Generation = commit.EffectiveGeneration
+			}
+			// 兼容运行时契约：已替换生效但附带非致命诊断（如目录同步报错）时，仍返回 result, nil。
+			return result, nil
+		case model.CommitFailed:
+			if commit.Error != nil {
+				return result, commit.Error
+			}
+			return result, model.NewError(model.CodeIO, "后台配置历史回退未生效", nil)
+		case model.CommitUnknown:
+			if commit.Error != nil {
+				return result, commit.Error
+			}
+			return result, model.NewError(model.CodeIO, "后台配置历史回退结果未知", nil)
+		}
+		if err := pollCtx.Err(); err != nil {
+			return result, ipc.PublicError(err)
+		}
+		delay := pollDelays[len(pollDelays)-1]
+		if attempt < len(pollDelays) {
+			delay = pollDelays[attempt]
 		}
 		if delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
-			case <-ctx.Done():
+			case <-pollCtx.Done():
 				timer.Stop()
-				return result, ipc.PublicError(ctx.Err())
+				return result, ipc.PublicError(pollCtx.Err())
 			case <-timer.C:
 			}
 		}
-		stResp, err := c.Management(ctx, model.ManagementRequest{
+		stResp, err := c.Management(pollCtx, model.ManagementRequest{
 			Action:   model.ManagementCommitStatus,
 			CommitID: commit.ID,
 		})
 		if err != nil {
+			if pollCtx.Err() != nil {
+				return result, ipc.PublicError(pollCtx.Err())
+			}
 			return result, err
 		}
 		if stResp.Commit != nil && stResp.Commit.ID == commit.ID {
@@ -332,16 +337,6 @@ func (c *Client) decodeAndSettleHistoryAction(ctx context.Context, resp model.Ma
 			}
 		}
 	}
-	if commit.Phase == model.CommitFailed {
-		if commit.Error != nil {
-			return result, commit.Error
-		}
-		return result, model.NewError(model.CodeIO, "后台配置历史回退未生效", nil)
-	}
-	if commit.EffectiveGeneration != "" {
-		result.Generation = commit.EffectiveGeneration
-	}
-	return result, nil
 }
 
 func NewCommitID(generation model.RuntimeGeneration) (model.RequestID, error) {
