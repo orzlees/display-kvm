@@ -4,14 +4,22 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/orzlee/displayKvm/internal/model"
+)
+
+const (
+	monitorStderrLimit = 16 << 10
+	maxDiagnosticBytes = 256
+	commandErrPrefix   = "Linux事件命令失败: "
 )
 
 type readyMode uint8
@@ -31,10 +39,44 @@ type subscription interface {
 
 type commandRunner interface {
 	run(context.Context, string, ...string) ([]byte, error)
+	runStream(context.Context, string, []string, func(io.Reader) error) error
 	start(context.Context, string, []string, readyMode) (subscription, error)
 }
 
 type execRunner struct{}
+
+func sanitizeDiagnostic(raw string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(raw), limit))
+	pendingSpace := false
+	for _, r := range strings.TrimSpace(raw) {
+		if r == '\r' || r == '\n' || r == '\t' || r < 0x20 || r == 0x7f || r == ' ' {
+			if b.Len() > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+		if pendingSpace {
+			if b.Len()+1 > limit {
+				break
+			}
+			b.WriteByte(' ')
+			pendingSpace = false
+		}
+		size := utf8.RuneLen(r)
+		if size < 0 {
+			size = 1
+		}
+		if b.Len()+size > limit {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
 
 func commandError(ctx context.Context, cause error, diagnostic string) error {
 	if ctx.Err() != nil {
@@ -58,8 +100,13 @@ func commandError(ctx context.Context, cause error, diagnostic string) error {
 	default:
 		code = model.CodeTransport
 	}
-	// 诊断保留在底层原因中，不能将退出码或权限拒绝转换成空事件流成功。
-	return model.NewError(code, "Linux事件命令失败: "+strings.TrimSpace(diagnostic), cause)
+	summary := sanitizeDiagnostic(diagnostic, maxDiagnosticBytes-len(commandErrPrefix))
+	msg := "Linux事件命令失败"
+	if summary != "" {
+		msg = commandErrPrefix + summary
+	}
+	// 公开消息仅保留单行有界摘要；原始诊断仅用于内部分类，完整原因链留在 cause 中。
+	return model.NewError(code, msg, cause)
 }
 
 func commandEnv(socket string) []string {
@@ -67,7 +114,8 @@ func commandEnv(socket string) []string {
 	for _, item := range os.Environ() {
 		key, _, _ := strings.Cut(item, "=")
 		switch key {
-		case "NOTIFY_SOCKET", "LC_ALL", "SYSTEMD_COLORS", "SYSTEMD_PAGER":
+		case "NOTIFY_SOCKET", "LC_ALL", "SYSTEMD_COLORS", "SYSTEMD_PAGER",
+			"DBUS_SYSTEM_BUS_ADDRESS", "SYSTEMD_LOG_LEVEL", "SYSTEMD_LOG_TARGET":
 			continue
 		}
 		env = append(env, item)
@@ -112,6 +160,62 @@ func (b *boundedOutput) result() ([]byte, error) {
 	return bytes.Clone(b.buf.Bytes()), b.overflow
 }
 
+// tailBuffer 保存常驻订阅进程 stderr 的最后 limit 字节，超限仅滚动覆盖而不取消订阅。
+type tailBuffer struct {
+	mu    sync.Mutex
+	buf   []byte
+	limit int
+	write int
+	full  bool
+}
+
+func newTailBuffer(limit int) *tailBuffer {
+	return &tailBuffer{limit: limit}
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 || len(p) == 0 {
+		return len(p), nil
+	}
+	if len(b.buf) != b.limit {
+		b.buf = make([]byte, b.limit)
+	}
+	if len(p) >= b.limit {
+		copy(b.buf, p[len(p)-b.limit:])
+		b.write = 0
+		b.full = true
+		return len(p), nil
+	}
+	first := min(len(p), b.limit-b.write)
+	copy(b.buf[b.write:], p[:first])
+	if first < len(p) {
+		b.full = true
+		copy(b.buf, p[first:])
+		b.write = len(p) - first
+	} else {
+		b.write += first
+		if b.write == b.limit {
+			b.write = 0
+			b.full = true
+		}
+	}
+	return len(p), nil
+}
+
+func (b *tailBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.full {
+		return bytes.Clone(b.buf[:b.write])
+	}
+	out := make([]byte, b.limit)
+	n := copy(out, b.buf[b.write:])
+	copy(out[n:], b.buf[:b.write])
+	return out
+}
+
 func (execRunner) run(ctx context.Context, path string, args ...string) ([]byte, error) {
 	if err := validCommandPath(path); err != nil {
 		return nil, err
@@ -133,6 +237,40 @@ func (execRunner) run(ctx context.Context, path string, args ...string) ([]byte,
 		return nil, commandError(ctx, err, string(diag))
 	}
 	return data, nil
+}
+
+func (execRunner) runStream(ctx context.Context, path string, args []string, consume func(io.Reader) error) error {
+	if err := validCommandPath(path); err != nil {
+		return err
+	}
+	if consume == nil {
+		return model.NewError(model.CodeInvalidRequest, "流式命令消费回调不能为空", nil)
+	}
+	childCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(childCtx, path, args...)
+	cmd.Env, cmd.WaitDelay = commandEnv(""), 250*time.Millisecond
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return commandError(ctx, err, "创建事件命令输出管道失败")
+	}
+	diagnostic := &boundedOutput{limit: 64 << 10, cancel: cancel}
+	cmd.Stderr = diagnostic
+	if err := cmd.Start(); err != nil {
+		return commandError(ctx, err, "启动流式事件命令失败")
+	}
+	// 必须先由消费方读尽 StdoutPipe 再调 cmd.Wait，防止提前 Wait 关闭管道造成截断丢数据。
+	consumeErr := consume(stdout)
+	if consumeErr != nil {
+		// 消费方提前出错时取消子进程，避免写端阻塞导致 Wait 悬挂。
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	diag, diagOver := diagnostic.result()
+	if consumeErr != nil || waitErr != nil || diagOver != nil {
+		return commandError(ctx, errors.Join(consumeErr, diagOver, waitErr), string(diag))
+	}
+	return nil
 }
 
 type execSubscription struct {
@@ -224,7 +362,7 @@ func (execRunner) start(ctx context.Context, path string, args []string, mode re
 	cmd := exec.CommandContext(childCtx, path, args...)
 	cmd.Env, cmd.WaitDelay = commandEnv(socket), 250*time.Millisecond
 	stdout := &lineOutput{p: p, mode: mode}
-	stderr := &boundedOutput{limit: 64 << 10, cancel: cancel}
+	stderr := newTailBuffer(monitorStderrLimit)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
 		cancel()
@@ -249,8 +387,8 @@ func (execRunner) start(ctx context.Context, path string, args []string, mode re
 			cleanupErr = listener.close()
 		}
 		<-notifyDone
-		diagnostic, over := stderr.result()
-		err = commandError(ctx, errors.Join(err, over, stdout.err, cleanupErr), string(diagnostic))
+		diagnostic := stderr.Bytes()
+		err = commandError(ctx, errors.Join(err, stdout.err, cleanupErr), string(diagnostic))
 		if err == nil {
 			err = model.NewError(model.CodeTransport, "真实事件订阅意外退出", nil)
 		}

@@ -41,11 +41,13 @@ type Source struct {
 	infrastructure    func() error
 	pause             func(context.Context, time.Duration) error
 	mu                sync.Mutex
+	started           bool
 	active, connected bool
 	changed           chan struct{}
 	baseline          *Snapshot
 	lastErr           error
 	sequence          uint64
+	lastObservedAt    time.Time
 }
 
 var _ events.EventSource = (*Source)(nil)
@@ -144,6 +146,17 @@ func (s *Source) Snapshot(ctx context.Context) (Snapshot, error) {
 		}
 		s.mu.Lock()
 		if !s.active {
+			if !s.started {
+				// 首次 Run 启动前阻塞等待，避免上层启动期 1ms 忙轮询；Run 结束后仍立即返错。
+				changed := s.changed
+				s.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return Snapshot{}, ctx.Err()
+				case <-changed:
+					continue
+				}
+			}
 			err := s.lastErr
 			if err == nil {
 				err = model.NewError(model.CodeBackendUnavailable, "Linux事件来源尚未运行或已经退出", nil)
@@ -258,6 +271,9 @@ func (s *Source) publish(state baselineState) {
 	if s.baseline == nil {
 		cloned := cloneSnapshot(value)
 		s.baseline = &cloned
+		if value.ObservedAt.After(s.lastObservedAt) {
+			s.lastObservedAt = value.ObservedAt
+		}
 	}
 	s.connected = true
 	s.notifyLocked()
@@ -282,7 +298,7 @@ func (s *Source) Run(ctx context.Context, out chan<- model.Event) (result error)
 		s.mu.Unlock()
 		return model.NewError(model.CodeInvalidRequest, "同一Linux来源不能并发运行", nil)
 	}
-	s.active, s.connected, s.baseline, s.lastErr = true, false, nil, nil
+	s.started, s.active, s.connected, s.baseline, s.lastErr = true, true, false, nil, nil
 	s.notifyLocked()
 	s.mu.Unlock()
 	slog.Debug("Linux事件来源开始运行", "source", s.Name())
@@ -293,12 +309,13 @@ func (s *Source) Run(ctx context.Context, out chan<- model.Event) (result error)
 		s.mu.Unlock()
 		slog.Debug("Linux事件来源已结束运行", "source", s.Name(), "has_error", result != nil)
 	}()
+	var delivered *baselineState
 	for attempt := 0; attempt < 3; attempt++ {
 		r, _, err := s.open(ctx)
 		// 已经发生过真实断线时，重建连接的暂时缺席也计入同一个有限重试预算。
 		retry := attempt > 0 && err != nil
 		if err == nil {
-			err, retry = s.consumeRound(ctx, r, out)
+			delivered, err, retry = s.consumeRound(ctx, r, out, delivered, attempt > 0)
 			if ctx.Err() == nil && errors.Is(err, context.Canceled) {
 				// 读取协程会因原始协议/容量错误取消本轮扫描，扫描返回的 Canceled
 				// 不能覆盖真正根因，否则调用方会把数据丢失误判成正常退出。

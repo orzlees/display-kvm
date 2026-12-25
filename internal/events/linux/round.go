@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -224,14 +226,16 @@ type scanResult struct {
 func (s *Source) scan(r *eventRound) (baselineState, error) {
 	state := baselineState{devices: make(map[string]model.USBDevice), usbKnown: r.usb}
 	if r.usb {
-		data, err := s.runner.run(r.ctx, s.config.UdevadmPath, "info", "--export-db")
+		var devices map[string]model.USBDevice
+		err := s.runner.runStream(r.ctx, s.config.UdevadmPath, []string{"info", "--export-db"}, func(reader io.Reader) error {
+			var parseErr error
+			devices, parseErr = parseUSBDatabaseStream(reader)
+			return parseErr
+		})
 		if err != nil {
 			return state, err
 		}
-		state.devices, err = parseUSBDatabase(data)
-		if err != nil {
-			return state, err
-		}
+		state.devices = devices
 	}
 	if r.identity != nil {
 		present, err := s.sessionSnapshot(r.ctx, r.identity)
@@ -390,12 +394,174 @@ func (s *Source) apply(r *eventRound, state baselineState, value observation) (*
 	return event, nil
 }
 
-func (s *Source) consumeRound(ctx context.Context, r *eventRound, out chan<- model.Event) (error, bool) {
+func cloneBaselineState(state baselineState) *baselineState {
+	copied := baselineState{
+		devices:  make(map[string]model.USBDevice, len(state.devices)),
+		usbKnown: state.usbKnown,
+	}
+	for k, v := range state.devices {
+		copied.devices[k] = v
+	}
+	if state.present != nil {
+		present := *state.present
+		copied.present = &present
+	}
+	return &copied
+}
+
+type reconnectDelta struct {
+	kind      model.EventKind
+	device    model.USBDevice
+	sessionID string
+	isSession bool
+}
+
+func buildReconnectDeltas(prev, curr baselineState, identity *logindIdentity) []reconnectDelta {
+	var deltas []reconnectDelta
+	// 仅在双轮都确认 USB 可用时补发差分，避免能力单侧切换时伪造移除或新增。
+	if prev.usbKnown && curr.usbKnown {
+		prevPaths := make([]string, 0, len(prev.devices))
+		for p := range prev.devices {
+			prevPaths = append(prevPaths, p)
+		}
+		sort.Strings(prevPaths)
+		for _, p := range prevPaths {
+			oldDev := prev.devices[p]
+			newDev, ok := curr.devices[p]
+			if !ok || newDev != oldDev {
+				deltas = append(deltas, reconnectDelta{kind: model.EventUSBRemoved, device: oldDev})
+			}
+		}
+		currPaths := make([]string, 0, len(curr.devices))
+		for p := range curr.devices {
+			currPaths = append(currPaths, p)
+		}
+		sort.Strings(currPaths)
+		for _, p := range currPaths {
+			newDev := curr.devices[p]
+			oldDev, ok := prev.devices[p]
+			if !ok || newDev != oldDev {
+				deltas = append(deltas, reconnectDelta{kind: model.EventUSBAdded, device: newDev})
+			}
+		}
+	}
+	// 会话启动补发严格限定 false -> true 且携带 session_id，避免重复触发已有会话。
+	if prev.present != nil && !*prev.present && curr.present != nil && *curr.present && identity != nil {
+		deltas = append(deltas, reconnectDelta{
+			kind:      model.EventSessionStarted,
+			sessionID: identity.session,
+			isSession: true,
+		})
+	}
+	return deltas
+}
+
+func applyDeltaToDelivered(delivered *baselineState, delta reconnectDelta) {
+	if delta.isSession {
+		present := true
+		delivered.present = &present
+		return
+	}
+	if delta.kind == model.EventUSBRemoved {
+		delete(delivered.devices, delta.device.Path)
+		return
+	}
+	if delta.kind == model.EventUSBAdded {
+		delivered.devices[delta.device.Path] = delta.device
+	}
+}
+
+func applyEventToDelivered(delivered *baselineState, event *model.Event) {
+	switch event.Kind {
+	case model.EventUSBRemoved:
+		if event.USB != nil {
+			delete(delivered.devices, event.USB.Path)
+		}
+	case model.EventUSBAdded:
+		if event.USB != nil {
+			delivered.devices[event.USB.Path] = *event.USB
+		}
+	case model.EventSessionStarted:
+		if delivered.present != nil {
+			*delivered.present = true
+		}
+	}
+}
+
+func (s *Source) nextObservedAt() time.Time {
+	now := time.Now()
+	// 保持单调递增（不调用 .UTC() 剥离单调时钟），防同路径换设备触发同刻 rescan_required。
+	if !s.lastObservedAt.IsZero() && !now.After(s.lastObservedAt) {
+		now = s.lastObservedAt.Add(time.Nanosecond)
+	}
+	s.lastObservedAt = now
+	return now
+}
+
+func (s *Source) recordObservedAt(at time.Time) {
+	if at.After(s.lastObservedAt) {
+		s.lastObservedAt = at
+	}
+}
+
+func (s *Source) consumeRound(ctx context.Context, r *eventRound, out chan<- model.Event, delivered *baselineState, allowScanRetry bool) (*baselineState, error, bool) {
 	state, pending, err := s.baselineScan(ctx, r)
 	if err != nil {
-		return err, false
+		return delivered, err, allowScanRetry
 	}
+	// 先发布新连接就绪状态再发送重连差分，防止慢消费者或无缓冲通道阻塞 Snapshot。
 	s.publish(state)
+	if delivered == nil {
+		delivered = cloneBaselineState(state)
+	} else {
+		if !(delivered.usbKnown && state.usbKnown) {
+			delivered.usbKnown = state.usbKnown
+			clear(delivered.devices)
+			for k, v := range state.devices {
+				delivered.devices[k] = v
+			}
+		}
+		if !(delivered.present != nil && !*delivered.present && state.present != nil && *state.present && r.identity != nil) {
+			if state.present != nil {
+				present := *state.present
+				delivered.present = &present
+			} else {
+				delivered.present = nil
+			}
+		}
+		deltas := buildReconnectDeltas(*delivered, state, r.identity)
+		for _, delta := range deltas {
+			event := model.Event{
+				Source:     s.Name(),
+				ObservedAt: s.nextObservedAt(),
+				Kind:       delta.kind,
+			}
+			if delta.isSession {
+				event.Attributes = map[string]string{"session_id": delta.sessionID}
+			} else {
+				device := delta.device
+				event.USB = &device
+			}
+			s.sequence++
+			event.ID = fmt.Sprintf("linux-%d-%d", event.ObservedAt.UnixNano(), s.sequence)
+			if err := event.Validate(); err != nil {
+				return delivered, err, false
+			}
+			slog.Debug("Linux事件来源补发重连差分事件",
+				"source", s.Name(),
+				"event_id", event.ID,
+				"kind", event.Kind,
+			)
+			select {
+			case <-ctx.Done():
+				return delivered, ctx.Err(), false
+			case err := <-r.errors:
+				return delivered, err, true
+			case out <- event:
+				applyDeltaToDelivered(delivered, delta)
+			}
+		}
+	}
 	for {
 		var value observation
 		if len(pending) > 0 {
@@ -403,17 +569,21 @@ func (s *Source) consumeRound(ctx context.Context, r *eventRound, out chan<- mod
 		} else {
 			select {
 			case <-ctx.Done():
-				return ctx.Err(), false
+				return delivered, ctx.Err(), false
 			case err := <-r.errors:
-				return err, true
+				return delivered, err, true
 			case value = <-r.queue:
 			}
 		}
 		event, err := s.apply(r, state, value)
 		if err != nil {
-			return err, false
+			return delivered, err, false
 		}
 		if event == nil {
+			if value.usb == nil && value.signal.removed && r.identity != nil && value.signal.session == r.identity.session && delivered.present != nil {
+				// SessionRemoved 静默更新状态不发事件，必须同步演进 delivered 以便重连后能识别 false->true。
+				*delivered.present = false
+			}
 			continue
 		}
 		slog.Debug("Linux事件来源投递系统事件",
@@ -423,10 +593,12 @@ func (s *Source) consumeRound(ctx context.Context, r *eventRound, out chan<- mod
 		)
 		select {
 		case <-ctx.Done():
-			return ctx.Err(), false
+			return delivered, ctx.Err(), false
 		case err := <-r.errors:
-			return err, true
+			return delivered, err, true
 		case out <- *event:
+			s.recordObservedAt(event.ObservedAt)
+			applyEventToDelivered(delivered, event)
 		}
 	}
 }

@@ -1,8 +1,10 @@
 package linux
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -37,12 +39,23 @@ func (f *fakeSubscription) Err() error            { f.mu.Lock(); defer f.mu.Unlo
 func (f *fakeSubscription) Close() error          { f.once.Do(func() { close(f.done) }); return nil }
 
 type fakeRunner struct {
-	runFn   func(context.Context, string, ...string) ([]byte, error)
-	startFn func(context.Context, string, []string, readyMode) (subscription, error)
+	runFn       func(context.Context, string, ...string) ([]byte, error)
+	runStreamFn func(context.Context, string, []string, func(io.Reader) error) error
+	startFn     func(context.Context, string, []string, readyMode) (subscription, error)
 }
 
 func (f fakeRunner) run(c context.Context, p string, a ...string) ([]byte, error) {
 	return f.runFn(c, p, a...)
+}
+func (f fakeRunner) runStream(c context.Context, p string, a []string, consume func(io.Reader) error) error {
+	if f.runStreamFn != nil {
+		return f.runStreamFn(c, p, a, consume)
+	}
+	data, err := f.runFn(c, p, a...)
+	if err != nil {
+		return err
+	}
+	return consume(bytes.NewReader(data))
 }
 func (f fakeRunner) start(c context.Context, p string, a []string, m readyMode) (subscription, error) {
 	return f.startFn(c, p, a, m)
@@ -497,8 +510,9 @@ func TestReconnectCleansOldRoundAndWaitsNewReady(t *testing.T) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan model.Event)
 	done := make(chan error, 1)
-	go func() { done <- s.Run(ctx, make(chan model.Event)) }()
+	go func() { done <- s.Run(ctx, out) }()
 	original := awaitSnapshot(t, s)
 	first.terminate(model.NewError(model.CodeTransport, "连接断开", nil))
 	<-paused
@@ -518,9 +532,36 @@ func TestReconnectCleansOldRoundAndWaitsNewReady(t *testing.T) {
 		t.Fatal("新轮就绪前已扫描")
 	}
 	second.ready <- nil
+	// 先断言无缓冲消费者尚未读取时 Snapshot 已返回，证明 s.publish 先于 out 补发。
 	again := awaitSnapshot(t, s)
 	if !again.ObservedAt.Equal(original.ObservedAt) || again.USBDevices[0].Serial != "original" {
 		t.Fatal("重连改写本Run固定启动快照")
+	}
+	var removed, added model.Event
+	select {
+	case removed = <-out:
+	case <-time.After(time.Second):
+		t.Fatal("未补发重连窗口期的 usb_removed")
+	}
+	select {
+	case added = <-out:
+	case <-time.After(time.Second):
+		t.Fatal("未补发重连窗口期的 usb_added")
+	}
+	if removed.Kind != model.EventUSBRemoved || removed.USB == nil || removed.USB.Serial != "original" {
+		t.Fatalf("重连移除差分不符: %+v", removed)
+	}
+	if added.Kind != model.EventUSBAdded || added.USB == nil || added.USB.Serial != "new-round" {
+		t.Fatalf("重连新增差分不符: %+v", added)
+	}
+	if !added.ObservedAt.After(removed.ObservedAt) {
+		t.Fatalf("同路径换设备补发时间戳必须严格递增: removed=%v added=%v", removed.ObservedAt, added.ObservedAt)
+	}
+	if err := removed.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := added.Validate(); err != nil {
+		t.Fatal(err)
 	}
 	cancel()
 	<-done
@@ -602,4 +643,214 @@ func TestExplicitMissingSessionSnapshotIsFalseRatherThanUnknown(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestReconnectPreservesRetryBudgetOnTransientScanError(t *testing.T) {
+	first, second, third := newFakeSubscription(), newFakeSubscription(), newFakeSubscription()
+	var starts, scans atomic.Int32
+	r := usbRunner(first, func(context.Context) ([]byte, error) {
+		switch scans.Add(1) {
+		case 1:
+			return []byte(usbDatabase), nil
+		case 2:
+			return nil, model.NewError(model.CodeIO, "重连初扫瞬时失败", nil)
+		default:
+			return []byte(usbDatabase), nil
+		}
+	})
+	r.startFn = func(context.Context, string, []string, readyMode) (subscription, error) {
+		switch starts.Add(1) {
+		case 1:
+			return first, nil
+		case 2:
+			return second, nil
+		default:
+			return third, nil
+		}
+	}
+	s := testSource(t, r)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, make(chan model.Event, 4)) }()
+	awaitSnapshot(t, s)
+	first.terminate(model.NewError(model.CodeTransport, "连接断开", nil))
+	// 第二轮 baselineScan 返回 CodeIO 时必须保留重试预算进入第三轮并恢复。
+	deadline := time.Now().Add(time.Second)
+	for starts.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if starts.Load() != 3 {
+		t.Fatalf("重连轮瞬时扫盘错误提前放弃重试预算: starts=%d", starts.Load())
+	}
+	awaitSnapshot(t, s)
+	cancel()
+	<-done
+}
+
+func TestReconnectUSBKnownDowngradeDoesNotFabricateRemoval(t *testing.T) {
+	first, logindFirst, logindSecond := newFakeSubscription(), newFakeSubscription(), newFakeSubscription()
+	var udevStarts, logindStarts atomic.Int32
+	secondReady := make(chan struct{})
+	udevPath := filepath.Join(t.TempDir(), "udevadm")
+	busctlPath := filepath.Join(t.TempDir(), "busctl")
+	r := fakeRunner{
+		runFn: func(_ context.Context, cmdPath string, args ...string) ([]byte, error) {
+			if cmdPath == udevPath {
+				if len(args) == 1 && args[0] == "--version" {
+					return []byte("258\n"), nil
+				}
+				return []byte(usbDatabase), nil
+			}
+			switch args[len(args)-1] {
+			case "--version":
+				return []byte("systemd 258\n"), nil
+			case loginService:
+				return []byte(`{"type":"s","data":[":1.9"]}`), nil
+			case "ListSessions":
+				return []byte(`{"type":"a(susso)","data":[[["c1",1000,"alice","seat0","/org/freedesktop/login1/session/c1"]]]}`), nil
+			default:
+				return nil, errors.New("未预期查询")
+			}
+		},
+		startFn: func(_ context.Context, _ string, _ []string, mode readyMode) (subscription, error) {
+			if mode == readyUdev {
+				if udevStarts.Add(1) == 1 {
+					return first, nil
+				}
+				return nil, model.NewError(model.CodeDaemonUnavailable, "udev临时不可用", nil)
+			}
+			if logindStarts.Add(1) == 1 {
+				return logindFirst, nil
+			}
+			close(secondReady)
+			return logindSecond, nil
+		},
+	}
+	s := NewSource(Config{
+		UdevadmPath: udevPath,
+		BusctlPath:  busctlPath,
+		SessionID:   "c1",
+	})
+	s.runner, s.platform, s.uid = r, "linux", 1000
+	s.infrastructure = func() error { return nil }
+	s.pause = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan model.Event, 4)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, out) }()
+	snap := awaitSnapshot(t, s)
+	if !snap.USBKnown || len(snap.USBDevices) != 1 {
+		t.Fatalf("首轮应同时启用 USB 且已知设备: %+v", snap)
+	}
+	// 第一轮同时具备 udev 与 logind；断连后仅 logind 恢复（usbKnown: true -> false）。
+	first.terminate(model.NewError(model.CodeTransport, "udev断开", nil))
+	select {
+	case <-secondReady:
+	case <-time.After(time.Second):
+		t.Fatal("未进入仅 logind 的重连轮")
+	}
+	awaitSnapshot(t, s)
+	// 用真实 PrepareForSleep(false) 作为顺序屏障，确保差分循环已完全走完而无伪造移除事件。
+	logindSecond.lines <- `{"type":"signal","sender":":1.9","path":"/org/freedesktop/login1","interface":"org.freedesktop.login1.Manager","member":"PrepareForSleep","payload":{"type":"b","data":[false]}}`
+	select {
+	case e := <-out:
+		if e.Kind != model.EventResume {
+			t.Fatalf("usbKnown 单侧降级不应伪造移除事件，期望屏障 EventResume，实际: %+v", e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("重连轮未投递屏障 EventResume")
+	}
+	cancel()
+	<-done
+}
+
+func TestReconnectSessionStartedFalseToTrueWithSessionID(t *testing.T) {
+	first, second := newFakeSubscription(), newFakeSubscription()
+	var listCalls, starts atomic.Int32
+	r := fakeRunner{
+		runFn: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[len(args)-1] {
+			case "--version":
+				return []byte("systemd 258\n"), nil
+			case loginService:
+				return []byte(`{"type":"s","data":[":1.9"]}`), nil
+			case "ListSessions":
+				if listCalls.Add(1) <= 2 {
+					return []byte(`{"type":"a(susso)","data":[[]]}`), nil
+				}
+				return []byte(`{"type":"a(susso)","data":[[["c1",1000,"alice","seat0","/org/freedesktop/login1/session/c1"]]]}`), nil
+			default:
+				return nil, errors.New("未预期查询")
+			}
+		},
+		startFn: func(context.Context, string, []string, readyMode) (subscription, error) {
+			if starts.Add(1) == 1 {
+				return first, nil
+			}
+			return second, nil
+		},
+	}
+	s := NewSource(Config{BusctlPath: filepath.Join(t.TempDir(), "busctl"), SessionID: "c1"})
+	s.runner, s.platform, s.uid = r, "linux", 1000
+	s.pause = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan model.Event, 4)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, out) }()
+	snap := awaitSnapshot(t, s)
+	if snap.SessionPresent == nil || *snap.SessionPresent {
+		t.Fatalf("首轮会话应为 false: %+v", snap)
+	}
+	first.terminate(model.NewError(model.CodeTransport, "logind断开", nil))
+	select {
+	case e := <-out:
+		if e.Kind != model.EventSessionStarted || e.Attributes["session_id"] != "c1" {
+			t.Fatalf("重连 false->true 必须补发带 session_id 的 session_started: %+v", e)
+		}
+		if err := e.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("重连后未补发 session_started")
+	}
+	cancel()
+	<-done
+}
+
+func TestSnapshotWaitsBeforeFirstRunAndFailsAfterExit(t *testing.T) {
+	f := newFakeSubscription()
+	s := testSource(t, usbRunner(f, func(context.Context) ([]byte, error) { return []byte(usbDatabase), nil }))
+
+	// 首次 Run 前 Snapshot 应阻塞等待直到 ctx 超时，而不是立即返错。
+	preCtx, preCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer preCancel()
+	if _, err := s.Snapshot(preCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("首次 Run 前 Snapshot 应阻塞等待: %v", err)
+	}
+
+	// 提前挂起 Snapshot，随后启动 Run 应立即获得首轮基线。
+	snapCh := make(chan Snapshot, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		snap, err := s.Snapshot(context.Background())
+		snapCh <- snap
+		errCh <- err
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, make(chan model.Event, 2)) }()
+	if err := <-errCh; err != nil {
+		t.Fatalf("等待首次 Run 后 Snapshot 失败: %v", err)
+	}
+	if snap := <-snapCh; !snap.USBKnown || len(snap.USBDevices) != 1 {
+		t.Fatalf("首轮基线错误: %+v", snap)
+	}
+
+	// Run 结束后 Snapshot 必须立即返错（守护 source_test.go:284 契约）。
+	cancel()
+	<-done
+	if _, err := s.Snapshot(context.Background()); err == nil {
+		t.Fatal("Run 结束后 Snapshot 必须立即返错")
+	}
 }
