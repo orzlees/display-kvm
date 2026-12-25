@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -120,31 +121,48 @@ func openDirectoryDialogOptions(catalog i18n.Catalog, initialDir string) applica
 	return openDirectoryDialogOptionsForOS(catalog, initialDir, runtime.GOOS)
 }
 
+func catalogTextOr(catalog i18n.Catalog, key, fallback string) string {
+	text := catalog.Text(key, nil)
+	if text == "" || text == key {
+		return fallback
+	}
+	return text
+}
+
+func isNilWindow(w application.Window) bool {
+	if w == nil {
+		return true
+	}
+	v := reflect.ValueOf(w)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+// dialogParentForState 仅在父窗口非空（含 typed-nil 防护）、可见且未最小化时附着原生 Sheet，
+// 防止向隐藏或最小化窗口挂 Sheet 导致宿主挂死并锁死 selecting 互斥门禁。
+func dialogParentForState(w application.Window) application.Window {
+	if isNilWindow(w) || !w.IsVisible() || w.IsMinimised() {
+		return nil
+	}
+	return w
+}
+
 func openDirectoryDialogOptionsForOS(catalog i18n.Catalog, initialDir, goos string) application.OpenFileDialogOptions {
-	title := catalog.Text("host.dialog.open.log_dir.title", nil)
-	if title == "" || title == "host.dialog.open.log_dir.title" {
-		if catalog.Locale == "zh-CN" {
-			title = "选择日志目录"
-		} else {
-			title = "Choose log directory"
-		}
+	titleFallback := "Choose log directory"
+	messageFallback := "Choose a directory for DisplayKVM log files."
+	buttonFallback := "Choose"
+	if catalog.Locale == "zh-CN" {
+		titleFallback = "选择日志目录"
+		messageFallback = "选择用于保存 DisplayKVM 日志文件的目录。"
+		buttonFallback = "选择"
 	}
-	message := catalog.Text("host.dialog.open.log_dir.message", nil)
-	if message == "" || message == "host.dialog.open.log_dir.message" {
-		if catalog.Locale == "zh-CN" {
-			message = "选择用于保存 DisplayKVM 日志文件的目录。"
-		} else {
-			message = "Choose a directory for DisplayKVM log files."
-		}
-	}
-	buttonText := catalog.Text("host.dialog.open.button", nil)
-	if buttonText == "" || buttonText == "host.dialog.open.button" {
-		if catalog.Locale == "zh-CN" {
-			buttonText = "选择"
-		} else {
-			buttonText = "Choose"
-		}
-	}
+	title := catalogTextOr(catalog, "host.dialog.open.log_dir.title", titleFallback)
+	message := catalogTextOr(catalog, "host.dialog.open.log_dir.message", messageFallback)
+	buttonText := catalogTextOr(catalog, "host.dialog.open.button", buttonFallback)
 	directory := strings.TrimSpace(initialDir)
 	// Windows Common File Dialog (cfd) 与部分桌面门户会在打开前校验初始目录存在性，
 	// 仅在目录实际存在时预填，不存在则留空交由系统默认目录处理。
@@ -172,9 +190,9 @@ func saveDialogOptions(catalog i18n.Catalog, suggestedPath string) application.S
 func saveDialogOptionsForOS(catalog i18n.Catalog, suggestedPath, goos string) application.SaveFileDialogOptions {
 	directory := filepath.Dir(suggestedPath)
 	filename := filepath.Base(suggestedPath)
-	// Windows Common File Dialog (cfd) 在打开前会 os.Stat(Folder)，首次运行尚未创建
-	// 建议目录时直接报错；目录不存在或非目录时回退为空，由系统采用默认目录。
-	if goos == "windows" && directory != "" {
+	// 三端统一在打开前校验建议目录存在性（Windows cfd 及部分桌面门户会在打开前 os.Stat），
+	// 目录不存在或非目录时回退为空，由系统采用默认目录。
+	if directory != "" {
 		if info, err := os.Stat(directory); err != nil || !info.IsDir() {
 			directory = ""
 		}
@@ -182,12 +200,8 @@ func saveDialogOptionsForOS(catalog i18n.Catalog, suggestedPath, goos string) ap
 	title := catalog.Text("host.dialog.save.title", nil)
 	message := catalog.Text("host.dialog.save.message", nil)
 	if strings.HasPrefix(strings.ToLower(filename), "displaykvm-diagnostics") {
-		if diagTitle := catalog.Text("host.dialog.save_diagnostics.title", nil); diagTitle != "" && diagTitle != "host.dialog.save_diagnostics.title" {
-			title = diagTitle
-		}
-		if diagMsg := catalog.Text("host.dialog.save_diagnostics.message", nil); diagMsg != "" && diagMsg != "host.dialog.save_diagnostics.message" {
-			message = diagMsg
-		}
+		title = catalogTextOr(catalog, "host.dialog.save_diagnostics.title", title)
+		message = catalogTextOr(catalog, "host.dialog.save_diagnostics.message", message)
 	}
 	return application.SaveFileDialogOptions{
 		Title:      title,
@@ -238,7 +252,7 @@ func (b *StartupBridge) bindNative(ctx context.Context, native *application.App,
 				return
 			}
 			options := openDialogOptions(b.dialogCatalog(), kind)
-			options.Window = window
+			options.Window = dialogParentForState(window)
 			dialog = native.Dialog.OpenFileWithOptions(&options)
 		})
 		if prepareErr != nil {
@@ -261,7 +275,7 @@ func (b *StartupBridge) bindNative(ctx context.Context, native *application.App,
 			// 建议路径只用于初始化目录和文件名；选择目标本身不创建或覆盖配置，
 			// 实际写入及冲突校验仍由页面调用完整配置存储完成。
 			options := saveDialogOptions(b.dialogCatalog(), suggestedPath)
-			options.Window = window
+			options.Window = dialogParentForState(window)
 			dialog = native.Dialog.SaveFileWithOptions(&options)
 		})
 		if prepareErr != nil {
@@ -283,7 +297,7 @@ func (b *StartupBridge) bindNative(ctx context.Context, native *application.App,
 				return
 			}
 			options := openDirectoryDialogOptions(b.dialogCatalog(), initialDir)
-			options.Window = window
+			options.Window = dialogParentForState(window)
 			dialog = native.Dialog.OpenFileWithOptions(&options)
 		})
 		if prepareErr != nil {

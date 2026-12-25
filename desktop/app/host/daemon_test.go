@@ -578,3 +578,282 @@ func TestSpawnDetachedDaemonCapturesWaitErrorAndBoundedStderr(t *testing.T) {
 		t.Fatalf("spawnDetachedDaemon 未异步记录异常退出与 stderr 日志: %+v", logs.snapshot())
 	})
 }
+
+func TestDaemonLauncherResolveOrCreateSettingsPathSecurityAndFallback(t *testing.T) {
+	t.Run("档案读取非ErrNotExist错误直接阻断且不创建默认配置", func(t *testing.T) {
+		home := t.TempDir()
+		userCfg := t.TempDir()
+		corruptErr := errors.New("corrupt service profile")
+		launcher := NewDaemonLauncher(fakeProfileReader{err: corruptErr})
+		launcher.homeDir = func() (string, error) { return home, nil }
+		launcher.userConfigDir = func() (string, error) { return userCfg, nil }
+
+		_, err := launcher.ResolveOrCreateSettingsPath(context.Background(), "")
+		if !errors.Is(err, corruptErr) || model.CodeOf(err) != model.CodeInvalidConfig {
+			t.Fatalf("损坏档案必须立即阻断并返回 CodeInvalidConfig: %v", err)
+		}
+		defaultPath := filepath.Join(home, ".config", "displaykvm", "settings.json")
+		if _, statErr := os.Lstat(defaultPath); !os.IsNotExist(statErr) {
+			t.Fatalf("损坏档案阻断时严禁创建默认配置: %v", statErr)
+		}
+	})
+
+	t.Run("档案ConfigPath为相对路径_不存在_目录_软链均直接阻断", func(t *testing.T) {
+		home := t.TempDir()
+		userCfg := t.TempDir()
+		targetFile := filepath.Join(t.TempDir(), "real-settings.json")
+		if err := os.WriteFile(targetFile, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dirPath := t.TempDir()
+		symlinkPath := filepath.Join(t.TempDir(), "link-settings.json")
+		if err := os.Symlink(targetFile, symlinkPath); err != nil {
+			t.Skipf("当前环境不支持创建软链: %v", err)
+		}
+		cases := []struct {
+			name string
+			path string
+		}{
+			{name: "relative", path: "relative/settings.json"},
+			{name: "missing", path: filepath.Join(t.TempDir(), "missing.json")},
+			{name: "directory", path: dirPath},
+			{name: "symlink", path: symlinkPath},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				launcher := NewDaemonLauncher(fakeProfileReader{
+					profile: loginstart.ServiceProfile{Version: 2, ConfigPath: tc.path},
+				})
+				launcher.homeDir = func() (string, error) { return home, nil }
+				launcher.userConfigDir = func() (string, error) { return userCfg, nil }
+
+				_, err := launcher.ResolveOrCreateSettingsPath(context.Background(), "")
+				if model.CodeOf(err) != model.CodeInvalidConfig {
+					t.Fatalf("%s 场景应返回 CodeInvalidConfig，实际: %v", tc.name, err)
+				}
+				defaultPath := filepath.Join(home, ".config", "displaykvm", "settings.json")
+				if _, statErr := os.Lstat(defaultPath); !os.IsNotExist(statErr) {
+					t.Fatalf("%s 场景严禁穿透创建默认配置: %v", tc.name, statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("默认路径预置软链或目录时在写入前阻断", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config", "displaykvm")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		defaultPath := filepath.Join(cfgDir, "settings.json")
+
+		realTarget := filepath.Join(t.TempDir(), "victim.json")
+		original := []byte("original-content")
+		if err := os.WriteFile(realTarget, original, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realTarget, defaultPath); err != nil {
+			t.Skipf("当前环境不支持创建软链: %v", err)
+		}
+		launcher := NewDaemonLauncher(fakeProfileReader{err: os.ErrNotExist})
+		launcher.homeDir = func() (string, error) { return home, nil }
+
+		if _, err := launcher.ResolveOrCreateSettingsPath(context.Background(), ""); model.CodeOf(err) != model.CodeInvalidConfig {
+			t.Fatalf("默认路径为软链时必须阻断并返回 CodeInvalidConfig: %v", err)
+		}
+		got, err := os.ReadFile(realTarget)
+		if err != nil || !bytes.Equal(got, original) {
+			t.Fatalf("软链目标不得被写入或破坏: content=%q err=%v", string(got), err)
+		}
+		if err := os.Remove(defaultPath); err != nil {
+			t.Fatal(err)
+		}
+		// 悬空软链同样必须被 os.Lstat 拦截。
+		if err := os.Symlink(filepath.Join(t.TempDir(), "dangling.json"), defaultPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := launcher.ResolveOrCreateSettingsPath(context.Background(), ""); model.CodeOf(err) != model.CodeInvalidConfig {
+			t.Fatalf("默认路径为悬空软链时必须阻断并返回 CodeInvalidConfig: %v", err)
+		}
+		if err := os.Remove(defaultPath); err != nil {
+			t.Fatal(err)
+		}
+		// 目录占位同样必须被阻断。
+		if err := os.Mkdir(defaultPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := launcher.ResolveOrCreateSettingsPath(context.Background(), ""); model.CodeOf(err) != model.CodeInvalidConfig {
+			t.Fatalf("默认路径为目录时必须阻断并返回 CodeInvalidConfig: %v", err)
+		}
+	})
+
+	t.Run("homeDir失败时回退userConfigDir且双失败返回CodePermissionDenied", func(t *testing.T) {
+		userCfg := t.TempDir()
+		launcher := NewDaemonLauncher(nil)
+		launcher.homeDir = func() (string, error) { return "", errors.New("no home") }
+		launcher.userConfigDir = func() (string, error) { return userCfg, nil }
+
+		got, err := launcher.ResolveOrCreateSettingsPath(context.Background(), "")
+		if err != nil {
+			t.Fatalf("homeDir 失败时应回退 userConfigDir: %v", err)
+		}
+		want := filepath.Join(userCfg, "displaykvm", "settings.json")
+		if got != want {
+			t.Fatalf("回退路径不一致: got=%q want=%q", got, want)
+		}
+
+		launcher.userConfigDir = func() (string, error) { return "", errors.New("no config dir") }
+		if _, err := launcher.ResolveOrCreateSettingsPath(context.Background(), ""); model.CodeOf(err) != model.CodePermissionDenied {
+			t.Fatalf("homeDir 与 userConfigDir 均失败应返回 CodePermissionDenied: %v", err)
+		}
+	})
+}
+
+func TestDaemonLauncherLookPathSecurityValidation(t *testing.T) {
+	t.Run("默认校验钩子拒收真实存在的软链", func(t *testing.T) {
+		dir := t.TempDir()
+		realBin := filepath.Join(dir, "real-displaykvmd")
+		writeFakeExecutable(t, realBin)
+		linkBin := filepath.Join(dir, "displaykvmd")
+		if err := os.Symlink(realBin, linkBin); err != nil {
+			t.Skipf("当前环境不支持创建软链: %v", err)
+		}
+
+		launcher := NewDaemonLauncher(nil)
+		launcher.executable = func() (string, error) { return "", errors.New("no sibling") }
+		launcher.lookPath = func(string) (string, error) { return linkBin, nil }
+
+		if _, err := launcher.FindDaemonBinary(); model.CodeOf(err) != model.CodeBackendUnavailable {
+			t.Fatalf("默认 LookPath 校验必须拒收软链并返回 CodeBackendUnavailable: %v", err)
+		}
+	})
+
+	t.Run("可注入校验钩子拦截不合格候选", func(t *testing.T) {
+		dir := t.TempDir()
+		candidate := filepath.Join(dir, "displaykvmd")
+		writeFakeExecutable(t, candidate)
+
+		rejectErr := errors.New("unexpected buildinfo module")
+		launcher := NewDaemonLauncher(nil)
+		launcher.executable = func() (string, error) { return "", errors.New("no sibling") }
+		launcher.lookPath = func(string) (string, error) { return candidate, nil }
+		launcher.validateLookPath = func(path string) error {
+			if path != candidate {
+				t.Fatalf("校验钩子收到意外路径: %q", path)
+			}
+			return rejectErr
+		}
+
+		_, err := launcher.FindDaemonBinary()
+		if !errors.Is(err, rejectErr) || model.CodeOf(err) != model.CodeBackendUnavailable {
+			t.Fatalf("自定义校验钩子失败应拒收候选: %v", err)
+		}
+	})
+}
+
+func TestDaemonLauncherStartEarlyExitReportsBoundedStderr(t *testing.T) {
+	setup := func(t *testing.T) (*DaemonLauncher, string) {
+		t.Helper()
+		home := t.TempDir()
+		binDir := t.TempDir()
+		binName := "displaykvmd"
+		if runtime.GOOS == "windows" {
+			binName = "displaykvmd.exe"
+		}
+		daemonBin := filepath.Join(binDir, binName)
+		writeFakeExecutable(t, daemonBin)
+
+		launcher := NewDaemonLauncher(nil)
+		launcher.executable = func() (string, error) { return filepath.Join(binDir, "DisplayKVM"), nil }
+		launcher.homeDir = func() (string, error) { return home, nil }
+		launcher.pollTimeout = 5 * time.Second
+		launcher.pollBackoffs = []time.Duration{2 * time.Second}
+		return launcher, daemonBin
+	}
+
+	t.Run("子进程早退后仅复核1次Reconnect并携带受限stderr立即返回", func(t *testing.T) {
+		launcher, _ := setup(t)
+		var reconnectCalls atomic.Int32
+		reconn := &fakeReconnector{
+			onReconnect: func(int) error {
+				reconnectCalls.Add(1)
+				return errors.New("daemon offline")
+			},
+		}
+		hugeStderr := strings.Repeat("Z", daemonStderrMaxBytes+512)
+		launcher.spawnWithExit = func(_, _ string, onExit func(daemonExitEvent)) error {
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				onExit(daemonExitEvent{
+					pid:       4242,
+					err:       errors.New("exit status 2"),
+					stderr:    hugeStderr,
+					truncated: false,
+				})
+			}()
+			return nil
+		}
+
+		start := time.Now()
+		err := launcher.Start(context.Background(), reconn)
+		elapsed := time.Since(start)
+		if model.CodeOf(err) != model.CodeDaemonUnavailable {
+			t.Fatalf("早退应返回 CodeDaemonUnavailable: %v", err)
+		}
+		if elapsed > 1*time.Second {
+			t.Fatalf("早退后不应空等完整 pollTimeout: elapsed=%v", elapsed)
+		}
+		// 1 次 Start 入口探活 + 1 次早退终态复核 = 2 次。
+		if got := reconnectCalls.Load(); got != 2 {
+			t.Fatalf("早退后应仅做 1 次终态 Reconnect 复核（总计 2 次），实际=%d", got)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "已截断至 8KB") || strings.Contains(msg, hugeStderr) {
+			t.Fatalf("早退错误必须截断超长 stderr 并附截断标记: len=%d", len(msg))
+		}
+		if len(msg) > daemonStderrMaxBytes+256 {
+			t.Fatalf("早退错误总长度超出受限预期: len=%d", len(msg))
+		}
+	})
+
+	t.Run("真实子进程早退立即失败并透出stderr摘要", func(t *testing.T) {
+		launcher, _ := setup(t)
+		reconn := &fakeReconnector{failCount: 100}
+		launcher.spawnWithExit = func(binary, _ string, onExit func(daemonExitEvent)) error {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonHelperProcess$")
+			cmd.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1", "DAEMON_HELPER_MODE=exit_err")
+			return startDetachedDaemonCommand(cmd, binary, daemonStderrMaxBytes, func(pid int, waitErr error, stderr string, truncated bool) {
+				onExit(daemonExitEvent{pid: pid, err: waitErr, stderr: stderr, truncated: truncated})
+			})
+		}
+
+		start := time.Now()
+		err := launcher.Start(context.Background(), reconn)
+		elapsed := time.Since(start)
+		if model.CodeOf(err) != model.CodeDaemonUnavailable {
+			t.Fatalf("真实早退应返回 CodeDaemonUnavailable: %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("真实早退不应空等完整 pollTimeout: elapsed=%v", elapsed)
+		}
+		if !strings.Contains(err.Error(), "daemon startup boom: lock busy") {
+			t.Fatalf("早退错误应透出子进程 stderr 摘要: %v", err)
+		}
+	})
+
+	t.Run("早退但终态Reconnect成功时视为就绪返回nil", func(t *testing.T) {
+		launcher, _ := setup(t)
+		reconn := &fakeReconnector{failCount: 1}
+		launcher.spawnWithExit = func(_, _ string, onExit func(daemonExitEvent)) error {
+			go func() {
+				time.Sleep(15 * time.Millisecond)
+				onExit(daemonExitEvent{pid: 99, err: nil, stderr: ""})
+			}()
+			return nil
+		}
+
+		if err := launcher.Start(context.Background(), reconn); err != nil {
+			t.Fatalf("早退后终态 Reconnect 成功应返回 nil: %v", err)
+		}
+	})
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -35,6 +36,13 @@ type DaemonStopper interface {
 	StopDaemon(ctx context.Context) (alreadyStopped bool, err error)
 }
 
+type daemonExitEvent struct {
+	pid       int
+	err       error
+	stderr    string
+	truncated bool
+}
+
 // DaemonLauncher 负责按需定位并拉起随包（或 PATH 中）的 displaykvmd 后台进程，
 // 并在缺失配置时自动初始化合法的最小 settings.json，彻底消除用户手工命令行启动门槛。
 type DaemonLauncher struct {
@@ -44,8 +52,11 @@ type DaemonLauncher struct {
 	goos             string
 	executable       func() (string, error)
 	lookPath         func(string) (string, error)
+	validateLookPath func(string) error
 	homeDir          func() (string, error)
+	userConfigDir    func() (string, error)
 	spawn            func(binary, settingsPath string) error
+	spawnWithExit    func(binary, settingsPath string, onExit func(daemonExitEvent)) error
 	pollTimeout      time.Duration
 	pollBackoffs     []time.Duration
 	stopPollTimeout  time.Duration
@@ -57,13 +68,15 @@ type DaemonLauncher struct {
 // NewDaemonLauncher 构造随包后台启动器；profiles 允许为 nil（不支持自启或无档案时回退至默认配置路径）。
 func NewDaemonLauncher(profiles DaemonProfileReader) *DaemonLauncher {
 	return &DaemonLauncher{
-		profiles:    profiles,
-		goos:        runtime.GOOS,
-		executable:  os.Executable,
-		lookPath:    exec.LookPath,
-		homeDir:     os.UserHomeDir,
-		spawn:       spawnDetachedDaemon,
-		pollTimeout: 5 * time.Second,
+		profiles:         profiles,
+		goos:             runtime.GOOS,
+		executable:       os.Executable,
+		lookPath:         exec.LookPath,
+		validateLookPath: defaultValidateLookPath,
+		homeDir:          os.UserHomeDir,
+		userConfigDir:    os.UserConfigDir,
+		spawn:            spawnDetachedDaemon,
+		pollTimeout:      5 * time.Second,
 		pollBackoffs: []time.Duration{
 			100 * time.Millisecond,
 			150 * time.Millisecond,
@@ -120,7 +133,17 @@ func (l *DaemonLauncher) FindDaemonBinary() (string, error) {
 	if l.lookPath != nil {
 		if found, err := l.lookPath(binName); err == nil && found != "" {
 			if abs, absErr := filepath.Abs(found); absErr == nil {
-				return abs, nil
+				found = abs
+			}
+			if l.validateLookPath != nil {
+				if valErr := l.validateLookPath(found); valErr != nil {
+					slog.Warn("拒绝未通过安全校验的 PATH 候选后台程序", "binary", found, "error", valErr)
+					return "", model.NewError(
+						model.CodeBackendUnavailable,
+						fmt.Sprintf("系统 PATH 中的 %s 后台程序未通过安全校验", binName),
+						valErr,
+					)
+				}
 			}
 			return found, nil
 		}
@@ -130,6 +153,22 @@ func (l *DaemonLauncher) FindDaemonBinary() (string, error) {
 		fmt.Sprintf("未找到随包或系统 PATH 中的 %s 后台程序，请检查应用包完整性", binName),
 		os.ErrNotExist,
 	)
+}
+
+// defaultValidateLookPath 校验 PATH 回退候选路径：实际存在时拒绝符号链接与非普通文件；
+// 不存在路径保留放行以兼容无文件系统单测桩，其他 Lstat 错误一律拒收。
+func defaultValidateLookPath(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("拒绝符号链接或非普通文件 %q", path)
+	}
+	return nil
 }
 
 func (l *DaemonLauncher) isUsableExecutable(path string) bool {
@@ -142,31 +181,47 @@ func (l *DaemonLauncher) isUsableExecutable(path string) bool {
 }
 
 // ResolveOrCreateSettingsPath 按优先级确定后台完整配置文件路径：
-// 1. 已保存的登录启动服务档案中指定的 ConfigPath（且文件存在）；
-// 2. ~/.config/displaykvm/settings.json（若已存在则原样复用，绝不覆盖用户配置）；
-// 3. 自动创建 ~/.config/displaykvm（权限 0700）并写入合法的最小 settings.Document；
+// 1. 已保存的登录启动服务档案中指定的 ConfigPath（必须为绝对路径且通过 os.Lstat 普通文件校验；档案损坏或路径非法直接阻断）；
+// 2. ~/.config/displaykvm/settings.json（三端统一默认路径，仅 homeDir 失败时回退 <UserConfigDir>/displaykvm/settings.json）；
+// 3. 仅默认路径确认为 os.ErrNotExist 时自动创建目录（权限 0700）并写入合法的最小 settings.Document；
 //    macOS 下同时自动探测 displaykvmd 同目录的随包 m1ddc 并填入 Runtime.ToolPath。
 func (l *DaemonLauncher) ResolveOrCreateSettingsPath(ctx context.Context, daemonBinary string) (string, error) {
 	if l.profiles != nil {
 		profile, err := l.profiles.Profile(ctx)
-		if err == nil && profile.ConfigPath != "" && filepath.IsAbs(profile.ConfigPath) {
-			if info, statErr := os.Stat(profile.ConfigPath); statErr == nil && info.Mode().IsRegular() {
-				return profile.ConfigPath, nil
+		if err != nil {
+			// 非 os.ErrNotExist（如档案格式损坏或权限错误）直接阻断，禁止静默穿透创建空白默认配置。
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", model.NewError(model.CodeInvalidConfig, "读取登录启动服务档案失败", err)
 			}
+		} else if profile.ConfigPath != "" {
+			if !filepath.IsAbs(profile.ConfigPath) {
+				return "", model.NewError(model.CodeInvalidConfig, fmt.Sprintf("服务档案配置路径必须是绝对路径：%q", profile.ConfigPath), nil)
+			}
+			info, statErr := os.Lstat(profile.ConfigPath)
+			if statErr != nil {
+				return "", model.NewError(model.CodeInvalidConfig, fmt.Sprintf("无法访问服务档案配置文件：%q", profile.ConfigPath), statErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return "", model.NewError(model.CodeInvalidConfig, fmt.Sprintf("服务档案配置路径不是普通文件：%q", profile.ConfigPath), nil)
+			}
+			return profile.ConfigPath, nil
 		}
 	}
-	if l.homeDir == nil {
-		return "", model.NewError(model.CodePermissionDenied, "无法确定当前用户主目录", nil)
+	defaultPath, err := l.defaultSettingsPath()
+	if err != nil {
+		return "", err
 	}
-	home, err := l.homeDir()
-	if err != nil || home == "" {
-		return "", model.NewError(model.CodePermissionDenied, "无法确定当前用户主目录", err)
-	}
-	configDir := filepath.Join(home, ".config", "displaykvm")
-	defaultPath := filepath.Join(configDir, "settings.json")
-	if info, statErr := os.Stat(defaultPath); statErr == nil && info.Mode().IsRegular() {
+	info, statErr := os.Lstat(defaultPath)
+	if statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", model.NewError(model.CodeInvalidConfig, fmt.Sprintf("默认配置路径不是普通文件：%q", defaultPath), nil)
+		}
 		return defaultPath, nil
 	}
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return "", model.NewError(model.CodePermissionDenied, fmt.Sprintf("检查默认配置文件状态失败：%q", defaultPath), statErr)
+	}
+	configDir := filepath.Dir(defaultPath)
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		return "", model.NewError(model.CodePermissionDenied, "创建默认配置目录失败", err)
 	}
@@ -184,6 +239,25 @@ func (l *DaemonLauncher) ResolveOrCreateSettingsPath(ctx context.Context, daemon
 		return "", err
 	}
 	return defaultPath, nil
+}
+
+func (l *DaemonLauncher) defaultSettingsPath() (string, error) {
+	// 与 desktop/api/settings_profile.go 保持三端统一 ~/.config/displaykvm/settings.json，
+	// 仅在无法解析用户主目录时回退至 os.UserConfigDir()。
+	if l.homeDir != nil {
+		if home, err := l.homeDir(); err == nil && home != "" {
+			return filepath.Join(home, ".config", "displaykvm", "settings.json"), nil
+		}
+	}
+	userCfgDir := l.userConfigDir
+	if userCfgDir == nil {
+		userCfgDir = os.UserConfigDir
+	}
+	cfgDir, err := userCfgDir()
+	if err != nil || cfgDir == "" {
+		return "", model.NewError(model.CodePermissionDenied, "无法确定当前用户默认配置目录", err)
+	}
+	return filepath.Join(cfgDir, "displaykvm", "settings.json"), nil
 }
 
 // detectSiblingM1DDC 在 displaykvmd 同目录探测普通可执行文件 m1ddc（拒绝符号链接，与 controltools 契约保持一致）。
@@ -241,7 +315,14 @@ func (l *DaemonLauncher) Start(ctx context.Context, service DaemonReconnector) e
 		return err
 	}
 	slog.Info("按需拉起随包 displaykvmd 后台进程", "binary", binaryPath, "settings_path", settingsPath)
-	if err := l.spawn(binaryPath, settingsPath); err != nil {
+	exitCh := make(chan daemonExitEvent, 1)
+	notifyExit := func(ev daemonExitEvent) {
+		select {
+		case exitCh <- ev:
+		default:
+		}
+	}
+	if err := l.invokeSpawn(binaryPath, settingsPath, notifyExit); err != nil {
 		slog.Warn("启动随包 displaykvmd 后台进程失败", "binary", binaryPath, "settings_path", settingsPath, "error", err)
 		return model.NewError(model.CodeBackendUnavailable, "启动 displaykvmd 后台进程失败", err)
 	}
@@ -252,6 +333,7 @@ func (l *DaemonLauncher) Start(ctx context.Context, service DaemonReconnector) e
 	}
 	deadline := time.Now().Add(timeout)
 	var lastErr error
+	var lastExit *daemonExitEvent
 	attempt := 0
 	for {
 		delay := l.backoffForAttempt(attempt)
@@ -264,11 +346,17 @@ func (l *DaemonLauncher) Start(ctx context.Context, service DaemonReconnector) e
 			delay = remaining
 		}
 		timer := time.NewTimer(delay)
+		var earlyExit *daemonExitEvent
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			slog.Debug("等待后台就绪已取消", "attempts", attempt, "error", ctx.Err())
 			return model.NewError(model.CodeCanceled, "等待后台就绪已取消", ctx.Err())
+		case ev := <-exitCh:
+			timer.Stop()
+			evCopy := ev
+			earlyExit = &evCopy
+			lastExit = &evCopy
 		case <-timer.C:
 		}
 		if err := service.Reconnect(ctx); err == nil {
@@ -277,6 +365,27 @@ func (l *DaemonLauncher) Start(ctx context.Context, service DaemonReconnector) e
 		} else {
 			lastErr = err
 		}
+		if earlyExit == nil {
+			select {
+			case ev := <-exitCh:
+				evCopy := ev
+				earlyExit = &evCopy
+				lastExit = &evCopy
+			default:
+			}
+		}
+		if earlyExit != nil {
+			slog.Warn("随包 displaykvmd 后台进程在就绪前退出",
+				"binary", binaryPath,
+				"pid", earlyExit.pid,
+				"attempts", attempt,
+				"exit_error", earlyExit.err,
+				"stderr", earlyExit.stderr,
+				"stderr_truncated", earlyExit.truncated,
+				"reconnect_error", lastErr,
+			)
+			return formatDaemonEarlyExitError(*earlyExit, lastErr)
+		}
 		if !time.Now().Before(deadline) {
 			break
 		}
@@ -284,8 +393,71 @@ func (l *DaemonLauncher) Start(ctx context.Context, service DaemonReconnector) e
 	if lastErr == nil {
 		lastErr = errors.New("reconnect timed out")
 	}
+	if lastExit == nil {
+		select {
+		case ev := <-exitCh:
+			evCopy := ev
+			lastExit = &evCopy
+		default:
+		}
+	}
+	if lastExit != nil {
+		slog.Warn("已拉起 displaykvmd 后台但等待连接超时（进程已退出）",
+			"binary", binaryPath,
+			"pid", lastExit.pid,
+			"attempts", attempt,
+			"exit_error", lastExit.err,
+			"stderr", lastExit.stderr,
+			"stderr_truncated", lastExit.truncated,
+			"error", lastErr,
+		)
+		return formatDaemonEarlyExitError(*lastExit, lastErr)
+	}
 	slog.Warn("已拉起 displaykvmd 后台但等待连接超时", "binary", binaryPath, "attempts", attempt, "error", lastErr)
 	return model.NewError(model.CodeDaemonUnavailable, "已拉起 displaykvmd 后台但等待连接超时，请稍后重试或检查诊断", lastErr)
+}
+
+func (l *DaemonLauncher) invokeSpawn(binary, settingsPath string, onExit func(daemonExitEvent)) error {
+	if l.spawnWithExit != nil {
+		return l.spawnWithExit(binary, settingsPath, onExit)
+	}
+	if l.spawn == nil {
+		return errors.New("未配置后台进程启动器")
+	}
+	// 默认 spawn 未被单测覆写时启用子进程退出通知，保证 Start 在早退时携带受限 stderr 立即返回。
+	if reflect.ValueOf(l.spawn).Pointer() == reflect.ValueOf(spawnDetachedDaemon).Pointer() {
+		return spawnDetachedDaemonWithExit(binary, settingsPath, onExit)
+	}
+	return l.spawn(binary, settingsPath)
+}
+
+func formatDaemonEarlyExitError(ev daemonExitEvent, reconnectErr error) error {
+	stderr := strings.TrimSpace(ev.stderr)
+	truncated := ev.truncated
+	if len(stderr) > daemonStderrMaxBytes {
+		stderr = strings.TrimSpace(stderr[:daemonStderrMaxBytes])
+		truncated = true
+	}
+	cause := ev.err
+	if cause == nil {
+		cause = reconnectErr
+	} else if reconnectErr != nil {
+		cause = errors.Join(ev.err, reconnectErr)
+	}
+	msg := "displaykvmd 后台进程启动后提前退出"
+	if ev.err != nil {
+		msg = fmt.Sprintf("displaykvmd 后台进程启动后提前退出（%v）", ev.err)
+	}
+	if stderr != "" {
+		suffix := ""
+		if truncated {
+			suffix = "（stderr 已截断至 8KB）"
+		}
+		msg = fmt.Sprintf("%s：%s%s", msg, stderr, suffix)
+	} else {
+		msg = fmt.Sprintf("%s，请稍后重试或检查诊断", msg)
+	}
+	return model.NewError(model.CodeDaemonUnavailable, msg, cause)
 }
 
 func (l *DaemonLauncher) backoffForAttempt(attempt int) time.Duration {
@@ -442,8 +614,23 @@ func (b *boundedStderrBuffer) Snapshot() (string, bool) {
 }
 
 func spawnDetachedDaemon(binary, settingsPath string) error {
+	return spawnDetachedDaemonWithExit(binary, settingsPath, nil)
+}
+
+func spawnDetachedDaemonWithExit(binary, settingsPath string, onExit func(daemonExitEvent)) error {
 	cmd := exec.Command(binary, "-settings", settingsPath)
-	return startDetachedDaemonCommand(cmd, binary, daemonStderrMaxBytes, nil)
+	var callback func(pid int, waitErr error, stderr string, truncated bool)
+	if onExit != nil {
+		callback = func(pid int, waitErr error, stderr string, truncated bool) {
+			onExit(daemonExitEvent{
+				pid:       pid,
+				err:       waitErr,
+				stderr:    stderr,
+				truncated: truncated,
+			})
+		}
+	}
+	return startDetachedDaemonCommand(cmd, binary, daemonStderrMaxBytes, callback)
 }
 
 func startDetachedDaemonCommand(cmd *exec.Cmd, binary string, stderrLimit int, onWaitDone func(pid int, waitErr error, stderr string, truncated bool)) error {

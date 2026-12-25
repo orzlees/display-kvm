@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/orzlee/displayKvm/desktop/i18n"
+	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 func TestStartupBridgeRejectsUnknownFieldAndUnboundHost(t *testing.T) {
@@ -383,13 +384,21 @@ func TestCrossPlatformDialogFiltersAndWindowsDirectoryFallback(t *testing.T) {
 	}
 
 	darwinMissing := saveDialogOptionsForOS(catalog, filepath.Join(missingDir, "settings.json"), "darwin")
-	if darwinMissing.Directory != missingDir || len(darwinMissing.Filters) != 1 || darwinMissing.Filters[0].Pattern != "*.json" {
+	if darwinMissing.Directory != "" || len(darwinMissing.Filters) != 1 || darwinMissing.Filters[0].Pattern != "*.json" {
 		t.Fatalf("macOS 保存面板选项不符合预期：%+v", darwinMissing)
+	}
+	darwinExisting := saveDialogOptionsForOS(catalog, filepath.Join(existingDir, "settings.json"), "darwin")
+	if darwinExisting.Directory != existingDir {
+		t.Fatalf("macOS 已存在目录必须保留：%+v", darwinExisting)
 	}
 
 	linuxMissing := saveDialogOptionsForOS(catalog, filepath.Join(missingDir, "settings.json"), "linux")
-	if linuxMissing.Directory != missingDir || len(linuxMissing.Filters) < 1 || linuxMissing.Filters[0].Pattern != "*.json" {
+	if linuxMissing.Directory != "" || len(linuxMissing.Filters) < 1 || linuxMissing.Filters[0].Pattern != "*.json" {
 		t.Fatalf("Linux 保存面板选项不符合预期：%+v", linuxMissing)
+	}
+	linuxExisting := saveDialogOptionsForOS(catalog, filepath.Join(existingDir, "settings.json"), "linux")
+	if linuxExisting.Directory != existingDir {
+		t.Fatalf("Linux 已存在目录必须保留：%+v", linuxExisting)
 	}
 }
 
@@ -484,5 +493,66 @@ func TestOpenDialogOptionsUsesUnifiedConfigDirWhenPresent(t *testing.T) {
 		if openTool.Directory != "" {
 			t.Fatalf("%s 打开工具面板不应使用配置目录：%q", goos, openTool.Directory)
 		}
+	}
+}
+
+type fakeDialogWindow struct {
+	application.Window
+	visible   bool
+	minimised bool
+}
+
+func (w *fakeDialogWindow) IsVisible() bool   { return w.visible }
+func (w *fakeDialogWindow) IsMinimised() bool { return w.minimised }
+
+func TestDialogParentForState(t *testing.T) {
+	if got := dialogParentForState(nil); got != nil {
+		t.Fatalf("nil 窗口必须返回 nil，实际=%v", got)
+	}
+	var typedNil *fakeDialogWindow
+	if got := dialogParentForState(typedNil); got != nil {
+		t.Fatalf("typed-nil 窗口必须返回 nil，实际=%v", got)
+	}
+
+	cases := []struct {
+		name      string
+		visible   bool
+		minimised bool
+		wantSelf  bool
+	}{
+		{name: "hidden", visible: false, minimised: false, wantSelf: false},
+		{name: "minimised", visible: true, minimised: true, wantSelf: false},
+		{name: "hidden_and_minimised", visible: false, minimised: true, wantSelf: false},
+		{name: "visible_and_restored", visible: true, minimised: false, wantSelf: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			win := &fakeDialogWindow{visible: tc.visible, minimised: tc.minimised}
+			got := dialogParentForState(win)
+			if tc.wantSelf && got != win {
+				t.Fatalf("可见且未最小化窗口应返回原窗口，实际=%v", got)
+			}
+			if !tc.wantSelf && got != nil {
+				t.Fatalf("%s 窗口应返回 nil，实际=%v", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestCatalogTextOr(t *testing.T) {
+	language, err := i18n.New("zh-CN", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := language.Snapshot()
+	if got := catalogTextOr(catalog, "non.existent.dialog.key", "默认文案"); got != "默认文案" {
+		t.Fatalf("缺失词条应返回回退文案，实际=%q", got)
+	}
+	if got := catalogTextOr(i18n.Catalog{}, "host.dialog.open.button", "回退按钮"); got != "回退按钮" {
+		t.Fatalf("空词典应返回回退文案，实际=%q", got)
+	}
+	want := catalog.Text("host.dialog.open.button", nil)
+	if got := catalogTextOr(catalog, "host.dialog.open.button", "回退按钮"); got != want {
+		t.Fatalf("已存在词条应返回词典文案 %q，实际=%q", want, got)
 	}
 }
