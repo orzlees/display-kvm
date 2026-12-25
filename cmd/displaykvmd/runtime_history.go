@@ -93,22 +93,28 @@ func (m *runtimeManager) handleHistoryList(request model.ManagementRequest, resp
 	if len(request.Data) != 0 || request.SessionID != "" || request.CommitID != "" || request.Confirmed {
 		return response, managementError("data", "查询配置历史列表不接受负载或会话参数")
 	}
+	// 全程在 settingsMu 锁内读取 settingsSnapshot 与 HistoryStore 列表，
+	// 防止并发日志热更新或历史步数调整导致 maxSteps 与 Items 视图撕裂；本路径绝不反向获取 m.mu。
 	m.settingsMu.Lock()
 	settingsPath := m.settingsSnapshot.Path
 	maxSteps := m.settingsSnapshot.Document.EffectiveHistoryMaxSteps()
 	store := m.historyStore
-	m.settingsMu.Unlock()
-
 	items := []model.ManagementHistoryEntry{}
+	var listErr error
 	if store != nil && settingsPath != "" {
 		entries, err := store.List(settingsPath)
 		if err != nil {
-			slog.Warn("读取后台配置历史列表失败", "path", settingsPath, "error", ipc.PublicError(err))
-			return response, err
+			listErr = err
+		} else {
+			for _, entry := range entries {
+				items = append(items, toModelHistoryEntry(entry))
+			}
 		}
-		for _, entry := range entries {
-			items = append(items, toModelHistoryEntry(entry))
-		}
+	}
+	m.settingsMu.Unlock()
+	if listErr != nil {
+		slog.Warn("读取后台配置历史列表失败", "path", settingsPath, "error", ipc.PublicError(listErr))
+		return response, listErr
 	}
 	payload := model.ManagementHistoryListResponse{
 		MaxSteps:     maxSteps,
@@ -171,6 +177,65 @@ func (m *runtimeManager) handleHistorySetConfig(ctx context.Context, request mod
 	return response, err
 }
 
+// loadRollbackCandidate 在释放 m.mu 后全程持有 settingsMu 执行历史快照读取、
+// 完整文档与运行工具校验、DocumentEqual 比对及撤销幂等消费，避免与并发日志/配置写入竞态误删栈顶快照。
+// 本函数严格仅持 settingsMu，绝不反向获取 m.mu。
+func (m *runtimeManager) loadRollbackCandidate(ctx context.Context, isUndo bool, snapshotID string) (settings.HistorySnapshot, settings.Document, bool, error) {
+	m.settingsMu.Lock()
+	defer m.settingsMu.Unlock()
+
+	settingsPath := m.settingsSnapshot.Path
+	currentDoc := m.settingsSnapshot.Document
+	hasSave := m.saveSettings != nil
+	store := m.historyStore
+	if !hasSave || settingsPath == "" || store == nil {
+		return settings.HistorySnapshot{}, settings.Document{}, false, model.NewError(model.CodeBackendUnavailable, "后台未绑定可写完整配置存储或历史仓库，无法回退配置", nil)
+	}
+
+	var (
+		snap settings.HistorySnapshot
+		err  error
+	)
+	if isUndo {
+		snap, err = store.Latest(settingsPath)
+	} else {
+		snap, err = store.Load(settingsPath, snapshotID)
+	}
+	if err != nil {
+		return settings.HistorySnapshot{}, settings.Document{}, false, err
+	}
+	if err := snap.Document.Validate(); err != nil {
+		return settings.HistorySnapshot{}, settings.Document{}, false, err
+	}
+	if m.opts.toolResolver != (controltools.Resolver{}) {
+		resolved, resErr := snap.Document.ValidateForService(m.opts.toolResolver)
+		if resErr != nil {
+			return settings.HistorySnapshot{}, settings.Document{}, false, resErr
+		}
+		activeRuntime := controltools.Paths{
+			ToolPath:    m.opts.toolPath,
+			BusctlPath:  m.opts.busctlPath,
+			UdevadmPath: m.opts.udevadmPath,
+		}
+		if resolved != activeRuntime {
+			return settings.HistorySnapshot{}, settings.Document{}, false, model.NewError(model.CodeInvalidConfig, "目标历史快照的运行工具路径与当前运行中的后台不一致，请停止后台后离线回退或重启后台", nil)
+		}
+	}
+
+	same, err := settings.DocumentEqual(currentDoc, snap.Document)
+	if err != nil {
+		return settings.HistorySnapshot{}, settings.Document{}, false, err
+	}
+	if same && isUndo {
+		// 撤销遇到与当前磁盘完全一致的栈顶快照时仍消费该条目，防止连续撤销停滞或死循环；
+		// 指定回退遇到完全一致内容时幂等返回 changed=false，不产生冗余快照。
+		if delErr := store.Delete(ctx, settingsPath, snap.Entry.ID); delErr != nil {
+			slog.Warn("撤销幂等消费栈顶快照失败", "snapshot_id", snap.Entry.ID, "error", ipc.PublicError(delErr))
+		}
+	}
+	return snap, currentDoc, same, nil
+}
+
 // handleHistoryRollbackLocked 在持有 m.mu 且未登记 m.operations 时受理 history_undo / history_restore，
 // 复用 applyCommit 唯一换代通道执行排空、原子落盘、日志热切与新运行代启动，避免在 Handler 内阻塞导致 Drain 死锁。
 func (m *runtimeManager) handleHistoryRollbackLocked(
@@ -216,60 +281,12 @@ func (m *runtimeManager) handleHistoryRollbackLocked(
 		}
 	}()
 
-	m.settingsMu.Lock()
-	settingsPath := m.settingsSnapshot.Path
-	currentDoc := m.settingsSnapshot.Document
-	hasSave := m.saveSettings != nil
-	store := m.historyStore
-	m.settingsMu.Unlock()
-
-	if !hasSave || settingsPath == "" || store == nil {
-		return response, model.NewError(model.CodeBackendUnavailable, "后台未绑定可写完整配置存储或历史仓库，无法回退配置", nil)
-	}
-
-	var (
-		snap settings.HistorySnapshot
-		err  error
-	)
-	if isUndo {
-		snap, err = store.Latest(settingsPath)
-	} else {
-		snap, err = store.Load(settingsPath, snapshotID)
-	}
-	if err != nil {
-		return response, err
-	}
-	if err := snap.Document.Validate(); err != nil {
-		return response, err
-	}
-	if m.opts.toolResolver != (controltools.Resolver{}) {
-		resolved, resErr := snap.Document.ValidateForService(m.opts.toolResolver)
-		if resErr != nil {
-			return response, resErr
-		}
-		activeRuntime := controltools.Paths{
-			ToolPath:    m.opts.toolPath,
-			BusctlPath:  m.opts.busctlPath,
-			UdevadmPath: m.opts.udevadmPath,
-		}
-		if resolved != activeRuntime {
-			return response, model.NewError(model.CodeInvalidConfig, "目标历史快照的运行工具路径与当前运行中的后台不一致，请停止后台后离线回退或重启后台", nil)
-		}
-	}
-
-	same, err := settings.DocumentEqual(currentDoc, snap.Document)
+	snap, currentDoc, same, err := m.loadRollbackCandidate(ctx, isUndo, snapshotID)
 	if err != nil {
 		return response, err
 	}
 	modelEntry := toModelHistoryEntry(snap.Entry)
 	if same {
-		// 撤销遇到与当前磁盘完全一致的栈顶快照时仍消费该条目，防止连续撤销停滞或死循环；
-		// 指定回退遇到完全一致内容时幂等返回 changed=false，不产生冗余快照。
-		if isUndo {
-			if delErr := store.Delete(ctx, settingsPath, snap.Entry.ID); delErr != nil {
-				slog.Warn("撤销幂等消费栈顶快照失败", "snapshot_id", snap.Entry.ID, "error", ipc.PublicError(delErr))
-			}
-		}
 		result := model.ManagementHistoryActionResult{
 			Action:           request.Action,
 			Changed:          false,
@@ -309,6 +326,7 @@ func (m *runtimeManager) handleHistoryRollbackLocked(
 		m.mu.Unlock()
 		return response, model.NewError(model.CodeBackendUnavailable, "运行代正在关停或已更换，请重新连接后重试", nil)
 	}
+	m.pruneCommitsLocked(time.Now())
 	if len(m.commits) >= 256 {
 		m.mu.Unlock()
 		return response, managementError("commit_id", "本进程提交记录已达256个上限")
@@ -342,7 +360,9 @@ func (m *runtimeManager) handleHistoryRollbackLocked(
 	return response, nil
 }
 
-// persistHistoryRollback 在 applyCommit 的唯一主循环内执行配置历史回退的原子落盘、日志热切换与历史索引更新。
+// persistHistoryRollback 在 applyCommit 的唯一主循环内执行配置历史回退的原子落盘与日志热切换；
+// 撤销消费 Delete 与步数裁剪 Prune 统一延迟到新运行代启动与发布全部成功后由 finalizeHistoryRollback 执行，
+// 防止后续启动/发布失败时提前丢失栈顶快照或触发双重误裁。
 func (m *runtimeManager) persistHistoryRollback(ctx context.Context, commit *managedCommit) persistenceResult {
 	m.settingsMu.Lock()
 	defer m.settingsMu.Unlock()
@@ -360,14 +380,14 @@ func (m *runtimeManager) persistHistoryRollback(ctx context.Context, commit *man
 
 	// 若目标文档的日志策略有变化，先验证并热切后台日志管理器；保存失败时立即回滚旧日志参数。
 	var (
-		prevLogCfg logging.Config
+		prevLogCfg  logging.Config
 		logSwitched bool
 	)
 	if m.logManager != nil && beforeDoc.Logging.Effective() != targetDoc.Logging.Effective() {
 		prevLogCfg = m.logManager.Config()
 		if err := m.logManager.Reconfigure(targetDoc.Logging.ToLoggingConfig("displaykvmd")); err != nil {
 			m.rollbackPreSaveSnapshotLocked(ctx, backupID)
-			return persistenceResult{saved: known(false), err: model.NewError(model.CodeIO, "回退切换后台日志目录或参数失败", err)}
+			return persistenceResult{saved: known(false), err: classifyLoggingError("回退切换后台日志目录或参数失败", err)}
 		}
 		logSwitched = true
 	}
@@ -384,17 +404,6 @@ func (m *runtimeManager) persistHistoryRollback(ctx context.Context, commit *man
 	}
 	m.settingsSnapshot = *result.Snapshot
 
-	if m.historyStore != nil && m.settingsSnapshot.Path != "" {
-		if commit.isUndo && commit.historyEntry != nil {
-			if delErr := m.historyStore.Delete(ctx, m.settingsSnapshot.Path, commit.historyEntry.ID); delErr != nil {
-				slog.Warn("撤销配置成功后消费历史条目失败", "snapshot_id", commit.historyEntry.ID, "error", ipc.PublicError(delErr))
-			}
-		}
-		if _, pruneErr := m.historyStore.Prune(ctx, m.settingsSnapshot.Path, targetDoc.EffectiveHistoryMaxSteps()); pruneErr != nil {
-			slog.Warn("回退配置后按目标保留步数裁剪历史失败", "max_steps", targetDoc.EffectiveHistoryMaxSteps(), "error", ipc.PublicError(pruneErr))
-		}
-	}
-
 	snapshotID := ""
 	if commit.historyEntry != nil {
 		snapshotID = commit.historyEntry.ID
@@ -406,4 +415,36 @@ func (m *runtimeManager) persistHistoryRollback(ctx context.Context, commit *man
 		"max_steps", targetDoc.EffectiveHistoryMaxSteps(),
 	)
 	return persistenceResult{saved: result.Saved, err: nil}
+}
+
+// finalizeHistoryRollback 在 startRound 与 PublishRuntime 均成功且生效校验通过后，
+// 于 m.mu 锁外、settingsMu 锁内先消费撤销条目再按目标保留步数裁剪，保证原子性与锁序安全。
+func (m *runtimeManager) finalizeHistoryRollback(ctx context.Context, commit *managedCommit) {
+	if commit == nil || (commit.status.Kind != model.ManagementHistoryUndo && commit.status.Kind != model.ManagementHistoryRestore) {
+		return
+	}
+	if commit.doc == nil {
+		return
+	}
+	maxSteps := commit.doc.EffectiveHistoryMaxSteps()
+	isUndo := commit.isUndo
+	var entryID string
+	if commit.historyEntry != nil {
+		entryID = commit.historyEntry.ID
+	}
+
+	m.settingsMu.Lock()
+	defer m.settingsMu.Unlock()
+	if m.historyStore == nil || m.settingsSnapshot.Path == "" {
+		return
+	}
+	settingsPath := m.settingsSnapshot.Path
+	if isUndo && entryID != "" {
+		if delErr := m.historyStore.Delete(ctx, settingsPath, entryID); delErr != nil {
+			slog.Warn("撤销配置成功后消费历史条目失败", "snapshot_id", entryID, "error", ipc.PublicError(delErr))
+		}
+	}
+	if _, pruneErr := m.historyStore.Prune(ctx, settingsPath, maxSteps); pruneErr != nil {
+		slog.Warn("回退配置后按目标保留步数裁剪历史失败", "max_steps", maxSteps, "error", ipc.PublicError(pruneErr))
+	}
 }

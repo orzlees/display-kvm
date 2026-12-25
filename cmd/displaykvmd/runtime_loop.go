@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"reflect"
+	"time"
 
 	"github.com/orzlee/displayKvm/internal/automation"
 	"github.com/orzlee/displayKvm/internal/config"
@@ -148,7 +149,13 @@ func (m *runtimeManager) applyCommit(ctx context.Context, round *runtimeRound, r
 			"error", ipc.PublicError(drainErr),
 		)
 		m.finishCommit(commit, model.CommitFailed, known(false), known(false), "", drainErr)
+		now := time.Now()
 		m.mu.Lock()
+		commit.expires = now.Add(managementLifetime)
+		commit.releasePayloadsLocked()
+		for _, other := range m.commits {
+			m.expireCommit(other)
+		}
 		m.applying = false
 		m.mu.Unlock()
 		return round, nil
@@ -160,7 +167,14 @@ func (m *runtimeManager) applyCommit(ctx context.Context, round *runtimeRound, r
 	m.reloadDone = reloadDone
 	m.mu.Unlock()
 	releaseReload := func() {
+		now := time.Now()
 		m.mu.Lock()
+		commit.expires = now.Add(managementLifetime)
+		commit.releasePayloadsLocked()
+		for _, other := range m.commits {
+			m.expireCommit(other)
+		}
+		m.applying = false
 		if m.reloadDone == reloadDone {
 			m.reloadDone = nil
 			close(reloadDone)
@@ -168,10 +182,18 @@ func (m *runtimeManager) applyCommit(ctx context.Context, round *runtimeRound, r
 		m.mu.Unlock()
 	}
 
+	// 物理恢复期（closeRound 至 round.done/previewWG/operations 全部完成前）保持 m.current == round，
+	// 守护活动预览恢复归属不变量；全部等待完成后、releaseReload 之前置空 m.current，
+	// 防止后续换代失败唤醒 dispatch 时将新请求路由到已关闭的旧运行代。
 	m.closeRound(round)
 	stopErr := <-round.done
 	round.previewWG.Wait()
 	m.operations.Wait()
+	m.mu.Lock()
+	if m.current == round {
+		m.current = nil
+	}
+	m.mu.Unlock()
 	if stopErr != nil && stopErr != context.Canceled {
 		slog.Error("热重载关闭旧运行代失败", "commit_id", commit.status.ID, "generation", round.generation, "error", ipc.PublicError(stopErr))
 		m.finishCommit(commit, model.CommitFailed, known(false), known(false), "", stopErr)
@@ -240,13 +262,30 @@ func (m *runtimeManager) applyCommit(ctx context.Context, round *runtimeRound, r
 	default:
 		matches = reflect.DeepEqual(nextCfg, commit.cfg)
 	}
+	shouldFinalizeHistory := false
 	if matches {
 		commit.status.Effective, commit.status.EffectiveGeneration = known(true), newRound.generation
 		if commit.status.Saved != nil && *commit.status.Saved {
 			commit.status.Phase = model.CommitApplied
+			shouldFinalizeHistory = commit.status.Kind == model.ManagementHistoryUndo || commit.status.Kind == model.ManagementHistoryRestore
 		}
 	} else {
 		commit.status.Effective, commit.status.EffectiveGeneration = known(false), ""
+	}
+	m.mu.Unlock()
+
+	// 先在 m.mu 锁外完成历史撤销消费与步数裁剪（避免 commit.doc 提前置空跳过收尾，并严守 settingsMu 锁序），
+	// 再于 m.mu 锁内释放提交载荷、失效旧代草稿并关闭 reloadDone 屏障。
+	if shouldFinalizeHistory {
+		m.finalizeHistoryRollback(ctx, commit)
+	}
+
+	now := time.Now()
+	m.mu.Lock()
+	commit.expires = now.Add(managementLifetime)
+	commit.releasePayloadsLocked()
+	for _, other := range m.commits {
+		m.expireCommit(other)
 	}
 	m.applying = false
 	for id, session := range m.sessions {

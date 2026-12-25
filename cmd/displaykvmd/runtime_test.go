@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/automation"
+	"github.com/orzlee/displayKvm/internal/cli"
 	"github.com/orzlee/displayKvm/internal/client"
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/controltools"
@@ -239,9 +240,6 @@ func TestSchedulesContract(t *testing.T) {
 			generation = response.Generation
 			return true
 		})
-		m.mu.Lock()
-		old := m.current
-		m.mu.Unlock()
 		id, err := client.NewCommitID(generation)
 		if err != nil {
 			t.Fatal(err)
@@ -265,8 +263,8 @@ func TestSchedulesContract(t *testing.T) {
 		current := m.current
 		status := m.commits[id].status
 		m.mu.Unlock()
-		if current != old || status.Phase != model.CommitUnknown || status.Saved != nil || status.Effective == nil || *status.Effective {
-			t.Fatalf("重用了旧输入或伪造恢复证据: %+v", status)
+		if current != nil || status.Phase != model.CommitUnknown || status.Saved != nil || status.Effective == nil || *status.Effective {
+			t.Fatalf("未清空失效运行代或伪造恢复证据: current=%v status=%+v", current, status)
 		}
 	})
 	t.Run("无引擎首个日程空列表全部停用", func(t *testing.T) {
@@ -1444,4 +1442,557 @@ func TestManagementShutdownGracefulNoDeadlockAndRejectsWhileApplying(t *testing.
 			t.Fatalf("已在关闭中时 shutdown 应幂等返回当前运行代: resp=%+v err=%v", resp, err)
 		}
 	})
+}
+
+func TestCLIRunApplyAgainstRealRuntimeManager(t *testing.T) {
+	m, cfg, rules, root, _ := managementFixture(t)
+	_, snapshot := managementStart(t, m, cfg, rules, root)
+
+	type cliCommitEnvelope struct {
+		Version int          `json:"version"`
+		Command string       `json:"command"`
+		OK      bool         `json:"ok"`
+		Error   *model.Error `json:"error"`
+		Data    struct {
+			CommitID model.RequestID          `json:"commit_id"`
+			Response model.ManagementResponse `json:"response"`
+		} `json:"data"`
+	}
+	runJSON := func(args ...string) (int, cliCommitEnvelope) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		fullArgs := append([]string{"--json", "--config-dir", root}, args...)
+		code := cli.Run(context.Background(), fullArgs, cli.Options{Stdout: &stdout, Stderr: &stderr})
+		var env cliCommitEnvelope
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatalf("解码 CLI JSON 输出失败: args=%v code=%d stdout=%q stderr=%q err=%v", args, code, stdout.String(), stderr.String(), err)
+		}
+		return code, env
+	}
+
+	// 1. rules prepare + apply --confirm --json
+	rulesFile := filepath.Join(root, "cli-rules.json")
+	newRules := []automation.Rule{
+		{ID: "cli-rule-1", Enabled: true, When: automation.Condition{Kind: model.EventCustom, Name: "cli-ev"}, Action: model.SwitchRequest{TargetID: "work"}},
+	}
+	encodedRules, err := encodeRules(cfg, newRules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rulesFile, encodedRules, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, prepRules := runJSON("rules", "prepare", "--file", rulesFile, "--generation", string(snapshot.Generation))
+	if code != cli.ExitOK || !prepRules.OK || prepRules.Data.CommitID == "" {
+		t.Fatalf("CLI rules prepare 失败: code=%d env=%+v", code, prepRules)
+	}
+	code, applyRules := runJSON("rules", "apply", "--generation", string(snapshot.Generation), "--commit", string(prepRules.Data.CommitID), "--confirm")
+	if code != cli.ExitOK || !applyRules.OK || applyRules.Data.Response.Commit == nil ||
+		applyRules.Data.Response.Commit.Phase != model.CommitApplied ||
+		applyRules.Data.Response.Commit.EffectiveGeneration == "" ||
+		applyRules.Data.Response.Commit.EffectiveGeneration == snapshot.Generation {
+		t.Fatalf("CLI rules apply 异步收敛失败: code=%d env=%+v", code, applyRules)
+	}
+	genAfterRules := applyRules.Data.Response.Commit.EffectiveGeneration
+
+	// 2. schedules prepare + apply --confirm --json
+	schedulesFile := filepath.Join(root, "cli-schedules.json")
+	if err := os.WriteFile(schedulesFile, []byte(`{"version":1,"schedules":[{"id":"cli-sched-1","enabled":false,"time":"08:30","timezone":"UTC"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, prepSched := runJSON("schedules", "prepare", "--file", schedulesFile, "--generation", string(genAfterRules))
+	if code != cli.ExitOK || !prepSched.OK || prepSched.Data.CommitID == "" {
+		t.Fatalf("CLI schedules prepare 失败: code=%d env=%+v", code, prepSched)
+	}
+	code, applySched := runJSON("schedules", "apply", "--generation", string(genAfterRules), "--commit", string(prepSched.Data.CommitID), "--confirm")
+	if code != cli.ExitOK || !applySched.OK || applySched.Data.Response.Commit == nil ||
+		applySched.Data.Response.Commit.Phase != model.CommitApplied ||
+		applySched.Data.Response.Commit.EffectiveGeneration == "" ||
+		applySched.Data.Response.Commit.EffectiveGeneration == genAfterRules {
+		t.Fatalf("CLI schedules apply 异步收敛失败: code=%d env=%+v", code, applySched)
+	}
+	genAfterSched := applySched.Data.Response.Commit.EffectiveGeneration
+
+	// 3. calibrate begin + prepare + apply --confirm --json
+	code, beginCal := runJSON("calibrate", "begin",
+		"--display", "left",
+		"--target", "work",
+		"--port-name", "CLI-HDMI-1",
+		"--scheme", string(cfg.InputSchemes[0].ID),
+		"--protocol", string(cfg.InputSchemes[0].Protocol),
+		"--vcp-code", "96",
+		"--value", "17",
+	)
+	if code != cli.ExitOK || !beginCal.OK || beginCal.Data.Response.Session == nil {
+		t.Fatalf("CLI calibrate begin 失败: code=%d env=%+v", code, beginCal)
+	}
+	code, prepCal := runJSON("calibrate", "prepare", "--generation", string(genAfterSched), "--session", beginCal.Data.Response.Session.ID, "--confirm")
+	if code != cli.ExitOK || !prepCal.OK || prepCal.Data.CommitID == "" {
+		t.Fatalf("CLI calibrate prepare 失败: code=%d env=%+v", code, prepCal)
+	}
+	code, applyCal := runJSON("calibrate", "apply", "--generation", string(genAfterSched), "--commit", string(prepCal.Data.CommitID), "--confirm")
+	if code != cli.ExitOK || !applyCal.OK || applyCal.Data.Response.Commit == nil ||
+		applyCal.Data.Response.Commit.Phase != model.CommitApplied ||
+		applyCal.Data.Response.Commit.EffectiveGeneration == "" ||
+		applyCal.Data.Response.Commit.EffectiveGeneration == genAfterSched {
+		t.Fatalf("CLI calibrate apply 异步收敛失败: code=%d env=%+v", code, applyCal)
+	}
+}
+
+// lgReadbackBackend 模拟错误宣称 lg_input_alt 支持读回并返回观测值的后端，
+// 用于端到端验证守护进程在 PrepareCalibration 阶段拦截 lg_input_alt+readback/非空 Observation。
+type lgReadbackBackend struct {
+	*managementBackend
+}
+
+func (*lgReadbackBackend) Capabilities(context.Context, model.Device) (model.DeviceCapabilities, error) {
+	return model.DeviceCapabilities{
+		Protocols:    []model.InputProtocol{model.ProtocolVCP, model.ProtocolLGInputAlt},
+		CanReadInput: true,
+	}, nil
+}
+
+func TestManagementCalibrationPruneAndEvidenceValidation(t *testing.T) {
+	t.Run("lg_input_alt携带readback或观测依据在PrepareCalibration阶段拒绝且不关闭运行代", func(t *testing.T) {
+		m, cfg, rules, root, physical := managementFixture(t)
+		physical.mu.Lock()
+		physical.value = 144
+		physical.mu.Unlock()
+		m.selected = &lgReadbackBackend{managementBackend: physical}
+
+		conn, snapshot := managementStart(t, m, cfg, rules, root)
+		m.mu.Lock()
+		roundBefore := m.current
+		m.mu.Unlock()
+
+		lgScheme := model.InputScheme{ID: "lg-hdmi", Protocol: model.ProtocolLGInputAlt, Value: 144}
+		beginData, err := json.Marshal(model.ManagementCalibrationBeginData{
+			DisplayID: "left",
+			TargetID:  "work",
+			PortName:  "LG HDMI",
+			Scheme:    lgScheme,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		beginResp, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementCalibrationBegin,
+			ExpectedGeneration: snapshot.Generation,
+			Data:               beginData,
+		})
+		if err != nil || beginResp.Session == nil {
+			t.Fatalf("构造 lg_input_alt 校准预览失败: resp=%+v err=%v", beginResp, err)
+		}
+
+		commitID, err := client.NewCommitID(snapshot.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementPrepareCalibration,
+			ExpectedGeneration: snapshot.Generation,
+			CommitID:           commitID,
+			SessionID:          beginResp.Session.ID,
+			Confirmed:          true,
+		})
+		if model.CodeOf(err) != model.CodeInvalidConfig {
+			t.Fatalf("lg_input_alt+readback 应在 PrepareCalibration 被 CodeInvalidConfig 拒绝，得到: %v", err)
+		}
+
+		// 原运行代未被关闭，仍可正常提供快照与业务服务。
+		m.mu.Lock()
+		stillSame := m.current == roundBefore && !roundBefore.closing
+		m.mu.Unlock()
+		if !stillSame {
+			t.Fatal("PrepareCalibration 拒绝后不得关闭原运行代")
+		}
+		if snapAfter, err := conn.Management(context.Background(), model.ManagementRequest{Action: model.ManagementSnapshotAction}); err != nil || snapAfter.Generation != snapshot.Generation {
+			t.Fatalf("原运行代应保持在线可用: resp=%+v err=%v", snapAfter, err)
+		}
+	})
+
+	t.Run("新建TargetID校准与删目标清理孤儿校准及空校准sync-error重载", func(t *testing.T) {
+		m, cfg, rules, root, physical := managementFixture(t)
+		physical.mu.Lock()
+		physical.value = 18
+		physical.mu.Unlock()
+		conn, snapshot := managementStart(t, m, cfg, rules, root)
+
+		waitApplied := func(id model.RequestID, fromGen model.RuntimeGeneration) model.RuntimeGeneration {
+			t.Helper()
+			var final model.ManagementResponse
+			managementWait(t, func() bool {
+				var err error
+				final, err = conn.Management(context.Background(), model.ManagementRequest{
+					Action:   model.ManagementCommitStatus,
+					CommitID: id,
+				})
+				return err == nil && final.Commit != nil && final.Commit.Phase == model.CommitApplied &&
+					final.Commit.Effective != nil && *final.Commit.Effective && final.Commit.EffectiveGeneration != fromGen
+			})
+			return final.Commit.EffectiveGeneration
+		}
+
+		// 1. 对尚不存在的新 TargetID "laptop" 发起校准，验证 projectCalibrationConfig 投影新建目标并正常达成 CommitApplied。
+		laptopScheme := model.InputScheme{ID: "hdmi-laptop", Protocol: model.ProtocolVCP, VCPCode: 0x60, Value: 18}
+		beginData, _ := json.Marshal(model.ManagementCalibrationBeginData{
+			DisplayID: "left",
+			TargetID:  "laptop",
+			PortName:  "HDMI-Laptop",
+			Scheme:    laptopScheme,
+		})
+		preview, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementCalibrationBegin,
+			ExpectedGeneration: snapshot.Generation,
+			Data:               beginData,
+		})
+		if err != nil || preview.Session == nil {
+			t.Fatalf("新建目标校准预览失败: %+v %v", preview, err)
+		}
+		calCommitID, _ := client.NewCommitID(snapshot.Generation)
+		if _, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementPrepareCalibration,
+			ExpectedGeneration: snapshot.Generation,
+			CommitID:           calCommitID,
+			SessionID:          preview.Session.ID,
+			Confirmed:          true,
+		}); err != nil {
+			t.Fatalf("新建目标 PrepareCalibration 失败: %v", err)
+		}
+		if _, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementApplyCommit,
+			ExpectedGeneration: snapshot.Generation,
+			CommitID:           calCommitID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		gen1 := waitApplied(calCommitID, snapshot.Generation)
+
+		actual1, err := m.settingsWriter.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(actual1.Document.Configuration.Calibrations) != 1 || actual1.Document.Configuration.Calibrations[0].TargetID != "laptop" {
+			t.Fatalf("新建目标校准未落盘: %+v", actual1.Document.Configuration.Calibrations)
+		}
+
+		// 2. 删除目标 "laptop"（即使提交载荷中仍带着旧 Calibrations 孤儿条目），且模拟 sync-error 触发 reload()，
+		// 验证孤儿校准被清理且空 Calibrations 归一为 nil 与 reload() DeepEqual 一致，最终达成 CommitApplied。
+		cfgWithoutLaptop := cloneConfig(actual1.Document.Configuration)
+		var keptTargets []model.Target
+		for _, target := range cfgWithoutLaptop.Targets {
+			if target.ID != "laptop" {
+				keptTargets = append(keptTargets, target)
+			}
+		}
+		cfgWithoutLaptop.Targets = keptTargets
+		// 保留旧 Calibrations 刻意制造孤儿记录，验证服务端自动裁剪。
+		encodedDel, err := encodeManagedConfig(cfgWithoutLaptop)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var injectSyncErr atomic.Bool
+		injectSyncErr.Store(true)
+		m.saveSettings = func(ctx context.Context, document settings.Document, revision settings.Revision) (settings.SaveResult, error) {
+			res, saveErr := m.settingsWriter.Save(ctx, document, revision)
+			if saveErr != nil {
+				return res, saveErr
+			}
+			if injectSyncErr.Swap(false) {
+				return res, model.NewError(model.CodeIO, "模拟替换后目录同步错误以验证空校准reload DeepEqual", nil)
+			}
+			return res, nil
+		}
+
+		delCommitID, _ := client.NewCommitID(gen1)
+		if _, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementPrepareConfig,
+			ExpectedGeneration: gen1,
+			CommitID:           delCommitID,
+			Data:               encodedDel,
+		}); err != nil {
+			t.Fatalf("删目标 PrepareConfig 失败: %v", err)
+		}
+		if _, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementApplyCommit,
+			ExpectedGeneration: gen1,
+			CommitID:           delCommitID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		gen2 := waitApplied(delCommitID, gen1)
+
+		actual2, err := m.settingsWriter.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(actual2.Document.Configuration.Calibrations) != 0 {
+			t.Fatalf("删目标后孤儿校准未被清理: %+v", actual2.Document.Configuration.Calibrations)
+		}
+
+		// 3. 重建同名目标 "laptop"，验证不会复活旧校准记录。
+		cfgRecreated := cloneConfig(actual2.Document.Configuration)
+		cfgRecreated.Targets = append(cfgRecreated.Targets, model.Target{
+			ID:     "laptop",
+			Name:   "Rebuilt-Laptop",
+			Inputs: []model.TargetInput{{DisplayID: "left", SchemeID: cfgRecreated.InputSchemes[0].ID}},
+		})
+		encodedRebuilt, err := encodeManagedConfig(cfgRecreated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rebuiltCommitID, _ := client.NewCommitID(gen2)
+		if _, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementPrepareConfig,
+			ExpectedGeneration: gen2,
+			CommitID:           rebuiltCommitID,
+			Data:               encodedRebuilt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementApplyCommit,
+			ExpectedGeneration: gen2,
+			CommitID:           rebuiltCommitID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitApplied(rebuiltCommitID, gen2)
+
+		actual3, err := m.settingsWriter.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(actual3.Document.Configuration.Calibrations) != 0 {
+			t.Fatalf("重建同名目标不应复用已清理的旧校准: %+v", actual3.Document.Configuration.Calibrations)
+		}
+	})
+}
+
+func TestManagementCommitRetentionPruneAndReleasePayloads(t *testing.T) {
+	m, cfg, rules, root, _ := managementFixture(t)
+	conn, snapshot := managementStart(t, m, cfg, rules, root)
+	encoded, err := encodeManagedConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 15 分钟有效窗口内登记满 256 条未 Apply 草稿后，第 257 次必须严格拒绝。
+	ids := make([]model.RequestID, 0, 256)
+	for i := 0; i < 256; i++ {
+		id, err := client.NewCommitID(snapshot.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:             model.ManagementPrepareConfig,
+			ExpectedGeneration: snapshot.Generation,
+			CommitID:           id,
+			Data:               encoded,
+		}); err != nil {
+			t.Fatalf("登记第 %d 条草稿失败: %v", i+1, err)
+		}
+		ids = append(ids, id)
+	}
+	extraID, _ := client.NewCommitID(snapshot.Generation)
+	if _, err := conn.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementPrepareConfig,
+		ExpectedGeneration: snapshot.Generation,
+		CommitID:           extraID,
+		Data:               encoded,
+	}); model.CodeOf(err) != model.CodeInvalidRequest {
+		t.Fatalf("15 分钟窗口内满 256 条仍应拒绝第 257 次提交，得到: %v", err)
+	}
+
+	// 2. 将 256 条未 Apply 草稿全部推进至超期，发起第 257 次 PrepareConfig 应一次成功并清空过期草稿。
+	past := time.Now().Add(-time.Second)
+	m.mu.Lock()
+	for _, id := range ids {
+		m.commits[id].expires = past
+	}
+	m.mu.Unlock()
+
+	if _, err := conn.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementPrepareConfig,
+		ExpectedGeneration: snapshot.Generation,
+		CommitID:           extraID,
+		Data:               encoded,
+	}); err != nil {
+		t.Fatalf("256 条过期草稿清空后第 257 次 PrepareConfig 应一次成功: %v", err)
+	}
+	m.mu.Lock()
+	countAfterPrune := len(m.commits)
+	m.mu.Unlock()
+	if countAfterPrune != 1 {
+		t.Fatalf("过期草稿未被回收干净: len(m.commits)=%d want=1", countAfterPrune)
+	}
+
+	// 3. 在同代再登记一条未 Apply 草稿，随后对 extraID 执行 Apply 触发换代；
+	// 验证换代后同代未 Apply 草稿被标记 failed 且释放 round/cfg 重引用，终态提交也释放重引用。
+	siblingID, _ := client.NewCommitID(snapshot.Generation)
+	if _, err := conn.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementPrepareConfig,
+		ExpectedGeneration: snapshot.Generation,
+		CommitID:           siblingID,
+		Data:               encoded,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementApplyCommit,
+		ExpectedGeneration: snapshot.Generation,
+		CommitID:           extraID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	managementWait(t, func() bool {
+		resp, err := conn.Management(context.Background(), model.ManagementRequest{
+			Action:   model.ManagementCommitStatus,
+			CommitID: extraID,
+		})
+		return err == nil && resp.Commit != nil && resp.Commit.Phase == model.CommitApplied
+	})
+
+	m.mu.Lock()
+	sibling := m.commits[siblingID]
+	applied := m.commits[extraID]
+	siblingPhase, siblingRound, siblingDisplays := sibling.status.Phase, sibling.round, len(sibling.cfg.Displays)
+	appliedRound, appliedDisplays := applied.round, len(applied.cfg.Displays)
+	m.mu.Unlock()
+
+	if siblingPhase != model.CommitFailed || siblingRound != nil || siblingDisplays != 0 {
+		t.Fatalf("换代后同代未 Apply 草稿未失效或未解绑旧 round: phase=%s round=%v displays=%d", siblingPhase, siblingRound, siblingDisplays)
+	}
+	if appliedRound != nil || appliedDisplays != 0 {
+		t.Fatalf("已生效终态提交未释放重对象载荷: round=%v displays=%d", appliedRound, appliedDisplays)
+	}
+}
+
+func TestManagementApplyFailureClearsCurrentAndWakesDispatchUnavailable(t *testing.T) {
+	m, cfg, rules, root, _ := managementFixture(t)
+	persistEntered := make(chan struct{})
+	releasePersist := make(chan struct{})
+	var once sync.Once
+	m.saveSettings = func(ctx context.Context, document settings.Document, revision settings.Revision) (settings.SaveResult, error) {
+		once.Do(func() { close(persistEntered) })
+		<-releasePersist
+		// 写入损坏配置并模拟落盘失败，确保 reload() 失败触发 applyCommit 异常退出。
+		if err := os.WriteFile(m.opts.settingsPath, []byte(`{"bad"`), 0o600); err != nil {
+			return settings.SaveResult{}, err
+		}
+		return settings.SaveResult{}, model.NewError(model.CodeIO, "模拟落盘失败", nil)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-releasePersist:
+		default:
+			close(releasePersist)
+		}
+	})
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- m.run(runCtx, cfg, rules) }()
+	stopped := false
+	t.Cleanup(func() {
+		cancelRun()
+		if !stopped {
+			select {
+			case <-runDone:
+			case <-time.After(3 * time.Second):
+				t.Error("applyCommit 失败唤醒测试未关停")
+			}
+		}
+	})
+
+	var conn *client.Client
+	var gen model.RuntimeGeneration
+	managementWait(t, func() bool {
+		var err error
+		conn, err = client.Connect(root)
+		if err != nil {
+			return false
+		}
+		resp, err := conn.Management(context.Background(), model.ManagementRequest{Action: model.ManagementSnapshotAction})
+		if err != nil || resp.Snapshot == nil {
+			return false
+		}
+		gen = resp.Generation
+		return true
+	})
+
+	encoded, err := encodeManagedConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitID, _ := client.NewCommitID(gen)
+	if _, err := conn.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementPrepareConfig,
+		ExpectedGeneration: gen,
+		CommitID:           commitID,
+		Data:               encoded,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Management(context.Background(), model.ManagementRequest{
+		Action:             model.ManagementApplyCommit,
+		ExpectedGeneration: gen,
+		CommitID:           commitID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-persistEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("未进入 persist 阶段")
+	}
+
+	// closeRound 及全部等待均已结束，此时 m.current 必已置 nil 且 reloadDone 处于阻塞状态。
+	m.mu.Lock()
+	curDuringPersist := m.current
+	barrierSet := m.reloadDone != nil
+	m.mu.Unlock()
+	if curDuringPersist != nil || !barrierSet {
+		t.Fatalf("物理恢复结束后 m.current 应为 nil 且 reloadDone 非 nil: current=%v barrier=%v", curDuringPersist, barrierSet)
+	}
+
+	dispatchCh := make(chan model.Response, 1)
+	go func() {
+		dispatchCh <- m.dispatch(context.Background(), model.Request{
+			Version:   model.ProtocolVersion,
+			ID:        "wake-on-reload-failure",
+			Operation: model.OperationEnumerate,
+		})
+	}()
+
+	close(releasePersist)
+
+	select {
+	case runErr := <-runDone:
+		stopped = true
+		if runErr == nil {
+			t.Fatal("reload 失败后 m.run 应返回错误")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reload 失败后 m.run 未退出")
+	}
+
+	select {
+	case resp := <-dispatchCh:
+		if resp.Error == nil || resp.Error.Code != model.CodeBackendUnavailable {
+			t.Fatalf("异常退出唤醒的 dispatch 应返回 CodeBackendUnavailable，得到: %+v", resp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("屏障内 dispatch 未被唤醒")
+	}
+
+	m.mu.Lock()
+	c := m.commits[commitID]
+	released := c != nil && c.round == nil && len(c.cfg.Displays) == 0
+	m.mu.Unlock()
+	if !released {
+		t.Fatal("applyCommit 异常退出后未释放 commit 重对象载荷")
+	}
 }
