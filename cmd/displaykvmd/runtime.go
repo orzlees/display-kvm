@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -274,8 +275,8 @@ func (m *runtimeManager) reload() (config.Config, []automation.Rule, []scheduler
 	return m.reloadUnifiedSettings()
 }
 
-func timerRuntimeState(configured, available bool, caps []model.EventCapability) model.TimerRuntimeState {
-	timer := model.TimerRuntimeState{Configured: configured, Running: available && configured}
+func timerRuntimeState(configured bool, caps []model.EventCapability) model.TimerRuntimeState {
+	timer := model.TimerRuntimeState{Configured: configured}
 	for _, capability := range caps {
 		if capability.Kind == model.EventResume {
 			timer.ResumeAvailable = capability.Available
@@ -300,20 +301,46 @@ func (m *runtimeManager) capabilities(round *runtimeRound, caps []model.EventCap
 		}
 	}
 	resume := false
+	resumeReason := ""
 	for _, capability := range caps {
 		if capability.Kind == model.EventResume {
 			resume = capability.Available
+			resumeReason = capability.Reason
+		}
+	}
+	sourceErrSummary := ""
+	if round.service != nil {
+		var parts []string
+		seen := make(map[string]bool)
+		for _, sourceErr := range round.service.SourceErrors() {
+			if sourceErr == nil {
+				continue
+			}
+			msg := ipc.PublicError(sourceErr).Message
+			if msg != "" && !seen[msg] {
+				seen[msg] = true
+				parts = append(parts, msg)
+			}
+		}
+		if len(parts) > 0 {
+			sourceErrSummary = strings.Join(parts, "；")
 		}
 	}
 	for i := range caps {
 		if caps[i].Kind == model.EventTimer {
 			caps[i].Available = running && enabled
-			caps[i].Reason = "未配置启用的日程或当前日程运行实例尚未可用"
 			if caps[i].Available {
-				caps[i].Reason = "日程仅产生事件，实际动作由同一规则引擎决定"
-				if !resume {
-					caps[i].Reason += "；没有真实恢复来源，不能保证休眠错过跳过"
-				}
+				caps[i].Reason = "日程触发事件或直连切换动作；恢复跳过保证取决于真实恢复来源"
+			} else {
+				caps[i].Reason = "未配置启用的日程或当前日程运行实例尚未可用"
+			}
+			if !resume {
+				caps[i].Reason += "；没有真实恢复来源，不能保证休眠错过跳过"
+			}
+			if sourceErrSummary != "" {
+				caps[i].Reason += "；事件来源降级：" + sourceErrSummary
+			} else if !resume && resumeReason != "" {
+				caps[i].Reason += "；" + resumeReason
 			}
 			caps[i].FilterFields = []string{"name", "source", "attributes.scheduled_at", "attributes.timezone", "attributes.missed_policy"}
 		}

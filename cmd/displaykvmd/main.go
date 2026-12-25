@@ -115,8 +115,21 @@ func run(ctx context.Context, opts options) (result error) {
 	// 启动早期即以默认临时目录 + warn 兜底初始化 displaykvmd.log，
 	// 保证在读取 settings.json 之前、读取失败或被桌面 DaemonLauncher 脱离拉起（无 stdout/stderr）时
 	// 都能稳定记录启动诊断；日志目录异常绝不阻断守护进程启动。
-	logManager, closeLogging := initBootstrapLogging("displaykvmd")
-	defer closeLogging()
+	logManager, restoreDefault := initBootstrapLogging("displaykvmd")
+	var activeManager *runtimeManager
+	// 在 unified.writer.Close() 之前注册单一退出 defer（LIFO 最后执行）：
+	// 覆盖后续全部提前返回路径，确保 writer.Close() 与实例锁关闭期间 slog.Default() 仍有效，
+	// 并先恢复 prevDefault 再关闭 activeManager 或 logManager，避免悬空默认日志器与重复关闭。
+	defer func() {
+		restoreDefault()
+		if activeManager != nil {
+			activeManager.closeLogging()
+			return
+		}
+		if logManager != nil {
+			_ = logManager.Close()
+		}
+	}()
 
 	// 程序位置与后端同时绑定，并贯穿后续失败重读。命令行和文档不提供
 	// 解析器入口，避免随包工具被PATH或另一套安装位置配置悄悄覆盖。
@@ -142,16 +155,6 @@ func run(ctx context.Context, opts options) (result error) {
 	document := unified.snapshot.Document
 	// 加载配置后立即热切换至配置中的日志策略，无需重启进程。
 	logManager = applyLoadedLogging(logManager, document.Logging, "displaykvmd")
-	var activeManager *runtimeManager
-	defer func() {
-		if activeManager != nil {
-			activeManager.closeLogging()
-			return
-		}
-		if logManager != nil {
-			_ = logManager.Close()
-		}
-	}()
 	cfg, rules, schedules := document.Configuration, document.Rules, document.Schedules
 	opts.toolPath, opts.busctlPath, opts.udevadmPath = unified.resolved.ToolPath, unified.resolved.BusctlPath, unified.resolved.UdevadmPath
 	configDirectory, err := os.UserConfigDir()
@@ -211,20 +214,18 @@ func run(ctx context.Context, opts options) (result error) {
 
 func initBootstrapLogging(fileBase string) (*logging.Manager, func()) {
 	prevDefault := slog.Default()
+	restoreDefault := func() {
+		slog.SetDefault(prevDefault)
+	}
 	cfg := logging.DefaultConfig()
 	cfg.FileBase = fileBase
 	mgr, err := logging.New(cfg, logging.WithFallbackWriter(os.Stderr))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "初始化兜底日志失败（继续启动）：%v\n", err)
-		return nil, func() {
-			slog.SetDefault(prevDefault)
-		}
+		return nil, restoreDefault
 	}
 	slog.SetDefault(mgr.Logger())
-	return mgr, func() {
-		slog.SetDefault(prevDefault)
-		_ = mgr.Close()
-	}
+	return mgr, restoreDefault
 }
 
 func applyLoadedLogging(current *logging.Manager, cfg settings.LoggingSettings, fileBase string) *logging.Manager {

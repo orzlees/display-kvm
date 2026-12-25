@@ -163,15 +163,29 @@ func (m *runtimeManager) closeLogging() {
 	}
 }
 
+// classifyLoggingError 将日志组件哨兵错误映射为契约错误码，同时保留固定脱敏外层 message，
+// 避免安全或参数非法错误被统一误标为 CodeIO；供日志热更新、清理与历史回退共用。
+func classifyLoggingError(message string, err error) error {
+	if errors.Is(err, logging.ErrUnsafePath) || errors.Is(err, os.ErrPermission) {
+		return model.NewError(model.CodePermissionDenied, message, err)
+	}
+	if errors.Is(err, logging.ErrInvalidConfig) {
+		return model.NewError(model.CodeInvalidConfig, message, err)
+	}
+	var classified *model.Error
+	if errors.As(err, &classified) && classified != nil && classified.Validate() == nil {
+		return err
+	}
+	return model.NewError(model.CodeIO, message, err)
+}
+
 // updateLogging 通过守护进程唯一持有的 settings.json 写者协同更新 logging 分区并原地热切换日志参数：
 // 1. 先执行严格字段与路径校验，再调用 logManager.Reconfigure 验证目标目录可写；
 // 2. 随后在 settingsMu 串行保护下按最新 Revision 原子保存 settings.json；
 // 3. 若磁盘保存失败或结果未知，立即回滚 logManager 至旧配置，避免内存状态与配置文件漂移。
 func (m *runtimeManager) updateLogging(ctx context.Context, raw json.RawMessage) (model.ManagementLoggingState, error) {
-	for _, field := range []string{"dir", "level", "max_size_mb", "auto_clean", "retention_days"} {
-		if err := requireJSONField(raw, field); err != nil {
-			return model.ManagementLoggingState{}, err
-		}
+	if err := requireJSONFields(raw, "dir", "level", "max_size_mb", "auto_clean", "retention_days"); err != nil {
+		return model.ManagementLoggingState{}, err
 	}
 	var reqCfg model.ManagementLoggingConfig
 	if err := managementData(raw, &reqCfg); err != nil {
@@ -203,13 +217,13 @@ func (m *runtimeManager) updateLogging(ctx context.Context, raw json.RawMessage)
 	if m.logManager != nil {
 		prevLogCfg = m.logManager.Config()
 		if err := m.logManager.Reconfigure(nextLogCfg); err != nil {
-			return model.ManagementLoggingState{}, model.NewError(model.CodeIO, "切换后台日志目录或参数失败", err)
+			return model.ManagementLoggingState{}, classifyLoggingError("切换后台日志目录或参数失败", err)
 		}
 		switched = true
 	} else {
 		mgr, err := logging.New(nextLogCfg, logging.WithFallbackWriter(os.Stderr))
 		if err != nil {
-			return model.ManagementLoggingState{}, model.NewError(model.CodeIO, "初始化后台日志目录或参数失败", err)
+			return model.ManagementLoggingState{}, classifyLoggingError("初始化后台日志目录或参数失败", err)
 		}
 		createdMgr = mgr
 	}
@@ -285,7 +299,7 @@ func (m *runtimeManager) cleanLogs(raw json.RawMessage) (model.ManagementLogging
 	cleanRes, err := logging.CleanDir(dir, managedLogFileBases, retentionDays)
 	if err != nil {
 		slog.Warn("手动清理历史日志归档失败", "dir", dir, "retention_days", retentionDays, "error", err)
-		return model.ManagementLoggingCleanResult{}, model.NewError(model.CodeIO, "清理历史日志归档失败", err)
+		return model.ManagementLoggingCleanResult{}, classifyLoggingError("清理历史日志归档失败", err)
 	}
 	slog.Info("手动清理历史日志归档完成",
 		"dir", dir,

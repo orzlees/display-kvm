@@ -69,18 +69,30 @@ func managementData(data json.RawMessage, target any) error {
 	return nil
 }
 
+// requireJSONFields 单次解码 JSON 对象并逐项确认必填字段已显式提供且非 null，
+// 避免同一载荷重复反序列化，同时防止 0 值合法字段（如 vcp_set 的 value=0）被静默落成默认值。
+func requireJSONFields(data json.RawMessage, required ...string) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		field := "data"
+		if len(required) == 1 {
+			field = required[0]
+		}
+		return managementError(field, "管理数据结构无效")
+	}
+	for _, field := range required {
+		raw, ok := fields[field]
+		if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return managementError(field, "操作缺少必填字段")
+		}
+	}
+	return nil
+}
+
 // requireJSONField 用于在 0 值为合法业务值的协议载荷（如 vcp_set 的 value=0）中确认调用方显式提供了字段，
 // 防止 JSON 缺省字段或 null 被 Go 结构体解码静默落成 0 值而误写硬件。
 func requireJSONField(data json.RawMessage, field string) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return managementError(field, "管理数据结构无效")
-	}
-	raw, ok := fields[field]
-	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		return managementError(field, "操作缺少必填字段")
-	}
-	return nil
+	return requireJSONFields(data, field)
 }
 
 func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, request model.ManagementRequest) (model.ManagementResponse, error) {
@@ -248,7 +260,7 @@ func (m *runtimeManager) handleSnapshot(round *runtimeRound, request model.Manag
 	m.mu.Lock()
 	available := round.engine != nil
 	m.mu.Unlock()
-	timer := timerRuntimeState(len(round.schedules) > 0, available, caps)
+	timer := timerRuntimeState(len(round.schedules) > 0, caps)
 	response.Snapshot = &model.ManagementSnapshot{
 		Generation:      round.generation,
 		Configuration:   cfg,
@@ -291,7 +303,7 @@ func (m *runtimeManager) handleSchedulesState(round *runtimeRound, request model
 		Document: document,
 		Writable: m.settingsWriter != nil,
 		Statuses: encoded,
-		Timer:    timerRuntimeState(len(round.schedules) > 0, engine != nil, caps),
+		Timer:    timerRuntimeState(len(round.schedules) > 0, caps),
 	})
 	return response, err
 }
@@ -378,10 +390,22 @@ func (m *runtimeManager) expireSessions() {
 	}
 }
 
+// releasePayloadsLocked 要求调用方已持有 m.mu；仅清空终态提交不再需要的重对象引用，
+// 绝不改写 c.expires，避免惰性续期阻碍超期终态回收。
+func (c *managedCommit) releasePayloadsLocked() {
+	c.round = nil
+	c.doc = nil
+	c.calibration = nil
+	c.cfg = config.Config{}
+	c.rules = nil
+	c.schedules = nil
+}
+
 // expireCommit 要求调用方已持有 m.mu。
 func (m *runtimeManager) expireCommit(commit *managedCommit) {
 	if commit.status.Phase == model.CommitAccepted && (!time.Now().Before(commit.expires) || m.current == nil || commit.round != m.current) {
 		commit.status.Phase = model.CommitFailed
 		commit.status.Error = managementError("expected_generation", "准备提交已过期或所属运行代已退出，未保存未生效")
+		commit.releasePayloadsLocked()
 	}
 }

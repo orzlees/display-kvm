@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -235,7 +236,12 @@ func TestDaemonLoggingUpdateRollsBackOnPersistFailure(t *testing.T) {
 func TestDaemonBootstrapAndLoadedLoggingFallback(t *testing.T) {
 	// 启动兜底初始化 -> 加载自定义配置后热切换 -> 无需 stdout/stderr 即可落盘 displaykvmd.log。
 	mgr, cleanup := initBootstrapLogging("displaykvmd")
-	defer cleanup()
+	defer func() {
+		cleanup()
+		if mgr != nil {
+			_ = mgr.Close()
+		}
+	}()
 	if mgr == nil {
 		t.Fatal("兜底日志管理器初始化失败")
 	}
@@ -381,5 +387,179 @@ func TestRuntimeManagerCloseLoggingClosesDynamicallyCreatedManager(t *testing.T)
 	}
 	if err := created.Reconfigure(logging.DefaultConfig()); !errors.Is(err, logging.ErrClosed) {
 		t.Fatalf("closeLogging 未实际关闭运行期新建的 logManager: got=%v want=%v", err, logging.ErrClosed)
+	}
+}
+
+func TestDaemonLoggingErrorClassificationAndRequireJSONFields(t *testing.T) {
+	// 1. classifyLoggingError 哨兵错误映射与既有公共错误透传。
+	cases := []struct {
+		name     string
+		err      error
+		wantCode model.ErrorCode
+		wantMsg  string
+	}{
+		{
+			name:     "unsafe_path",
+			err:      fmt.Errorf("wrap: %w", logging.ErrUnsafePath),
+			wantCode: model.CodePermissionDenied,
+			wantMsg:  "固定脱敏消息",
+		},
+		{
+			name:     "os_permission",
+			err:      fmt.Errorf("wrap: %w", os.ErrPermission),
+			wantCode: model.CodePermissionDenied,
+			wantMsg:  "固定脱敏消息",
+		},
+		{
+			name:     "invalid_config",
+			err:      fmt.Errorf("wrap: %w", logging.ErrInvalidConfig),
+			wantCode: model.CodeInvalidConfig,
+			wantMsg:  "固定脱敏消息",
+		},
+		{
+			name:     "existing_model_error",
+			err:      model.NewError(model.CodeBackendUnavailable, "既有公共错误", nil),
+			wantCode: model.CodeBackendUnavailable,
+			wantMsg:  "既有公共错误",
+		},
+		{
+			name:     "fallback_io",
+			err:      errors.New("disk full"),
+			wantCode: model.CodeIO,
+			wantMsg:  "固定脱敏消息",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyLoggingError("固定脱敏消息", tc.err)
+			if model.CodeOf(got) != tc.wantCode {
+				t.Fatalf("code=%s want=%s err=%v", model.CodeOf(got), tc.wantCode, got)
+			}
+			var modelErr *model.Error
+			if !errors.As(got, &modelErr) || modelErr.Message != tc.wantMsg {
+				t.Fatalf("message=%v want=%s", got, tc.wantMsg)
+			}
+		})
+	}
+
+	// 2. requireJSONFields 单次解码与 requireJSONField 薄包装正负向用例。
+	if err := requireJSONFields(json.RawMessage(`{"dir":"","level":"warn","max_size_mb":1,"auto_clean":false,"retention_days":0}`), "dir", "level", "max_size_mb", "auto_clean", "retention_days"); err != nil {
+		t.Fatalf("合法零值字段应通过校验: %v", err)
+	}
+	for _, bad := range []struct {
+		name      string
+		raw       string
+		fields    []string
+		wantField string
+	}{
+		{name: "missing_field", raw: `{"dir":"","level":"warn"}`, fields: []string{"dir", "level", "auto_clean"}, wantField: "auto_clean"},
+		{name: "null_field", raw: `{"dir":"","level":null}`, fields: []string{"dir", "level"}, wantField: "level"},
+		{name: "invalid_json", raw: `{not-json`, fields: []string{"dir", "level"}, wantField: "data"},
+		{name: "array_json", raw: `["dir"]`, fields: []string{"dir", "level"}, wantField: "data"},
+		{name: "single_wrapper_invalid", raw: `{not-json`, fields: []string{"value"}, wantField: "value"},
+	} {
+		t.Run("requireJSONFields/"+bad.name, func(t *testing.T) {
+			var err error
+			if len(bad.fields) == 1 {
+				err = requireJSONField(json.RawMessage(bad.raw), bad.fields[0])
+			} else {
+				err = requireJSONFields(json.RawMessage(bad.raw), bad.fields...)
+			}
+			if model.CodeOf(err) != model.CodeInvalidRequest {
+				t.Fatalf("code=%s want=%s err=%v", model.CodeOf(err), model.CodeInvalidRequest, err)
+			}
+			var modelErr *model.Error
+			if !errors.As(err, &modelErr) || modelErr.Field != bad.wantField {
+				t.Fatalf("field=%+v want=%s", err, bad.wantField)
+			}
+		})
+	}
+
+	// 3. IPC 端到端验证：符号链接与 0777 弱权限目录返回 CodePermissionDenied，缺字段/null 返回 CodeInvalidRequest。
+	m, wanted, root := unifiedRuntimeFixture(t)
+	safeDir := filepath.Join(root, "logs-safe")
+	wanted.Logging = settings.LoggingSettings{
+		Dir:           safeDir,
+		Level:         logging.LevelWarn,
+		MaxSizeMB:     10,
+		AutoClean:     true,
+		RetentionDays: 7,
+	}
+	managementSetDocument(t, m, wanted)
+
+	logMgr, err := logging.New(wanted.Logging.ToLoggingConfig("displaykvmd"))
+	if err != nil {
+		t.Fatalf("初始化日志管理器失败: %v", err)
+	}
+	defer logMgr.Close()
+	m.logManager = logMgr
+
+	connection, _ := managementStart(t, m, wanted.Configuration, wanted.Rules, root)
+
+	// 缺字段、null 字段与非对象 JSON 在 UpdateLogging 入口即拒绝（合法 JSON 才可通过客户端序列化发出）。
+	for _, raw := range []string{
+		`{"dir":"","level":"warn","max_size_mb":10,"retention_days":7}`,
+		`{"dir":"","level":"warn","max_size_mb":10,"auto_clean":null,"retention_days":7}`,
+		`["dir"]`,
+		`{}`,
+	} {
+		_, callErr := connection.Management(context.Background(), model.ManagementRequest{
+			Action: model.ManagementLoggingSet,
+			Data:   json.RawMessage(raw),
+		})
+		if model.CodeOf(callErr) != model.CodeInvalidRequest {
+			t.Fatalf("payload=%s code=%s want=%s err=%v", raw, model.CodeOf(callErr), model.CodeInvalidRequest, callErr)
+		}
+	}
+
+	// 符号链接目录拒绝并返回 CodePermissionDenied。
+	realDir := filepath.Join(root, "logs-real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(root, "logs-symlink")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatalf("创建符号链接失败: %v", err)
+	}
+	_, symErr := connection.UpdateLogging(context.Background(), model.ManagementLoggingConfig{
+		Dir:           symDir,
+		Level:         "warn",
+		MaxSizeMB:     10,
+		AutoClean:     true,
+		RetentionDays: 7,
+	})
+	if model.CodeOf(symErr) != model.CodePermissionDenied {
+		t.Fatalf("symlink UpdateLogging code=%s want=%s err=%v", model.CodeOf(symErr), model.CodePermissionDenied, symErr)
+	}
+
+	// 0777 弱权限目录拒绝并返回 CodePermissionDenied（UpdateLogging 与 CleanLogs）。
+	if os.Geteuid() != 0 {
+		weakDir := filepath.Join(root, "logs-weak")
+		if err := os.MkdirAll(weakDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(weakDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		_, weakErr := connection.UpdateLogging(context.Background(), model.ManagementLoggingConfig{
+			Dir:           weakDir,
+			Level:         "warn",
+			MaxSizeMB:     10,
+			AutoClean:     true,
+			RetentionDays: 7,
+		})
+		if model.CodeOf(weakErr) != model.CodePermissionDenied {
+			t.Fatalf("0777 UpdateLogging code=%s want=%s err=%v", model.CodeOf(weakErr), model.CodePermissionDenied, weakErr)
+		}
+
+		// 将当前生效目录改为 0777 后，CleanLogs 同样返回 CodePermissionDenied。
+		if err := os.Chmod(safeDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(safeDir, 0o700)
+		_, cleanErr := connection.CleanLogs(context.Background(), nil)
+		if model.CodeOf(cleanErr) != model.CodePermissionDenied {
+			t.Fatalf("0777 CleanLogs code=%s want=%s err=%v", model.CodeOf(cleanErr), model.CodePermissionDenied, cleanErr)
+		}
 	}
 }
