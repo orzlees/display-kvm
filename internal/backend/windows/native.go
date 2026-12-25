@@ -586,7 +586,9 @@ func nativeVCPSection(text string) (bool, error) {
 				return false, err
 			}
 			// 输入值仅校验真实语法，不推导HDMI/DP含义；目标值继续使用现有配置uint16。
-			values := strings.FieldsFunc(text[offset+1:end], func(c rune) bool { return c == '(' || c == ')' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' })
+			values := strings.FieldsFunc(text[offset+1:end], func(c rune) bool {
+				return c == '(' || c == ')' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ','
+			})
 			for _, value := range values {
 				if len(value) > 4 {
 					return false, nativeInvalid("MCCS VCP值超出uint16范围")
