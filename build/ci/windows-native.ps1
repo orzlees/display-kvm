@@ -123,6 +123,13 @@ function Write-TestFailureAnnotation {
   $tail = [Collections.Generic.Queue[string]]::new()
   foreach ($line in [IO.File]::ReadLines($LogPath)) {
     $excerpt = $line
+    # 脱敏本地路径、Windows SID 与常见凭据/令牌，防止失败注释泄露 runner 身份或密钥。
+    $excerpt = [regex]::Replace($excerpt, '(?i)Bearer\s+[A-Za-z0-9._~+/=-]+', 'Bearer <redacted>')
+    $excerpt = [regex]::Replace($excerpt, '(?i)\b(token|password|secret|apikey|api_key|cookie)\s*([:=])\s*([^\s,;]+)', '$1$2<redacted>')
+    $excerpt = [regex]::Replace($excerpt, '(?i)\b(authorization)\s*([:=])\s*(?!Bearer\s+<redacted>)([^\r\n,;]+)', '$1$2<redacted>')
+    $excerpt = [regex]::Replace($excerpt, '\bS-1-\d+-\d+(?:-\d+)*\b', '<redacted-sid>')
+    $excerpt = [regex]::Replace($excerpt, '(?i)[A-Za-z]:\\[^\s"''<>|]+', '<redacted-path>')
+    $excerpt = [regex]::Replace($excerpt, '(?<![A-Za-z0-9:/])/(?:Users|home|tmp|var|private|root|opt|etc)/[^\s"''<>|:]+', '<redacted-path>')
     if ($excerpt.Length -gt 160) { $excerpt = $excerpt.Substring(0, 157) + '...' }
     if ($tail.Count -eq 6) { $null = $tail.Dequeue() }
     $tail.Enqueue($excerpt)
@@ -152,21 +159,52 @@ try {
     throw '必须使用对应架构的原生Windows工具链'
   }
   $actualGo = (go env GOVERSION).Trim()
-  if ($actualGo -notmatch '^go(\d+)\.(\d+)(?:\.(\d+))?') {
+  $relRe = '^go(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?$'
+  $preRe = '^go(0|[1-9]\d*)\.(0|[1-9]\d*)(?:beta|rc)[1-9]\d*$'
+  if ($actualGo -cnotmatch $relRe -and $actualGo -cnotmatch $preRe) {
     $stepReason = 'toolchain-version-mismatch'
     throw "无法识别工具链版本：$actualGo"
   }
-  $goMajor = [int]$Matches[1]
-  $goMinor = [int]$Matches[2]
-  $goPatch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
-  if ($goMajor -lt 1 -or ($goMajor -eq 1 -and $goMinor -lt 26) -or ($goMajor -eq 1 -and $goMinor -eq 26 -and $goPatch -lt 10)) {
-    $stepReason = 'toolchain-version-mismatch'
-    throw "必须使用 Go >= go1.26.10 工具链（当前：$actualGo）"
+  if ($actualGo -cmatch $relRe) {
+    $goMajor = [int]$Matches[1]
+    $goMinor = [int]$Matches[2]
+    $goPatch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+    if ($goMajor -lt 1 -or ($goMajor -eq 1 -and $goMinor -lt 26) -or ($goMajor -eq 1 -and $goMinor -eq 26 -and $goPatch -lt 10)) {
+      $stepReason = 'toolchain-version-mismatch'
+      throw "必须使用 Go >= go1.26.10 工具链（当前：$actualGo）"
+    }
+  } elseif ($actualGo -cmatch $preRe) {
+    $goMajor = [int]$Matches[1]
+    $goMinor = [int]$Matches[2]
+    if ($goMajor -lt 1 -or ($goMajor -eq 1 -and $goMinor -lt 27)) {
+      $stepReason = 'toolchain-version-mismatch'
+      throw "预发布 Go 工具链须 >= go1.27（当前：$actualGo）"
+    }
   }
   if ($ExpectedGoVersion) {
     $expectedGo = $ExpectedGoVersion.Trim()
-    if (-not $expectedGo.StartsWith('go')) { $expectedGo = 'go' + $expectedGo }
-    if ($actualGo -ne $expectedGo) {
+    if (-not $expectedGo.StartsWith('go', [System.StringComparison]::Ordinal)) { $expectedGo = 'go' + $expectedGo }
+    if ($expectedGo -cnotmatch $relRe -and $expectedGo -cnotmatch $preRe) {
+      $stepReason = 'toolchain-version-mismatch'
+      throw "无法识别 DISPLAYKVM_GO_VERSION：$expectedGo"
+    }
+    if ($expectedGo -cmatch $relRe) {
+      $expMajor = [int]$Matches[1]
+      $expMinor = [int]$Matches[2]
+      $expPatch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+      if ($expMajor -lt 1 -or ($expMajor -eq 1 -and $expMinor -lt 26) -or ($expMajor -eq 1 -and $expMinor -eq 26 -and $expPatch -lt 10)) {
+        $stepReason = 'toolchain-version-mismatch'
+        throw "DISPLAYKVM_GO_VERSION 必须 >= go1.26.10（当前：$expectedGo）"
+      }
+    } elseif ($expectedGo -cmatch $preRe) {
+      $expMajor = [int]$Matches[1]
+      $expMinor = [int]$Matches[2]
+      if ($expMajor -lt 1 -or ($expMajor -eq 1 -and $expMinor -lt 27)) {
+        $stepReason = 'toolchain-version-mismatch'
+        throw "DISPLAYKVM_GO_VERSION 预发布版本须 >= go1.27（当前：$expectedGo）"
+      }
+    }
+    if ($actualGo -cne $expectedGo) {
       $stepReason = 'toolchain-version-mismatch'
       throw "工具链版本（$actualGo）与 DISPLAYKVM_GO_VERSION（$expectedGo）不符"
     }
@@ -296,7 +334,7 @@ try {
     $PSNativeCommandUseErrorActionPreference = $false
 
     $stepPhase = 'root-tests'
-    go test ./cmd/... ./internal/... -count=1 2>&1 | Tee-Object -FilePath $rootTestLog
+    go test ./cmd/... ./internal/... ./packaging/... -count=1 2>&1 | Tee-Object -FilePath $rootTestLog
     $rootTestExitCode = $LASTEXITCODE
     if ($rootTestExitCode -ne 0) {
       $failedPhase = $stepPhase

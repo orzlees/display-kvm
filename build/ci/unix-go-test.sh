@@ -2,8 +2,16 @@
 # 统一 Linux / macOS 的 Go 单元测试与静态检查入口，供 ci-test.yml 与 build.yml 共用。
 set -euo pipefail
 
+script_dir=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+repo_root=$(CDPATH='' cd "$script_dir/../.." && pwd -P)
+
+# 复用共享工具链校验函数（修复 DISPLAYKVM_GO_VERSION 漏检并严格对齐 go/version 语义）。
+# shellcheck source=build/lib/common.sh
+. "$repo_root/build/lib/common.sh"
+
 mode=""
 enable_race=false
+offline=false
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -14,6 +22,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --race)
       enable_race=true
+      shift
+      ;;
+    --offline)
+      offline=true
       shift
       ;;
     *)
@@ -31,38 +43,32 @@ case "$mode" in
     ;;
 esac
 
-actual_go=$(go env GOVERSION)
+check_go_version
 echo "Go toolchain: $actual_go"
-[[ "$actual_go" =~ ^go([0-9]+)\.([0-9]+)(\.([0-9]+))? ]] || {
-  echo "无法识别Go版本：$actual_go" >&2
-  exit 1
-}
-major=${BASH_REMATCH[1]}
-minor=${BASH_REMATCH[2]}
-patch=${BASH_REMATCH[4]:-0}
-if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
-  echo "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）" >&2
-  exit 1
-fi
+
+cd "$repo_root"
 
 # 统一在 desktop/.cache 下预取动态解析的锁定模块（配合 actions/cache 复用），
 # 预取结束后切换 GOPROXY=off / GOSUMDB=off 确保测试与静态检查严格离线执行。
-export GOMODCACHE="$PWD/desktop/.cache/gomod"
-export GOCACHE="$PWD/desktop/.cache/build"
-export GOTMPDIR="$PWD/desktop/.cache/tmp"
-export TMPDIR="$PWD/desktop/.cache/tmp"
+export GOMODCACHE="$repo_root/desktop/.cache/gomod"
+export GOCACHE="$repo_root/desktop/.cache/build"
+export GOTMPDIR="$repo_root/desktop/.cache/tmp"
+export TMPDIR="$repo_root/desktop/.cache/tmp"
 mkdir -p "$GOMODCACHE" "$GOCACHE" "$GOTMPDIR"
 
-modules=()
-while IFS= read -r mod; do
-  [ -n "$mod" ] && modules+=("$mod")
-done < <(sh build/ci/resolve-desktop-modules.sh desktop/go.mod)
-[ "${#modules[@]}" -gt 0 ] || {
-  echo "未解析到 desktop/go.mod 外部模块列表" >&2
-  exit 1
-}
-
-GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go -C desktop mod download "${modules[@]}"
+if [ "$offline" = false ]; then
+  modules=()
+  while IFS= read -r mod; do
+    [ -n "$mod" ] && modules+=("$mod")
+  done < <(sh build/ci/resolve-desktop-modules.sh desktop/go.mod)
+  [ "${#modules[@]}" -gt 0 ] || {
+    echo "未解析到 desktop/go.mod 外部模块列表" >&2
+    exit 1
+  }
+  GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go -C desktop mod download "${modules[@]}"
+else
+  echo "unix-go-test: --offline enabled, reusing local desktop/.cache/gomod"
+fi
 export GOPROXY=off
 export GOSUMDB=off
 
@@ -94,3 +100,45 @@ else
     go -C desktop vet ./...
   fi
 fi
+
+# 固化跨平台交叉静态检查与测试编译门禁（B03-X4 / 线索-4）：
+# 对 windows/{amd64,arm64} 与 linux/{amd64,arm64}（linux 桌面加 -tags=purego）
+# 执行 CGO_ENABLED=0 的 go vet 与逐包 go test -c -o /dev/null。
+compile_check_target() {
+  local target_os=$1
+  local target_arch=$2
+  local desktop_tags=$3
+  local pkg
+
+  echo "Cross check: ${target_os}/${target_arch} (root + desktop)"
+  GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 \
+    go vet ./cmd/... ./internal/... ./packaging/...
+  while IFS= read -r pkg; do
+    [ -n "$pkg" ] || continue
+    GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 \
+      go test -c -o /dev/null "$pkg"
+  done < <(GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 go list ./cmd/... ./internal/... ./packaging/...)
+
+  if [ -n "$desktop_tags" ]; then
+    GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 \
+      go -C desktop vet -tags "$desktop_tags" ./...
+    while IFS= read -r pkg; do
+      [ -n "$pkg" ] || continue
+      GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 \
+        go -C desktop test -tags "$desktop_tags" -c -o /dev/null "$pkg"
+    done < <(GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 go -C desktop list -tags "$desktop_tags" ./...)
+  else
+    GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 \
+      go -C desktop vet ./...
+    while IFS= read -r pkg; do
+      [ -n "$pkg" ] || continue
+      GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 \
+        go -C desktop test -c -o /dev/null "$pkg"
+    done < <(GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 go -C desktop list ./...)
+  fi
+}
+
+compile_check_target windows amd64 ""
+compile_check_target windows arm64 ""
+compile_check_target linux amd64 "purego"
+compile_check_target linux arm64 "purego"

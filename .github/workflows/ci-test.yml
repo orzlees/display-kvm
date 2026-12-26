@@ -9,6 +9,9 @@ name: 跨平台 CI 测试与静态检查门禁
       - 'desktop/**'
       - 'packaging/**'
       - 'build/**'
+      - 'third_party/**'
+      - 'LICENSE'
+      - 'docs/contracts.md'
       - 'go.mod'
       - 'go.sum'
       - '.golangci.yml'
@@ -20,6 +23,9 @@ name: 跨平台 CI 测试与静态检查门禁
       - 'desktop/**'
       - 'packaging/**'
       - 'build/**'
+      - 'third_party/**'
+      - 'LICENSE'
+      - 'docs/contracts.md'
       - 'go.mod'
       - 'go.sum'
       - '.golangci.yml'
@@ -38,7 +44,8 @@ env:
   GOWORK: 'off'
   GOTOOLCHAIN: local
   GOFLAGS: '-mod=readonly'
-  GO_VERSION: '^1.26.10'
+  GO_VERSION: '1.26.10'
+  DISPLAYKVM_GO_VERSION: 'go1.26.10'
 
 jobs:
   go-test:
@@ -66,10 +73,7 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           architecture: ${{ matrix.arch == 'amd64' && 'x64' || matrix.arch }}
           check-latest: false
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            desktop/go.sum
+          cache: false
       - name: 恢复桌面 Go 模块与编译缓存
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -106,10 +110,7 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            desktop/go.sum
+          cache: false
       - name: 运行 golangci-lint（根模块）
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
@@ -121,15 +122,15 @@ jobs:
           version: v2.15.0
           working-directory: desktop
           args: --config=../.golangci.yml --build-tags purego ./...
-      - name: 交叉校验 Windows 全量 go vet（无 unsafeptr 绕过）
+      - name: 交叉校验 Windows 与 macOS 静态检查（go vet）
         shell: bash
-        env:
-          GOOS: windows
-          GOARCH: amd64
-          CGO_ENABLED: '0'
         run: |
           set -euo pipefail
-          go vet ./cmd/... ./internal/... ./packaging/...
+          for arch in amd64 arm64; do
+            GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go vet ./cmd/... ./internal/... ./packaging/...
+            GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go -C desktop vet ./...
+            GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go vet ./cmd/... ./internal/... ./packaging/...
+          done
 
   frontend-check:
     name: Frontend lint, typecheck, test & build
@@ -143,14 +144,23 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: 'desktop/frontend/package-lock.json'
-      - name: 前端依赖安装、Biome lint、TypeScript 检查、Vitest 单测与 Vite 构建
+      - name: 前端依赖安装、Biome lint、TypeScript 检查、Vitest 单测、脚本测试与构建守卫
         shell: bash
         run: |
           set -euo pipefail
-          cd desktop/frontend
-          npm ci --no-audit --no-fund
-          npm run lint
-          npm run typecheck
-          npx vitest run
-          npm run build
-          test -f ../uiassets/dist/index.html && test -s ../uiassets/dist/index.html
+          (
+            cd desktop/frontend
+            npm ci --no-audit --no-fund
+            npm run lint
+            npm run typecheck
+            npx vitest run
+            npm run test:scripts
+          )
+          sh desktop/build-frontend.sh --skip-install
+          test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
+          test -f desktop/uiassets/dist-licenses/frontend-licenses.json && test -s desktop/uiassets/dist-licenses/frontend-licenses.json
+      - name: 运行 Python 构建与 CI 工具单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py

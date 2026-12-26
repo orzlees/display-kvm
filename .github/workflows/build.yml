@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: candidate-${{ github.workflow }}-${{ github.ref }}
+  group: candidate-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -31,7 +31,8 @@ env:
   GOWORK: 'off'
   GOTOOLCHAIN: local
   GOFLAGS: '-mod=readonly'
-  GO_VERSION: '^1.26.10'
+  GO_VERSION: '1.26.10'
+  DISPLAYKVM_GO_VERSION: 'go1.26.10'
 
 jobs:
   prepare:
@@ -92,121 +93,45 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: 'desktop/frontend/package-lock.json'
-      - name: 前端依赖安装、Biome检查、类型检查、单元测试与生产构建
+      - name: 前端依赖安装、Biome检查、类型检查、单测、脚本测试与生产构建
         shell: bash
         run: |
           set -euo pipefail
-          npm --prefix desktop/frontend ci
-          npm --prefix desktop/frontend run lint
-          npm --prefix desktop/frontend run typecheck
-          npm --prefix desktop/frontend test -- --run
-          npm --prefix desktop/frontend run build
+          (
+            cd desktop/frontend
+            npm ci
+            npm run lint
+            npm run typecheck
+            npx vitest run
+            npm run test:scripts
+          )
+          sh desktop/build-frontend.sh --skip-install
           test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
-      - name: 生成前端第三方许可清单并打包 frontend-dist
+          test -f desktop/uiassets/dist-licenses/frontend-licenses.json && test -s desktop/uiassets/dist-licenses/frontend-licenses.json
+      - name: 运行 Python 构建与 CI 工具单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py
+      - name: 打包前端构建产物与许可目录并生成 SHA-256
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p ci-transfer/frontend-dist
-          node - <<'NODE'
-          const fs = require('node:fs');
-          const path = require('node:path');
-
-          const frontendRoot = path.resolve('desktop/frontend');
-          const lockPath = path.join(frontendRoot, 'package-lock.json');
-          const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-          const entries = [];
-
-          for (const [pkgPath, meta] of Object.entries(lock.packages || {})) {
-            if (pkgPath === '') continue;
-            const segments = pkgPath.split('node_modules/');
-            const inferredName = segments[segments.length - 1];
-            const pkgDir = path.join(frontendRoot, pkgPath);
-            let license = meta.license || '';
-            const licenseFiles = [];
-
-            if (fs.existsSync(pkgDir) && fs.statSync(pkgDir).isDirectory()) {
-              if (!license) {
-                const pkgJsonPath = path.join(pkgDir, 'package.json');
-                if (fs.existsSync(pkgJsonPath)) {
-                  const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
-                  if (typeof pkgJson.license === 'string') {
-                    license = pkgJson.license;
-                  } else if (pkgJson.license && typeof pkgJson.license.type === 'string') {
-                    license = pkgJson.license.type;
-                  }
-                }
-              }
-              for (const dirent of fs.readdirSync(pkgDir, { withFileTypes: true })) {
-                if (!dirent.isFile()) continue;
-                const upper = dirent.name.toUpperCase();
-                if (
-                  upper.startsWith('LICENSE') ||
-                  upper.startsWith('LICENCE') ||
-                  upper.startsWith('COPYING') ||
-                  upper.startsWith('NOTICE')
-                ) {
-                  licenseFiles.push(dirent.name);
-                }
-              }
-              licenseFiles.sort();
-            }
-
-            entries.push({
-              name: meta.name || inferredName,
-              version: meta.version || '',
-              path: pkgPath,
-              license,
-              dev: Boolean(meta.dev),
-              optional: Boolean(meta.optional),
-              resolved: meta.resolved || '',
-              integrity: meta.integrity || '',
-              license_files: licenseFiles,
-            });
-          }
-
-          entries.sort((a, b) =>
-            Number(a.dev) - Number(b.dev) ||
-            a.name.localeCompare(b.name) ||
-            a.version.localeCompare(b.version) ||
-            a.path.localeCompare(b.path)
-          );
-
-          const runtimeEntries = entries.filter((item) => !item.dev);
-          if (runtimeEntries.length === 0) {
-            throw new Error('frontend-licenses: 未发现运行时前端依赖');
-          }
-          for (const item of runtimeEntries) {
-            if (!item.license) {
-              throw new Error(`frontend-licenses: 运行时依赖缺少 license 声明：${item.name}@${item.version}`);
-            }
-          }
-
-          const manifest = {
-            schema_version: 1,
-            source: 'desktop/frontend/package-lock.json',
-            runtime_dependency_count: runtimeEntries.length,
-            total_locked_packages: entries.length,
-            packages: entries,
-          };
-          fs.writeFileSync(
-            'ci-transfer/frontend-dist/frontend-licenses.json',
-            JSON.stringify(manifest, null, 2) + '\n',
-            'utf8'
-          );
-          NODE
-          # 确认产物目录不含符号链接，打包后交由下游离线 Go 构建解包至 desktop/uiassets/dist。
-          if find desktop/uiassets/dist -type l | grep -q .; then
-            echo 'desktop/uiassets/dist 包含符号链接，拒绝打包' >&2
+          # 确认产物与许可目录均不含符号链接，交由下游离线 Go 构建验签解包。
+          if find desktop/uiassets/dist desktop/uiassets/dist-licenses -type l | grep -q .; then
+            echo 'desktop/uiassets/dist 或 dist-licenses 包含符号链接，拒绝打包' >&2
             exit 1
           fi
-          tar -czf ci-transfer/frontend-dist/frontend-dist.tar.gz -C desktop/uiassets/dist .
-      - name: 上传前端构建产物与第三方许可清单
+          tar -czf ci-transfer/frontend-dist/frontend-dist.tar.gz -C desktop/uiassets dist dist-licenses
+          (cd ci-transfer/frontend-dist && sha256sum frontend-dist.tar.gz > frontend-dist.tar.gz.sha256)
+      - name: 上传前端构建产物与 SHA-256 校验文件
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: frontend-dist
           path: |
             ci-transfer/frontend-dist/frontend-dist.tar.gz
-            ci-transfer/frontend-dist/frontend-licenses.json
+            ci-transfer/frontend-dist/frontend-dist.tar.gz.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -247,10 +172,10 @@ jobs:
           mkdir -p /var/cache/apt/archives/partial
           sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
           export DEBIAN_FRONTEND=noninteractive
-          apt-get update
+          apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           # ddcutil 3.0.2 的显示器监测对象依赖 libudev；禁用 udev 会让该固定版本在链接时缺少监测符号。
           # 开发包用于生成对象，运行库及其源码、许可继续由闭包校验收集。
-          apt-get install -y --no-install-recommends \
+          apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             ca-certificates git build-essential autoconf automake libtool pkg-config \
             meson ninja-build gperf python3 python3-jinja2 patchelf binutils dpkg-dev apt \
             gzip xz-utils tar libglib2.0-dev libjansson-dev libacl1-dev libdrm-dev libudev-dev \
@@ -265,7 +190,7 @@ jobs:
         run: |
           set -euo pipefail
           # 生成器精确依赖或APT来源缺失即失败；不降级成调用宿主工具的轻包。
-          python3 build/linux/bundle.py generate --arch "$BUILD_ARCH" --run-id "$TOOLS_RUN_ID" --jobs 2
+          python3 build/linux/bundle.py generate --arch "$BUILD_ARCH" --run-id "$TOOLS_RUN_ID" --jobs "$(nproc)"
           python3 build/ci-artifacts.py pack-linux --arch "$BUILD_ARCH" --run-id "$TOOLS_RUN_ID" --output "ci-transfer/linux-tools-$BUILD_ARCH.tar"
       - name: 保存原生载荷（tar保留执行位）
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -295,10 +220,7 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            desktop/go.sum
+          cache: false
       - name: 恢复桌面 Go 模块与编译缓存
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -324,10 +246,7 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            desktop/go.sum
+          cache: false
       - name: 恢复桌面 Go 模块与编译缓存
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -362,10 +281,7 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           architecture: ${{ matrix.arch == 'amd64' && 'x64' || matrix.arch }}
           check-latest: false
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            desktop/go.sum
+          cache: false
       - name: 恢复桌面 Go 模块与编译缓存
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -399,23 +315,22 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            desktop/go.sum
+          cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: frontend-dist
           path: ci-input/frontend
-      - name: 解压前端产物至 desktop/uiassets/dist
+      - name: 验签并安全解包前端产物与许可目录
         shell: bash
         run: |
           set -euo pipefail
-          test -f ci-input/frontend/frontend-dist.tar.gz
-          test -f ci-input/frontend/frontend-licenses.json
-          mkdir -p desktop/uiassets/dist
-          tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
+          python3 build/ci-artifacts.py unpack-frontend \
+            --archive ci-input/frontend/frontend-dist.tar.gz \
+            --sha256 ci-input/frontend/frontend-dist.tar.gz.sha256 \
+            --dist-out desktop/uiassets/dist \
+            --licenses-out desktop/uiassets/dist-licenses
           test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
+          test -f desktop/uiassets/dist-licenses/frontend-licenses.json && test -s desktop/uiassets/dist-licenses/frontend-licenses.json
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linux-tools-*
@@ -429,7 +344,7 @@ jobs:
           sh build/build-core.sh --target all --version "$BUILD_VERSION" --run-id "$BUILD_RUN_ID" --linux-tools-run-id "$TOOLS_RUN_ID"
           sh packaging/package.sh core --run-id "$BUILD_RUN_ID"
       - name: 六平台可下载归档及摘要
-        if: always()
+        if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-core
@@ -467,10 +382,7 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            desktop/go.sum
+          cache: false
       - name: 恢复桌面 Go 模块与编译缓存
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -484,15 +396,17 @@ jobs:
         with:
           name: frontend-dist
           path: ci-input/frontend
-      - name: 解压前端产物至 desktop/uiassets/dist
+      - name: 验签并安全解包前端产物与许可目录
         shell: bash
         run: |
           set -euo pipefail
-          test -f ci-input/frontend/frontend-dist.tar.gz
-          test -f ci-input/frontend/frontend-licenses.json
-          mkdir -p desktop/uiassets/dist
-          tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
+          python3 build/ci-artifacts.py unpack-frontend \
+            --archive ci-input/frontend/frontend-dist.tar.gz \
+            --sha256 ci-input/frontend/frontend-dist.tar.gz.sha256 \
+            --dist-out desktop/uiassets/dist \
+            --licenses-out desktop/uiassets/dist-licenses
           test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
+          test -f desktop/uiassets/dist-licenses/frontend-licenses.json && test -s desktop/uiassets/dist-licenses/frontend-licenses.json
       - name: 动态解析并预取 desktop/go.mod 锁定依赖
         shell: bash
         run: |
@@ -515,7 +429,7 @@ jobs:
           sh build/build-windows.sh --target "windows-$BUILD_ARCH" --version "$BUILD_VERSION" --run-id "$GUI_RUN_ID"
           sh packaging/package.sh windows --run-id "$PACKAGE_RUN_ID" --app "build/out/$GUI_RUN_ID/displaykvm.exe" --core-run-id "$CORE_RUN_ID"
       - name: Windows可下载ZIP及摘要
-        if: always()
+        if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-windows-${{ matrix.arch }}
@@ -541,10 +455,7 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: false
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            desktop/go.sum
+          cache: false
       - name: 恢复桌面 Go 模块与编译缓存
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -558,15 +469,17 @@ jobs:
         with:
           name: frontend-dist
           path: ci-input/frontend
-      - name: 解压前端产物至 desktop/uiassets/dist
+      - name: 验签并安全解包前端产物与许可目录
         shell: bash
         run: |
           set -euo pipefail
-          test -f ci-input/frontend/frontend-dist.tar.gz
-          test -f ci-input/frontend/frontend-licenses.json
-          mkdir -p desktop/uiassets/dist
-          tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
+          python3 build/ci-artifacts.py unpack-frontend \
+            --archive ci-input/frontend/frontend-dist.tar.gz \
+            --sha256 ci-input/frontend/frontend-dist.tar.gz.sha256 \
+            --dist-out desktop/uiassets/dist \
+            --licenses-out desktop/uiassets/dist-licenses
           test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
+          test -f desktop/uiassets/dist-licenses/frontend-licenses.json && test -s desktop/uiassets/dist-licenses/frontend-licenses.json
       - name: 确认原生arm64并动态解析预取锁定依赖
         shell: bash
         run: |
@@ -589,7 +502,7 @@ jobs:
           sh desktop/build-macos.sh
           sh packaging/package.sh desktop --app desktop/bin/DisplayKvm.app --run-id "$BUILD_RUN_ID"
       - name: 保留macOS arm64 GUI候选
-        if: always()
+        if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-macos-arm64
@@ -638,10 +551,10 @@ jobs:
           printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache
           mkdir -p /var/cache/apt/archives/partial
           export DEBIAN_FRONTEND=noninteractive
-          apt-get update
+          apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           # 精确对应 Wails v3.1.0 (-tags production,gtk3) 的 cgo pkg-config 依赖：
           # gtk+-3.0, gdk-3.0, webkit2gtk-4.1, glib-2.0, gobject-2.0, gio-unix-2.0, libsoup-3.0, x11。
-          apt-get install -y --no-install-recommends \
+          apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             ca-certificates git tar gzip xz-utils build-essential pkg-config \
             libgtk-3-dev libwebkit2gtk-4.1-dev libglib2.0-dev libsoup-3.0-dev libx11-dev
           rm -f /var/cache/apt/archives/lock
@@ -655,10 +568,7 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           architecture: ${{ matrix.arch == 'amd64' && 'x64' || matrix.arch }}
           check-latest: false
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            desktop/go.sum
+          cache: false
       - name: 恢复桌面 Go 模块与编译缓存
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -672,15 +582,17 @@ jobs:
         with:
           name: frontend-dist
           path: ci-input/frontend
-      - name: 解压前端产物至 desktop/uiassets/dist
+      - name: 验签并安全解包前端产物与许可目录
         shell: bash
         run: |
           set -euo pipefail
-          test -f ci-input/frontend/frontend-dist.tar.gz
-          test -f ci-input/frontend/frontend-licenses.json
-          mkdir -p desktop/uiassets/dist
-          tar -xzf ci-input/frontend/frontend-dist.tar.gz -C desktop/uiassets/dist
+          python3 build/ci-artifacts.py unpack-frontend \
+            --archive ci-input/frontend/frontend-dist.tar.gz \
+            --sha256 ci-input/frontend/frontend-dist.tar.gz.sha256 \
+            --dist-out desktop/uiassets/dist \
+            --licenses-out desktop/uiassets/dist-licenses
           test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
+          test -f desktop/uiassets/dist-licenses/frontend-licenses.json && test -s desktop/uiassets/dist-licenses/frontend-licenses.json
       - name: 动态解析并预取 desktop/go.mod 锁定依赖
         shell: bash
         run: |
@@ -704,7 +616,7 @@ jobs:
           sh build/build-linux-desktop.sh --target "linux-$BUILD_ARCH" --version "$BUILD_VERSION" --run-id "$GUI_RUN_ID"
           sh packaging/package.sh linux-desktop --run-id "$PACKAGE_RUN_ID" --app "build/out/$GUI_RUN_ID/stage/displaykvm"
       - name: 保留 Linux ${{ matrix.arch }} GUI 候选
-        if: always()
+        if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-linux-desktop-${{ matrix.arch }}
@@ -719,6 +631,9 @@ jobs:
     needs: [prepare, core, desktop-windows, desktop-macos-arm64, desktop-linux]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
+    concurrency:
+      group: release-${{ github.workflow }}-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
     # 写权限只给予全部门控通过后的发布job；构建和测试仅可读仓库。
     permissions:
       contents: write
@@ -727,6 +642,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       BUILD_VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -736,9 +652,9 @@ jobs:
         with:
           pattern: candidate-*
           path: ci-candidates
-      - name: 要求全部十一份候选并复核归档摘要
+      - name: 要求全部十一份候选并复核归档摘要与工具链版本
         shell: bash
-        run: python3 build/ci-artifacts.py collect-release --version "$BUILD_VERSION" --artifacts ci-candidates --output ci-release
+        run: python3 build/ci-artifacts.py collect-release --version "$BUILD_VERSION" --expected-toolchain "$DISPLAYKVM_GO_VERSION" --artifacts ci-candidates --output ci-release
       - name: 保存通过发布前校验的下载材料
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -746,19 +662,11 @@ jobs:
           path: ci-release/*
           if-no-files-found: error
           retention-days: 30
-      - name: 官方CLI创建草稿并按语义化标签智能发布
+      - name: 通过发布状态机创建或续传草稿、校验资产并转正
         shell: bash
         run: |
           set -euo pipefail
-          # 不覆盖既有Release；上传失败保留草稿及job错误，避免伪称发布成功。
-          # --verify-tag禁止CLI隐式创建标签；普通手动构建不会进入本job。
-          # 标签含 '-'（如 v1.0.0-rc.1、v1.0.0-beta.1）自动附加 --prerelease；正式语义化标签发布正式 Release。
-          prerelease_args=()
-          release_flag=$(sh build/ci/release-flags.sh "$RELEASE_TAG")
-          if [ -n "$release_flag" ]; then
-            prerelease_args+=("$release_flag")
-          fi
-          gh release create "$RELEASE_TAG" ci-release/*.zip ci-release/*.tar.gz ci-release/*.sha256 \
-            --verify-tag --draft ${prerelease_args[@]+"${prerelease_args[@]}"} \
-            --title "$RELEASE_TAG" --notes-file ci-release/RELEASE-NOTES.txt
-          gh release edit "$RELEASE_TAG" --draft=false
+          python3 build/ci-artifacts.py publish-release \
+            --tag "$RELEASE_TAG" \
+            --commit "$RELEASE_COMMIT" \
+            --release-dir ci-release
