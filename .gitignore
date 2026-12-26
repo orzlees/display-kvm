@@ -4,6 +4,8 @@
 /desktop/frontend/node_modules/
 /desktop/frontend/dist/
 /desktop/uiassets/dist/
+/desktop/uiassets/dist-licenses/
+.displaykvm-settings-locks/
 /build/out/
 /docs/verification/
 /.cache/

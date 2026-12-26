@@ -2,7 +2,6 @@
 """只生成原生Linux受控工具载荷，不安装软件包，不构建项目Go入口。"""
 import argparse
 import hashlib
-import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -14,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -25,6 +25,14 @@ BASELINE = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0",
 LOADERS = {"amd64": "/lib64/ld-linux-x86-64.so.2", "arm64": "/lib/ld-linux-aarch64.so.1"}
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C", "TZ": "UTC",
        "SOURCE_DATE_EPOCH": "1758585600", "PYTHONHASHSEED": "0"}
+COMPILER_FLAGS_TEMPLATE = (
+    "-O2 -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 "
+    "-ftrivial-auto-var-init=zero -ffile-prefix-map=<work>=/usr/src/displaykvm-linux-tools"
+)
+FETCH_MAX_BYTES = 512 * 1024 * 1024
+FETCH_CHUNK_SIZE = 64 * 1024
+FETCH_TIMEOUT = 45
+FETCH_TOTAL_TIMEOUT = 300
 
 
 def fail(message, *, log=None, log_start=0):
@@ -105,6 +113,13 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _remove_quietly(path):
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def write(path, data, mode=0o644):
     path.parent.mkdir(parents=True, exist_ok=True)
     for parent in (path.parent, *path.parent.parents):
@@ -113,6 +128,20 @@ def write(path, data, mode=0o644):
     with path.open("xb") as stream:
         stream.write(data)
     path.chmod(mode)
+
+
+def write_stream(path, src_stream, mode=0o644, chunk_size=FETCH_CHUNK_SIZE):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for parent in (path.parent, *path.parent.parents):
+        if parent.is_symlink():
+            fail("受控输出目录含符号链接")
+    try:
+        with path.open("xb") as stream:
+            shutil.copyfileobj(src_stream, stream, length=chunk_size)
+        path.chmod(mode)
+    except BaseException:
+        _remove_quietly(path)
+        raise
 
 
 def json_write(path, data):
@@ -150,25 +179,88 @@ def official_url(value):
     return urllib.parse.urlunsplit(("https", url.netloc, url.path, "", ""))
 
 
-def fetch(url, expected, dest):
+class _OfficialRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """逐跳复核重定向目标，拦截非官方域名及从 HTTPS 降级为明文 HTTP 的中间跳。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        parsed = urllib.parse.urlsplit(resolved)
+        if parsed.scheme != "https":
+            fail("重定向目标禁止非HTTPS协议")
+        checked = official_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, checked)
+
+
+def _build_fetch_opener():
+    return urllib.request.build_opener(_OfficialRedirectHandler())
+
+
+def fetch(url, expected, dest, *, max_bytes=FETCH_MAX_BYTES,
+          chunk_size=FETCH_CHUNK_SIZE, request_timeout=FETCH_TIMEOUT,
+          total_timeout=FETCH_TOTAL_TIMEOUT, opener=None,
+          retry_sleep=time.sleep, clock=time.monotonic):
     url = official_url(url)
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
         fail("下载缺少精确SHA-256")
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    for parent in (dest.parent, *dest.parent.parents):
+        if parent.is_symlink():
+            fail("受控输出目录含符号链接")
+    if dest.is_symlink():
+        fail("受控输出路径含符号链接")
+    if opener is None:
+        opener = _build_fetch_opener()
+    deadline = clock() + total_timeout
     for attempt in range(3):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            fail("来源下载超过整包总超时上限")
+        per_request_timeout = min(request_timeout, remaining)
+        tmp_path = None
         try:
-            with urllib.request.urlopen(url, timeout=45) as response:
+            with opener.open(url, timeout=per_request_timeout) as response:
+                final_parsed = urllib.parse.urlsplit(response.url)
+                if final_parsed.scheme != "https":
+                    fail("下载最终目标禁止非HTTPS协议")
                 official_url(response.url)
-                data = response.read(512 * 1024 * 1024 + 1)
-            if len(data) > 512 * 1024 * 1024:
-                fail("来源归档超过512MiB上限")
-            if hashlib.sha256(data).hexdigest() != expected:
-                fail("来源归档SHA-256不符，停止而不接受新摘要")
-            write(dest, data)
+                fd, raw_tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
+                tmp_path = Path(raw_tmp)
+                digest = hashlib.sha256()
+                written = 0
+                with os.fdopen(fd, "wb") as stream:
+                    while True:
+                        if clock() >= deadline:
+                            fail("来源下载超过整包总超时上限")
+                        chunk = response.read(chunk_size)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_bytes:
+                            fail("来源归档超过512MiB上限")
+                        digest.update(chunk)
+                        stream.write(chunk)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if digest.hexdigest() != expected:
+                    fail("来源归档SHA-256不符，停止而不接受新摘要")
+            # mkstemp 默认权限为 0600，原子替换前显式设为 0644。
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, dest)
             return url
         except (OSError, TimeoutError):
+            if tmp_path is not None:
+                _remove_quietly(tmp_path)
             if attempt == 2:
                 fail("来源下载失败，已达到三次有限重试上限")
-            time.sleep(attempt + 1)
+            remaining_after = deadline - clock()
+            if remaining_after <= 0:
+                fail("来源下载超过整包总超时上限")
+            retry_sleep(min(attempt + 1, remaining_after))
+        except BaseException:
+            if tmp_path is not None:
+                _remove_quietly(tmp_path)
+            raise
 
 
 def extract_source(archive, destination, prefix):
@@ -183,8 +275,11 @@ def extract_source(archive, destination, prefix):
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
             elif member.isfile():
-                data = source.extractfile(member).read()
-                write(target, data, 0o755 if member.mode & 0o111 else 0o644)
+                extracted = source.extractfile(member)
+                if extracted is None:
+                    fail("无法读取上游归档普通文件")
+                with extracted:
+                    write_stream(target, extracted, 0o755 if member.mode & 0o111 else 0o644)
             elif member.issym():
                 links.append((target, member.linkname))
             else:
@@ -253,10 +348,58 @@ def upstream(pin, work, payload):
 class DebianCollector:
     def __init__(self, work, payload, arch, log):
         self.work, self.payload, self.arch, self.log = work, payload, arch, log
-        self.sources, self.packages = {}, {}
+        self.sources, self.packages, self.deb_indexes = {}, {}, {}
 
     def run(self, *args):
         return command(args, self.work, self.log)
+
+    def deb_index(self, archive):
+        archive_key = str(archive)
+        if archive_key in self.deb_indexes:
+            return self.deb_indexes[archive_key]
+        # 每份 .deb 仅运行一次 dpkg-deb --fsys-tarfile，流式单遍计算普通文件 SHA-256 缓存，
+        # 避免多库同包反复解压或将整包字节读入内存。
+        index = {}
+        tar_error = None
+        with tempfile.TemporaryFile() as stderr_file:
+            proc = subprocess.Popen(
+                ["dpkg-deb", "--fsys-tarfile", archive_key],
+                cwd=self.work,
+                env=dict(ENV),
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+            )
+            try:
+                with tarfile.open(fileobj=proc.stdout, mode="r|") as contents:
+                    for member in contents:
+                        if not member.isfile():
+                            continue
+                        extracted = contents.extractfile(member)
+                        if extracted is None:
+                            continue
+                        with extracted:
+                            digest = hashlib.file_digest(extracted, "sha256").hexdigest()
+                        name = PurePosixPath(member.name).name
+                        index.setdefault(name, set()).add(digest)
+            except (tarfile.TarError, OSError, ValueError) as exc:
+                tar_error = exc
+                if proc.poll() is None:
+                    proc.kill()
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                returncode = proc.wait()
+            stderr_file.seek(0)
+            stderr_bytes = stderr_file.read()
+        with self.log.open("ab") as stream:
+            log_start = stream.tell()
+            stream.write(("\n$ " + shlex.join(["dpkg-deb", "--fsys-tarfile", archive_key]) + "\n").encode())
+            stream.write(re.sub(rb"(?:https?|ftp)://[^\s'\"<>]+", b"<source-url-redacted>", stderr_bytes))
+        if tar_error is not None or returncode != 0:
+            fail("命令失败：dpkg-deb；退出码%d，详见本次work/build.log" % returncode,
+                 log=self.log, log_start=log_start)
+        self.deb_indexes[archive_key] = index
+        return index
 
     def package(self, library):
         owners = None
@@ -321,13 +464,9 @@ class DebianCollector:
             self.packages[key] = (source_id, archive)
         source_id, archive = self.packages[key]
         # 原始.deb一同保留。只有实际库字节在同一精确包中出现，才允许打补丁设置相对RUNPATH。
-        data = command(["dpkg-deb", "--fsys-tarfile", archive], self.work, self.log, capture=False)
         original_hash = sha(library)
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as contents:
-            found = any(member.isfile() and PurePosixPath(member.name).name == library.name
-                        and hashlib.sha256(contents.extractfile(member).read()).hexdigest() == original_hash
-                        for member in contents.getmembers())
-        if not found:
+        deb_files = self.deb_index(archive)
+        if original_hash not in deb_files.get(library.name, ()):
             fail("运行库字节不属于下载的精确Debian二进制包")
         return {"package": package, "version": version, "architecture": arch,
                 "source": source_id, "package_archive": archive.relative_to(self.payload).as_posix(),
@@ -510,13 +649,13 @@ def generate(args):
     installed = command(["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\t${Architecture}\n"], work, log)
     environment = {"distribution": "debian-12", "glibc": libc, "architecture": args.arch,
                    "tools": tools, "installed_packages": installed.splitlines(), "environment": ENV,
-                   "compiler_flags": "-O2 -ffile-prefix-map=<work>=/usr/src/displaykvm-linux-tools"}
+                   "compiler_flags": COMPILER_FLAGS_TEMPLATE}
     sources, trees = [], {}
     for pin in lock["sources"]:
         tree, source = upstream(pin, work, payload)
         trees[pin["name"]] = tree
         sources.append(source)
-    flags = "-O2 -ffile-prefix-map=" + str(work) + "=/usr/src/displaykvm-linux-tools"
+    flags = COMPILER_FLAGS_TEMPLATE.replace("<work>", str(work))
     build_env = {"CFLAGS": flags, "CXXFLAGS": flags, "LDFLAGS": "-Wl,--as-needed"}
     pins = {item["name"]: item for item in lock["sources"]}
     ddc = trees["ddcutil"]

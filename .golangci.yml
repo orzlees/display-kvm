@@ -36,6 +36,7 @@ linters:
       - '^desktop/bin/'
       - '^desktop/frontend/'
       - '^desktop/uiassets/dist/'
+      - '^desktop/uiassets/dist-licenses/'
     rules:
       # 单测中的模拟回调与桩实现可能有意返回 nil 错误或由 httptest 管理响应体。
       - path: '_test\.go$'
@@ -44,5 +45,5 @@ linters:
           - nilerr
 
 issues:
-  max-issues-per-linter: 50
-  max-same-issues: 5
+  max-issues-per-linter: 0
+  max-same-issues: 0

@@ -2,40 +2,7 @@
 set -eu
 umask 077
 root=$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)
-die() { printf '%s\n' "$*" >&2; exit 1; }
-check_go_version() {
-    actual_go=$(go env GOVERSION)
-    case "$actual_go" in
-        go[0-9]*) ;;
-        *) die "无法识别实际Go工具链版本：$actual_go" ;;
-    esac
-    ver_body=${actual_go#go}
-    major=${ver_body%%.*}
-    rest=${ver_body#*.}
-    [ "$rest" != "$ver_body" ] || die "Go工具链版本格式无效：$actual_go"
-    minor=${rest%%[!0-9]*}
-    patch=0
-    case "$rest" in
-        *.*)
-            patch_rest=${rest#*.}
-            patch=${patch_rest%%[!0-9]*}
-            ;;
-    esac
-    case "$major" in ''|*[!0-9]*) die "Go主版本无效：$actual_go" ;; esac
-    case "$minor" in ''|*[!0-9]*) die "Go次版本无效：$actual_go" ;; esac
-    case "$patch" in ''|*[!0-9]*) patch=0 ;; esac
-    if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
-        die "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）"
-    fi
-    if [ -n "${DISPLAYKVM_GO_VERSION:-}" ]; then
-        expected_go=$DISPLAYKVM_GO_VERSION
-        case "$expected_go" in
-            go*) ;;
-            *) expected_go="go$expected_go" ;;
-        esac
-        [ "$actual_go" = "$expected_go" ] || die "当前Go工具链（$actual_go）与DISPLAYKVM_GO_VERSION（$expected_go）不符"
-    fi
-}
+. "$root/build/lib/common.sh"
 target=all
 version=
 run_id=
@@ -52,15 +19,10 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 if [ -n "$linux_tools_run_id" ]; then
-    case "$linux_tools_run_id" in [A-Za-z0-9]*) ;; *) die 'Linux载荷编号必须以字母或数字开头' ;; esac
-    case "$linux_tools_run_id" in *[!A-Za-z0-9._-]*) die 'Linux载荷编号包含无效字符' ;; esac
-    [ "${#linux_tools_run_id}" -le 64 ] || die 'Linux载荷编号不能超过64字符'
+    valid_label "$linux_tools_run_id" 'Linux载荷编号'
 fi
-for value in "$version" "$run_id"; do
-    case "$value" in [A-Za-z0-9]*) ;; *) die '标签必须以字母或数字开头' ;; esac
-    case "$value" in ''|.*|*[!A-Za-z0-9._-]*) die '版本标签与运行编号须以字母或数字开头，仅含字母、数字、点、下划线、短横线' ;; esac
-    [ "${#value}" -le 64 ] || die '标签不能超过64字符'
-done
+valid_label "$version" '版本标签'
+valid_label "$run_id" '运行编号'
 all_targets='darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 windows-amd64 windows-arm64'
 case "$target" in
     all) targets=$all_targets ;;
@@ -75,9 +37,10 @@ esac
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS= GOEXPERIMENT=
 export CGO_ENABLED=0 GOAMD64=v1 GOARM64=v8.0
 check_go_version
-[ ! -L "$root/build" ] || die 'build不得为符号链接'
-if [ ! -e "$root/build/out" ] && [ ! -L "$root/build/out" ]; then mkdir "$root/build/out"; fi
-[ -d "$root/build/out" ] && [ ! -L "$root/build/out" ] || die '输出根目录无效'
+no_links "$root/build"
+no_links "$root/build/out"
+if [ ! -e "$root/build/out" ]; then mkdir "$root/build/out"; fi
+[ -d "$root/build/out" ] || die '输出根目录无效'
 run=$root/build/out/$run_id
 # mkdir独占编号，已有目录、断链或未知内容均不接管；失败现场保留，无自动删除。
 mkdir "$run" || die '运行编号已存在，请使用新编号'

@@ -2,40 +2,7 @@
 set -eu
 umask 077
 root=$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)
-die() { printf '%s\n' "$*" >&2; exit 1; }
-check_go_version() {
-    actual_go=$(go env GOVERSION)
-    case "$actual_go" in
-        go[0-9]*) ;;
-        *) die "无法识别实际Go工具链版本：$actual_go" ;;
-    esac
-    ver_body=${actual_go#go}
-    major=${ver_body%%.*}
-    rest=${ver_body#*.}
-    [ "$rest" != "$ver_body" ] || die "Go工具链版本格式无效：$actual_go"
-    minor=${rest%%[!0-9]*}
-    patch=0
-    case "$rest" in
-        *.*)
-            patch_rest=${rest#*.}
-            patch=${patch_rest%%[!0-9]*}
-            ;;
-    esac
-    case "$major" in ''|*[!0-9]*) die "Go主版本无效：$actual_go" ;; esac
-    case "$minor" in ''|*[!0-9]*) die "Go次版本无效：$actual_go" ;; esac
-    case "$patch" in ''|*[!0-9]*) patch=0 ;; esac
-    if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
-        die "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）"
-    fi
-    if [ -n "${DISPLAYKVM_GO_VERSION:-}" ]; then
-        expected_go=$DISPLAYKVM_GO_VERSION
-        case "$expected_go" in
-            go*) ;;
-            *) expected_go="go$expected_go" ;;
-        esac
-        [ "$actual_go" = "$expected_go" ] || die "当前Go工具链（$actual_go）与DISPLAYKVM_GO_VERSION（$expected_go）不符"
-    fi
-}
+. "$root/build/lib/common.sh"
 
 target=
 arch=
@@ -53,11 +20,8 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 
-for value in "$version" "$run_id"; do
-    case "$value" in [A-Za-z0-9]*) ;; *) die '标签必须以字母或数字开头' ;; esac
-    case "$value" in *[!A-Za-z0-9._-]*) die '标签包含无效字符' ;; esac
-    [ "${#value}" -le 64 ] || die '标签不能超过64字符'
-done
+valid_label "$version" '版本标签'
+valid_label "$run_id" '运行编号'
 
 # 禁止读取个人Go配置、隐式下载或继承构建标签，确保工件与许可查询使用同一契约。
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS= GOEXPERIMENT=
@@ -98,23 +62,34 @@ for pc in gtk+-3.0 gdk-3.0 webkit2gtk-4.1 glib-2.0 gobject-2.0 gio-unix-2.0 libs
 done
 
 # 严格离线打包：本脚本不调用 npm；生产构建（-tags production,gtk3）要求前端产物已提前生成至 desktop/uiassets/dist。
-frontend_dist_index="$root/desktop/uiassets/dist/index.html"
-[ ! -L "$root/desktop" ] && [ ! -L "$root/desktop/uiassets" ] && [ ! -L "$root/desktop/uiassets/dist" ] || die '前端产物路径不得为符号链接'
+frontend_dist="$root/desktop/uiassets/dist"
+frontend_dist_index="$frontend_dist/index.html"
+frontend_licenses="$root/desktop/uiassets/dist-licenses"
+if [ ! -e "$frontend_dist" ] && [ ! -L "$frontend_dist" ]; then
+    die '缺少前端构建产物 desktop/uiassets/dist/index.html；请先运行 desktop/build-frontend.sh 构建前端。'
+fi
+verify_dist_tree "$frontend_dist" '前端构建产物目录'
+if [ -e "$frontend_licenses" ] || [ -L "$frontend_licenses" ]; then
+    verify_dist_tree "$frontend_licenses" '前端许可产物目录'
+fi
 if [ ! -e "$frontend_dist_index" ]; then
     die '缺少前端构建产物 desktop/uiassets/dist/index.html；请先运行 desktop/build-frontend.sh 构建前端。'
 fi
-[ ! -L "$frontend_dist_index" ] && [ -f "$frontend_dist_index" ] && [ -s "$frontend_dist_index" ] || die '前端构建产物 desktop/uiassets/dist/index.html 无效或为空；请重新运行 desktop/build-frontend.sh。'
+[ -f "$frontend_dist_index" ] && [ -s "$frontend_dist_index" ] || die '前端构建产物 desktop/uiassets/dist/index.html 无效或为空；请重新运行 desktop/build-frontend.sh。'
 
-[ ! -L "$root/desktop/go.sum" ] && [ -f "$root/desktop/go.sum" ] && [ -s "$root/desktop/go.sum" ] || die '缺少 desktop/go.sum；请先在依赖准备阶段恢复模块。'
+no_links "$root/desktop/go.sum"
+[ -f "$root/desktop/go.sum" ] && [ -s "$root/desktop/go.sum" ] || die '缺少 desktop/go.sum；请先在依赖准备阶段恢复模块。'
 
 desktop_entry="$root/desktop/build/linux/DisplayKvm.desktop"
 desktop_icon="$root/desktop/build/linux/displaykvm.png"
-[ ! -L "$root/desktop/build" ] && [ ! -L "$root/desktop/build/linux" ] || die 'Linux桌面资源目录不得为符号链接'
+no_links "$root/desktop/build/linux"
 [ ! -L "$desktop_entry" ] && [ -f "$desktop_entry" ] && [ -s "$desktop_entry" ] || die "缺少或无效的桌面入口文件：$desktop_entry"
 [ ! -L "$desktop_icon" ] && [ -f "$desktop_icon" ] && [ -s "$desktop_icon" ] || die "缺少或无效的应用图标文件：$desktop_icon"
 
-[ ! -L "$root/build" ] && [ ! -L "$root/build/out" ] || die '构建输出不得为符号链接'
+no_links "$root/build"
+no_links "$root/build/out"
 if [ ! -e "$root/build/out" ]; then mkdir "$root/build/out"; fi
+[ -d "$root/build/out" ] || die '构建输出目录无效'
 run=$root/build/out/$run_id
 # mkdir独占编号，已有目录、断链或未知内容均不接管；失败现场保留，无自动删除。
 mkdir "$run" || die '运行编号已存在，请使用新编号'

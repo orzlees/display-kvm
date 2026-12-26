@@ -40,7 +40,7 @@
       {"id": "linux-arm64", "goos": "linux", "goarch": "arm64", "cgo_enabled": "1", "tags": ["production", "gtk3"], "baseline": "debian-12-glibc-2.36", "entry": "sh build/build-linux-desktop.sh --target linux-arm64 --version <label> --run-id <gui-id>", "app": "build/out/<gui-id>/stage/displaykvm", "package_entry": "sh packaging/package.sh linux-desktop --run-id <package-id> --app build/out/<gui-id>/stage/displaykvm", "archive": "tar.gz", "status": "candidate-build-entry", "signing": "unsigned", "limitations": "需原生Debian12 arm64宿主与GTK3/WebKit2GTK 4.1/X11开发包构建，并先执行desktop/build-frontend.sh；配套Linux核心包的displaykvmd独立分发；真实Linux桌面运行、托盘、热键、登录启动与硬件待验收"}
     ],
     "windows_programs": ["displaykvm.exe", "displaykvmd.exe", "displaykvm-cli.exe"],
-    "windows_start_order": "displaykvmd.exe后台先启动，再打开displaykvm.exe；登录项分别管理",
+    "windows_start_order": "打开displaykvm.exe时自动拉起同目录displaykvmd.exe后台（关窗隐藏到托盘，退出不停止后台）；登录项分别管理",
     "linux_desktop_assets": ["displaykvm", "DisplayKvm.desktop", "displaykvm.png"],
     "linux_desktop_pkg_config": ["gtk+-3.0", "gdk-3.0", "webkit2gtk-4.1", "glib-2.0", "gobject-2.0", "gio-unix-2.0", "libsoup-3.0", "x11"],
     "other_targets": "macOS Intel桌面无已验证构建运行记录；Linux双架构与Windows双架构桌面构建入口已提供，但尚无真实桌面运行记录"

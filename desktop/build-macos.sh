@@ -2,52 +2,9 @@
 set -eu
 umask 077
 
-die() { printf '%s\n' "$*" >&2; exit 1; }
-
-check_go_version() {
-  actual_go=$(go env GOVERSION)
-  case "$actual_go" in
-    go[0-9]*) ;;
-    *) die "无法识别实际Go工具链版本：$actual_go" ;;
-  esac
-  ver_body=${actual_go#go}
-  major=${ver_body%%.*}
-  rest=${ver_body#*.}
-  [ "$rest" != "$ver_body" ] || die "Go工具链版本格式无效：$actual_go"
-  minor=${rest%%[!0-9]*}
-  patch=0
-  case "$rest" in
-    *.*)
-      patch_rest=${rest#*.}
-      patch=${patch_rest%%[!0-9]*}
-      ;;
-  esac
-  case "$major" in ''|*[!0-9]*) die "Go主版本无效：$actual_go" ;; esac
-  case "$minor" in ''|*[!0-9]*) die "Go次版本无效：$actual_go" ;; esac
-  case "$patch" in ''|*[!0-9]*) patch=0 ;; esac
-  if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; } || { [ "$major" -eq 1 ] && [ "$minor" -eq 26 ] && [ "$patch" -lt 10 ]; }; then
-    die "必须使用 Go >= go1.26.10 工具链（当前：$actual_go）"
-  fi
-  if [ -n "${DISPLAYKVM_GO_VERSION:-}" ]; then
-    expected_go=$DISPLAYKVM_GO_VERSION
-    case "$expected_go" in
-      go*) ;;
-      *) expected_go="go$expected_go" ;;
-    esac
-    [ "$actual_go" = "$expected_go" ] || die "当前Go工具链（$actual_go）与DISPLAYKVM_GO_VERSION（$expected_go）不符"
-  fi
-}
-
-# 与核心构建一样拒绝每层符号链接，包括尚不存在目标的父目录和断链。
-# 检查后仍由mkdir独占新应用目录，不能覆盖旧产物或借链接写到项目外。
-no_links() {
-  checked_path=$1
-  while :; do
-    [ ! -L "$checked_path" ] || die "路径包含符号链接：$checked_path"
-    [ "$checked_path" != / ] || break
-    checked_path=$(dirname "$checked_path")
-  done
-}
+desktop_root=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
+repo_root=$(CDPATH= cd "$desktop_root/.." && pwd -P)
+. "$repo_root/build/lib/common.sh"
 
 # 固定来源、完整许可及每个编译输入都必须是普通非空原件；仅核对清单自报哈希不足以防来源被替换。
 # 该函数也用于核对复制件与签名后的工具，失败保留当前独占输出，不接管或清理旧目录。
@@ -61,8 +18,6 @@ pin_file() {
   [ "$pin_actual" = "$pin_expected" ] || die "固定文件SHA-256不匹配：$pin_path"
 }
 
-desktop_root=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
-repo_root=$(CDPATH= cd "$desktop_root/.." && pwd -P)
 app_bundle="$desktop_root/bin/DisplayKvm.app"
 output_set=0
 while [ "$#" -gt 0 ]; do
@@ -85,18 +40,27 @@ if [ "$output_set" = 1 ]; then
   esac
   candidate_run=${app_bundle#"$repo_root/build/out/"}
   candidate_run=${candidate_run%/DisplayKvm.app}
-  case "$candidate_run" in [A-Za-z0-9]*) ;; *) die '构建编号必须以字母或数字开头' ;; esac
-  case "$candidate_run" in *[!A-Za-z0-9._-]*) die '构建编号只能含字母、数字、点、下划线、短横线' ;; esac
-  [ "${#candidate_run}" -le 64 ] || die '构建编号不能超过64字符'
+  valid_label "$candidate_run" '构建编号'
 fi
+app_parent=$(dirname "$app_bundle")
+# 与 K03 外部快照映射一致：仅 desktop/bin/DisplayKvm.app 对应隐藏快照，其余输出目录对应 build.json。
+if [ "$output_set" = 1 ]; then
+  snapshot_path="$app_parent/build.json"
+else
+  snapshot_path="$desktop_root/bin/.displaykvm-desktop-build.json"
+fi
+suggested_ts=$(date +%Y%m%d-%H%M%S)
+suggested_output="build/out/macos-$suggested_ts/DisplayKvm.app"
 no_links "$app_bundle"
-[ ! -e "$app_bundle" ] || die "应用目标已存在，拒绝覆盖：$app_bundle"
+no_links "$snapshot_path"
+[ ! -e "$app_bundle" ] || die "应用目标已存在，拒绝覆盖：${app_bundle}（请保留/清理既有产物，或使用新输出路径：--output \"${repo_root}/${suggested_output}\"）"
+[ ! -e "$snapshot_path" ] || die "外部构建快照已存在，拒绝覆盖：${snapshot_path}（请先清理既有隐藏快照，或使用新输出路径：--output \"${repo_root}/${suggested_output}\"）"
 
 # 候选编号也不复用未知目录，避免与核心构建、旧包装或失败现场混用。
-# 无参入口仍选择desktop/bin，但已有应用同样拒绝覆盖。
-app_parent=$(dirname "$app_bundle")
+# 无参入口仍选择desktop/bin，但已有应用与外部快照同样拒绝覆盖。
 if [ "$output_set" = 1 ]; then
-  [ ! -e "$app_parent" ] || die "候选构建编号已存在，请保留现场并使用新编号：$app_parent"
+  no_links "$app_parent"
+  [ ! -e "$app_parent" ] || die "候选构建编号已存在，请保留现场并使用新编号：${app_parent}（例如：--output \"${repo_root}/${suggested_output}\"）"
 fi
 
 # 构建只允许使用已准备的本机工具与桌面模块缓存，不自动恢复依赖、
@@ -148,13 +112,19 @@ m1ddc_license_sha=b01d3d1de4baa142bb3746588e70814d04eae071d104f8aff580f88e30bb45
 pin_file "$m1ddc_root/SOURCE.json" "$m1ddc_source_sha"
 
 # 严格离线打包：本脚本不调用 npm；生产构建（-tags production）要求前端产物已提前生成至 desktop/uiassets/dist。
-frontend_dist_index="$desktop_root/uiassets/dist/index.html"
-no_links "$desktop_root/uiassets"
-[ ! -L "$desktop_root/uiassets/dist" ] || die "路径包含符号链接：$desktop_root/uiassets/dist"
+frontend_dist="$desktop_root/uiassets/dist"
+frontend_dist_index="$frontend_dist/index.html"
+frontend_licenses="$desktop_root/uiassets/dist-licenses"
+if [ ! -e "$frontend_dist" ] && [ ! -L "$frontend_dist" ]; then
+  die "缺少前端构建产物 desktop/uiassets/dist/index.html；请先运行 desktop/build-frontend.sh 构建前端。"
+fi
+verify_dist_tree "$frontend_dist" '前端构建产物目录'
+if [ -e "$frontend_licenses" ] || [ -L "$frontend_licenses" ]; then
+  verify_dist_tree "$frontend_licenses" '前端许可产物目录'
+fi
 if [ ! -e "$frontend_dist_index" ]; then
   die "缺少前端构建产物 desktop/uiassets/dist/index.html；请先运行 desktop/build-frontend.sh 构建前端。"
 fi
-no_links "$frontend_dist_index"
 [ -f "$frontend_dist_index" ] && [ -s "$frontend_dist_index" ] || die "前端构建产物 desktop/uiassets/dist/index.html 无效或为空；请重新运行 desktop/build-frontend.sh。"
 
 # 应用图标须在临时签名前复制到 Contents/Resources，纳入 .app 资源封印。
@@ -231,6 +201,7 @@ for source_name in i2c ioregistry m1ddc; do
     -c "$native_source/sources/$source_name.m" -o "$native_build/$source_name.o" \
     -I "$native_source/headers" -Wall -Werror -Wextra -fmodules \
     "-fmodules-cache-path=$native_build/module-cache" "-ffile-prefix-map=$repo_root=." \
+    -DMAX_DISPLAYS=16 -ftrivial-auto-var-init=zero \
     -MMD -MF "$native_build/$source_name.d"
 done
 "$native_clang" -arch arm64 -isysroot "$native_sdk" -mmacosx-version-min=13.0 \
@@ -267,6 +238,16 @@ go -C "$repo_root" build -mod=readonly -trimpath -buildvcs=false \
   -o "$app_bundle/Contents/MacOS/displaykvmd" ./cmd/displaykvmd
 go -C "$repo_root" build -mod=readonly -trimpath -buildvcs=false \
   -o "$app_bundle/Contents/MacOS/displaykvm-cli" ./cmd/displaykvm
+
+# 签名前归一化权限，消除脚本 umask 077 导致的组/其他用户不可读或不可执行问题。
+# 目录设为 0755，普通文件设为 0644，Contents/MacOS 下可执行文件设为 0755。
+no_links "$app_bundle"
+find -P "$app_bundle" -type d -exec chmod 0755 {} +
+find -P "$app_bundle" -type f -exec chmod 0644 {} +
+chmod 0755 "$app_bundle/Contents/MacOS/displaykvm" \
+  "$app_bundle/Contents/MacOS/displaykvmd" \
+  "$app_bundle/Contents/MacOS/displaykvm-cli" \
+  "$app_bundle/Contents/MacOS/m1ddc"
 
 # 临时签名只作用于本地 .app，便于本机启动；不选择开发者证书、
 # 不访问公证服务，不代表可对外分发或已经通过发布验收。
