@@ -1,9 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -97,7 +101,7 @@ func TestDesktopBinariesRequireCompanionPrograms(t *testing.T) {
 					}
 				}
 			}
-			if _, err := desktopBinaries(app); err == nil || !strings.Contains(err.Error(), missing) {
+			if _, err := desktopBinaries(app, runtime.Version()); err == nil || !strings.Contains(err.Error(), missing) {
 				t.Fatalf("缺少辅助程序应明确失败：%v", err)
 			}
 		})
@@ -137,7 +141,7 @@ func TestDesktopBinariesRejectInvalidCompanion(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, err := desktopBinaries(app)
+			_, err := desktopBinaries(app, runtime.Version())
 			if err == nil {
 				t.Fatal("无效程序被接受")
 			}
@@ -159,7 +163,7 @@ func TestDesktopBinariesRejectNonMachOPrograms(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := desktopBinaries(app); err == nil || !strings.Contains(err.Error(), "Mach-O") {
+	if _, err := desktopBinaries(app, runtime.Version()); err == nil || !strings.Contains(err.Error(), "Mach-O") {
 		t.Fatalf("普通占位文件应被Mach-O检查拒绝：%v", err)
 	}
 }
@@ -190,7 +194,8 @@ func TestLinkedModulesKeepsCGOCoreEntryInRoot(t *testing.T) {
 		t.Setenv("DISPLAYKVM_NOTICE_TEST_MODULES", string(data))
 		record := binaryRecord{Entry: entry, GOOS: "darwin", GOARCH: "arm64", CGO: "1", Tags: tags}
 		info := &debug.BuildInfo{Main: debug.Module{Path: modulePath, Version: "(devel)"}}
-		if _, err := linkedModules(repo, run, record, info); err != nil {
+		gomodCache := filepath.Join(run, "cache", "gomod")
+		if _, err := linkedModules(repo, run, gomodCache, record, info); err != nil {
 			t.Fatalf("%s：%v", entry, err)
 		}
 		data, err = os.ReadFile(trace)
@@ -201,5 +206,539 @@ func TestLinkedModulesKeepsCGOCoreEntryInRoot(t *testing.T) {
 		if lines[0] != queryDir || !strings.Contains(string(data), "\n"+pkg+"\n") || !strings.Contains(string(data), "CGO_ENABLED=1") {
 			t.Fatalf("%s的来源或CGO查询参数不符：%s", entry, data)
 		}
+	}
+}
+
+func TestDarwinInfoPlistInRepoIsValid(t *testing.T) {
+	t.Parallel()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plist, err := readPlist(filepath.Join(repoRoot, "desktop", "build", "darwin", "Info.plist"))
+	if err != nil {
+		t.Fatalf("仓库内 desktop/build/darwin/Info.plist 校验失败：%v", err)
+	}
+	if plist["CFBundleExecutable"] != "displaykvm" ||
+		plist["CFBundleIdentifier"] != "io.github.orzlee.displaykvm" ||
+		plist["LSMinimumSystemVersion"] != "13.0.0" ||
+		!validLabel(plist["CFBundleShortVersionString"]) ||
+		!validLabel(plist["CFBundleVersion"]) {
+		t.Fatalf("Info.plist 关键字段不符：%+v", plist)
+	}
+	if _, leaked := plist["NSHighResolutionCapable"]; leaked {
+		t.Fatalf("非 string 键值 NSHighResolutionCapable 不应进入 string map：%+v", plist)
+	}
+}
+
+func TestReadPlistStateMachine(t *testing.T) {
+	t.Parallel()
+	writePlist := func(t *testing.T, body string) string {
+		t.Helper()
+		p := filepath.Join(noticeTempDir(t), "Info.plist")
+		if err := os.WriteFile(p, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("skips-nested-dict-array-and-non-string-values", func(t *testing.T) {
+		t.Parallel()
+		body := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+  <dict>
+    <key>CFBundleExecutable</key>
+    <string>displaykvm</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>DisabledFlag</key>
+    <false/>
+    <key>BuildNum</key>
+    <integer>42</integer>
+    <key>Nested</key>
+    <dict>
+      <key>CFBundleExecutable</key>
+      <string>evil</string>
+      <key>InnerOnly</key>
+      <string>ignored</string>
+    </dict>
+    <key>EmptyDict</key>
+    <dict/>
+    <key>URLTypes</key>
+    <array>
+      <dict>
+        <key>CFBundleExecutable</key>
+        <string>array-evil</string>
+      </dict>
+      <string>array-string</string>
+    </array>
+    <key>CFBundleShortVersionString</key>
+    <string>1.2.3</string>
+  </dict>
+</plist>`
+		got, err := readPlist(writePlist(t, body))
+		if err != nil {
+			t.Fatalf("合法复杂 Info.plist 应通过：%v", err)
+		}
+		if len(got) != 2 || got["CFBundleExecutable"] != "displaykvm" || got["CFBundleShortVersionString"] != "1.2.3" {
+			t.Fatalf("复杂 Info.plist 解析结果异常：%+v", got)
+		}
+	})
+
+	rejectCases := []struct {
+		name string
+		body string
+	}{
+		{"consecutive-keys", `<plist><dict><key>A</key><key>B</key><string>v</string></dict></plist>`},
+		{"dangling-key", `<plist><dict><key>A</key></dict></plist>`},
+		{"duplicate-string-key", `<plist><dict><key>A</key><string>1</string><key>A</key><string>2</string></dict></plist>`},
+		{"duplicate-nonstring-then-string-key", `<plist><dict><key>A</key><true/><key>A</key><string>2</string></dict></plist>`},
+		{"orphan-string", `<plist><dict><string>lonely</string></dict></plist>`},
+		{"orphan-true", `<plist><dict><true/></dict></plist>`},
+		{"empty-key", `<plist><dict><key></key><string>v</string></dict></plist>`},
+		{"multiple-top-dicts", `<plist><dict><key>A</key><string>1</string></dict><dict><key>B</key><string>2</string></dict></plist>`},
+		{"nested-plist", `<plist><plist><dict/></plist></plist>`},
+		{"missing-dict", `<plist><array/></plist>`},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := readPlist(writePlist(t, tc.body)); err == nil {
+				t.Fatalf("畸形 Info.plist (%s) 被错误接受：%+v", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestDesktopBuildSnapshotPathMapping(t *testing.T) {
+	t.Parallel()
+	repo := noticeTempDir(t)
+	outside := noticeTempDir(t)
+
+	cases := []struct {
+		name    string
+		app     string
+		want    string
+		wantErr bool
+	}{
+		{
+			name: "legacy-desktop-bin",
+			app:  filepath.Join(repo, "desktop", "bin", "DisplayKvm.app"),
+			want: filepath.Join(repo, "desktop", "bin", ".displaykvm-desktop-build.json"),
+		},
+		{
+			name: "build-out-valid-label",
+			app:  filepath.Join(repo, "build", "out", "macos-20261227", "DisplayKvm.app"),
+			want: filepath.Join(repo, "build", "out", "macos-20261227", "build.json"),
+		},
+		{
+			name: "outside-repo",
+			app:  filepath.Join(outside, "DisplayKvm.app"),
+			want: filepath.Join(outside, "build.json"),
+		},
+		{
+			name:    "reject-unexcluded-in-repo-desktop-tmp",
+			app:     filepath.Join(repo, "desktop", "tmp", "DisplayKvm.app"),
+			wantErr: true,
+		},
+		{
+			name:    "reject-repo-root-app",
+			app:     filepath.Join(repo, "DisplayKvm.app"),
+			wantErr: true,
+		},
+		{
+			name:    "reject-hidden-build-out-label",
+			app:     filepath.Join(repo, "build", "out", ".hidden", "DisplayKvm.app"),
+			wantErr: true,
+		},
+		{
+			name:    "reject-nested-build-out",
+			app:     filepath.Join(repo, "build", "out", "run1", "sub", "DisplayKvm.app"),
+			wantErr: true,
+		},
+		{
+			name:    "reject-wrong-app-name",
+			app:     filepath.Join(repo, "build", "out", "run1", "Other.app"),
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := desktopBuildSnapshotPath(repo, tc.app)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("应拒绝路径 %s，但返回 %s", tc.app, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("合法路径 %s 失败：%v", tc.app, err)
+			}
+			if got != tc.want {
+				t.Fatalf("快照路径不符：got=%q want=%q", got, tc.want)
+			}
+		})
+	}
+}
+
+func writeValidFrontendLicensesFixture(t *testing.T, repo string) (string, string) {
+	t.Helper()
+	dir := filepath.Join(repo, "desktop", "uiassets", "dist-licenses")
+	text1Rel := "texts/react@19.3.1/LICENSE"
+	text2Rel := "texts/lucide-react@0.475.0/LICENSE"
+	text1 := []byte("MIT License React\n")
+	text2 := []byte("ISC License Lucide\n")
+	sum1 := sha256.Sum256(text1)
+	sum2 := sha256.Sum256(text2)
+	h1, h2 := hex.EncodeToString(sum1[:]), hex.EncodeToString(sum2[:])
+
+	for rel, content := range map[string][]byte{text1Rel: text1, text2Rel: text2} {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, content, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := map[string]any{
+		"schema_version":           1,
+		"source":                   "desktop/frontend/package-lock.json",
+		"runtime_dependency_count": 2,
+		"total_locked_packages":    10,
+		"packages": []map[string]any{
+			{
+				"name":      "lucide-react",
+				"version":   "0.475.0",
+				"license":   "ISC",
+				"integrity": "sha512-lucide",
+				"dev":       false,
+				"license_files": []map[string]string{
+					{"path": text2Rel, "sha256": h2},
+				},
+			},
+			{
+				"name":      "react",
+				"version":   "19.3.1",
+				"license":   "MIT",
+				"integrity": "sha512-react",
+				"dev":       false,
+				"license_files": []map[string]string{
+					{"path": text1Rel, "sha256": h1},
+				},
+			},
+		},
+	}
+	data, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(dir, "frontend-licenses.json")
+	if err := os.WriteFile(manifestPath, append(data, '\n'), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return dir, manifestPath
+}
+
+func TestCollectFrontendLicensesPositiveAndNegative(t *testing.T) {
+	t.Parallel()
+	t.Run("positive-sorted-and-verified", func(t *testing.T) {
+		t.Parallel()
+		repo, payload := noticeTempDir(t), noticeTempDir(t)
+		_, manifestPath := writeValidFrontendLicensesFixture(t, repo)
+		manifestHash, err := digest(manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files, err := collectFrontendLicenses(repo, payload, "licenses/displaykvm-desktop")
+		if err != nil {
+			t.Fatalf("合法 frontend licenses 收集失败：%v", err)
+		}
+		if len(files) != 3 {
+			t.Fatalf("预期返回 3 项（清单 + 2 原文），实际 %d：%+v", len(files), files)
+		}
+		wantOrder := []string{
+			"licenses/displaykvm-desktop/frontend/frontend-licenses.json",
+			"licenses/displaykvm-desktop/frontend/texts/lucide-react@0.475.0/LICENSE",
+			"licenses/displaykvm-desktop/frontend/texts/react@19.3.1/LICENSE",
+		}
+		for i, want := range wantOrder {
+			if files[i].File != want {
+				t.Fatalf("排序或路径不符[%d]：got=%q want=%q", i, files[i].File, want)
+			}
+			gotHash, err := digest(filepath.Join(payload, filepath.FromSlash(want)))
+			if err != nil || gotHash != files[i].SHA256 {
+				t.Fatalf("复制文件哈希不匹配[%s]：got=%q want=%q err=%v", want, gotHash, files[i].SHA256, err)
+			}
+		}
+		if files[0].SHA256 != manifestHash {
+			t.Fatalf("清单哈希不符：got=%q want=%q", files[0].SHA256, manifestHash)
+		}
+	})
+
+	negatives := []struct {
+		name   string
+		mutate func(t *testing.T, repo, dir, manifestPath string)
+	}{
+		{"missing-dir", func(t *testing.T, repo, dir, _ string) {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"missing-manifest", func(t *testing.T, _, _, manifestPath string) {
+			if err := os.Remove(manifestPath); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"malformed-json", func(t *testing.T, _, _, manifestPath string) {
+			if err := os.WriteFile(manifestPath, []byte("{bad json"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"unknown-top-field", func(t *testing.T, _, _, manifestPath string) {
+			raw, _ := os.ReadFile(manifestPath)
+			s := strings.Replace(string(raw), `"schema_version": 1,`, `"schema_version": 1, "extra": true,`, 1)
+			if err := os.WriteFile(manifestPath, []byte(s), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"unknown-pkg-field", func(t *testing.T, _, _, manifestPath string) {
+			raw, _ := os.ReadFile(manifestPath)
+			s := strings.Replace(string(raw), `"dev": false,`, `"dev": false, "homepage": "x",`, 1)
+			if err := os.WriteFile(manifestPath, []byte(s), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"unknown-license-file-field", func(t *testing.T, _, _, manifestPath string) {
+			raw, _ := os.ReadFile(manifestPath)
+			s := strings.Replace(string(raw), `"path": "texts/`, `"size": 10, "path": "texts/`, 1)
+			if err := os.WriteFile(manifestPath, []byte(s), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"trailing-bytes", func(t *testing.T, _, _, manifestPath string) {
+			raw, _ := os.ReadFile(manifestPath)
+			if err := os.WriteFile(manifestPath, append(raw, []byte(`{"trailing":1}`)...), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"utf8-bom", func(t *testing.T, _, _, manifestPath string) {
+			raw, _ := os.ReadFile(manifestPath)
+			if err := os.WriteFile(manifestPath, append([]byte{0xef, 0xbb, 0xbf}, raw...), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"wrong-schema-version", func(t *testing.T, _, _, manifestPath string) {
+			raw, _ := os.ReadFile(manifestPath)
+			s := strings.Replace(string(raw), `"schema_version": 1`, `"schema_version": 2`, 1)
+			if err := os.WriteFile(manifestPath, []byte(s), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"runtime-count-mismatch", func(t *testing.T, _, _, manifestPath string) {
+			raw, _ := os.ReadFile(manifestPath)
+			s := strings.Replace(string(raw), `"runtime_dependency_count": 2`, `"runtime_dependency_count": 1`, 1)
+			if err := os.WriteFile(manifestPath, []byte(s), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"total-less-than-runtime", func(t *testing.T, _, _, manifestPath string) {
+			raw, _ := os.ReadFile(manifestPath)
+			s := strings.Replace(string(raw), `"total_locked_packages": 10`, `"total_locked_packages": 1`, 1)
+			if err := os.WriteFile(manifestPath, []byte(s), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"dev-true-rejected", func(t *testing.T, _, _, manifestPath string) {
+			raw, _ := os.ReadFile(manifestPath)
+			s := strings.Replace(string(raw), `"dev": false`, `"dev": true`, 1)
+			if err := os.WriteFile(manifestPath, []byte(s), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"empty-license-files-rejected", func(t *testing.T, _, dir, manifestPath string) {
+			var doc map[string]any
+			raw, _ := os.ReadFile(manifestPath)
+			_ = json.Unmarshal(raw, &doc)
+			pkgs := doc["packages"].([]any)
+			pkgs[0].(map[string]any)["license_files"] = []any{}
+			out, _ := json.Marshal(doc)
+			_ = os.WriteFile(manifestPath, out, 0644)
+			_ = os.Remove(filepath.Join(dir, "texts", "lucide-react@0.475.0", "LICENSE"))
+		}},
+		{"duplicate-path-rejected", func(t *testing.T, _, dir, manifestPath string) {
+			var doc map[string]any
+			raw, _ := os.ReadFile(manifestPath)
+			_ = json.Unmarshal(raw, &doc)
+			pkgs := doc["packages"].([]any)
+			lf0 := pkgs[0].(map[string]any)["license_files"].([]any)[0]
+			pkgs[1].(map[string]any)["license_files"] = []any{lf0}
+			out, _ := json.Marshal(doc)
+			_ = os.WriteFile(manifestPath, out, 0644)
+			_ = os.Remove(filepath.Join(dir, "texts", "react@19.3.1", "LICENSE"))
+		}},
+		{"path-escape-rejected", func(t *testing.T, _, _, manifestPath string) {
+			raw, _ := os.ReadFile(manifestPath)
+			s := strings.Replace(string(raw), "texts/react@19.3.1/LICENSE", "texts/../escape", 1)
+			if err := os.WriteFile(manifestPath, []byte(s), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"orphan-text-file-rejected", func(t *testing.T, _, dir, _ string) {
+			if err := os.WriteFile(filepath.Join(dir, "texts", "orphan.txt"), []byte("orphan"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"extra-top-file-rejected", func(t *testing.T, _, dir, _ string) {
+			if err := os.WriteFile(filepath.Join(dir, "extra.txt"), []byte("extra"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink-text-file-rejected", func(t *testing.T, _, dir, _ string) {
+			target := filepath.Join(noticeTempDir(t), "real-license")
+			_ = os.WriteFile(target, []byte("MIT License React\n"), 0644)
+			p := filepath.Join(dir, "texts", "react@19.3.1", "LICENSE")
+			_ = os.Remove(p)
+			if err := os.Symlink(target, p); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"empty-text-file-rejected", func(t *testing.T, _, dir, manifestPath string) {
+			p := filepath.Join(dir, "texts", "react@19.3.1", "LICENSE")
+			_ = os.WriteFile(p, nil, 0644)
+			emptySum := sha256.Sum256(nil)
+			raw, _ := os.ReadFile(manifestPath)
+			oldSum := sha256.Sum256([]byte("MIT License React\n"))
+			s := strings.Replace(string(raw), hex.EncodeToString(oldSum[:]), hex.EncodeToString(emptySum[:]), 1)
+			_ = os.WriteFile(manifestPath, []byte(s), 0644)
+		}},
+		{"sha256-mismatch-rejected", func(t *testing.T, _, dir, _ string) {
+			p := filepath.Join(dir, "texts", "react@19.3.1", "LICENSE")
+			if err := os.WriteFile(p, []byte("TAMPERED\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range negatives {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, payload := noticeTempDir(t), noticeTempDir(t)
+			dir, manifestPath := writeValidFrontendLicensesFixture(t, repo)
+			tc.mutate(t, repo, dir, manifestPath)
+			if _, err := collectFrontendLicenses(repo, payload, "licenses/displaykvm-desktop"); err == nil {
+				t.Fatalf("负向用例 %s 应被拒绝但通过", tc.name)
+			}
+		})
+	}
+}
+
+func TestCollectLicensesReadOnlyGomodCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("0555 只读目录权限语义仅在 Unix 校验")
+	}
+	repo, run, payload := noticeTempDir(t), noticeTempDir(t), noticeTempDir(t)
+	if err := os.WriteFile(filepath.Join(repo, "LICENSE"), []byte("MIT DisplayKVM\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// 构建最小真实项目二进制以提供 genuine debug/buildinfo，避免伪造二进制格式。
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module "+projectModule+"\n\ngo 1.26.10\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cmdDir := filepath.Join(repo, "cmd", "displaykvm")
+	if err := os.MkdirAll(cmdDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cmdDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(run, "displaykvm")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-o", binPath, "./cmd/displaykvm")
+	buildCmd.Dir = repo
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("构建测试二进制失败：%v\n%s", err, out)
+	}
+	fakeGoRoot := noticeTempDir(t)
+	if err := os.WriteFile(filepath.Join(fakeGoRoot, "LICENSE"), []byte("BSD Go Fixture\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// 创建 0555 只读 gomodCache，验证 collectLicenses 零写入且离线完成依赖许可收集。
+	gomodCache := filepath.Join(repo, "desktop", ".cache", "gomod")
+	modDir := filepath.Join(gomodCache, "example.com", "dep@v1.0.0")
+	if err := os.MkdirAll(modDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "LICENSE"), []byte("BSD Dep\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(modDir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(gomodCache, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(gomodCache, 0755)
+		_ = os.Chmod(modDir, 0755)
+	})
+
+	// 单独校验 moduleLicenses 接受只读 gomodCache 内模块且拒绝逃逸模块。
+	files, err := moduleLicenses(repo, gomodCache, payload, "licenses/displaykvm", &listModule{
+		Path:    "example.com/dep",
+		Version: "v1.0.0",
+		Dir:     modDir,
+	})
+	if err != nil || len(files) != 1 {
+		t.Fatalf("只读 gomodCache 内模块许可收集失败：files=%+v err=%v", files, err)
+	}
+	outsideMod := noticeTempDir(t)
+	_ = os.WriteFile(filepath.Join(outsideMod, "LICENSE"), []byte("BAD\n"), 0644)
+	if _, err := moduleLicenses(repo, gomodCache, payload, "licenses/displaykvm", &listModule{
+		Path:    "example.com/evil",
+		Version: "v1.0.0",
+		Dir:     outsideMod,
+	}); err == nil {
+		t.Fatal("逃逸出 gomodCache 的模块必须被拒绝")
+	}
+
+	// 使用假 go（返回含 LICENSE 的隔离 fakeGoRoot）完整直测 collectLicenses（含只读 gomodCache 的 GOMODCACHE 传递）。
+	fakeBin := noticeTempDir(t)
+	trace := filepath.Join(run, "go-trace.txt")
+	fakeGo := filepath.Join(fakeBin, "go")
+	script := "#!/bin/sh\nif [ \"$1\" = env ] && [ \"$2\" = GOROOT ]; then printf '%s\\n' \"$DISPLAYKVM_TEST_GOROOT\"; exit 0; fi\nprintf 'GOMODCACHE=%s\\n' \"$GOMODCACHE\" > \"$DISPLAYKVM_TEST_TRACE\"\nprintf '%s\\n' \"$DISPLAYKVM_TEST_MODULES\"\n"
+	if err := os.WriteFile(fakeGo, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	pkgJSON, err := json.Marshal(listPackage{
+		ImportPath: projectModule + "/cmd/displaykvm",
+		Module:     &listModule{Path: projectModule, Dir: repo},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("DISPLAYKVM_TEST_GOROOT", fakeGoRoot)
+	t.Setenv("DISPLAYKVM_TEST_TRACE", trace)
+	t.Setenv("DISPLAYKVM_TEST_MODULES", string(pkgJSON))
+
+	rec := binaryRecord{
+		File:  "displaykvm",
+		Entry: projectModule + "/cmd/displaykvm",
+		GOOS:  runtime.GOOS,
+		GOARCH: runtime.GOARCH,
+		CGO:   "0",
+	}
+	if err := collectLicenses(repo, run, gomodCache, payload, "licenses/displaykvm", runtime.Version(), &rec, binPath); err != nil {
+		t.Fatalf("collectLicenses 在 0555 只读 gomodCache 下失败：%v", err)
+	}
+	if len(rec.Main.Licenses) != 1 || len(rec.GoLicense) != 1 {
+		t.Fatalf("collectLicenses 未完整收集主模块或 Go 工具链许可：main=%+v go=%+v", rec.Main.Licenses, rec.GoLicense)
+	}
+	traceBytes, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(traceBytes)) != "GOMODCACHE="+gomodCache {
+		t.Fatalf("linkedModules 未使用显式只读 gomodCache：%s", traceBytes)
 	}
 }

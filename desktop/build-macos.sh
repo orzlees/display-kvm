@@ -150,8 +150,9 @@ else
 fi
 no_links "$app_parent"
 mkdir "$app_bundle" || die '应用目标已存在，拒绝覆盖'
-# 失败只报告本次独占的新目标，不删除失败现场或用户已有成果。
-trap 'build_status=$?; if [ "$build_status" -ne 0 ]; then printf "构建失败，保留现场：%s\n" "$app_bundle" >&2; fi; exit "$build_status"' 0
+notices_tmp=
+# 失败只报告本次独占的新目标，不删除失败现场或用户已有成果；仓外临时 notices 目录始终清理。
+trap 'build_status=$?; if [ -n "${notices_tmp:-}" ] && [ -d "$notices_tmp" ]; then rm -rf "$notices_tmp"; fi; if [ "$build_status" -ne 0 ]; then printf "构建失败，保留现场：%s\n" "$app_bundle" >&2; fi; exit "$build_status"' 0
 mkdir "$app_bundle/Contents" "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 cp "$desktop_root/build/darwin/Info.plist" "$app_bundle/Contents/Info.plist"
 cp "$app_icon" "$app_bundle/Contents/Resources/AppIcon.icns"
@@ -261,4 +262,14 @@ for program in displaykvm displaykvmd displaykvm-cli m1ddc; do
 done
 /usr/bin/codesign --verify --deep --strict "$app_bundle"
 pin_file "$app_bundle/Contents/MacOS/m1ddc" "$native_sha"
+# 将临时 notices 编译至仓外物理路径（规避 macOS /tmp 符号链接导致 no_links 拒绝），
+# 在 codesign 成功后写入外部构建快照（K03），不污染工作树或 .app 签名封印。
+notices_base=$(CDPATH= cd /tmp && pwd -P)
+notices_tmp=$(TMPDIR="$notices_base" mktemp -d)
+no_links "$notices_tmp"
+GOOS=$(go env GOHOSTOS) GOARCH=arm64 CGO_ENABLED=0 \
+  go -C "$repo_root" build -mod=readonly -trimpath -buildvcs=false \
+  -o "$notices_tmp/notices" ./packaging/notices
+"$notices_tmp/notices" record-desktop --repo "$repo_root" --app "$app_bundle"
 printf '本地应用包：%s\n' "$app_bundle"
+printf '外部构建快照：%s\n' "$snapshot_path"

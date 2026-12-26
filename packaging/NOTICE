@@ -6,4 +6,4 @@ DisplayKvm 分发材料说明
 
 Wails v3.1.0的上游许可为MIT。其余模块按实际载荷对应的上游许可文本处理，不依据本文件猜测许可类型。Go标准库许可取实际构建工具链的LICENSE。
 
-m1ddc和ddcutil由使用者自备，不在本项目工件内捆绑或链接；其版本、许可与设备兼容须分别确认。
+外部与原生控制工具按分发形态处理：macOS 桌面应用包随包固定版本的 m1ddc（MIT 许可，源码、来源清单与许可随包存于 Contents/Resources/licenses/m1ddc/）；Linux 核心包随包固定版本构建的 ddcutil、busctl 与 udevadm 及其受控共享库与对应源码/许可（见包内 bundled-tools.json、licenses/ 与 sources/）；Windows 工件不随包上述工具，显示与 DDC/CI 能力通过系统与显卡驱动接口调用。各随包或外部工具的版本、许可与兼容范围以对应工件清单为准，未随包组件须由使用者自行确认。

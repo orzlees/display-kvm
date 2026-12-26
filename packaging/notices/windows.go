@@ -81,15 +81,21 @@ func buildSource(repo string) (string, bool, string, error) {
 		return "", false, "", fmt.Errorf("无法检查工作区修改状态：%w", err)
 	}
 	// 仅比较提交和dirty布尔值无法区分同提交的两份不同工作树。
-	// 将产品源码、前端源码、桌面资源及模块锁定文件一起哈希，包含未提交的新源码；
-	// 排除可再生缓存、依赖目录（node_modules）与构建成品（bin、desktop/uiassets/dist、desktop/frontend/dist），
-	// 避免核心与 Windows GUI 在不同构建阶段（前端产物或 node_modules 是否存在）产生 SourceContentSHA256 漂移。
+	// 将产品源码、前端源码、许可说明、third_party、桌面资源及模块锁定文件一起哈希，包含未提交的新源码；
+	// 排除可再生缓存、依赖目录（node_modules）、锁目录（.displaykvm-settings-locks）与构建成品
+	// （bin、desktop/uiassets/dist、desktop/uiassets/dist-licenses、desktop/frontend/dist），
+	// 避免不同构建阶段产生 SourceContentSHA256 漂移。
 	source := sha256.New()
-	for _, name := range []string{"go.mod", "go.sum", "cmd", "internal", "desktop"} {
-		path := filepath.Join(repo, name)
-		if name == "go.sum" {
+	for _, name := range []string{"go.mod", "go.sum", "LICENSE", "packaging/NOTICE", "third_party", "cmd", "internal", "desktop"} {
+		path := filepath.Join(repo, filepath.FromSlash(name))
+		if name == "go.sum" || name == "LICENSE" || name == "packaging/NOTICE" || name == "third_party" {
 			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 				continue
+			} else if err != nil {
+				return "", false, "", err
+			}
+			if err := noLinks(path); err != nil {
+				return "", false, "", err
 			}
 		}
 		err := filepath.WalkDir(path, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -102,8 +108,10 @@ func buildSource(repo string) (string, bool, string, error) {
 					return err
 				}
 				relSlash := filepath.ToSlash(rel)
-				if entry.Name() == ".cache" || entry.Name() == "bin" || entry.Name() == "node_modules" || entry.Name() == ".git" ||
-					relSlash == "desktop/uiassets/dist" || relSlash == "desktop/frontend/dist" {
+				if entry.Name() == ".cache" || entry.Name() == "bin" || entry.Name() == "node_modules" ||
+					entry.Name() == ".git" || entry.Name() == ".displaykvm-settings-locks" ||
+					relSlash == "desktop/uiassets/dist" || relSlash == "desktop/uiassets/dist-licenses" ||
+					relSlash == "desktop/frontend/dist" {
 					return filepath.SkipDir
 				}
 				return nil
@@ -126,7 +134,7 @@ func buildSource(repo string) (string, bool, string, error) {
 	return revision, len(status) != 0, fmt.Sprintf("%x", source.Sum(nil)), nil
 }
 
-func readBuild(path string) (buildRecord, error) {
+func readBuild(path, expectedToolchain string) (buildRecord, error) {
 	var record buildRecord
 	if _, err := regular(path); err != nil {
 		return record, err
@@ -145,7 +153,7 @@ func readBuild(path string) (buildRecord, error) {
 	if err := decoder.Decode(&extra); err != io.EOF {
 		return record, errors.New("构建记录含额外内容")
 	}
-	if record.Schema != 1 || record.Toolchain != toolchain || !validLabel(record.VersionLabel) {
+	if record.Schema != 1 || record.Toolchain != expectedToolchain || !validLabel(record.VersionLabel) {
 		return record, errors.New("构建记录版本或工具链无效")
 	}
 	return record, nil
@@ -176,7 +184,7 @@ func windowsPE(path, arch string, gui bool) error {
 	return nil
 }
 
-func recordWindows(repo, runDir, version, target string) error {
+func recordWindows(repo, runDir, version, target, expectedToolchain string) error {
 	if !validLabel(version) || target != "windows-amd64" && target != "windows-arm64" {
 		return errors.New("Windows版本或目标无效")
 	}
@@ -185,7 +193,7 @@ func recordWindows(repo, runDir, version, target string) error {
 	if err := windowsPE(path, arch, true); err != nil {
 		return err
 	}
-	record, _, err := inspect(path, "displaykvm.exe", projectModule+"/desktop", "windows", arch, "0", "production")
+	record, _, err := inspect(path, "displaykvm.exe", expectedToolchain, projectModule+"/desktop", "windows", arch, "0", "production")
 	if err != nil {
 		return err
 	}
@@ -196,7 +204,7 @@ func recordWindows(repo, runDir, version, target string) error {
 	if err != nil {
 		return err
 	}
-	return writeJSON(filepath.Join(runDir, "build.json"), buildRecord{Schema: 1, Toolchain: toolchain, VersionLabel: version, SourceRevision: revision, SourceModified: modified, SourceContentSHA256: sourceHash, Binaries: []binaryRecord{record}})
+	return writeJSON(filepath.Join(runDir, "build.json"), buildRecord{Schema: 1, Toolchain: expectedToolchain, VersionLabel: version, SourceRevision: revision, SourceModified: modified, SourceContentSHA256: sourceHash, Binaries: []binaryRecord{record}})
 }
 
 func windowsInput(repo, app string) (string, error) {
@@ -254,7 +262,7 @@ func windowsCompanions(gui, core buildRecord) ([]binaryRecord, error) {
 	return records, nil
 }
 
-func packageWindows(repo, runDir, app, coreRun string) error {
+func packageWindows(repo, runDir, app, coreRun, expectedToolchain string) error {
 	app, err := windowsInput(repo, app)
 	if err != nil {
 		return err
@@ -277,15 +285,15 @@ func packageWindows(repo, runDir, app, coreRun string) error {
 	if string(owner) != "displaykvm-core-v1\n" {
 		return errors.New("Windows配套核心目录身份不匹配")
 	}
-	gui, err := readBuild(filepath.Join(filepath.Dir(app), "build.json"))
+	gui, err := readBuild(filepath.Join(filepath.Dir(app), "build.json"), expectedToolchain)
 	if err != nil {
 		return err
 	}
-	core, err := readBuild(filepath.Join(coreRun, "build.json"))
+	core, err := readBuild(filepath.Join(coreRun, "build.json"), expectedToolchain)
 	if err != nil {
 		return err
 	}
-	actual, err := coreBinaries(coreRun)
+	actual, err := coreBinaries(coreRun, expectedToolchain)
 	if err != nil {
 		return err
 	}
@@ -296,7 +304,7 @@ func packageWindows(repo, runDir, app, coreRun string) error {
 	if err != nil {
 		return err
 	}
-	actualGUI, _, err := inspect(app, "displaykvm.exe", projectModule+"/desktop", "windows", records[0].GOARCH, "0", "production")
+	actualGUI, _, err := inspect(app, "displaykvm.exe", expectedToolchain, projectModule+"/desktop", "windows", records[0].GOARCH, "0", "production")
 	if err != nil {
 		return err
 	}
@@ -308,8 +316,8 @@ func packageWindows(repo, runDir, app, coreRun string) error {
 	if err != nil {
 		return err
 	}
-	// 桌面锁定缓存仅作输入；复制后所有离线许可查询均使用本次独占缓存。
-	if err := copyTree(filepath.Join(repo, "desktop", ".cache", "gomod"), filepath.Join(runDir, "cache", "gomod")); err != nil {
+	gomodCache := filepath.Join(repo, "desktop", ".cache", "gomod")
+	if err := noLinks(gomodCache); err != nil {
 		return err
 	}
 	for i := range records {
@@ -336,22 +344,26 @@ func packageWindows(repo, runDir, app, coreRun string) error {
 			return errors.New("Windows程序在复制期间变化")
 		}
 		records[i].File = destName
-		if err := collectLicenses(repo, runDir, payload, "licenses/"+strings.TrimSuffix(destName, ".exe"), &records[i], dest); err != nil {
+		if err := collectLicenses(repo, runDir, gomodCache, payload, "licenses/"+strings.TrimSuffix(destName, ".exe"), expectedToolchain, &records[i], dest); err != nil {
 			return err
 		}
+	}
+	frontendLicenses, err := collectFrontendLicenses(repo, payload, "licenses/displaykvm-desktop")
+	if err != nil {
+		return err
 	}
 	readme := "Windows候选版（未签名；硬件、登录与运行兼容仍待实机验收）\n" +
 		"版本标签：" + gui.VersionLabel + "；目标：windows-" + records[0].GOARCH + "；源码提交：" + gui.SourceRevision + "\n" +
 		"请完整解压到当前用户拥有且可写的本地NTFS目录，不要从ZIP内部或网络共享运行。\n" +
 		"系统前提：Windows 10/11及相应架构的Microsoft Edge WebView2 Runtime；本包不包含运行时安装器、显卡驱动或通用安装器。\n" +
-		"首次启动：先在终端运行 .\\displaykvmd.exe（按需提供其已有-config参数），保持后台运行，再双击displaykvm.exe打开桌面。\n" +
+		"首次启动：直接打开 displaykvm.exe 时若未检测到正在运行的后台，会自动拉起同目录随包 displaykvmd.exe；也可先在终端运行 .\\displaykvmd.exe -settings <绝对路径>（默认 ~/.config/displaykvm/settings.json；锁、历史与端点目录位于 os.UserConfigDir()/DisplayKVM，即 %APPDATA%\\DisplayKVM）再启动 displaykvm.exe。\n" +
 		"displaykvm-cli.exe是命令行入口；三个程序须保持同目录，不得互相改名替换。\n" +
 		"登录启动在桌面设置中分别管理后台与桌面；手动启动不自动登记登录项。\n" +
 		"archive_label为包装标签，未注入产品运行时版本；完整构建信息/来源及许可见manifest.json、licenses/，文件校验见SHA256SUMS。\n"
 	if err := writeFile(filepath.Join(payload, "README.txt"), []byte(readme)); err != nil {
 		return err
 	}
-	manifest := packageRecord{Schema: 1, Label: gui.VersionLabel, Status: "candidate; unsigned; Windows runtime/login/hardware not verified", App: map[string]string{"target": "windows-" + records[0].GOARCH, "source_revision": gui.SourceRevision, "source_modified": fmt.Sprint(gui.SourceModified), "source_content_sha256": gui.SourceContentSHA256, "gui_build_run": filepath.Base(filepath.Dir(app)), "core_build_run": filepath.Base(coreRun), "minimum_windows_declaration": "Windows 10/11; matching WebView2 Runtime required; runtime not verified"}, Binaries: records}
+	manifest := packageRecord{Schema: 1, Label: gui.VersionLabel, Status: "candidate; unsigned; Windows runtime/login/hardware not verified", App: map[string]string{"target": "windows-" + records[0].GOARCH, "source_revision": gui.SourceRevision, "source_modified": fmt.Sprint(gui.SourceModified), "source_content_sha256": gui.SourceContentSHA256, "gui_build_run": filepath.Base(filepath.Dir(app)), "core_build_run": filepath.Base(coreRun), "minimum_windows_declaration": "Windows 10/11; matching WebView2 Runtime required; runtime not verified"}, Binaries: records, FrontendLicenses: frontendLicenses}
 	if err := finishPayload(payload, manifest); err != nil {
 		return err
 	}

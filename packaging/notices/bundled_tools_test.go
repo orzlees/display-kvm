@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -292,7 +293,7 @@ func TestBundledToolsKeepGoProgramsStrict(t *testing.T) {
 	for _, name := range []string{"displaykvm", "displaykvmd", "displaykvm-cli"} {
 		writeBundledMachO(t, filepath.Join(app, "Contents", "MacOS", name), macho.CpuArm64)
 	}
-	if _, err := desktopBinaries(app); err == nil || !strings.Contains(err.Error(), "构建信息无效") {
+	if _, err := desktopBinaries(app, runtime.Version()); err == nil || !strings.Contains(err.Error(), "构建信息无效") {
 		t.Fatalf("原生工具支持放宽了Go入口校验：%v", err)
 	}
 }

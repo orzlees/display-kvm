@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -83,9 +84,8 @@ func TestBuildTagsMatchOrderIndependentAndStrict(t *testing.T) {
 }
 
 func TestValidateBinaryBuildInfoAllowsLinuxDesktopCGOAndRejectsOthers(t *testing.T) {
-	origToolchain := toolchain
-	toolchain = "go1.27.4"
-	t.Cleanup(func() { toolchain = origToolchain })
+	t.Parallel()
+	const testToolchain = "go1.27.4"
 
 	makeInfo := func(goVer, entry, mainPath, goos, goarch, cgo, tags string) *debug.BuildInfo {
 		settings := []debug.BuildSetting{
@@ -110,8 +110,9 @@ func TestValidateBinaryBuildInfoAllowsLinuxDesktopCGOAndRejectsOthers(t *testing
 	for _, arch := range []string{"amd64", "arm64"} {
 		for _, tags := range []string{"production,gtk3", "gtk3,production"} {
 			t.Run("valid-"+arch+"-"+tags, func(t *testing.T) {
+				t.Parallel()
 				info := makeInfo("go1.27.4", projectModule+"/desktop", projectModule+"/desktop", "linux", arch, "1", tags)
-				cgo, _, err := validateBinaryBuildInfo(info, projectModule+"/desktop", "linux", arch, []string{"1"}, linuxDesktopTags)
+				cgo, _, err := validateBinaryBuildInfo(info, testToolchain, projectModule+"/desktop", "linux", arch, []string{"1"}, linuxDesktopTags)
 				if err != nil || cgo != "1" {
 					t.Fatalf("合法 Linux 桌面构建信息应通过：cgo=%q err=%v", cgo, err)
 				}
@@ -135,7 +136,8 @@ func TestValidateBinaryBuildInfoAllowsLinuxDesktopCGOAndRejectsOthers(t *testing
 	}
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, err := validateBinaryBuildInfo(tc.info, projectModule+"/desktop", "linux", tc.arch, []string{"1"}, linuxDesktopTags); err == nil {
+			t.Parallel()
+			if _, _, err := validateBinaryBuildInfo(tc.info, testToolchain, projectModule+"/desktop", "linux", tc.arch, []string{"1"}, linuxDesktopTags); err == nil {
 				t.Fatalf("不合规的 Linux 桌面构建信息被接受：%s", tc.name)
 			}
 		})
@@ -358,9 +360,10 @@ func TestLinuxDesktopStageAndPayloadWhitelists(t *testing.T) {
 			"README.txt":                                      {[]byte("README"), 0644},
 			"manifest.json":                                   {[]byte("{}"), 0644},
 			"SHA256SUMS":                                      {[]byte("sums"), 0644},
-			"licenses/displaykvm-desktop/project/LICENSE":     {[]byte("MIT"), 0644},
-			"licenses/displaykvm-desktop/go/LICENSE":          {[]byte("BSD"), 0644},
-			"licenses/displaykvm-desktop/modules/abc/LICENSE": {[]byte("MIT"), 0644},
+			"licenses/displaykvm-desktop/project/LICENSE":                 {[]byte("MIT"), 0644},
+			"licenses/displaykvm-desktop/go/LICENSE":                      {[]byte("BSD"), 0644},
+			"licenses/displaykvm-desktop/modules/abc/LICENSE":             {[]byte("MIT"), 0644},
+			"licenses/displaykvm-desktop/frontend/frontend-licenses.json": {[]byte("{}"), 0644},
 		}
 		for rel, item := range files {
 			full := filepath.Join(payload, filepath.FromSlash(rel))
@@ -404,6 +407,15 @@ func TestLinuxDesktopStageAndPayloadWhitelists(t *testing.T) {
 		}
 		if err := verifyLinuxDesktopPayloadWhitelist(p); err == nil {
 			t.Fatal("缺少 Go 许可的载荷必须被拒绝")
+		}
+	})
+	t.Run("payload-missing-frontend-license", func(t *testing.T) {
+		p := makePayload(t)
+		if err := os.Remove(filepath.Join(p, "licenses", "displaykvm-desktop", "frontend", "frontend-licenses.json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyLinuxDesktopPayloadWhitelist(p); err == nil {
+			t.Fatal("缺少前端许可清单的载荷必须被拒绝")
 		}
 	})
 }
@@ -464,8 +476,9 @@ func TestVerifyLinuxDesktopArchiveWhitelistAndChecksums(t *testing.T) {
 			"LICENSE":                                     {[]byte("MIT"), 0644},
 			"NOTICE":                                      {[]byte("NOTICE"), 0644},
 			"README.txt":                                  {[]byte("README"), 0644},
-			"licenses/displaykvm-desktop/project/LICENSE": {[]byte("MIT"), 0644},
-			"licenses/displaykvm-desktop/go/LICENSE":      {[]byte("BSD"), 0644},
+			"licenses/displaykvm-desktop/project/LICENSE":                 {[]byte("MIT"), 0644},
+			"licenses/displaykvm-desktop/go/LICENSE":                      {[]byte("BSD"), 0644},
+			"licenses/displaykvm-desktop/frontend/frontend-licenses.json": {[]byte("{}"), 0644},
 		}
 		for rel, item := range files {
 			full := filepath.Join(payload, filepath.FromSlash(rel))
@@ -492,7 +505,7 @@ func TestVerifyLinuxDesktopArchiveWhitelistAndChecksums(t *testing.T) {
 			Binaries: []binaryRecord{{
 				File:      "displaykvm",
 				SHA256:    binHash,
-				GoVersion: toolchain,
+				GoVersion: runtime.Version(),
 				Entry:     projectModule + "/desktop",
 				GOOS:      "linux",
 				GOARCH:    arch,
@@ -550,6 +563,16 @@ func TestVerifyLinuxDesktopArchiveWhitelistAndChecksums(t *testing.T) {
 			t.Fatal("无执行权限的 displaykvm 必须被拒绝")
 		}
 	})
+	t.Run("missing-frontend-license-rejected", func(t *testing.T) {
+		archivePath := buildFixtureArchive(t, func(payload string) {
+			if err := os.Remove(filepath.Join(payload, "licenses", "displaykvm-desktop", "frontend", "frontend-licenses.json")); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if err := verifyLinuxDesktopArchive(archivePath, version, arch); err == nil || !strings.Contains(err.Error(), "前端许可清单") {
+			t.Fatalf("缺少前端许可清单的归档必须因缺少前端许可清单被拒绝：%v", err)
+		}
+	})
 }
 
 func TestLinkedModulesLinuxDesktopCGODoesNotInjectDarwinFlags(t *testing.T) {
@@ -584,7 +607,8 @@ func TestLinkedModulesLinuxDesktopCGODoesNotInjectDarwinFlags(t *testing.T) {
 			{Key: "CGO_LDFLAGS", Value: "-O2 -g"},
 		},
 	}
-	if _, err := linkedModules(repo, run, record, info); err != nil {
+	gomodCache := filepath.Join(run, "cache", "gomod")
+	if _, err := linkedModules(repo, run, gomodCache, record, info); err != nil {
 		t.Fatalf("Linux 桌面 CGO 依赖查询应通过：%v", err)
 	}
 	out, err := os.ReadFile(trace)

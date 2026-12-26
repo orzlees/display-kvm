@@ -273,6 +273,7 @@ func verifyLinuxDesktopPayloadWhitelist(payloadDir string) error {
 	}
 	hasProjectLicense := false
 	hasGoLicense := false
+	hasFrontendLicense := false
 	err := filepath.WalkDir(payloadDir, func(p string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -308,6 +309,9 @@ func verifyLinuxDesktopPayloadWhitelist(payloadDir string) error {
 			if rel == "licenses/displaykvm-desktop/go/LICENSE" {
 				hasGoLicense = true
 			}
+			if rel == "licenses/displaykvm-desktop/frontend/frontend-licenses.json" {
+				hasFrontendLicense = true
+			}
 			return nil
 		}
 		return fmt.Errorf("Linux桌面载荷含未允许文件：%s", rel)
@@ -320,13 +324,13 @@ func verifyLinuxDesktopPayloadWhitelist(payloadDir string) error {
 			return fmt.Errorf("Linux桌面载荷缺少必需文件：%s", name)
 		}
 	}
-	if !hasProjectLicense || !hasGoLicense {
-		return errors.New("Linux桌面载荷缺少项目许可或Go工具链许可")
+	if !hasProjectLicense || !hasGoLicense || !hasFrontendLicense {
+		return errors.New("Linux桌面载荷缺少项目许可、Go工具链许可或前端许可清单")
 	}
 	return nil
 }
 
-func recordLinuxDesktop(repo, runDir, version, target string) error {
+func recordLinuxDesktop(repo, runDir, version, target, expectedToolchain string) error {
 	if !validLabel(version) || (target != "linux-amd64" && target != "linux-arm64") {
 		return errors.New("Linux桌面版本或目标无效")
 	}
@@ -345,7 +349,7 @@ func recordLinuxDesktop(repo, runDir, version, target string) error {
 	if err := validateLinuxDesktopIcon(filepath.Join(stageDir, "displaykvm.png")); err != nil {
 		return err
 	}
-	record, _, err := inspect(binPath, "stage/displaykvm", projectModule+"/desktop", "linux", arch, "1", linuxDesktopTags)
+	record, _, err := inspect(binPath, "stage/displaykvm", expectedToolchain, projectModule+"/desktop", "linux", arch, "1", linuxDesktopTags)
 	if err != nil {
 		return err
 	}
@@ -358,7 +362,7 @@ func recordLinuxDesktop(repo, runDir, version, target string) error {
 	}
 	return writeJSON(filepath.Join(runDir, "build.json"), buildRecord{
 		Schema:              1,
-		Toolchain:           toolchain,
+		Toolchain:           expectedToolchain,
 		VersionLabel:        version,
 		SourceRevision:      revision,
 		SourceModified:      modified,
@@ -411,7 +415,7 @@ func validateLinuxDesktopBuildRecord(gui buildRecord) (binaryRecord, error) {
 	return g, nil
 }
 
-func packageLinuxDesktop(repo, runDir, app string) error {
+func packageLinuxDesktop(repo, runDir, app, expectedToolchain string) error {
 	binPath, buildRun, err := linuxDesktopInput(repo, app)
 	if err != nil {
 		return err
@@ -420,7 +424,7 @@ func packageLinuxDesktop(repo, runDir, app string) error {
 	if err := verifyLinuxDesktopStageWhitelist(stageDir); err != nil {
 		return err
 	}
-	gui, err := readBuild(filepath.Join(buildRun, "build.json"))
+	gui, err := readBuild(filepath.Join(buildRun, "build.json"), expectedToolchain)
 	if err != nil {
 		return err
 	}
@@ -446,7 +450,7 @@ func packageLinuxDesktop(repo, runDir, app string) error {
 	if err := validateLinuxDesktopIcon(desktopIcon); err != nil {
 		return err
 	}
-	actualGUI, _, err := inspect(binPath, "stage/displaykvm", projectModule+"/desktop", "linux", record.GOARCH, "1", linuxDesktopTags)
+	actualGUI, _, err := inspect(binPath, "stage/displaykvm", expectedToolchain, projectModule+"/desktop", "linux", record.GOARCH, "1", linuxDesktopTags)
 	if err != nil {
 		return err
 	}
@@ -459,8 +463,8 @@ func packageLinuxDesktop(repo, runDir, app string) error {
 	if err != nil {
 		return err
 	}
-	// 桌面锁定缓存仅作输入；复制后所有离线许可查询均使用本次独占缓存。
-	if err := copyTree(filepath.Join(repo, "desktop", ".cache", "gomod"), filepath.Join(runDir, "cache", "gomod")); err != nil {
+	gomodCache := filepath.Join(repo, "desktop", ".cache", "gomod")
+	if err := noLinks(gomodCache); err != nil {
 		return err
 	}
 	destBin := filepath.Join(payload, "displaykvm")
@@ -481,7 +485,11 @@ func packageLinuxDesktop(repo, runDir, app string) error {
 		return err
 	}
 	record.File = "displaykvm"
-	if err := collectLicenses(repo, runDir, payload, "licenses/displaykvm-desktop", &record, destBin); err != nil {
+	if err := collectLicenses(repo, runDir, gomodCache, payload, "licenses/displaykvm-desktop", expectedToolchain, &record, destBin); err != nil {
+		return err
+	}
+	frontendLicenses, err := collectFrontendLicenses(repo, payload, "licenses/displaykvm-desktop")
+	if err != nil {
 		return err
 	}
 
@@ -493,8 +501,8 @@ func packageLinuxDesktop(repo, runDir, app string) error {
 		"  1. 将本包与同架构 Linux 核心包解压后，把 displaykvm（桌面）与 displaykvmd（后台）放入同一用户可控目录（例如 ~/.local/lib/displaykvm/ 或 ~/bin/）。\n" +
 		"  2. 将 displaykvm.png 复制到 ~/.local/share/icons/hicolor/512x512/apps/displaykvm.png。\n" +
 		"  3. 将 DisplayKvm.desktop 复制到 ~/.local/share/applications/DisplayKvm.desktop，并按实际路径更新 Exec= 字段。\n" +
-		"卸载方式：删除上述已复制文件与解压目录即可；用户配置保留于 $XDG_CONFIG_HOME/DisplayKVM（默认 ~/.config/DisplayKVM）。\n" +
-		"首次启动：先在终端运行 displaykvmd -settings /absolute/settings.json，保持后台运行，再启动 displaykvm 打开桌面。\n" +
+		"卸载方式：删除上述已复制文件与解压目录即可；默认设置文件保留于 ~/.config/displaykvm/settings.json，锁/历史/端点目录保留于 os.UserConfigDir()/DisplayKVM（即 $XDG_CONFIG_HOME/DisplayKVM，默认 ~/.config/DisplayKVM）。\n" +
+		"首次启动：直接启动 displaykvm 时若未检测到正在运行的后台，会自动拉起同目录随包 displaykvmd；也可先在终端运行 displaykvmd -settings /absolute/settings.json，保持后台运行后再启动 displaykvm。\n" +
 		"完整构建信息、来源与许可见 manifest.json、licenses/，文件校验见 SHA256SUMS。\n"
 	if err := writeFile(filepath.Join(payload, "README.txt"), []byte(readme)); err != nil {
 		return err
@@ -515,7 +523,8 @@ func packageLinuxDesktop(repo, runDir, app string) error {
 			"gui_build_run":         filepath.Base(buildRun),
 			"runtime_requirements":  "glibc >= 2.36; GTK 3 + WebKit2GTK 4.1; pair with matching Linux core displaykvmd",
 		},
-		Binaries: []binaryRecord{record},
+		Binaries:         []binaryRecord{record},
+		FrontendLicenses: frontendLicenses,
 	}
 	if err := finishPayload(payload, manifest); err != nil {
 		return err
@@ -570,6 +579,7 @@ func verifyLinuxDesktopArchive(archivePath, version, arch string) error {
 	var manifestBytes, sumsBytes, desktopBytes, iconBytes []byte
 	hasProjectLicense := false
 	hasGoLicense := false
+	hasFrontendLicense := false
 
 	for {
 		hdr, err := tr.Next()
@@ -614,6 +624,9 @@ func verifyLinuxDesktopArchive(archivePath, version, arch string) error {
 			}
 			if rel == "licenses/displaykvm-desktop/go/LICENSE" {
 				hasGoLicense = true
+			}
+			if rel == "licenses/displaykvm-desktop/frontend/frontend-licenses.json" {
+				hasFrontendLicense = true
 			}
 		}
 		if !allowed {
@@ -661,8 +674,8 @@ func verifyLinuxDesktopArchive(archivePath, version, arch string) error {
 			return fmt.Errorf("Linux桌面归档缺少必需文件：%s", name)
 		}
 	}
-	if !hasProjectLicense || !hasGoLicense {
-		return errors.New("Linux桌面归档缺少项目许可或Go工具链许可")
+	if !hasProjectLicense || !hasGoLicense || !hasFrontendLicense {
+		return errors.New("Linux桌面归档缺少项目许可、Go工具链许可或前端许可清单")
 	}
 	if err := parseLinuxDesktopEntryBytes(desktopBytes); err != nil {
 		return err

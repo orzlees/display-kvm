@@ -14,13 +14,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"go/version"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"sort"
@@ -31,9 +31,10 @@ import (
 const minToolchain = "go1.26.10"
 const projectModule = "github.com/orzlee/displayKvm"
 
-// toolchain 记录本次构建与校验使用的实际 Go 工具链版本；默认取 runtime.Version()，
-// run() 入口通过 validateToolchain 强制核验 >= go1.26.10 及可选 DISPLAYKVM_GO_VERSION 覆盖。
-var toolchain = runtime.Version()
+var (
+	goReleaseVersionRe    = regexp.MustCompile(`^go(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$`)
+	goPrereleaseVersionRe = regexp.MustCompile(`^go(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:beta|rc)[1-9][0-9]*$`)
+)
 
 type licenseFile struct {
 	File   string `json:"file"`
@@ -115,13 +116,37 @@ type buildRecord struct {
 }
 
 type packageRecord struct {
-	Schema       int                   `json:"schema_version"`
-	Label        string                `json:"archive_label"`
-	Status       string                `json:"status"`
-	App          map[string]string     `json:"app,omitempty"`
-	Binaries     []binaryRecord        `json:"binaries"`
-	NativeTools  []nativeToolRecord    `json:"native_tools,omitempty"`
-	LinuxPayload *linuxPayloadManifest `json:"linux_payload,omitempty"`
+	Schema           int                   `json:"schema_version"`
+	Label            string                `json:"archive_label"`
+	Status           string                `json:"status"`
+	App              map[string]string     `json:"app,omitempty"`
+	Binaries         []binaryRecord        `json:"binaries"`
+	NativeTools      []nativeToolRecord    `json:"native_tools,omitempty"`
+	LinuxPayload     *linuxPayloadManifest `json:"linux_payload,omitempty"`
+	FrontendLicenses []licenseFile         `json:"frontend_licenses,omitempty"`
+}
+
+// K01 冻结的前端许可清单结构（精确 5/6/2 键，配合 DisallowUnknownFields 拒绝额外字段）。
+type frontendLicenseFileEntry struct {
+	Path   *string `json:"path"`
+	SHA256 *string `json:"sha256"`
+}
+
+type frontendLicensePackage struct {
+	Name         *string                    `json:"name"`
+	Version      *string                    `json:"version"`
+	License      *string                    `json:"license"`
+	Integrity    *string                    `json:"integrity"`
+	Dev          *bool                      `json:"dev"`
+	LicenseFiles []frontendLicenseFileEntry `json:"license_files"`
+}
+
+type frontendLicenseManifest struct {
+	SchemaVersion          *int                     `json:"schema_version"`
+	Source                 *string                  `json:"source"`
+	RuntimeDependencyCount *int                     `json:"runtime_dependency_count"`
+	TotalLockedPackages    *int                     `json:"total_locked_packages"`
+	Packages               []frontendLicensePackage `json:"packages"`
 }
 
 type listModule struct {
@@ -155,8 +180,9 @@ func main() {
 
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("缺少record-core、record-windows、record-linux-desktop、core、desktop、windows或linux-desktop模式")
+		return errors.New("缺少record-core、record-desktop、record-windows、record-linux-desktop、core、desktop、windows或linux-desktop模式")
 	}
+	mode := os.Args[1]
 	flags := flag.NewFlagSet("notices", flag.ContinueOnError)
 	repoFlag := flags.String("repo", "", "项目根")
 	runFlag := flags.String("run", "", "本次独占目录")
@@ -174,6 +200,25 @@ func run() error {
 	repo, err := filepath.Abs(*repoFlag)
 	if err != nil || *repoFlag == "" {
 		return errors.New("缺少项目根")
+	}
+	actual, err := exec.Command("go", "env", "GOVERSION").Output()
+	if err != nil {
+		return fmt.Errorf("无法读取当前Go工具链版本：%w", err)
+	}
+	verifiedToolchain, err := validateToolchain(runtime.Version(), string(actual), os.Getenv("DISPLAYKVM_GO_VERSION"))
+	if err != nil {
+		return err
+	}
+	// record-desktop 支持默认 desktop/bin/DisplayKvm.app，不要求 --run 或 .displaykvm-run；
+	// 路径合法性与快照映射统一由 desktopAppPath + desktopBuildSnapshotPath 收口。
+	if mode == "record-desktop" {
+		if *app == "" {
+			return errors.New("缺少桌面应用包路径")
+		}
+		if *runFlag != "" || *version != "" || *coreRun != "" || *target != "" || *linuxRun != "" {
+			return errors.New("record-desktop仅接受--repo与--app")
+		}
+		return recordDesktop(repo, *app, verifiedToolchain)
 	}
 	runDir, err := filepath.Abs(*runFlag)
 	if err != nil || *runFlag == "" {
@@ -194,7 +239,7 @@ func run() error {
 		return err
 	}
 	expectedOwner := "displaykvm-core-v1\n"
-	switch os.Args[1] {
+	switch mode {
 	case "desktop":
 		expectedOwner = "displaykvm-desktop-v1\n"
 	case "record-windows":
@@ -209,21 +254,12 @@ func run() error {
 	if string(owner) != expectedOwner {
 		return errors.New("运行目录身份不匹配")
 	}
-	actual, err := exec.Command("go", "env", "GOVERSION").Output()
-	if err != nil {
-		return fmt.Errorf("无法读取当前Go工具链版本：%w", err)
-	}
-	verifiedToolchain, err := validateToolchain(runtime.Version(), string(actual), os.Getenv("DISPLAYKVM_GO_VERSION"))
-	if err != nil {
-		return err
-	}
-	toolchain = verifiedToolchain
-	switch os.Args[1] {
+	switch mode {
 	case "record-core":
 		if !validLabel(*version) {
 			return errors.New("归档标签无效")
 		}
-		binaries, err := coreBinaries(runDir)
+		binaries, err := coreBinaries(runDir, verifiedToolchain)
 		if err != nil {
 			return err
 		}
@@ -238,19 +274,19 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		return writeJSON(filepath.Join(runDir, "build.json"), buildRecord{Schema: 1, Toolchain: toolchain, VersionLabel: *version, SourceRevision: revision, SourceModified: modified, SourceContentSHA256: sourceHash, Binaries: binaries, LinuxPayloads: linuxPayloads})
+		return writeJSON(filepath.Join(runDir, "build.json"), buildRecord{Schema: 1, Toolchain: verifiedToolchain, VersionLabel: *version, SourceRevision: revision, SourceModified: modified, SourceContentSHA256: sourceHash, Binaries: binaries, LinuxPayloads: linuxPayloads})
 	case "record-windows":
-		return recordWindows(repo, runDir, *version, *target)
+		return recordWindows(repo, runDir, *version, *target, verifiedToolchain)
 	case "record-linux-desktop":
-		return recordLinuxDesktop(repo, runDir, *version, *target)
+		return recordLinuxDesktop(repo, runDir, *version, *target, verifiedToolchain)
 	case "core":
-		return packageCore(repo, runDir)
+		return packageCore(repo, runDir, verifiedToolchain)
 	case "desktop":
-		return packageDesktop(repo, runDir, *app)
+		return packageDesktop(repo, runDir, *app, verifiedToolchain)
 	case "windows":
-		return packageWindows(repo, runDir, *app, *coreRun)
+		return packageWindows(repo, runDir, *app, *coreRun, verifiedToolchain)
 	case "linux-desktop":
-		return packageLinuxDesktop(repo, runDir, *app)
+		return packageLinuxDesktop(repo, runDir, *app, verifiedToolchain)
 	default:
 		return errors.New("未知模式")
 	}
@@ -407,15 +443,59 @@ func publicModule(module debug.Module) moduleRecord {
 	return r
 }
 
+func compareUintStrings(a, b string) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+// isAllowedGoVersion 严格对齐 K02 冻结语法（与 build/lib/common.sh 及 windows-native.ps1 一致）：
+// - 正式版：go<major>.<minor>[.<patch>]，无前导零，且 >= (1, 26, 10)
+// - 预发布：仅无 patch 段的 go<major>.<minor>(beta|rc)<n>（n >= 1 无前导零），且 major > 1 || (major == 1 && minor >= 27)
+// - 拒绝 go1.27rc0 / go1.27beta0 / go1.27alpha1 / go1.27rc / go1.26.10-devel / +meta 等。
+func isAllowedGoVersion(ver string) bool {
+	if m := goReleaseVersionRe.FindStringSubmatch(ver); m != nil {
+		major, minor, patch := m[1], m[2], m[3]
+		if patch == "" {
+			patch = "0"
+		}
+		if major == "0" {
+			return false
+		}
+		if major == "1" {
+			if minor == "26" {
+				return compareUintStrings(patch, "10") >= 0
+			}
+			return compareUintStrings(minor, "27") >= 0
+		}
+		return true
+	}
+	if m := goPrereleaseVersionRe.FindStringSubmatch(ver); m != nil {
+		major, minor := m[1], m[2]
+		if major == "0" {
+			return false
+		}
+		if major == "1" {
+			return compareUintStrings(minor, "27") >= 0
+		}
+		return true
+	}
+	return false
+}
+
 func validateToolchain(runtimeVer, goEnvVer, override string) (string, error) {
 	runtimeVer = strings.TrimSpace(runtimeVer)
 	goEnvVer = strings.TrimSpace(goEnvVer)
 	override = strings.TrimSpace(override)
-	if !version.IsValid(runtimeVer) || version.Compare(runtimeVer, minToolchain) < 0 {
-		return "", fmt.Errorf("辅助程序必须由 Go >= %s 构建（当前：%s）", minToolchain, runtimeVer)
+	if !isAllowedGoVersion(runtimeVer) {
+		return "", fmt.Errorf("辅助程序必须由 Go >= %s 构建且符合冻结版本语法（当前：%s）", minToolchain, runtimeVer)
 	}
-	if !version.IsValid(goEnvVer) || version.Compare(goEnvVer, minToolchain) < 0 {
-		return "", fmt.Errorf("当前Go工具链必须 >= %s（当前：%s）", minToolchain, goEnvVer)
+	if !isAllowedGoVersion(goEnvVer) {
+		return "", fmt.Errorf("当前Go工具链必须 >= %s 且符合冻结版本语法（当前：%s）", minToolchain, goEnvVer)
 	}
 	if runtimeVer != goEnvVer {
 		return "", fmt.Errorf("当前Go（%s）与辅助程序实际构建工具链（%s）不一致", goEnvVer, runtimeVer)
@@ -425,7 +505,7 @@ func validateToolchain(runtimeVer, goEnvVer, override string) (string, error) {
 		if !strings.HasPrefix(expected, "go") {
 			expected = "go" + expected
 		}
-		if !version.IsValid(expected) || version.Compare(expected, minToolchain) < 0 {
+		if !isAllowedGoVersion(expected) {
 			return "", fmt.Errorf("DISPLAYKVM_GO_VERSION 无效或低于 %s（当前：%s）", minToolchain, override)
 		}
 		if goEnvVer != expected {
@@ -469,7 +549,7 @@ func buildTagsMatch(actual, expected string) bool {
 	return okA && okB && reflect.DeepEqual(a, b)
 }
 
-func validateBinaryBuildInfo(info *debug.BuildInfo, entry, goos, goarch string, allowedCGO []string, tags string) (string, map[string]string, error) {
+func validateBinaryBuildInfo(info *debug.BuildInfo, expectedToolchain, entry, goos, goarch string, allowedCGO []string, tags string) (string, map[string]string, error) {
 	settings := make(map[string]string)
 	for _, setting := range info.Settings {
 		settings[setting.Key] = setting.Value
@@ -482,7 +562,7 @@ func validateBinaryBuildInfo(info *debug.BuildInfo, entry, goos, goarch string, 
 			break
 		}
 	}
-	if info.GoVersion != toolchain || info.Path != entry || settings["GOOS"] != goos || settings["GOARCH"] != goarch || !cgoAllowed || !buildTagsMatch(settings["-tags"], tags) || settings["-trimpath"] != "true" {
+	if info.GoVersion != expectedToolchain || info.Path != entry || settings["GOOS"] != goos || settings["GOARCH"] != goarch || !cgoAllowed || !buildTagsMatch(settings["-tags"], tags) || settings["-trimpath"] != "true" {
 		return "", nil, errors.New("二进制工具链、入口、目标、CGO、标签或trimpath与构建契约不符")
 	}
 	if actualCGO == "1" {
@@ -503,11 +583,11 @@ func validateBinaryBuildInfo(info *debug.BuildInfo, entry, goos, goarch string, 
 	return actualCGO, settings, nil
 }
 
-func inspect(path, publicPath, entry, goos, goarch, cgo, tags string) (binaryRecord, *debug.BuildInfo, error) {
-	return inspectWithAllowedCGO(path, publicPath, entry, goos, goarch, []string{cgo}, tags)
+func inspect(path, publicPath, expectedToolchain, entry, goos, goarch, cgo, tags string) (binaryRecord, *debug.BuildInfo, error) {
+	return inspectWithAllowedCGO(path, publicPath, expectedToolchain, entry, goos, goarch, []string{cgo}, tags)
 }
 
-func inspectWithAllowedCGO(path, publicPath, entry, goos, goarch string, allowedCGO []string, tags string) (binaryRecord, *debug.BuildInfo, error) {
+func inspectWithAllowedCGO(path, publicPath, expectedToolchain, entry, goos, goarch string, allowedCGO []string, tags string) (binaryRecord, *debug.BuildInfo, error) {
 	hash, err := digest(path)
 	if err != nil {
 		return binaryRecord{}, nil, err
@@ -516,7 +596,7 @@ func inspectWithAllowedCGO(path, publicPath, entry, goos, goarch string, allowed
 	if err != nil {
 		return binaryRecord{}, nil, err
 	}
-	actualCGO, settings, err := validateBinaryBuildInfo(info, entry, goos, goarch, allowedCGO, tags)
+	actualCGO, settings, err := validateBinaryBuildInfo(info, expectedToolchain, entry, goos, goarch, allowedCGO, tags)
 	if err != nil {
 		return binaryRecord{}, nil, err
 	}
@@ -533,7 +613,7 @@ func inspectWithAllowedCGO(path, publicPath, entry, goos, goarch string, allowed
 	return r, info, nil
 }
 
-func coreBinaries(runDir string) ([]binaryRecord, error) {
+func coreBinaries(runDir, expectedToolchain string) ([]binaryRecord, error) {
 	root := filepath.Join(runDir, "bin")
 	if err := noLinks(root); err != nil {
 		return nil, err
@@ -564,7 +644,7 @@ func coreBinaries(runDir string) ([]binaryRecord, error) {
 				suffix = ".exe"
 			}
 			rel := filepath.Join("bin", target.Name(), program+suffix)
-			r, _, err := inspectWithAllowedCGO(filepath.Join(runDir, rel), rel, projectModule+"/cmd/"+program, parts[0], parts[1], allowedCoreCGO(parts[0], program), "")
+			r, _, err := inspectWithAllowedCGO(filepath.Join(runDir, rel), rel, expectedToolchain, projectModule+"/cmd/"+program, parts[0], parts[1], allowedCoreCGO(parts[0], program), "")
 			if err != nil {
 				return nil, err
 			}
@@ -595,7 +675,7 @@ func commandEnv(overrides map[string]string, remove ...string) []string {
 	return env
 }
 
-func linkedModules(repo, runDir string, record binaryRecord, info *debug.BuildInfo) (map[string]*listModule, error) {
+func linkedModules(repo, runDir, gomodCache string, record binaryRecord, info *debug.BuildInfo) (map[string]*listModule, error) {
 	dir, pkg := repo, "./cmd/"+filepath.Base(record.Entry)
 	// 桌面包内后台也启用CGO以保留原生事件能力；CGO不能再用来判断所属模块。
 	// 只按已核实的实际入口选择桌面模块，后台和CLI继续从根模块查询各自依赖。
@@ -609,7 +689,7 @@ func linkedModules(repo, runDir string, record binaryRecord, info *debug.BuildIn
 	args = append(args, pkg)
 	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
-	env := map[string]string{"GOENV": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "GOPROXY": "off", "GOSUMDB": "off", "GOFLAGS": "", "GOEXPERIMENT": "", "GOOS": record.GOOS, "GOARCH": record.GOARCH, "CGO_ENABLED": record.CGO, "GOAMD64": "v1", "GOARM64": "v8.0", "GOMODCACHE": filepath.Join(runDir, "cache", "gomod"), "GOCACHE": filepath.Join(runDir, "cache", "build"), "GOTMPDIR": filepath.Join(runDir, "cache", "tmp"), "TMPDIR": filepath.Join(runDir, "cache", "tmp")}
+	env := map[string]string{"GOENV": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "GOPROXY": "off", "GOSUMDB": "off", "GOFLAGS": "", "GOEXPERIMENT": "", "GOOS": record.GOOS, "GOARCH": record.GOARCH, "CGO_ENABLED": record.CGO, "GOAMD64": "v1", "GOARM64": "v8.0", "GOMODCACHE": gomodCache, "GOCACHE": filepath.Join(runDir, "cache", "build"), "GOTMPDIR": filepath.Join(runDir, "cache", "tmp"), "TMPDIR": filepath.Join(runDir, "cache", "tmp")}
 	var remove []string
 	if record.CGO == "1" && record.GOOS == "darwin" {
 		env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
@@ -724,7 +804,7 @@ func addLicense(source, payload, rel string) (licenseFile, error) {
 	return licenseFile{filepath.ToSlash(rel), hash}, nil
 }
 
-func moduleLicenses(repo, runDir, payload, prefix string, source *listModule) ([]licenseFile, error) {
+func moduleLicenses(repo, gomodCache, payload, prefix string, source *listModule) ([]licenseFile, error) {
 	actual := source
 	if source.Replace != nil {
 		if source.Replace.Version == "" && source.Path != projectModule {
@@ -744,19 +824,20 @@ func moduleLicenses(repo, runDir, payload, prefix string, source *listModule) ([
 		file, err := addLicense(filepath.Join(repo, "LICENSE"), payload, prefix+"/project/LICENSE")
 		return []licenseFile{file}, err
 	}
-	cache := filepath.Join(runDir, "cache", "gomod")
-	rel, err := filepath.Rel(cache, actual.Dir)
+	cache := filepath.Clean(gomodCache)
+	actualDir := filepath.Clean(actual.Dir)
+	rel, err := filepath.Rel(cache, actualDir)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return nil, errors.New("第三方模块未来自本次隔离模块缓存")
 	}
-	if err := noLinks(actual.Dir); err != nil {
+	if err := noLinks(actualDir); err != nil {
 		return nil, err
 	}
 	key := sha256.Sum256([]byte(actual.Path + "@" + actual.Version))
 	base := prefix + "/modules/" + hex.EncodeToString(key[:8])
 	var files []licenseFile
 	licenseSeen := false
-	err = filepath.WalkDir(actual.Dir, func(path string, entry fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(actualDir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -771,7 +852,7 @@ func moduleLicenses(repo, runDir, payload, prefix string, source *listModule) ([
 		if !isLicense && !strings.HasPrefix(name, "NOTICE") {
 			return nil
 		}
-		rel, err := filepath.Rel(actual.Dir, path)
+		rel, err := filepath.Rel(actualDir, path)
 		if err != nil {
 			return err
 		}
@@ -792,21 +873,24 @@ func moduleLicenses(repo, runDir, payload, prefix string, source *listModule) ([
 	return files, nil
 }
 
-func collectLicenses(repo, runDir, payload, prefix string, record *binaryRecord, binary string) error {
+func collectLicenses(repo, runDir, gomodCache, payload, prefix, expectedToolchain string, record *binaryRecord, binary string) error {
+	if err := noLinks(gomodCache); err != nil {
+		return err
+	}
 	info, err := buildinfo.ReadFile(binary)
 	if err != nil {
 		return err
 	}
-	modules, err := linkedModules(repo, runDir, *record, info)
+	modules, err := linkedModules(repo, runDir, gomodCache, *record, info)
 	if err != nil {
 		return err
 	}
-	record.Main.Licenses, err = moduleLicenses(repo, runDir, payload, prefix, modules[info.Main.Path])
+	record.Main.Licenses, err = moduleLicenses(repo, gomodCache, payload, prefix, modules[info.Main.Path])
 	if err != nil {
 		return err
 	}
 	for i, module := range info.Deps {
-		record.Dependencies[i].Licenses, err = moduleLicenses(repo, runDir, payload, prefix, modules[module.Path])
+		record.Dependencies[i].Licenses, err = moduleLicenses(repo, gomodCache, payload, prefix, modules[module.Path])
 		if err != nil {
 			return err
 		}
@@ -867,7 +951,7 @@ func collectLicenses(repo, runDir, payload, prefix string, record *binaryRecord,
 		if err != nil {
 			return err
 		}
-		if activeInfo.GoVersion != toolchain || activeInfo.GoVersion != info.GoVersion {
+		if activeInfo.GoVersion != expectedToolchain || activeInfo.GoVersion != info.GoVersion {
 			return errors.New("Go安装与实际二进制构建版本不一致，停止收集许可")
 		}
 		goLicense = filepath.Join(installRoot, "LICENSE")
@@ -880,6 +964,176 @@ func collectLicenses(repo, runDir, payload, prefix string, record *binaryRecord,
 	}
 	record.GoLicense = []licenseFile{file}
 	return nil
+}
+
+// collectFrontendLicenses 按 K01/K05 严格校验 desktop/uiassets/dist-licenses，
+// 拒绝未知字段、尾随数据、dev 混入、空原文列表、路径碰撞/越界、软链与磁盘孤儿文件，
+// 并复制到 <payload>/<prefix>/frontend/，返回按路径排序的完整清单（含 frontend-licenses.json 与全部 texts/*）。
+func collectFrontendLicenses(repo, payload, prefix string) ([]licenseFile, error) {
+	if !linuxPath(prefix) {
+		return nil, errors.New("前端许可目标前缀无效")
+	}
+	base := filepath.Join(repo, "desktop", "uiassets", "dist-licenses")
+	if err := noLinks(base); err != nil {
+		return nil, fmt.Errorf("前端许可目录缺失或包含符号链接：%w", err)
+	}
+	baseInfo, err := os.Lstat(base)
+	if err != nil || !baseInfo.IsDir() {
+		return nil, errors.New("前端许可目录不存在或不是目录")
+	}
+	manifestPath := filepath.Join(base, "frontend-licenses.json")
+	manifestInfo, err := regular(manifestPath)
+	if err != nil || manifestInfo.Size() == 0 {
+		return nil, errors.New("前端许可清单缺失、为空或包含符号链接")
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf {
+		return nil, errors.New("前端许可清单不允许包含 UTF-8 BOM")
+	}
+	for _, b := range raw {
+		if b == 0 {
+			return nil, errors.New("前端许可清单不允许包含 NUL 字节")
+		}
+	}
+	decoder := json.NewDecoder(io.LimitReader(strings.NewReader(string(raw)), 8<<20))
+	decoder.DisallowUnknownFields()
+	var manifest frontendLicenseManifest
+	if err := decoder.Decode(&manifest); err != nil {
+		return nil, fmt.Errorf("前端许可清单 JSON 无效：%w", err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return nil, errors.New("前端许可清单包含多余内容")
+	}
+	if manifest.SchemaVersion == nil || *manifest.SchemaVersion != 1 ||
+		manifest.Source == nil || *manifest.Source != "desktop/frontend/package-lock.json" ||
+		manifest.RuntimeDependencyCount == nil || manifest.TotalLockedPackages == nil ||
+		manifest.Packages == nil ||
+		*manifest.RuntimeDependencyCount != len(manifest.Packages) ||
+		*manifest.TotalLockedPackages < *manifest.RuntimeDependencyCount {
+		return nil, errors.New("前端许可清单元数据或依赖计数不符合 K01 契约")
+	}
+
+	expectedFiles := make(map[string]string)
+	expectedLower := make(map[string]bool)
+	for _, pkg := range manifest.Packages {
+		if pkg.Name == nil || *pkg.Name == "" ||
+			pkg.Version == nil || *pkg.Version == "" ||
+			pkg.License == nil || *pkg.License == "" ||
+			pkg.Integrity == nil ||
+			pkg.Dev == nil || *pkg.Dev ||
+			len(pkg.LicenseFiles) < 1 {
+			return nil, errors.New("前端许可清单存在缺少必填字段、dev:true 或无原文的包条目")
+		}
+		for _, lf := range pkg.LicenseFiles {
+			if lf.Path == nil || lf.SHA256 == nil {
+				return nil, errors.New("前端许可原文条目缺少 path 或 sha256")
+			}
+			rel := *lf.Path
+			hash := *lf.SHA256
+			if !strings.HasPrefix(rel, "texts/") || !linuxPath(rel) || !linuxHash(hash) {
+				return nil, fmt.Errorf("前端许可原文路径或摘要无效：%s", rel)
+			}
+			lower := strings.ToLower(rel)
+			if _, dup := expectedFiles[rel]; dup || expectedLower[lower] {
+				return nil, fmt.Errorf("前端许可原文路径重复或大小写冲突：%s", rel)
+			}
+			expectedFiles[rel] = hash
+			expectedLower[lower] = true
+		}
+	}
+
+	// 双向 1:1 校验磁盘与清单：拒绝任意软链、特殊文件、目录外杂项与未登记的 texts/ 孤儿文件。
+	diskTexts := make(map[string]bool)
+	manifestSeen := false
+	err = filepath.WalkDir(base, func(p string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("前端许可目录包含符号链接：%s", p)
+		}
+		relPath, err := filepath.Rel(base, p)
+		if err != nil {
+			return err
+		}
+		rel := filepath.ToSlash(relPath)
+		if rel == "." {
+			return nil
+		}
+		if entry.IsDir() {
+			if rel == "texts" || strings.HasPrefix(rel, "texts/") {
+				return nil
+			}
+			return fmt.Errorf("前端许可目录含未允许子目录：%s", rel)
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("前端许可目录含非常规文件：%s", rel)
+		}
+		if rel == "frontend-licenses.json" {
+			manifestSeen = true
+			return nil
+		}
+		if strings.HasPrefix(rel, "texts/") {
+			if _, ok := expectedFiles[rel]; !ok {
+				return fmt.Errorf("前端许可目录含清单未登记的孤儿原文文件：%s", rel)
+			}
+			diskTexts[rel] = true
+			return nil
+		}
+		return fmt.Errorf("前端许可目录含未允许文件：%s", rel)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !manifestSeen {
+		return nil, errors.New("前端许可目录缺少 frontend-licenses.json")
+	}
+	if len(diskTexts) != len(expectedFiles) {
+		return nil, errors.New("前端许可清单登记的原文文件与磁盘 texts/ 不一致")
+	}
+
+	// 复制清单与全部 texts/ 原文至 <payload>/<prefix>/frontend/ 并逐项复核非空与 SHA-256。
+	var collected []licenseFile
+	destBase := prefix + "/frontend"
+	mf, err := addLicense(manifestPath, payload, destBase+"/frontend-licenses.json")
+	if err != nil {
+		return nil, err
+	}
+	collected = append(collected, mf)
+
+	relPaths := make([]string, 0, len(expectedFiles))
+	for rel := range expectedFiles {
+		relPaths = append(relPaths, rel)
+	}
+	sort.Strings(relPaths)
+	for _, rel := range relPaths {
+		src := filepath.Join(base, filepath.FromSlash(rel))
+		info, err := regular(src)
+		if err != nil || info.Size() == 0 {
+			return nil, fmt.Errorf("前端许可原文缺失、为空或为符号链接：%s", rel)
+		}
+		srcHash, err := digest(src)
+		if err != nil {
+			return nil, err
+		}
+		if srcHash != expectedFiles[rel] {
+			return nil, fmt.Errorf("前端许可原文 SHA-256 与清单不符：%s", rel)
+		}
+		copied, err := addLicense(src, payload, destBase+"/"+rel)
+		if err != nil {
+			return nil, err
+		}
+		if copied.SHA256 != expectedFiles[rel] {
+			return nil, fmt.Errorf("前端许可原文在包装复制期间变化：%s", rel)
+		}
+		collected = append(collected, copied)
+	}
+	sort.Slice(collected, func(i, j int) bool { return collected[i].File < collected[j].File })
+	return collected, nil
 }
 
 func preparePayload(repo, runDir, name string) (string, error) {
@@ -901,27 +1155,24 @@ func preparePayload(repo, runDir, name string) (string, error) {
 	return payload, nil
 }
 
-func packageCore(repo, runDir string) error {
-	path := filepath.Join(runDir, "build.json")
-	if _, err := regular(path); err != nil {
-		return err
-	}
-	f, err := os.Open(path)
+func packageCore(repo, runDir, expectedToolchain string) error {
+	build, err := readBuild(filepath.Join(runDir, "build.json"), expectedToolchain)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	var build buildRecord
-	decoder := json.NewDecoder(f)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&build); err != nil {
-		return err
-	}
-	actual, err := coreBinaries(runDir)
+	revision, modified, sourceHash, err := buildSource(repo)
 	if err != nil {
 		return err
 	}
-	if build.Schema != 1 || build.Toolchain != toolchain || !validLabel(build.VersionLabel) || !reflect.DeepEqual(build.Binaries, actual) {
+	if build.SourceRevision == "" || !linuxHash(build.SourceContentSHA256) ||
+		build.SourceRevision != revision || build.SourceModified != modified || build.SourceContentSHA256 != sourceHash {
+		return errors.New("核心构建来源与当前源码树不一致")
+	}
+	actual, err := coreBinaries(runDir, expectedToolchain)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(build.Binaries, actual) {
 		return errors.New("核心构建记录与实际二进制不一致")
 	}
 	linuxPayloads, err := linuxBuildRecords(runDir, actual)
@@ -931,6 +1182,7 @@ func packageCore(repo, runDir string) error {
 	if !reflect.DeepEqual(build.LinuxPayloads, linuxPayloads) {
 		return errors.New("Linux原生载荷与核心构建记录不一致")
 	}
+	gomodCache := filepath.Join(runDir, "cache", "gomod")
 	var archives []archiveRecord
 	for i := 0; i < len(actual); i += 2 {
 		target := actual[i].GOOS + "-" + actual[i].GOARCH
@@ -954,7 +1206,7 @@ func packageCore(repo, runDir string) error {
 			if copiedHash != records[j].SHA256 {
 				return errors.New("二进制在包装复制期间变化，停止生成归档")
 			}
-			if err := collectLicenses(repo, runDir, payload, "licenses/"+strings.TrimSuffix(records[j].File, ".exe"), &records[j], binary); err != nil {
+			if err := collectLicenses(repo, runDir, gomodCache, payload, "licenses/"+strings.TrimSuffix(records[j].File, ".exe"), expectedToolchain, &records[j], binary); err != nil {
 				return err
 			}
 		}
@@ -988,6 +1240,10 @@ func readPlist(path string) (map[string]string, error) {
 	defer f.Close()
 	decoder := xml.NewDecoder(f)
 	values := make(map[string]string)
+	seenKeys := make(map[string]bool)
+	inPlist := false
+	seenTopDict := false
+	dictDepth := 0
 	key := ""
 	for {
 		token, err := decoder.Token()
@@ -997,26 +1253,169 @@ func readPlist(path string) (map[string]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		start, ok := token.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		if start.Name.Local == "key" {
-			if err := decoder.DecodeElement(&key, &start); err != nil {
-				return nil, err
+		switch t := token.(type) {
+		case xml.StartElement:
+			local := t.Name.Local
+			if local == "plist" {
+				if inPlist {
+					return nil, errors.New("Info.plist存在嵌套plist")
+				}
+				inPlist = true
+				continue
 			}
-		} else if start.Name.Local == "string" && key != "" {
-			var value string
-			if err := decoder.DecodeElement(&value, &start); err != nil {
-				return nil, err
+			if dictDepth == 0 {
+				if local == "dict" {
+					if seenTopDict {
+						return nil, errors.New("Info.plist存在多个顶层dict")
+					}
+					seenTopDict = true
+					dictDepth = 1
+					continue
+				}
+				return nil, fmt.Errorf("Info.plist顶层出现未预期元素：%s", local)
 			}
-			if _, duplicate := values[key]; duplicate {
-				return nil, errors.New("Info.plist字段重复")
+			if dictDepth == 1 {
+				switch local {
+				case "key":
+					if key != "" {
+						return nil, errors.New("Info.plist存在连续key且缺少对应值")
+					}
+					var k string
+					if err := decoder.DecodeElement(&k, &t); err != nil {
+						return nil, err
+					}
+					if k == "" {
+						return nil, errors.New("Info.plist存在空key")
+					}
+					if seenKeys[k] {
+						return nil, errors.New("Info.plist字段重复")
+					}
+					seenKeys[k] = true
+					key = k
+				case "string":
+					if key == "" {
+						return nil, errors.New("Info.plist存在无对应key的string")
+					}
+					var value string
+					if err := decoder.DecodeElement(&value, &t); err != nil {
+						return nil, err
+					}
+					values[key], key = value, ""
+				default:
+					// 非 string 值（如 <true/>、<array>、<dict>、<integer>）整体跳过并复位 key，
+					// 防止后续字符串或嵌套 dict 内的键值误挂到上一个顶层 key。
+					if key == "" {
+						return nil, fmt.Errorf("Info.plist存在无对应key的元素：%s", local)
+					}
+					key = ""
+					if err := decoder.Skip(); err != nil {
+						return nil, err
+					}
+				}
 			}
-			values[key], key = value, ""
+		case xml.EndElement:
+			if t.Name.Local == "dict" {
+				if dictDepth == 1 && key != "" {
+					return nil, errors.New("Info.plist末尾key缺少对应值")
+				}
+				if dictDepth > 0 {
+					dictDepth--
+				}
+			}
 		}
 	}
+	if !seenTopDict || dictDepth != 0 || key != "" {
+		return nil, errors.New("Info.plist结构不完整")
+	}
 	return values, nil
+}
+
+// desktopBuildSnapshotPath 计算 macOS 桌面外部构建快照路径（K03）：
+// - 仅 desktop/bin/DisplayKvm.app 映射 desktop/bin/.displaykvm-desktop-build.json；
+// - 其余仅放行仓外路径或仓内已双排除的 build/out/<合法编号>/DisplayKvm.app，映射 <dir>/build.json；
+// - 拒绝其他仓内未排除目录，防止 build.json 污染 buildSource 指纹。
+func desktopBuildSnapshotPath(repo, app string) (string, error) {
+	absRepo, err := filepath.Abs(repo)
+	if err != nil {
+		return "", err
+	}
+	absRepo = filepath.Clean(absRepo)
+	if !filepath.IsAbs(app) {
+		app = filepath.Join(absRepo, app)
+	}
+	absApp, err := filepath.Abs(app)
+	if err != nil {
+		return "", err
+	}
+	absApp = filepath.Clean(absApp)
+	if filepath.Base(absApp) != "DisplayKvm.app" {
+		return "", errors.New("桌面应用目录名必须为DisplayKvm.app")
+	}
+	legacy := filepath.Join(absRepo, "desktop", "bin", "DisplayKvm.app")
+	if absApp == legacy {
+		return filepath.Join(absRepo, "desktop", "bin", ".displaykvm-desktop-build.json"), nil
+	}
+	parent := filepath.Dir(absApp)
+	rel, err := filepath.Rel(absRepo, absApp)
+	if err != nil {
+		return "", err
+	}
+	insideRepo := rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	if insideRepo {
+		if filepath.Dir(parent) != filepath.Join(absRepo, "build", "out") || !validLabel(filepath.Base(parent)) {
+			return "", errors.New("仓内桌面快照仅允许位于desktop/bin或build/out单个合法编号下")
+		}
+	}
+	return filepath.Join(parent, "build.json"), nil
+}
+
+func recordDesktop(repo, app, expectedToolchain string) error {
+	app, err := desktopAppPath(repo, app)
+	if err != nil {
+		return err
+	}
+	snapshotPath, err := desktopBuildSnapshotPath(repo, app)
+	if err != nil {
+		return err
+	}
+	if err := noLinks(filepath.Dir(snapshotPath)); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(snapshotPath); err == nil {
+		return fmt.Errorf("外部构建快照已存在，拒绝覆盖：%s", snapshotPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	plist, err := readPlist(filepath.Join(app, "Contents", "Info.plist"))
+	if err != nil {
+		return err
+	}
+	if plist["CFBundleExecutable"] != "displaykvm" || !validLabel(plist["CFBundleShortVersionString"]) || !validLabel(plist["CFBundleVersion"]) || plist["LSMinimumSystemVersion"] != "13.0.0" || plist["DisplayKVMStartupVersion"] != "1" {
+		return errors.New("Info.plist版本、入口或部署声明不符")
+	}
+	binaries, err := desktopBinaries(app, expectedToolchain)
+	if err != nil {
+		return err
+	}
+	if _, err := bundledTools(app); err != nil {
+		return err
+	}
+	if err := verifyDesktopSignatures(app); err != nil {
+		return err
+	}
+	revision, modified, sourceHash, err := buildSource(repo)
+	if err != nil {
+		return err
+	}
+	return writeJSON(snapshotPath, buildRecord{
+		Schema:              1,
+		Toolchain:           expectedToolchain,
+		VersionLabel:        plist["CFBundleShortVersionString"],
+		SourceRevision:      revision,
+		SourceModified:      modified,
+		SourceContentSHA256: sourceHash,
+		Binaries:            binaries,
+	})
 }
 
 func desktopAppPath(repo, app string) (string, error) {
@@ -1057,7 +1456,7 @@ func desktopAppPath(repo, app string) (string, error) {
 	return app, nil
 }
 
-func desktopBinaries(app string) ([]binaryRecord, error) {
+func desktopBinaries(app, expectedToolchain string) ([]binaryRecord, error) {
 	programs := []struct{ name, entry, module, tags string }{
 		{"displaykvm", projectModule + "/desktop", projectModule + "/desktop", "production"},
 		{"displaykvmd", projectModule + "/cmd/displaykvmd", projectModule, ""},
@@ -1090,7 +1489,7 @@ func desktopBinaries(app string) ([]binaryRecord, error) {
 			return nil, fmt.Errorf("桌面程序%s必须为macOS arm64可执行程序", program.name)
 		}
 		rel := filepath.Join("DisplayKvm.app", "Contents", "MacOS", program.name)
-		record, _, err := inspect(path, rel, program.entry, "darwin", "arm64", "1", program.tags)
+		record, _, err := inspect(path, rel, expectedToolchain, program.entry, "darwin", "arm64", "1", program.tags)
 		if err != nil {
 			return nil, fmt.Errorf("桌面程序%s构建信息无效：%w", program.name, err)
 		}
@@ -1264,13 +1663,21 @@ func verifyDesktopSignatures(app string) error {
 	return nil
 }
 
-func packageDesktop(repo, runDir, app string) error {
+func packageDesktop(repo, runDir, app, expectedToolchain string) error {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		return errors.New("桌面仅允许原生macOS arm64包装")
 	}
 	app, err := desktopAppPath(repo, app)
 	if err != nil {
 		return err
+	}
+	snapshotPath, err := desktopBuildSnapshotPath(repo, app)
+	if err != nil {
+		return err
+	}
+	snapshot, err := readBuild(snapshotPath, expectedToolchain)
+	if err != nil {
+		return fmt.Errorf("缺少或无效的桌面外部构建快照：%w", err)
 	}
 	plist, err := readPlist(filepath.Join(app, "Contents", "Info.plist"))
 	if err != nil {
@@ -1279,9 +1686,20 @@ func packageDesktop(repo, runDir, app string) error {
 	if plist["CFBundleExecutable"] != "displaykvm" || !validLabel(plist["CFBundleShortVersionString"]) || !validLabel(plist["CFBundleVersion"]) || plist["LSMinimumSystemVersion"] != "13.0.0" || plist["DisplayKVMStartupVersion"] != "1" {
 		return errors.New("Info.plist版本、入口或部署声明不符")
 	}
-	records, err := desktopBinaries(app)
+	revision, modified, sourceHash, err := buildSource(repo)
 	if err != nil {
 		return err
+	}
+	if snapshot.SourceRevision == "" || !linuxHash(snapshot.SourceContentSHA256) ||
+		snapshot.SourceRevision != revision || snapshot.SourceModified != modified || snapshot.SourceContentSHA256 != sourceHash {
+		return errors.New("桌面构建快照与当前源码树不一致")
+	}
+	records, err := desktopBinaries(app, expectedToolchain)
+	if err != nil {
+		return err
+	}
+	if snapshot.VersionLabel != plist["CFBundleShortVersionString"] || !reflect.DeepEqual(snapshot.Binaries, records) {
+		return errors.New("桌面构建快照与实际应用包不一致")
 	}
 	tools, err := bundledTools(app)
 	if err != nil {
@@ -1304,8 +1722,8 @@ func packageDesktop(repo, runDir, app string) error {
 	if err := verifyDesktopSignatures(filepath.Join(payload, "DisplayKvm.app")); err != nil {
 		return err
 	}
-	// 原桌面脚本的锁定缓存仅作输入，复制进本次build目录再离线查询，避免包装写入桌面缓存。
-	if err := copyTree(filepath.Join(repo, "desktop", ".cache", "gomod"), filepath.Join(runDir, "cache", "gomod")); err != nil {
+	gomodCache := filepath.Join(repo, "desktop", ".cache", "gomod")
+	if err := noLinks(gomodCache); err != nil {
 		return err
 	}
 	for i := range records {
@@ -1321,18 +1739,17 @@ func packageDesktop(repo, runDir, app string) error {
 		if licenseName == "displaykvm" {
 			licenseName = "displaykvm-desktop"
 		}
-		if err := collectLicenses(repo, runDir, payload, "licenses/"+licenseName, &records[i], binary); err != nil {
+		if err := collectLicenses(repo, runDir, gomodCache, payload, "licenses/"+licenseName, expectedToolchain, &records[i], binary); err != nil {
 			return err
 		}
 	}
-	appInfo := map[string]string{"bundle_version": plist["CFBundleVersion"], "short_version": plist["CFBundleShortVersionString"], "minimum_macos_declaration": plist["LSMinimumSystemVersion"], "bundle_id": plist["CFBundleIdentifier"], "signing": "codesign strict verified for all four programs and app before/after copy; local ad-hoc only, developer identity/notarization not verified"}
-	// 包装来源记录独立于已签名app，不改写plist或产品运行时版本。
-	revision, modified, sourceHash, err := buildSource(repo)
+	frontendLicenses, err := collectFrontendLicenses(repo, payload, "licenses/displaykvm-desktop")
 	if err != nil {
 		return err
 	}
+	appInfo := map[string]string{"bundle_version": plist["CFBundleVersion"], "short_version": plist["CFBundleShortVersionString"], "minimum_macos_declaration": plist["LSMinimumSystemVersion"], "bundle_id": plist["CFBundleIdentifier"], "signing": "codesign strict verified for all four programs and app before/after copy; local ad-hoc only, developer identity/notarization not verified"}
 	appInfo["target"], appInfo["source_revision"], appInfo["source_modified"], appInfo["source_content_sha256"] = "darwin-arm64", revision, fmt.Sprint(modified), sourceHash
-	manifest := packageRecord{Schema: 1, Label: plist["CFBundleShortVersionString"], Status: "candidate; native runtime/notarization/hardware not verified", App: appInfo, Binaries: records, NativeTools: tools}
+	manifest := packageRecord{Schema: 1, Label: plist["CFBundleShortVersionString"], Status: "candidate; native runtime/notarization/hardware not verified", App: appInfo, Binaries: records, NativeTools: tools, FrontendLicenses: frontendLicenses}
 	if err := finishPayload(payload, manifest); err != nil {
 		return err
 	}

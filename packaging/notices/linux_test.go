@@ -16,16 +16,15 @@ import (
 func linuxTestELF(machine elf.Machine, needed []string, runpath string, interpreters []string, sonames ...string) []byte {
 	strtab := []byte{0}
 	var dynamic bytes.Buffer
-	for _, name := range append(append([]string{}, needed...), runpath) {
-		tag := uint64(elf.DT_NEEDED)
-		if len(needed) == 0 {
-			tag = uint64(elf.DT_RUNPATH)
-		} else {
-			needed = needed[1:]
-		}
-		binary.Write(&dynamic, binary.LittleEndian, tag)
+	for _, name := range needed {
+		binary.Write(&dynamic, binary.LittleEndian, uint64(elf.DT_NEEDED))
 		binary.Write(&dynamic, binary.LittleEndian, uint64(len(strtab)))
 		strtab = append(strtab, append([]byte(name), 0)...)
+	}
+	if runpath != "" {
+		binary.Write(&dynamic, binary.LittleEndian, uint64(elf.DT_RUNPATH))
+		binary.Write(&dynamic, binary.LittleEndian, uint64(len(strtab)))
+		strtab = append(strtab, append([]byte(runpath), 0)...)
 	}
 	for _, name := range sonames {
 		binary.Write(&dynamic, binary.LittleEndian, uint64(elf.DT_SONAME))
@@ -372,5 +371,34 @@ func TestLinuxPrivateLibraryTransitiveClosure(t *testing.T) {
 	libraries["libtransitive-test.so.1"] = true
 	if err := linuxClosure(objects, libraries); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLinuxTestELFDoesNotMutateNeededOrEmitEmptyRunpath(t *testing.T) {
+	t.Parallel()
+	needed := []string{"libc.so.6", "libm.so.6"}
+	data := linuxTestELF(elf.EM_X86_64, needed, "", []string{"/lib64/ld-linux-x86-64.so.2"})
+	if len(needed) != 2 || needed[0] != "libc.so.6" || needed[1] != "libm.so.6" {
+		t.Fatalf("linuxTestELF 不得修改传入的 needed 切片：%v", needed)
+	}
+	file := filepath.Join(noticeTempDir(t), "no-runpath")
+	if err := os.WriteFile(file, data, 0755); err != nil {
+		t.Fatal(err)
+	}
+	image, err := elf.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer image.Close()
+	runpaths, err := image.DynString(elf.DT_RUNPATH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runpaths) != 0 {
+		t.Fatalf("runpath 为空时不应写入 DT_RUNPATH：%v", runpaths)
+	}
+	deps, err := image.ImportedLibraries()
+	if err != nil || len(deps) != 2 || deps[0] != "libc.so.6" || deps[1] != "libm.so.6" {
+		t.Fatalf("DT_NEEDED 解析不符：deps=%v err=%v", deps, err)
 	}
 }
