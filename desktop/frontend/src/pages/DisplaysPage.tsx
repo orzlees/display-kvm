@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   Cable,
+  Copy,
   Monitor,
   Play,
   Power,
@@ -20,6 +21,7 @@ import {
 } from '../components/ui';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { DisplayVcpPanel } from './core/DisplayVcpStrip';
+import { copyToClipboard } from './core/format';
 import { CandidateBindPanel } from './displays/CandidateBindPanel';
 import { DisplayDetailHeader } from './displays/DisplayDetailHeader';
 import { DisplayPortsTab } from './displays/DisplayPortsTab';
@@ -38,6 +40,7 @@ export function DisplaysPage() {
     daemon,
     platform,
     t,
+    toast,
     reconnect,
     startDaemon,
     startingDaemon,
@@ -238,9 +241,30 @@ export function DisplaysPage() {
                   {loadError}
                 </span>
               </div>
-              <Button variant="secondary" size="sm" onClick={() => void retryLoad()}>
-                {t('common.retry', 'Retry')}
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                {loadErrorCopyText && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={<Copy className="h-3.5 w-3.5" />}
+                    onClick={() => {
+                      void copyToClipboard(loadErrorCopyText).then((ok) => {
+                        toast({
+                          title: ok
+                            ? t('common.copied', 'Copied')
+                            : t('common.copy_failed', 'Copy failed'),
+                          tone: ok ? 'success' : 'warning',
+                        });
+                      });
+                    }}
+                  >
+                    {t('common.copy_details', 'Copy details')}
+                  </Button>
+                )}
+                <Button variant="secondary" size="sm" onClick={() => void retryLoad()}>
+                  {t('common.retry', 'Retry')}
+                </Button>
+              </div>
             </div>
           )}
 

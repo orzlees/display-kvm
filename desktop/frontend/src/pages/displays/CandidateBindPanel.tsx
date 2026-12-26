@@ -1,7 +1,7 @@
 import { Link2 } from 'lucide-react';
 import { Button, Card, CardHeader } from '../../components/ui';
 import type { DisplayCandidateView } from '../../types/api';
-import { buildIdentityChips } from './helpers';
+import { buildIdentityChips, defaultCandidateName } from './helpers';
 
 export interface CandidateBindPanelProps {
   candidate: DisplayCandidateView;
@@ -44,7 +44,7 @@ export function CandidateBindPanel({
       >
         <CardHeader
           className="mb-0"
-          title={candidate.name || candidate.backend_id}
+          title={defaultCandidateName(candidate)}
           description={t(
             'displays.quick_bind_desc',
             '确认显示名称后点击「一键纳管」，即可立即加入管理并自动探测 DDC 状态。',

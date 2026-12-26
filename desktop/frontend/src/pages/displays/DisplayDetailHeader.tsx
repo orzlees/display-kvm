@@ -2,7 +2,12 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import type { BadgeTone } from '../../components/ui';
 import { Badge, Button, Card } from '../../components/ui';
 import type { DisplayCandidateView, DisplayItemView, DisplaysStateResponse } from '../../types/api';
-import { buildIdentityChips, getDisplayCandidatePlans, type ResolvedDisplayDiag } from './helpers';
+import {
+  buildIdentityChips,
+  defaultCandidateName,
+  getDisplayCandidatePlans,
+  type ResolvedDisplayDiag,
+} from './helpers';
 
 export interface DisplayDetailHeaderProps {
   display: DisplayItemView;
@@ -137,7 +142,7 @@ export function DisplayDetailHeader({
                 >
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="text-[12px] font-medium truncate">
-                      {candidate.name || candidate.backend_id}
+                      {defaultCandidateName(candidate)}
                     </div>
                     <div className="text-[11px] font-mono text-[var(--text-tertiary)] max-w-full break-all">
                       {candidate.identity.path || candidate.backend_id}

@@ -91,7 +91,8 @@ function toDraftSnapshot(targets: Target[], groups: Group[]): TargetsDraftSnapsh
 
 /**
  * 投影纯配置快照，剔除 revision、preview、presence、commit 等运行态易变字段；
- * generation 随 editBase 独立锁定草稿分叉基线（不参与 isTargetsConfigEqual 比较）。
+ * generation 参与 isTargetsConfigEqual 比较以感知后台仅推进代际导致的 409 冲突，
+ * 而 isDraftEqualToBase 仍仅比对 targets 与 groups。
  */
 function extractConfig(state: TargetsStateResponse): TargetsConfigSnapshot {
   return {
@@ -153,6 +154,7 @@ function areGroupsEqual(a: Group[], b: Group[]): boolean {
 }
 
 function isTargetsConfigEqual(a: TargetsConfigSnapshot, b: TargetsConfigSnapshot): boolean {
+  if (a.generation !== b.generation) return false;
   if (a.displays.length !== b.displays.length) return false;
   for (let i = 0; i < a.displays.length; i += 1) {
     if (a.displays[i].id !== b.displays[i].id || a.displays[i].name !== b.displays[i].name) {
@@ -449,6 +451,7 @@ export function useTargetsState() {
     queryingPreview,
     pollHalted,
     pollError,
+    pollErrorCopyText,
     handleStartPreview: startPreviewSession,
     handleQueryPreview,
   } = useTargetPreviewSession({
@@ -730,13 +733,13 @@ export function useTargetsState() {
     setSaveError('');
   }, [synced, state?.generation]);
 
-  // 显式点击「保留草稿」后才将 editBase.generation 推进至最新 state.generation，避免静默回拉绕过 409 乐观锁
+  // 显式点击「保留草稿」后才将 editBase.generation 推进至最新 state.generation，并同步推进 synced.draft
   const handleKeepDraft = useCallback(() => {
     if (state) {
       setEditBase((prev) => ({ ...prev, generation: state.generation }));
     }
-    synced.dismissRemoteUpdate();
-  }, [state, synced.dismissRemoteUpdate]);
+    synced.acceptRemote();
+  }, [state, synced.acceptRemote]);
 
   const handleSaveOneClick = useCallback(async (): Promise<boolean> => {
     if (!state) return false;
@@ -987,6 +990,7 @@ export function useTargetsState() {
     queryingPreview,
     pollHalted,
     pollError,
+    pollErrorCopyText,
     confirmAction,
     setConfirmAction,
     draftTargets: localDraft.targets,

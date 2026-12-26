@@ -39,6 +39,22 @@ export interface SchemeTargetRef {
   displayName: string;
 }
 
+function omitStaleDraftKeys<T>(
+  record: Record<string, T>,
+  validKeys: Set<string>,
+): Record<string, T> {
+  let changed = false;
+  const next: Record<string, T> = {};
+  for (const [key, val] of Object.entries(record)) {
+    if (validKeys.has(key)) {
+      next[key] = val;
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : record;
+}
+
 export function useDisplaysState() {
   const {
     daemon,
@@ -54,8 +70,10 @@ export function useDisplaysState() {
     subscribeResync,
   } = useApp();
 
-  // liveState 始终保存最新服务端快照，作为 useSyncedBaseline 的 remote 输入与实时运行态叠加源
+  // liveState 始终保存最新服务端快照，作为 useSyncedBaseline 的 remote 输入与实时运行态叠加源；
+  // activeConfigBase 同步跟踪当前生效配置骨架，用于在不触发 TDZ 的前提下按未纳管候选集合判脏。
   const [liveState, setLiveState] = useState<DisplaysStateResponse | null>(null);
+  const [activeConfigBase, setActiveConfigBase] = useState<DisplaysStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string>('');
   const [loadErrorCopyText, setLoadErrorCopyText] = useState<string>('');
@@ -121,29 +139,60 @@ export function useDisplaysState() {
     setSidebarSwapDisplayId(null);
   }, []);
 
-  // 计算候选/重绑草稿脏态
+  const pruneStaleBindDrafts = useCallback((next: DisplaysStateResponse) => {
+    const validBackends = new Set(
+      next.candidates.filter((c) => !c.claimed).map((c) => c.backend_id),
+    );
+    setCandidateNameDrafts((prev) => omitStaleDraftKeys(prev, validBackends));
+    setCandidateIdDrafts((prev) => omitStaleDraftKeys(prev, validBackends));
+    setBatchDrafts((prev) => omitStaleDraftKeys(prev, validBackends));
+  }, []);
+
+  const syncSelection = useCallback((next: DisplaysStateResponse) => {
+    setSelection((prev) => {
+      if (prev?.type === 'display' && next.displays.some((d) => d.id === prev.id)) {
+        return prev;
+      }
+      if (
+        prev?.type === 'candidate' &&
+        next.candidates.some((c) => !c.claimed && c.backend_id === prev.backendId)
+      ) {
+        return prev;
+      }
+      if (next.displays.length > 0) {
+        return { type: 'display', id: next.displays[0].id };
+      }
+      const firstUnclaimed = next.candidates.find((c) => !c.claimed);
+      if (firstUnclaimed) {
+        return { type: 'candidate', backendId: firstUnclaimed.backend_id };
+      }
+      return null;
+    });
+  }, []);
+
+  // 仅针对当前生效配置骨架中的未纳管候选判脏：既防止远端确认前误判干净吞掉横幅，也避免确认后残留幽灵脏态
   const isBindDraftDirty = useMemo(() => {
-    const candidatesByBackend = new Map(
-      (liveState?.candidates ?? []).map((c) => [c.backend_id, c]),
+    const candidates = (activeConfigBase ?? liveState)?.candidates ?? [];
+    const unclaimedByBackend = new Map(
+      candidates.filter((c) => !c.claimed).map((c) => [c.backend_id, c]),
     );
     for (const [backendId, draftName] of Object.entries(candidateNameDrafts)) {
-      const cand = candidatesByBackend.get(backendId);
-      const defaultName = cand ? defaultCandidateName(cand) : backendId;
-      if (draftName !== defaultName) return true;
+      const cand = unclaimedByBackend.get(backendId);
+      if (!cand) continue;
+      if (draftName !== defaultCandidateName(cand)) return true;
     }
-    for (const draftId of Object.values(candidateIdDrafts)) {
+    for (const [backendId, draftId] of Object.entries(candidateIdDrafts)) {
+      if (!unclaimedByBackend.has(backendId)) continue;
       if (draftId.trim() !== '') return true;
     }
     for (const [backendId, entry] of Object.entries(batchDrafts)) {
+      const cand = unclaimedByBackend.get(backendId);
+      if (!cand) continue;
       if ((entry.displayId ?? '').trim() !== '') return true;
-      if (entry.name !== undefined) {
-        const cand = candidatesByBackend.get(backendId);
-        const defaultName = cand ? defaultCandidateName(cand) : backendId;
-        if (entry.name !== defaultName) return true;
-      }
+      if (entry.name !== undefined && entry.name !== defaultCandidateName(cand)) return true;
     }
     return false;
-  }, [candidateNameDrafts, candidateIdDrafts, batchDrafts, liveState?.candidates]);
+  }, [candidateNameDrafts, candidateIdDrafts, batchDrafts, activeConfigBase, liveState]);
 
   const selectedDisplayIdFromSelection = selection?.type === 'display' ? selection.id : undefined;
   const selectedDisplayIdRef = useRef<DisplayID | undefined>(selectedDisplayIdFromSelection);
@@ -177,12 +226,32 @@ export function useDisplaysState() {
     isEqual: isDisplaysConfigEqual,
   });
 
-  // 撤销全部本地修改使 dirty 归零后，立即将 draft 追平至最新远端 baseline
+  // 撤销全部本地修改使 dirty 归零后，立即将 draft、activeConfigBase 追平至最新远端 baseline 并校正 selection。
+  // 先确认 synced.baseline 已收敛至 liveState，避免干净态刷新同帧内被旧 baseline 回滚。
   useEffect(() => {
-    if (!isPageDirty && !isDisplaysConfigEqual(synced.draft, synced.baseline)) {
+    if (isPageDirty) return;
+    const baseline = synced.baseline;
+    if (!isDisplaysConfigEqual(baseline, liveState)) return;
+    const draftStale = !isDisplaysConfigEqual(synced.draft, baseline);
+    const baseStale = !isDisplaysConfigEqual(activeConfigBase, baseline);
+    if (draftStale) {
       synced.acceptRemote();
     }
-  }, [isPageDirty, synced.draft, synced.baseline, synced.acceptRemote]);
+    if (baseline && (draftStale || baseStale)) {
+      setActiveConfigBase(baseline);
+      pruneStaleBindDrafts(baseline);
+      syncSelection(baseline);
+    }
+  }, [
+    isPageDirty,
+    liveState,
+    synced.draft,
+    synced.baseline,
+    activeConfigBase,
+    synced.acceptRemote,
+    pruneStaleBindDrafts,
+    syncSelection,
+  ]);
 
   // 派生视图：以 synced.draft 为配置骨架，按 display.id 叠加 liveState 的实时运行态字段
   const state = useMemo(
@@ -190,41 +259,26 @@ export function useDisplaysState() {
     [synced.draft, isPageDirty, liveState],
   );
 
-  // 本页主动变更成功时同步推进 synced.draft 与 liveState，避免脏草稿期间被旧配置骨架拦截或误弹冲突横幅
+  // 本页主动变更成功时同步推进 synced.draft、liveState 与 activeConfigBase，避免脏草稿期间被旧配置骨架拦截或误弹冲突横幅
   const applyLocalMutationState = useCallback(
     (next: DisplaysStateResponse) => {
       synced.setDraft(next);
       setLiveState(next);
+      setActiveConfigBase(next);
     },
     [synced.setDraft],
   );
 
-  // 保留草稿仅追平远端配置骨架与 generation，不清空局部表单与候选草稿
+  // 保留草稿仅追平远端配置骨架与 generation、裁剪已失效候选草稿并校正 selection，不清空存活草稿
   const handleKeepDraft = useCallback(() => {
+    const target = synced.baseline;
     synced.acceptRemote();
-  }, [synced.acceptRemote]);
-
-  const syncSelection = useCallback((next: DisplaysStateResponse) => {
-    setSelection((prev) => {
-      if (prev?.type === 'display' && next.displays.some((d) => d.id === prev.id)) {
-        return prev;
-      }
-      if (
-        prev?.type === 'candidate' &&
-        next.candidates.some((c) => !c.claimed && c.backend_id === prev.backendId)
-      ) {
-        return prev;
-      }
-      if (next.displays.length > 0) {
-        return { type: 'display', id: next.displays[0].id };
-      }
-      const firstUnclaimed = next.candidates.find((c) => !c.claimed);
-      if (firstUnclaimed) {
-        return { type: 'candidate', backendId: firstUnclaimed.backend_id };
-      }
-      return null;
-    });
-  }, []);
+    if (target) {
+      setActiveConfigBase(target);
+      pruneStaleBindDrafts(target);
+      syncSelection(target);
+    }
+  }, [synced.acceptRemote, synced.baseline, pruneStaleBindDrafts, syncSelection]);
 
   /**
    * 写操作成功后免 mountedRef 刷新全局工作台，并同时执行：
@@ -260,6 +314,7 @@ export function useDisplaysState() {
         setLoadError('');
         setLoadErrorCopyText('');
         if (!isPageDirtyRef.current) {
+          setActiveConfigBase(next);
           syncSelection(next);
         }
       } catch {
@@ -278,6 +333,7 @@ export function useDisplaysState() {
         const next = await api.getDisplays(signal);
         if (signal?.aborted || !mountedRef.current || capturedSeq !== reqSeqRef.current) return;
         setLiveState(next);
+        setActiveConfigBase(next);
         setLoadError('');
         setLoadErrorCopyText('');
         syncSelection(next);
@@ -300,6 +356,7 @@ export function useDisplaysState() {
             ) {
               setLiveState(probed);
               if (!isPageDirtyRef.current) {
+                setActiveConfigBase(probed);
                 syncSelection(probed);
               }
             }
@@ -326,9 +383,11 @@ export function useDisplaysState() {
   );
 
   const retryLoad = useCallback(async () => {
-    setLoading(true);
+    if (!liveState) {
+      setLoading(true);
+    }
     await loadDisplaysAndAutoProbe();
-  }, [loadDisplaysAndAutoProbe]);
+  }, [liveState, loadDisplaysAndAutoProbe]);
 
   // 等待应用 bootstrap 完成且后台在线后再拉取显示器状态，避免双次 GET /api/v1/displays 与自动探测竞态
   useEffect(() => {
@@ -372,12 +431,18 @@ export function useDisplaysState() {
   }, [subscribeResync, appLoading, daemon.connected, refreshDisplaysSilently]);
 
   const handleReloadRemote = useCallback(() => {
+    const target = synced.baseline;
     synced.acceptRemote();
+    if (target) {
+      setActiveConfigBase(target);
+      pruneStaleBindDrafts(target);
+      syncSelection(target);
+    }
     resetPortForm();
     clearBindDrafts();
     setDeletingScheme(null);
     setTestResult(null);
-  }, [synced, resetPortForm, clearBindDrafts]);
+  }, [synced, pruneStaleBindDrafts, syncSelection, resetPortForm, clearBindDrafts]);
 
   const selectedDisplay: DisplayItemView | null = useMemo(() => {
     if (!state || selection?.type !== 'display') return null;
@@ -427,6 +492,7 @@ export function useDisplaysState() {
       if (!mountedRef.current || probeSeq !== reqSeqRef.current) return;
       setLiveState(next);
       if (!isPageDirtyRef.current) {
+        setActiveConfigBase(next);
         syncSelection(next);
       }
       toast({
@@ -450,6 +516,7 @@ export function useDisplaysState() {
       const next = await api.scanDisplays(state?.generation || undefined);
       if (!mountedRef.current || scanSeq !== reqSeqRef.current) return;
       applyLocalMutationState(next);
+      pruneStaleBindDrafts(next);
       const unclaimed = next.candidates.filter((c) => !c.claimed);
       toast({
         title: t(
@@ -462,13 +529,25 @@ export function useDisplaysState() {
       });
       if (!selection && unclaimed.length > 0) {
         setSelection({ type: 'candidate', backendId: unclaimed[0].backend_id });
+      } else {
+        syncSelection(next);
       }
     } catch (err) {
       notifyActionError(err, 'displays.scan');
     } finally {
       if (mountedRef.current) setScanning(false);
     }
-  }, [connected, state, selection, applyLocalMutationState, notifyActionError, t, toast]);
+  }, [
+    connected,
+    state,
+    selection,
+    applyLocalMutationState,
+    pruneStaleBindDrafts,
+    syncSelection,
+    notifyActionError,
+    t,
+    toast,
+  ]);
 
   const handleQuickBind = useCallback(
     async (candidate: DisplayCandidateView, existingDisplayId?: DisplayID) => {
@@ -936,9 +1015,14 @@ export function useDisplaysState() {
       return handleSaveScheme();
     },
     onDiscard: () => {
+      const target = synced.baseline;
       resetPortForm();
       clearBindDrafts();
       synced.acceptRemote();
+      if (target) {
+        setActiveConfigBase(target);
+        syncSelection(target);
+      }
     },
   });
 
@@ -946,6 +1030,7 @@ export function useDisplaysState() {
     daemon,
     platform,
     t,
+    toast,
     reconnect,
     startDaemon,
     startingDaemon,

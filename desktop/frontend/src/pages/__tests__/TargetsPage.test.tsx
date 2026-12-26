@@ -1390,4 +1390,85 @@ describe('TargetsPage', () => {
     expect(pollCallCount).toBe(beforeRetryCount + 1);
     expect(screen.getByTestId('preview-poll-halted-banner')).toBeTruthy();
   });
+
+  it('recovers from 409 when only backend generation advances without config array changes', async () => {
+    let serverState = makeTargetsState({ generation: 'gen-20' });
+    const saveGenerations: Array<string | undefined> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/targets' && method === 'GET') {
+        return jsonResponse(serverState);
+      }
+      if (url === '/api/v1/targets/save' && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as {
+          generation?: string;
+          targets: TargetsStateResponse['targets'];
+          groups: TargetsStateResponse['groups'];
+        };
+        saveGenerations.push(body.generation);
+        if (body.generation !== serverState.generation) {
+          return jsonResponse(
+            { code: 'invalid_request', field: 'generation', message: 'Stale generation' },
+            409,
+          );
+        }
+        serverState = {
+          ...serverState,
+          generation: 'gen-22',
+          targets: body.targets,
+          groups: body.groups,
+        };
+        return jsonResponse(serverState);
+      }
+      if (url === '/api/v1/workbench') return jsonResponse(makeWorkbench());
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="targets">
+        <TargetsPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('targets-matrix')).toBeTruthy();
+    });
+
+    const nameInput = screen.getByLabelText('Target Name tgt-1') as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: 'MacBook Gen Recovery' } });
+
+    // 后端仅推进 generation（displays/input_schemes/targets/groups 数组完全不变）
+    serverState = makeTargetsState({ generation: 'gen-21' });
+
+    fireEvent.click(
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+    );
+
+    await waitFor(() => {
+      expect(saveGenerations).toEqual(['gen-20']);
+      expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
+    });
+    expect(nameInput.value).toBe('MacBook Gen Recovery');
+
+    fireEvent.click(
+      within(screen.getByTestId('remote-update-banner')).getByRole('button', {
+        name: 'Keep draft',
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+    });
+    expect(nameInput.value).toBe('MacBook Gen Recovery');
+
+    fireEvent.click(
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+    );
+    await waitFor(() => {
+      expect(saveGenerations).toEqual(['gen-20', 'gen-21']);
+      expect(screen.queryByTestId('draft-save-bar')).toBeNull();
+    });
+  });
 });

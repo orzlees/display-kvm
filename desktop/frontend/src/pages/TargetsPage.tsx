@@ -40,6 +40,7 @@ export function TargetsPage() {
     queryingPreview,
     pollHalted,
     pollError,
+    pollErrorCopyText,
     confirmAction,
     setConfirmAction,
     draftTargets,
@@ -280,15 +281,36 @@ export function TargetsPage() {
                   {pollError ? ` (${pollError})` : ''}
                 </span>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={queryingPreview}
-                icon={<RefreshCw className="h-3.5 w-3.5" />}
-                onClick={() => void handleQueryPreview()}
-              >
-                {t('common.retry', 'Retry')}
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                {pollErrorCopyText && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={<Copy className="h-3.5 w-3.5" />}
+                    onClick={() => {
+                      void copyToClipboard(pollErrorCopyText).then((ok) => {
+                        toast({
+                          title: ok
+                            ? t('common.copied', 'Copied')
+                            : t('common.copy_failed', 'Copy failed'),
+                          tone: ok ? 'success' : 'warning',
+                        });
+                      });
+                    }}
+                  >
+                    {t('common.copy_details', 'Copy details')}
+                  </Button>
+                )}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={queryingPreview}
+                  icon={<RefreshCw className="h-3.5 w-3.5" />}
+                  onClick={() => void handleQueryPreview()}
+                >
+                  {t('common.retry', 'Retry')}
+                </Button>
+              </div>
             </div>
           )}
 

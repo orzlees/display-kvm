@@ -1664,4 +1664,183 @@ describe('DisplaysPage', () => {
 
     window.wails = undefined;
   });
+
+  it('clears port form draft when switching to an unclaimed candidate so navigation is not blocked', async () => {
+    const stateWithCandidate = makeProbedState({
+      can_bind: true,
+      candidates: [
+        {
+          backend_id: 'cand-1',
+          name: 'Side Monitor',
+          identity: { path: 'i2c-2' },
+          claimed: false,
+        },
+      ],
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(stateWithCandidate);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST') {
+        return jsonResponse(stateWithCandidate);
+      }
+      if (url === '/api/v1/workbench') return jsonResponse(makeBootstrap().workbench);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <NavAndWorkbenchProbe />
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('add-port-form')).toBeTruthy();
+    });
+
+    const portNameInput = document.getElementById('port-name-input') as HTMLInputElement;
+    fireEvent.change(portNameInput, { target: { value: 'Temp Note' } });
+
+    // 切向未纳管候选（不改候选输入），直接切页不得弹出未保存草稿守卫
+    fireEvent.click(screen.getByText('Side Monitor'));
+    await waitFor(() => {
+      expect(screen.getByTestId('candidate-bind-panel')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId('probe-nav-workbench'));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('unsaved-draft-guard-modal')).toBeNull();
+  });
+
+  it('prunes stale candidate drafts and falls back selection to configured display after remote claim on both Reload latest and Keep draft', async () => {
+    const installResync = () => {
+      const listeners = new Map<string, Set<(ev: { name: string; data: unknown }) => void>>();
+      window.wails = {
+        Events: {
+          On: <T = unknown>(event: string, cb: (ev: { name: string; data: T }) => void) => {
+            const set = listeners.get(event) ?? new Set();
+            const wrapped = cb as (ev: { name: string; data: unknown }) => void;
+            set.add(wrapped);
+            listeners.set(event, set);
+            return () => {
+              set.delete(wrapped);
+            };
+          },
+        },
+      };
+      return () => {
+        for (const cb of Array.from(listeners.get('settings:history') ?? [])) {
+          cb({ name: 'settings:history', data: { action: 'resync', revision: 77 } });
+        }
+      };
+    };
+
+    const runScenario = async (actionButtonLabel: 'Reload latest' | 'Keep draft') => {
+      const emitResync = installResync();
+      let serverState = makeProbedState({
+        generation: 'gen-10',
+        can_bind: true,
+        candidates: [
+          {
+            backend_id: 'cand-1',
+            name: 'Pending LG',
+            identity: { path: 'i2c-9' },
+            claimed: false,
+          },
+        ],
+      });
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = init?.method || 'GET';
+        if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+        if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(serverState);
+        if (url === '/api/v1/displays/probe-all' && method === 'POST') {
+          return jsonResponse(serverState);
+        }
+        if (url === '/api/v1/workbench') return jsonResponse(makeBootstrap().workbench);
+        return jsonResponse({});
+      }) as typeof fetch;
+
+      render(
+        <AppProvider initialPage="displays">
+          <NavAndWorkbenchProbe />
+          <DisplaysPage />
+        </AppProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Pending LG')).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByText('Pending LG'));
+      const bindPanel = await screen.findByTestId('candidate-bind-panel');
+      fireEvent.change(within(bindPanel).getByLabelText('显示器名称'), {
+        target: { value: 'Renamed Pending LG' },
+      });
+
+      // 远端将 cand-1 纳管为 disp-2（claimed: true）并推送 resync
+      serverState = makeProbedState({
+        generation: 'gen-11',
+        can_bind: true,
+        displays: [
+          ...serverState.displays,
+          {
+            id: 'disp-2',
+            name: 'Claimed LG',
+            identity: { path: 'i2c-9' },
+            match_status: 'matched',
+            mapped_targets: [],
+            calibrations: [],
+          },
+        ],
+        candidates: [
+          {
+            backend_id: 'cand-1',
+            name: 'Pending LG',
+            identity: { path: 'i2c-9' },
+            claimed: true,
+          },
+        ],
+      });
+      await act(async () => {
+        emitResync();
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
+      });
+
+      fireEvent.click(
+        within(screen.getByTestId('remote-update-banner')).getByRole('button', {
+          name: actionButtonLabel,
+        }),
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+        expect(screen.getByTestId('display-detail-header')).toBeTruthy();
+        expect(screen.getByRole('heading', { level: 2, name: 'Dell U2723QE' })).toBeTruthy();
+      });
+      expect(screen.queryByText('尚未配置显示器')).toBeNull();
+
+      // 切页无幽灵脏态
+      fireEvent.click(screen.getByTestId('probe-nav-workbench'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.queryByTestId('unsaved-draft-guard-modal')).toBeNull();
+
+      cleanup();
+      window.wails = undefined;
+    };
+
+    await runScenario('Reload latest');
+    await runScenario('Keep draft');
+  });
 });

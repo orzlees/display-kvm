@@ -266,10 +266,12 @@ function buildUniqueCandidateByPath(
 export function getDisplayCurrentBackendId(
   display: DisplayItemView,
   state: DisplaysStateResponse,
+  uniqueCandidateByPath?: Map<string, DisplayCandidateView>,
 ): string | undefined {
   const p = getDisplayPath(display);
   if (!p) return undefined;
-  return buildUniqueCandidateByPath(state.candidates).get(p)?.backend_id;
+  const byPath = uniqueCandidateByPath ?? buildUniqueCandidateByPath(state.candidates);
+  return byPath.get(p)?.backend_id;
 }
 
 /**
@@ -279,8 +281,9 @@ export function getDisplayCurrentBackendId(
 export function buildOwnerByBackend(
   displays: DisplayItemView[],
   candidates: DisplayCandidateView[],
+  uniqueCandidateByPath?: Map<string, DisplayCandidateView>,
 ): Map<string, DisplayID> {
-  const candidateByPath = buildUniqueCandidateByPath(candidates);
+  const candidateByPath = uniqueCandidateByPath ?? buildUniqueCandidateByPath(candidates);
   const ownersByBackend = new Map<string, DisplayID[]>();
   for (const disp of displays) {
     const p = getDisplayPath(disp);
@@ -300,6 +303,11 @@ export function buildOwnerByBackend(
   return result;
 }
 
+export interface RebindLookupContext {
+  uniqueCandidateByPath: Map<string, DisplayCandidateView>;
+  ownerByBackend: Map<string, DisplayID>;
+}
+
 /**
  * 计算既有显示器绑定/互换指定候选设备的原子 payload（严格遵循 K03）：
  * ① !cand.claimed || ownerId === display.id -> 单屏 1 项确认/重绑
@@ -310,9 +318,14 @@ export function buildRebindOrSwapBindings(
   display: DisplayItemView,
   candidate: DisplayCandidateView,
   state: DisplaysStateResponse,
+  ctx?: RebindLookupContext,
 ): RebindPlan | null {
   if (!state.can_bind) return null;
-  const ownerByBackend = buildOwnerByBackend(state.displays, state.candidates);
+  const uniqueCandidateByPath =
+    ctx?.uniqueCandidateByPath ?? buildUniqueCandidateByPath(state.candidates);
+  const ownerByBackend =
+    ctx?.ownerByBackend ??
+    buildOwnerByBackend(state.displays, state.candidates, uniqueCandidateByPath);
   const ownerId = ownerByBackend.get(candidate.backend_id);
 
   if (!candidate.claimed || ownerId === display.id) {
@@ -322,7 +335,7 @@ export function buildRebindOrSwapBindings(
     };
   }
 
-  const cur = getDisplayCurrentBackendId(display, state);
+  const cur = getDisplayCurrentBackendId(display, state, uniqueCandidateByPath);
   const curOnline = Boolean(cur);
   // 若自身当前在线路径同时被多台其他显示器占用，不贸然组装 2 项互换，避免后端 nonParticipatingPaths 冲突
   const curOwner = cur ? ownerByBackend.get(cur) : undefined;
@@ -351,11 +364,18 @@ export function getDisplayCandidatePlans(
   display: DisplayItemView,
   state: DisplaysStateResponse,
 ): DisplayCandidatePlan[] {
-  const ownerByBackend = buildOwnerByBackend(state.displays, state.candidates);
+  // 入口预构建一次唯一路径与归属映射，避免多屏多候选循环内重复建表
+  const uniqueCandidateByPath = buildUniqueCandidateByPath(state.candidates);
+  const ownerByBackend = buildOwnerByBackend(
+    state.displays,
+    state.candidates,
+    uniqueCandidateByPath,
+  );
+  const ctx: RebindLookupContext = { uniqueCandidateByPath, ownerByBackend };
   return state.candidates.map((candidate) => ({
     candidate,
     ownerId: ownerByBackend.get(candidate.backend_id),
-    plan: buildRebindOrSwapBindings(display, candidate, state),
+    plan: buildRebindOrSwapBindings(display, candidate, state, ctx),
   }));
 }
 

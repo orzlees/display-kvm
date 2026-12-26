@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DisplayID, InputProtocol } from '../../types/api';
 import {
   mapInputValueBetweenProtocols,
@@ -45,10 +45,13 @@ export function useDisplayPortForm(
     setBaseline({ protocol: portProtocol, value: portValue.trim() });
   }, [portProtocol, portValue]);
 
-  // 切换选中显示器时重置未提交端口草稿，避免跨屏误保存或脏态残留
+  // 切换选中显示器（含切向未纳管候选变为 undefined）时重置未提交端口草稿，避免跨屏误保存或幽灵脏态残留
+  const prevDisplayIdRef = useRef<DisplayID | undefined>(selectedDisplayId);
   useEffect(() => {
-    if (selectedDisplayId === undefined) return;
-    resetPortForm();
+    if (prevDisplayIdRef.current !== selectedDisplayId) {
+      prevDisplayIdRef.current = selectedDisplayId;
+      resetPortForm();
+    }
   }, [selectedDisplayId, resetPortForm]);
 
   const applyPresetChip = useCallback((preset: QuickPortPreset) => {

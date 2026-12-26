@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import type { TargetID, TargetPreviewView, TargetsStateResponse } from '../../types/api';
-import { buildErrorCopyText, extractErrorMessage } from '../core/format';
+import { extractErrorPresentation } from '../core/format';
 
 export const PREVIEW_POLL_MS = 500;
 export const MAX_CONSECUTIVE_PREVIEW_POLL_FAILURES = 3;
@@ -52,6 +52,7 @@ export function useTargetPreviewSession({
   const [queryingPreview, setQueryingPreview] = useState(false);
   const [pollHalted, setPollHalted] = useState(false);
   const [pollError, setPollError] = useState('');
+  const [pollErrorCopyText, setPollErrorCopyText] = useState('');
   const [pollKick, setPollKick] = useState(0);
 
   const previewSeqRef = useRef(0);
@@ -101,6 +102,7 @@ export function useTargetPreviewSession({
     pollHaltedRef.current = false;
     setPollHalted(false);
     setPollError('');
+    setPollErrorCopyText('');
   }, []);
 
   // 守护进程断连后重新恢复在线时，复位失败计数与停表状态以便继续跟踪活跃预览
@@ -163,6 +165,7 @@ export function useTargetPreviewSession({
         if (seq !== previewSeqRef.current) return;
         consecutiveFailuresRef.current = 0;
         setPollError('');
+        setPollErrorCopyText('');
         onPreviewUpdateRef.current(pv);
         if (pv.active || pv.pending) {
           scheduleNext();
@@ -171,18 +174,19 @@ export function useTargetPreviewSession({
         if (cancelled || controller.signal.aborted || !mountedRef.current) return;
         if (seq !== previewSeqRef.current) return;
         consecutiveFailuresRef.current += 1;
-        const msg = extractErrorMessage(err);
+        const pres = extractErrorPresentation(err, undefined, 'targets.preview.poll');
         if (consecutiveFailuresRef.current >= MAX_CONSECUTIVE_PREVIEW_POLL_FAILURES) {
           pollHaltedRef.current = true;
           setPollHalted(true);
-          setPollError(msg);
+          setPollError(pres.message);
+          setPollErrorCopyText(pres.copyText);
           toastRef.current({
             title: tRef.current(
               'targets.preview_poll_halted',
               'Preview status polling paused after repeated failures',
             ),
             tone: 'warning',
-            copyText: buildErrorCopyText(err, 'targets.preview.poll'),
+            copyText: pres.copyText,
             copyLabel: tRef.current('common.copy_details', 'Copy details'),
             copiedLabel: tRef.current('common.copied', 'Copied'),
             copyFailedLabel: tRef.current('common.copy_failed', 'Copy failed'),
@@ -231,10 +235,11 @@ export function useTargetPreviewSession({
         onPreviewStartResponseRef.current(next);
       } catch (err) {
         if (!mountedRef.current) return;
+        const pres = extractErrorPresentation(err, undefined, 'targets.preview.start');
         toastRef.current({
-          title: extractErrorMessage(err),
+          title: pres.message,
           tone: 'danger',
-          copyText: buildErrorCopyText(err, 'targets.preview.start'),
+          copyText: pres.copyText,
           copyLabel: tRef.current('common.copy_details', 'Copy details'),
           copiedLabel: tRef.current('common.copied', 'Copied'),
           copyFailedLabel: tRef.current('common.copy_failed', 'Copy failed'),
@@ -266,24 +271,26 @@ export function useTargetPreviewSession({
       }
     } catch (err) {
       if (!mountedRef.current || seq !== previewSeqRef.current) return;
-      const msg = extractErrorMessage(err);
+      const pres = extractErrorPresentation(err, undefined, 'targets.preview.query');
       toastRef.current({
-        title: msg,
+        title: pres.message,
         tone: 'danger',
-        copyText: buildErrorCopyText(err, 'targets.preview.query'),
+        copyText: pres.copyText,
         copyLabel: tRef.current('common.copy_details', 'Copy details'),
         copiedLabel: tRef.current('common.copied', 'Copied'),
         copyFailedLabel: tRef.current('common.copy_failed', 'Copy failed'),
       });
       if (wasHalted) {
         // 止损态手动重试仍失败时保持 pollHalted = true，避免后台重新连发失败轮询
-        setPollError(msg);
+        setPollError(pres.message);
+        setPollErrorCopyText(pres.copyText);
       } else {
         consecutiveFailuresRef.current += 1;
         if (consecutiveFailuresRef.current >= MAX_CONSECUTIVE_PREVIEW_POLL_FAILURES) {
           pollHaltedRef.current = true;
           setPollHalted(true);
-          setPollError(msg);
+          setPollError(pres.message);
+          setPollErrorCopyText(pres.copyText);
         } else {
           setPollKick((n) => n + 1);
         }
@@ -301,6 +308,7 @@ export function useTargetPreviewSession({
     queryingPreview,
     pollHalted,
     pollError,
+    pollErrorCopyText,
     handleStartPreview,
     handleQueryPreview,
   };
