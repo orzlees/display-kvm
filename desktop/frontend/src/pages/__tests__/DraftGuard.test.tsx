@@ -493,14 +493,18 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
 
     const { container } = render(<App initialPage="automation" />);
 
-    // Part A: Rules 子标签未保存草稿拦截（新建规则后切换子标签 -> 取消，再切换 -> 放弃并进入 Schedules）
+    // Part A: Rules 子标签未保存草稿拦截（新建规则并键入改动后切换子标签 -> 取消，再切换 -> 放弃并进入 Schedules）
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'New Rule' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'New rule' })).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole('button', { name: 'New Rule' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New rule' }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: '保存生效' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Save & Apply' })).toBeTruthy();
     });
+    fireEvent.change(document.getElementById('rule-id-input') as HTMLInputElement, {
+      target: { value: 'draft-rule-1' },
+    });
+    blurActiveElement();
 
     // 切到 Schedules 子标签应弹出防误丢弹窗
     fireEvent.click(screen.getByRole('radio', { name: /Schedules/i }));
@@ -509,7 +513,7 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
     });
     // 取消 -> 留在 Rules 且编辑器仍存在
     fireEvent.click(screen.getByTestId('draft-guard-cancel'));
-    expect(screen.getByRole('button', { name: '保存生效' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Save & Apply' })).toBeTruthy();
 
     // 再次点击 Schedules -> 放弃并进入 Schedules
     fireEvent.click(screen.getByRole('radio', { name: /Schedules/i }));
@@ -518,13 +522,13 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
     });
     fireEvent.click(screen.getByTestId('draft-guard-discard'));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Add Schedule' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Add schedule' })).toBeTruthy();
     });
 
     // Part B: Schedules 子标签未保存草稿拦截（新建日程 -> Cmd+1 快捷键切页 -> 保存并离开）
-    fireEvent.click(screen.getByRole('button', { name: 'Add Schedule' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add schedule' }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: '保存生效' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Save & Apply' })).toBeTruthy();
     });
     fireEvent.change(document.getElementById('schedule-id-input') as HTMLInputElement, {
       target: { value: 'evening-pc' },
@@ -544,11 +548,11 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
     // Part C: 返回 Automation 验证 Rules 草稿的「保存并离开」
     fireEvent.click(navButton('automation'));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'New Rule' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'New rule' })).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole('button', { name: 'New Rule' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New rule' }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: '保存生效' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Save & Apply' })).toBeTruthy();
     });
     fireEvent.change(document.getElementById('rule-id-input') as HTMLInputElement, {
       target: { value: 'dock-connect' },
