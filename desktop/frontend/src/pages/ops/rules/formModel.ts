@@ -6,11 +6,31 @@ import type {
   SwitchRequest,
 } from '../../../types/api';
 import { formatHexUint16, parseUint16Input } from '../formatters';
+import {
+  buildCleanUsbFilter,
+  normalizeEventAttributes,
+  type ScopeMode,
+  type TranslateFn,
+} from '../sharedModels';
+
+export type { ScopeMode, TranslateFn };
 
 export type TriggerMode = 'event' | 'usb_state';
-export type ScopeMode = 'all' | 'group' | 'displays';
+
+export type RuleFormErrorField =
+  | 'id'
+  | 'vid'
+  | 'pid'
+  | 'targetId'
+  | 'groupId'
+  | 'displayIds'
+  | 'priority'
+  | 'debounceMs'
+  | 'cooldownMs'
+  | 'extraAttributes';
 
 export interface AttrPair {
+  id?: string;
   key: string;
   value: string;
 }
@@ -39,6 +59,12 @@ export interface RuleFormState {
   cooldownMs: string;
 }
 
+export interface ConditionVisibility {
+  showUsb: boolean;
+  showSession: boolean;
+  showName: boolean;
+}
+
 export const ALL_EVENT_KINDS: EventKind[] = [
   'usb_added',
   'usb_removed',
@@ -47,12 +73,6 @@ export const ALL_EVENT_KINDS: EventKind[] = [
   'timer',
   'custom',
 ];
-
-export type TranslateFn = (
-  k: string,
-  paramsOrFb?: Record<string, string | number> | string,
-  fb?: string,
-) => string;
 
 export function getEventKindLabel(kind: EventKind, t: TranslateFn): string {
   const fallbacks: Record<EventKind, string> = {
@@ -99,7 +119,7 @@ export function ruleToForm(rule: AutomationRule): RuleFormState {
   const sessionId = attrs.session_id ?? '';
   const extraAttributes: AttrPair[] = Object.entries(attrs)
     .filter(([k]) => k !== 'session_id')
-    .map(([key, value]) => ({ key, value }));
+    .map(([key, value], idx) => ({ id: `attr-${idx + 1}`, key, value }));
 
   let scope: ScopeMode = 'all';
   if (rule.action.group_id) {
@@ -131,6 +151,37 @@ export function ruleToForm(rule: AutomationRule): RuleFormState {
     debounceMs: rule.debounce_ms !== undefined ? String(rule.debounce_ms) : '',
     cooldownMs: rule.cooldown_ms !== undefined ? String(rule.cooldown_ms) : '',
   };
+}
+
+/**
+ * 语义快照序列化：忽略行内 UI 标识与空白附加属性行，确保新建空白表单初始 formDirty 为 false。
+ */
+export function serializeRuleFormSemantics(draft: RuleFormState): string {
+  const cleanExtras = draft.extraAttributes
+    .map((p) => ({ key: p.key.trim(), value: p.value.trim() }))
+    .filter((p) => p.key !== '' || p.value !== '');
+  return JSON.stringify({
+    id: draft.id.trim(),
+    enabled: draft.enabled,
+    triggerMode: draft.triggerMode,
+    eventKind: draft.eventKind,
+    usbPresent: draft.usbPresent,
+    source: draft.source.trim(),
+    name: draft.name.trim(),
+    vid: draft.vid.trim(),
+    pid: draft.pid.trim(),
+    serial: draft.serial.trim(),
+    path: draft.path.trim(),
+    sessionId: draft.sessionId.trim(),
+    extraAttributes: cleanExtras,
+    targetId: draft.targetId,
+    scope: draft.scope,
+    groupId: draft.groupId,
+    displayIds: [...draft.displayIds].sort(),
+    priority: draft.priority.trim(),
+    debounceMs: draft.debounceMs.trim(),
+    cooldownMs: draft.cooldownMs.trim(),
+  });
 }
 
 export function summarizeRuleTrigger(when: RuleCondition, t: TranslateFn): string {
@@ -168,90 +219,123 @@ function parseOptionalInt(raw: string, allowNegative: boolean): number | undefin
 export function buildRuleFromForm(
   draft: RuleFormState,
   t: TranslateFn,
-): { rule?: AutomationRule; error?: string } {
+  visibility?: ConditionVisibility,
+): { rule?: AutomationRule; error?: string; errorField?: RuleFormErrorField } {
   const id = draft.id.trim();
   if (!id) {
-    return { error: t('rules.id', 'Rule ID is required.') };
+    return { error: t('rules.error.id_required', 'Rule ID is required.'), errorField: 'id' };
   }
   if (!draft.targetId) {
-    return { error: t('rules.choose_target', 'Please choose a switch target.') };
-  }
-
-  const vidParsed = parseUint16Input(draft.vid);
-  if (vidParsed.error) {
     return {
-      error: t('automation.invalid_vid', 'Invalid VID: enter decimal or 0x hex (0–65535).'),
-    };
-  }
-  const pidParsed = parseUint16Input(draft.pid);
-  if (pidParsed.error) {
-    return {
-      error: t('automation.invalid_pid', 'Invalid PID: enter decimal or 0x hex (0–65535).'),
+      error: t('rules.choose_target', 'Please choose a switch target.'),
+      errorField: 'targetId',
     };
   }
 
-  const usb: RuleCondition['usb'] = {};
-  if (vidParsed.value !== undefined) usb.vendor_id = vidParsed.value;
-  if (pidParsed.value !== undefined) usb.product_id = pidParsed.value;
-  if (draft.serial.trim()) usb.serial = draft.serial.trim();
-  if (draft.path.trim()) usb.path = draft.path.trim();
-  const hasUsb = Object.keys(usb).length > 0;
+  const showUsb =
+    visibility?.showUsb ??
+    (draft.triggerMode === 'usb_state' ||
+      draft.eventKind === 'usb_added' ||
+      draft.eventKind === 'usb_removed');
+  const showSession =
+    visibility?.showSession ??
+    (draft.triggerMode === 'event' && draft.eventKind === 'session_started');
+  const showName =
+    visibility?.showName ??
+    (draft.triggerMode === 'event' &&
+      (draft.eventKind === 'timer' || draft.eventKind === 'custom'));
+
+  let usb: RuleCondition['usb'] | undefined;
+  if (showUsb) {
+    if (parseUint16Input(draft.vid).error) {
+      return {
+        error: t('automation.invalid_vid', 'Invalid VID: enter decimal or 0x hex (0–65535).'),
+        errorField: 'vid',
+      };
+    }
+    if (parseUint16Input(draft.pid).error) {
+      return {
+        error: t('automation.invalid_pid', 'Invalid PID: enter decimal or 0x hex (0–65535).'),
+        errorField: 'pid',
+      };
+    }
+    const cleanUsb = buildCleanUsbFilter(
+      {
+        vid: draft.vid,
+        pid: draft.pid,
+        serial: draft.serial,
+        path: draft.path,
+      },
+      t,
+    );
+    if (cleanUsb.error) {
+      return { error: cleanUsb.error, errorField: 'vid' };
+    }
+    usb = cleanUsb.usb;
+  }
 
   let when: RuleCondition;
   if (draft.triggerMode === 'usb_state') {
     // 持续状态模式与瞬时事件互斥，绝不混带 kind/source/name/attributes 字段
     when = {
       usb_present: draft.usbPresent === 'present',
-      ...(hasUsb ? { usb } : {}),
+      ...(usb ? { usb } : {}),
     };
   } else {
-    const attributes: Record<string, string> = {};
-    if (draft.sessionId.trim()) {
-      attributes.session_id = draft.sessionId.trim();
-    }
-    for (const pair of draft.extraAttributes) {
-      const k = pair.key.trim();
-      const v = pair.value.trim();
-      if (k && v) {
-        attributes[k] = v;
-      }
+    const attrsRes = normalizeEventAttributes(draft.sessionId, draft.extraAttributes, {
+      includeSession: showSession,
+      t,
+    });
+    if (attrsRes.error) {
+      return { error: attrsRes.error, errorField: 'extraAttributes' };
     }
     when = {
       kind: draft.eventKind,
       ...(draft.source.trim() ? { source: draft.source.trim() } : {}),
-      ...(draft.name.trim() ? { name: draft.name.trim() } : {}),
-      ...(hasUsb ? { usb } : {}),
-      ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
+      ...(showName && draft.name.trim() ? { name: draft.name.trim() } : {}),
+      ...(usb ? { usb } : {}),
+      ...(attrsRes.attributes ? { attributes: attrsRes.attributes } : {}),
     };
   }
 
   const action: SwitchRequest = { target_id: draft.targetId };
   if (draft.scope === 'group') {
     if (!draft.groupId) {
-      return { error: t('rules.error.choose_group', 'Please select a display group.') };
+      return {
+        error: t('rules.error.choose_group', 'Please select a display group.'),
+        errorField: 'groupId',
+      };
     }
     action.group_id = draft.groupId;
   } else if (draft.scope === 'displays') {
     if (draft.displayIds.length === 0) {
-      return { error: t('rules.error.choose_display', 'Please select at least one display.') };
+      return {
+        error: t('rules.error.choose_display', 'Please select at least one display.'),
+        errorField: 'displayIds',
+      };
     }
     action.display_ids = [...draft.displayIds];
   }
 
   const priority = parseOptionalInt(draft.priority, true);
   if (priority === null) {
-    return { error: t('automation.invalid_priority', 'Priority must be an integer.') };
+    return {
+      error: t('automation.invalid_priority', 'Priority must be an integer.'),
+      errorField: 'priority',
+    };
   }
   const debounceMs = parseOptionalInt(draft.debounceMs, false);
   if (debounceMs === null) {
     return {
       error: t('automation.invalid_debounce', 'Debounce must be a non-negative integer (ms).'),
+      errorField: 'debounceMs',
     };
   }
   const cooldownMs = parseOptionalInt(draft.cooldownMs, false);
   if (cooldownMs === null) {
     return {
       error: t('automation.invalid_cooldown', 'Cooldown must be a non-negative integer (ms).'),
+      errorField: 'cooldownMs',
     };
   }
 

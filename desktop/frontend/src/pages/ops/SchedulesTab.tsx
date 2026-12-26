@@ -12,9 +12,21 @@ export interface SchedulesTabProps {
   state: SchedulesStateResponse;
   onStateChange?: (next: SchedulesStateResponse) => void;
   onRefresh: () => Promise<void>;
+  reloadToken?: number;
+  onDirtyChange?: (dirty: boolean) => void;
+  onRemoteConflict?: () => void;
+  onGoToTargets?: () => void;
 }
 
-export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabProps) {
+export function SchedulesTab({
+  state,
+  onStateChange,
+  onRefresh,
+  reloadToken,
+  onDirtyChange,
+  onRemoteConflict,
+  onGoToTargets,
+}: SchedulesTabProps) {
   const {
     t,
     locale,
@@ -22,7 +34,10 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
     setForm,
     formDirty,
     formError,
+    errorField,
+    setErrorField,
     previewNext,
+    previewLoading,
     busy,
     deleteTarget,
     setDeleteTarget,
@@ -39,12 +54,18 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
     handleSaveOneClick,
     handleToggleSchedule,
     handleConfirmDelete,
-    toggleWeekday,
     toggleDisplay,
-  } = useSchedulesTabState(state, onStateChange, onRefresh);
+  } = useSchedulesTabState(state, onStateChange, onRefresh, {
+    reloadToken,
+    onDirtyChange,
+    onRemoteConflict,
+  });
 
   const patchForm = (patch: Partial<ScheduleFormState>) => {
     setForm((prev) => (prev ? { ...prev, ...patch } : prev));
+    if (errorField) {
+      setErrorField(null);
+    }
   };
 
   useUnsavedDraftGuard({
@@ -66,12 +87,14 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
       <Card subtle padding="sm">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
           <div className="flex flex-wrap items-center gap-2">
-            <Clock className="h-4 w-4 text-[var(--accent)] shrink-0" />
+            <Clock className="h-4 w-4 text-[var(--accent)] shrink-0" aria-hidden="true" />
             <span className="font-medium text-[var(--text-primary)]">
               {t('diagnostics.timer_state', 'Scheduler Runtime')}
             </span>
             <Badge tone={state.timer.running ? 'success' : 'neutral'} dot size="sm">
-              {state.timer.running ? t('common.active', 'Running') : t('common.inactive', 'Idle')}
+              {state.timer.running
+                ? t('common.active', 'Active')
+                : t('common.inactive', 'Inactive')}
             </Badge>
             {!state.timer.skip_guaranteed && (
               <Badge tone="warning" size="sm">
@@ -85,7 +108,7 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
           <Button
             size="sm"
             variant="ghost"
-            icon={<RefreshCw className="h-3.5 w-3.5" />}
+            icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
             onClick={() => void onRefresh()}
           >
             {t('common.refresh', 'Refresh')}
@@ -99,7 +122,7 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
           padding="sm"
           className="flex items-center gap-2 text-[12.5px] text-[var(--warning)]"
         >
-          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>
             {t(
               'schedules.readonly_path',
@@ -119,6 +142,7 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
         onToggleSchedule={(item, enabled) => void handleToggleSchedule(item, enabled)}
         onEditSchedule={handleEditSchedule}
         onRequestDelete={setDeleteTarget}
+        onGoToTargets={onGoToTargets}
         t={t}
       />
 
@@ -131,17 +155,19 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
           targetOptions={targetOptions}
           groupOptions={groupOptions}
           previewNext={previewNext}
+          previewLoading={previewLoading}
           locale={locale}
           formError={formError}
+          errorField={errorField}
           busy={busy}
           onPatchForm={patchForm}
-          onToggleWeekday={toggleWeekday}
           onToggleDisplay={toggleDisplay}
           onUseLocalTimezone={handleUseLocalTimezone}
           onPreviewNext={() => void handlePreviewNext()}
-          onCancel={() => setForm(null)}
+          onCancel={handleDiscardForm}
           onValidate={() => void handleValidate()}
           onSave={() => void handleSaveOneClick()}
+          onGoToTargets={onGoToTargets}
           t={t}
         />
       )}
@@ -151,14 +177,14 @@ export function SchedulesTab({ state, onStateChange, onRefresh }: SchedulesTabPr
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         onConfirm={() => void handleConfirmDelete()}
-        title={t('common.delete', 'Delete Schedule')}
+        title={t('common.delete', 'Delete')}
         description={
           deleteTarget
             ? `${deleteTarget.id} · ${deleteTarget.time} (${deleteTarget.timezone})`
             : undefined
         }
         confirmLabel={t('common.delete', 'Delete')}
-        cancelLabel={t('common.cancel', 'Cancel')}
+        cancelLabel={t('common.cancel', 'Cancel changes')}
         closeLabel={t('common.close', 'Close')}
         danger
         loading={busy}

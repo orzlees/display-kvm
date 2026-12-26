@@ -1,4 +1,6 @@
 import { AlertTriangle, RefreshCw, Save, Usb, Zap } from 'lucide-react';
+import type React from 'react';
+import { useEffect } from 'react';
 import {
   Button,
   Card,
@@ -11,7 +13,7 @@ import {
 import { useUnsavedDraftGuard } from '../../context/AppContext';
 import { usePageShortcuts } from '../../hooks/useAppShortcuts';
 import type { RulesStateResponse } from '../../types/api';
-import type { RuleFormState, TriggerMode } from './rules/formModel';
+import type { RuleFormErrorField, RuleFormState, TriggerMode } from './rules/formModel';
 import { RuleActionEditor } from './rules/RuleActionEditor';
 import { RuleConditionEditor } from './rules/RuleConditionEditor';
 import { RulesListCard } from './rules/RulesListCard';
@@ -21,15 +23,42 @@ export interface RulesTabProps {
   state: RulesStateResponse;
   onStateChange?: (next: RulesStateResponse) => void;
   onRefresh: () => Promise<void>;
+  reloadToken?: number;
+  onDirtyChange?: (dirty: boolean) => void;
+  onRemoteConflict?: () => void;
+  onGoToTargets?: () => void;
 }
 
-export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
+const ERROR_FIELD_ELEMENT_MAP: Record<RuleFormErrorField, string> = {
+  id: '#rule-id-input',
+  vid: '#rule-usb-vid',
+  pid: '#rule-usb-pid',
+  targetId: '#rule-target-select',
+  groupId: '#rule-group-select',
+  displayIds: '#rule-form-error',
+  priority: '#rule-priority',
+  debounceMs: '#rule-debounce',
+  cooldownMs: '#rule-cooldown',
+  extraAttributes: '[data-rule-extra-attr-input="first"]',
+};
+
+export function RulesTab({
+  state,
+  onStateChange,
+  onRefresh,
+  reloadToken,
+  onDirtyChange,
+  onRemoteConflict,
+  onGoToTargets,
+}: RulesTabProps) {
   const {
     t,
     form,
     setForm,
     formDirty,
     formError,
+    errorField,
+    setErrorField,
     busy,
     deleteTarget,
     setDeleteTarget,
@@ -41,6 +70,9 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
     showNameInput,
     summarizeTrigger,
     toggleDisplaySelection,
+    addExtraAttribute,
+    updateExtraAttribute,
+    removeExtraAttribute,
     handleCreateNew,
     handleEditRule,
     handleDiscardForm,
@@ -48,11 +80,25 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
     handleSaveOneClick,
     handleToggleRule,
     handleConfirmDelete,
-  } = useRulesTabState(state, onStateChange, onRefresh);
+  } = useRulesTabState(state, onStateChange, onRefresh, {
+    reloadToken,
+    onDirtyChange,
+    onRemoteConflict,
+  });
 
   const patchForm = (patch: Partial<RuleFormState>) => {
     setForm((prev) => (prev ? { ...prev, ...patch } : prev));
+    if (errorField) {
+      setErrorField(null);
+    }
   };
+
+  useEffect(() => {
+    if (!errorField) return;
+    const selector = ERROR_FIELD_ELEMENT_MAP[errorField];
+    const el = document.querySelector<HTMLElement>(selector);
+    el?.focus();
+  }, [errorField]);
 
   useUnsavedDraftGuard({
     id: 'automation-rules-draft',
@@ -67,14 +113,28 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
     onSave: form && state.writable && !busy ? () => void handleSaveOneClick() : undefined,
   });
 
+  const handleFormKeyDown = (ev: React.KeyboardEvent<HTMLFormElement>) => {
+    if (ev.key === 'Enter' && (ev.nativeEvent.isComposing || ev.nativeEvent.keyCode === 229)) {
+      ev.preventDefault();
+    }
+  };
+
+  const handleSubmit = (ev: React.FormEvent<HTMLFormElement>) => {
+    ev.preventDefault();
+    if (!state.writable || busy) return;
+    void handleSaveOneClick();
+  };
+
+  const errorId = 'rule-form-error';
+
   return (
     <div className="space-y-4">
       {/* 只读或引擎未运行提示 */}
       {(!state.writable || !state.engine_available) && (
-        <Card subtle padding="sm" className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
-            <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0" />
-            <span>
+        <Card subtle padding="sm" className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
+            <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0" aria-hidden="true" />
+            <span className="break-words">
               {!state.writable
                 ? t(
                     'rules.readonly_hint',
@@ -89,7 +149,7 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
           <Button
             size="sm"
             variant="ghost"
-            icon={<RefreshCw className="h-3.5 w-3.5" />}
+            icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
             onClick={() => void onRefresh()}
           >
             {t('common.refresh', 'Refresh')}
@@ -106,34 +166,35 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
         onToggleRule={(rule, enabled) => void handleToggleRule(rule, enabled)}
         onEditRule={handleEditRule}
         onRequestDelete={setDeleteTarget}
+        onGoToTargets={onGoToTargets}
         t={t}
       />
 
-      {/* 可视化规则编辑器（无手写 JSON） */}
+      {/* 可视化规则编辑器 */}
       {form && (
         <Card>
           <CardHeader
             title={
               form.isNew
-                ? t('rules.new', 'New Rule')
-                : `${t('rules.edit', 'Edit Rule')}: ${form.id}`
+                ? t('rules.new', 'New rule')
+                : `${t('rules.edit', 'Edit rule')}: ${form.id}`
             }
             description={undefined}
             tooltip={t(
               'rules.draft_save_hint',
-              '配置触发条件与切屏目标后，点击「保存生效」即可立即启用。',
+              'Configure trigger conditions and switch action, then click Save & Apply.',
             )}
             tooltipLabel={t('common.more_info', 'More information')}
             action={
               <Switch
                 checked={form.enabled}
                 onChange={(enabled) => patchForm({ enabled })}
-                label={t('rules.enable_after_save', 'Enable after save')}
+                label={t('rules.enable_after_save', 'Enable this rule after saving')}
               />
             }
           />
 
-          <div className="space-y-4">
+          <form onSubmit={handleSubmit} onKeyDown={handleFormKeyDown} className="space-y-4">
             {/* 基本标识与触发模式互斥切换 */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
               <div>
@@ -141,14 +202,16 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                   htmlFor="rule-id-input"
                   className="block mb-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]"
                 >
-                  {t('rules.id', 'Rule ID')}
+                  {t('rules.id', 'Rule identifier')}
                 </label>
                 <input
                   id="rule-id-input"
                   type="text"
                   className="dk-input"
                   disabled={!form.isNew}
-                  placeholder={t('rules.id_placeholder', 'e.g. work-usb-dock')}
+                  placeholder={t('rules.id_placeholder', 'For example work-desktop')}
+                  aria-invalid={errorField === 'id' || undefined}
+                  aria-describedby={errorField === 'id' ? errorId : undefined}
                   value={form.id}
                   onChange={(ev) => patchForm({ id: ev.target.value })}
                 />
@@ -166,13 +229,13 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
                   options={[
                     {
                       value: 'event',
-                      label: t('automation.mode.event', 'Transient Event'),
-                      icon: <Zap className="h-3.5 w-3.5" />,
+                      label: t('automation.mode.event', 'Instant Event'),
+                      icon: <Zap className="h-3.5 w-3.5" aria-hidden="true" />,
                     },
                     {
                       value: 'usb_state',
-                      label: t('automation.mode.usb_state', 'USB Persistent State'),
-                      icon: <Usb className="h-3.5 w-3.5" />,
+                      label: t('automation.mode.usb_state', 'USB Presence State'),
+                      icon: <Usb className="h-3.5 w-3.5" aria-hidden="true" />,
                       disabled: !state.usb_state_available && form.isNew,
                     },
                   ]}
@@ -191,7 +254,12 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
               showUsbInputs={showUsbInputs}
               showSessionInput={showSessionInput}
               showNameInput={showNameInput}
+              errorField={errorField}
+              errorId={errorId}
               onPatchForm={patchForm}
+              onAddExtraAttribute={addExtraAttribute}
+              onUpdateExtraAttribute={updateExtraAttribute}
+              onRemoveExtraAttribute={removeExtraAttribute}
               t={t}
             />
 
@@ -201,39 +269,50 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
               displays={state.displays}
               targetOptions={targetOptions}
               groupOptions={groupOptions}
+              errorField={errorField}
+              errorId={errorId}
               onPatchForm={patchForm}
               onToggleDisplay={toggleDisplaySelection}
+              onGoToTargets={onGoToTargets}
               t={t}
             />
 
             {formError && (
               <div
+                id={errorId}
                 role="alert"
+                tabIndex={-1}
                 className="rounded-[var(--radius-sm)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[12.5px] text-[var(--danger)]"
               >
                 {formError}
               </div>
             )}
-          </div>
 
-          <CardFooter>
-            <Button variant="ghost" onClick={() => setForm(null)} disabled={busy}>
-              {t('common.cancel', 'Cancel')}
-            </Button>
-            <div className="flex items-center gap-2">
-              <Button variant="secondary" loading={busy} onClick={() => void handleValidate()}>
-                {t('rules.validate', 'Validate')}
+            <CardFooter>
+              <Button type="button" variant="ghost" onClick={handleDiscardForm} disabled={busy}>
+                {t('common.cancel', 'Cancel changes')}
               </Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                icon={<Save className="h-3.5 w-3.5" />}
-                onClick={() => void handleSaveOneClick()}
-              >
-                {t('targets.ui.save_apply', '保存生效')}
-              </Button>
-            </div>
-          </CardFooter>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  loading={busy}
+                  onClick={() => void handleValidate()}
+                >
+                  {t('rules.validate', 'Validate')}
+                </Button>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  loading={busy}
+                  disabled={!state.writable}
+                  icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
+                >
+                  {t('targets.ui.save_apply', 'Save & Apply')}
+                </Button>
+              </div>
+            </CardFooter>
+          </form>
         </Card>
       )}
 
@@ -242,12 +321,13 @@ export function RulesTab({ state, onStateChange, onRefresh }: RulesTabProps) {
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         onConfirm={() => void handleConfirmDelete()}
-        title={t('common.delete', 'Delete Rule')}
+        title={t('common.delete', 'Delete')}
         description={
           deleteTarget ? `${deleteTarget.id} — ${summarizeTrigger(deleteTarget.when)}` : undefined
         }
         confirmLabel={t('common.delete', 'Delete')}
-        cancelLabel={t('common.cancel', 'Cancel')}
+        cancelLabel={t('common.cancel', 'Cancel changes')}
+        closeLabel={t('common.close', 'Close')}
         danger
         loading={busy}
       />

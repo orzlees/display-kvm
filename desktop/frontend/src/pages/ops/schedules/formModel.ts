@@ -1,11 +1,18 @@
 import type { ScheduleItem, SchedulesStateResponse, SwitchRequest } from '../../../types/api';
+import type { ScopeMode, TranslateFn } from '../sharedModels';
 import { detectLocalTimezone } from '../timezones';
 
-export type ActionMode = 'direct' | 'timer_only';
-export type ScopeMode = 'all' | 'group' | 'displays';
+export type { ScopeMode, TranslateFn };
 
-export const WEEKDAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
-export type WeekdayKey = (typeof WEEKDAY_KEYS)[number];
+export type ActionMode = 'direct' | 'timer_only';
+
+export type ScheduleFormErrorField =
+  | 'id'
+  | 'time'
+  | 'timezone'
+  | 'targetId'
+  | 'groupId'
+  | 'displayIds';
 
 export interface ScheduleFormState {
   isNew: boolean;
@@ -13,19 +20,12 @@ export interface ScheduleFormState {
   enabled: boolean;
   time: string;
   timezone: string;
-  weekdays: WeekdayKey[];
   actionMode: ActionMode;
   targetId: string;
   scope: ScopeMode;
   groupId: string;
   displayIds: string[];
 }
-
-export type TranslateFn = (
-  k: string,
-  paramsOrFb?: Record<string, string | number> | string,
-  fb?: string,
-) => string;
 
 export function createEmptyScheduleForm(state: SchedulesStateResponse): ScheduleFormState {
   const defaultTz = state.local_timezone || detectLocalTimezone('UTC');
@@ -35,7 +35,6 @@ export function createEmptyScheduleForm(state: SchedulesStateResponse): Schedule
     enabled: true,
     time: '09:00',
     timezone: defaultTz,
-    weekdays: [...WEEKDAY_KEYS],
     actionMode: state.targets.length > 0 ? 'direct' : 'timer_only',
     targetId: state.targets[0]?.id ?? '',
     scope: 'all',
@@ -61,7 +60,6 @@ export function scheduleToForm(
     enabled: item.enabled,
     time: item.time,
     timezone: item.timezone,
-    weekdays: [...WEEKDAY_KEYS],
     actionMode: hasAction ? 'direct' : 'timer_only',
     targetId: item.action?.target_id ?? state.targets[0]?.id ?? '',
     scope,
@@ -70,36 +68,77 @@ export function scheduleToForm(
   };
 }
 
+/**
+ * 语义快照序列化：忽略 isNew 标志并规范化空格与显示数组顺序，确保空白新建表单初始 formDirty 为 false。
+ */
+export function serializeScheduleFormSemantics(draft: ScheduleFormState): string {
+  return JSON.stringify({
+    id: draft.id.trim(),
+    enabled: draft.enabled,
+    time: draft.time.trim(),
+    timezone: draft.timezone.trim(),
+    actionMode: draft.actionMode,
+    targetId: draft.actionMode === 'direct' ? draft.targetId : '',
+    scope: draft.actionMode === 'direct' ? draft.scope : 'all',
+    groupId: draft.actionMode === 'direct' && draft.scope === 'group' ? draft.groupId : '',
+    displayIds:
+      draft.actionMode === 'direct' && draft.scope === 'displays'
+        ? [...draft.displayIds].sort()
+        : [],
+  });
+}
+
 export function buildScheduleFromForm(
   draft: ScheduleFormState,
   t: TranslateFn,
-): { item?: ScheduleItem; error?: string } {
+): { item?: ScheduleItem; error?: string; errorField?: ScheduleFormErrorField } {
   const id = draft.id.trim();
   if (!id) {
-    return { error: t('schedules.id', 'Schedule ID is required.') };
+    return {
+      error: t('schedules.error.id_required', 'Schedule ID is required.'),
+      errorField: 'id',
+    };
   }
   if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(draft.time)) {
-    return { error: t('schedules.time_hint', 'Time must be in 24-hour HH:MM format.') };
+    return {
+      error: t('schedules.time_hint', 'Use 24-hour HH:MM format, for example 09:00.'),
+      errorField: 'time',
+    };
   }
   const timezone = draft.timezone.trim();
   if (!timezone || timezone === 'Local') {
-    return { error: t('schedules.zone_hint', 'Please choose an explicit IANA timezone or UTC.') };
+    return {
+      error: t(
+        'schedules.zone_hint',
+        'Specify an IANA time zone explicitly, for example Asia/Shanghai or UTC.',
+      ),
+      errorField: 'timezone',
+    };
   }
 
   let action: SwitchRequest | undefined;
   if (draft.actionMode === 'direct') {
     if (!draft.targetId) {
-      return { error: t('rules.choose_target', 'Please choose a switch target.') };
+      return {
+        error: t('rules.choose_target', 'Choose a switch target'),
+        errorField: 'targetId',
+      };
     }
     action = { target_id: draft.targetId };
     if (draft.scope === 'group') {
       if (!draft.groupId) {
-        return { error: t('rules.error.choose_group', 'Please select a display group.') };
+        return {
+          error: t('rules.error.choose_group', 'Choose the display group to apply.'),
+          errorField: 'groupId',
+        };
       }
       action.group_id = draft.groupId;
     } else if (draft.scope === 'displays') {
       if (draft.displayIds.length === 0) {
-        return { error: t('rules.error.choose_display', 'Please select at least one display.') };
+        return {
+          error: t('rules.error.choose_display', 'Select at least one display.'),
+          errorField: 'displayIds',
+        };
       }
       action.display_ids = [...draft.displayIds];
     }

@@ -1,6 +1,9 @@
-import { Save } from 'lucide-react';
+import { ArrowRight, Save } from 'lucide-react';
+import type React from 'react';
+import { useEffect } from 'react';
 import type { SelectOption } from '../../../components/ui';
 import {
+  Badge,
   Button,
   Card,
   CardFooter,
@@ -10,13 +13,12 @@ import {
   Switch,
 } from '../../../components/ui';
 import type { SchedulesStateResponse } from '../../../types/api';
-import {
-  type ActionMode,
-  type ScheduleFormState,
-  type ScopeMode,
-  type TranslateFn,
-  WEEKDAY_KEYS,
-  type WeekdayKey,
+import type {
+  ActionMode,
+  ScheduleFormErrorField,
+  ScheduleFormState,
+  ScopeMode,
+  TranslateFn,
 } from './formModel';
 import { TimezonePickerRow } from './TimezonePickerRow';
 
@@ -27,19 +29,30 @@ export interface ScheduleFormCardProps {
   targetOptions: SelectOption[];
   groupOptions: SelectOption[];
   previewNext: string;
+  previewLoading?: boolean;
   locale: string;
   formError: string;
+  errorField: ScheduleFormErrorField | null;
   busy: boolean;
   onPatchForm: (patch: Partial<ScheduleFormState>) => void;
-  onToggleWeekday: (day: WeekdayKey) => void;
   onToggleDisplay: (displayId: string) => void;
   onUseLocalTimezone: () => void;
   onPreviewNext: () => void;
   onCancel: () => void;
   onValidate: () => void;
   onSave: () => void;
+  onGoToTargets?: () => void;
   t: TranslateFn;
 }
+
+const ERROR_FIELD_ELEMENT_MAP: Record<ScheduleFormErrorField, string> = {
+  id: '#schedule-id-input',
+  time: '#schedule-time-input',
+  timezone: '#schedule-timezone-select',
+  targetId: '#schedule-target-select',
+  groupId: '#schedule-group-select',
+  displayIds: '#schedule-form-error',
+};
 
 export function ScheduleFormCard({
   form,
@@ -48,27 +61,39 @@ export function ScheduleFormCard({
   targetOptions,
   groupOptions,
   previewNext,
+  previewLoading,
   locale,
   formError,
+  errorField,
   busy,
   onPatchForm,
-  onToggleWeekday,
   onToggleDisplay,
   onUseLocalTimezone,
   onPreviewNext,
   onCancel,
   onValidate,
   onSave,
+  onGoToTargets,
   t,
 }: ScheduleFormCardProps) {
-  const weekdayLabels: Record<WeekdayKey, string> = {
-    mon: t('automation.weekday.mon', 'Mon'),
-    tue: t('automation.weekday.tue', 'Tue'),
-    wed: t('automation.weekday.wed', 'Wed'),
-    thu: t('automation.weekday.thu', 'Thu'),
-    fri: t('automation.weekday.fri', 'Fri'),
-    sat: t('automation.weekday.sat', 'Sat'),
-    sun: t('automation.weekday.sun', 'Sun'),
+  const errorId = 'schedule-form-error';
+
+  useEffect(() => {
+    if (!errorField) return;
+    const el = document.querySelector<HTMLElement>(ERROR_FIELD_ELEMENT_MAP[errorField]);
+    el?.focus();
+  }, [errorField]);
+
+  const handleFormKeyDown = (ev: React.KeyboardEvent<HTMLFormElement>) => {
+    if (ev.key === 'Enter' && (ev.nativeEvent.isComposing || ev.nativeEvent.keyCode === 229)) {
+      ev.preventDefault();
+    }
+  };
+
+  const handleSubmit = (ev: React.FormEvent<HTMLFormElement>) => {
+    ev.preventDefault();
+    if (!state.writable || busy) return;
+    onSave();
   };
 
   return (
@@ -76,8 +101,8 @@ export function ScheduleFormCard({
       <CardHeader
         title={
           form.isNew
-            ? t('schedules.add', 'Add Schedule')
-            : `${t('schedules.edit', 'Edit Schedule')}: ${form.id}`
+            ? t('schedules.add', 'Add schedule')
+            : `${t('schedules.edit', 'Edit schedule')}: ${form.id}`
         }
         tooltip={t(
           'schedules.start_hint',
@@ -93,14 +118,14 @@ export function ScheduleFormCard({
         }
       />
 
-      <div className="space-y-4">
+      <form onSubmit={handleSubmit} onKeyDown={handleFormKeyDown} className="space-y-4">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           <div>
             <label
               htmlFor="schedule-id-input"
               className="block mb-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]"
             >
-              {t('schedules.id', 'Schedule ID')}
+              {t('schedules.id', 'Schedule identifier')}
             </label>
             <input
               id="schedule-id-input"
@@ -108,6 +133,8 @@ export function ScheduleFormCard({
               className="dk-input"
               disabled={!form.isNew}
               placeholder={t('schedules.id_placeholder', 'e.g. morning-work')}
+              aria-invalid={errorField === 'id' || undefined}
+              aria-describedby={errorField === 'id' ? errorId : undefined}
               value={form.id}
               onChange={(ev) => onPatchForm({ id: ev.target.value })}
             />
@@ -118,55 +145,31 @@ export function ScheduleFormCard({
               htmlFor="schedule-time-input"
               className="block mb-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]"
             >
-              {t('schedules.time', 'Time (24h)')}
+              {t('schedules.time', 'Daily time')}
             </label>
             <input
               id="schedule-time-input"
               type="time"
               className="dk-input tabular-nums font-mono"
+              aria-invalid={errorField === 'time' || undefined}
+              aria-describedby={errorField === 'time' ? errorId : undefined}
               value={form.time}
               onChange={(ev) => onPatchForm({ time: ev.target.value })}
             />
           </div>
         </div>
 
-        {/* 星期选择器 */}
-        <div>
-          <div className="flex items-center justify-between gap-2 mb-1.5">
-            <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-              {t('schedules.daily', 'Repeat Days')}
-            </span>
-            <span className="text-[11.5px] text-[var(--text-tertiary)]">
-              {t(
-                'automation.daily_schedule_note',
-                'Daemon schedules run daily at the configured wall-clock time.',
-              )}
-            </span>
-          </div>
-          <fieldset
-            className="flex flex-wrap gap-1.5 border-0 p-0 m-0"
-            aria-label={t('schedules.daily', 'Repeat Days')}
-          >
-            {WEEKDAY_KEYS.map((day) => {
-              const selected = form.weekdays.includes(day);
-              return (
-                <button
-                  key={day}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => onToggleWeekday(day)}
-                  className={[
-                    'h-[30px] min-w-[44px] px-2.5 rounded-[var(--radius-sm)] border text-[12px] font-medium transition-colors cursor-pointer',
-                    selected
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]'
-                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-default)] hover:border-[var(--border-strong)]',
-                  ].join(' ')}
-                >
-                  {weekdayLabels[day]}
-                </button>
-              );
-            })}
-          </fieldset>
+        {/* 只读每日执行徽标：后端 Schedule 协议仅支持每日触发，不提供假星期切换 */}
+        <div className="flex flex-wrap items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/50 px-3 py-2">
+          <Badge tone="neutral" size="sm" data-testid="schedule-daily-badge">
+            {t('schedules.daily_badge', 'Daily')}
+          </Badge>
+          <span className="text-[12px] text-[var(--text-secondary)]">
+            {t(
+              'automation.daily_schedule_note',
+              'Daemon schedules run daily at the configured wall-clock time.',
+            )}
+          </span>
         </div>
 
         {/* IANA 时区搜索下拉 + 一键使用本机时区 + 下次触发预览 */}
@@ -174,6 +177,15 @@ export function ScheduleFormCard({
           timezone={form.timezone}
           timezoneOptions={timezoneOptions}
           previewNext={previewNext}
+          previewLoading={previewLoading}
+          error={
+            errorField === 'timezone'
+              ? t(
+                  'schedules.zone_hint',
+                  'Specify an IANA time zone explicitly, for example Asia/Shanghai or UTC.',
+                )
+              : undefined
+          }
           locale={locale}
           onTimezoneChange={(timezone) => onPatchForm({ timezone })}
           onUseLocalTimezone={onUseLocalTimezone}
@@ -185,20 +197,20 @@ export function ScheduleFormCard({
         <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/60 p-3.5 space-y-3">
           <div>
             <div className="block mb-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]">
-              {t('automation.schedule_mode', 'Execution Action')}
+              {t('automation.schedule_mode', 'Action Mode')}
             </div>
             <SegmentedControl<ActionMode>
-              ariaLabel={t('automation.schedule_mode', 'Execution Action')}
+              ariaLabel={t('automation.schedule_mode', 'Action Mode')}
               value={form.actionMode}
               onChange={(actionMode) => onPatchForm({ actionMode })}
               options={[
                 {
                   value: 'direct',
-                  label: t('automation.schedule_direct', 'Direct Switch Target'),
+                  label: t('automation.schedule_direct', 'Direct switch target'),
                 },
                 {
                   value: 'timer_only',
-                  label: t('automation.schedule_timer_only', 'Emit timer event only (Advanced)'),
+                  label: t('automation.schedule_timer_only', 'Emit timer event only (advanced)'),
                 },
               ]}
             />
@@ -206,13 +218,43 @@ export function ScheduleFormCard({
 
           {form.actionMode === 'direct' ? (
             <div className="space-y-3">
+              {targetOptions.length === 0 && (
+                <div
+                  data-testid="schedules-empty-targets-hint"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2 text-[12px] text-[var(--text-primary)]"
+                >
+                  <span>
+                    {t(
+                      'automation.empty_targets_hint',
+                      'No switch targets are configured yet. Create a target before enabling rules or schedules.',
+                    )}
+                  </span>
+                  {onGoToTargets && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      icon={<ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />}
+                      onClick={onGoToTargets}
+                    >
+                      {t('automation.go_to_targets', 'Go to Targets')}
+                    </Button>
+                  )}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <Select
                   id="schedule-target-select"
                   label={t('rules.target', 'Target Host')}
                   options={targetOptions}
                   value={form.targetId}
-                  placeholder={t('rules.choose_target', 'Select target…')}
+                  placeholder={t('rules.choose_target', 'Choose a switch target')}
+                  error={
+                    errorField === 'targetId'
+                      ? t('rules.choose_target', 'Choose a switch target')
+                      : undefined
+                  }
                   onChange={(targetId) => onPatchForm({ targetId })}
                 />
                 <div>
@@ -248,6 +290,11 @@ export function ScheduleFormCard({
                   options={groupOptions}
                   value={form.groupId}
                   placeholder={t('rules.choose_group', 'Select group…')}
+                  error={
+                    errorField === 'groupId'
+                      ? t('rules.error.choose_group', 'Choose the display group to apply.')
+                      : undefined
+                  }
                   onChange={(groupId) => onPatchForm({ groupId })}
                 />
               )}
@@ -288,32 +335,35 @@ export function ScheduleFormCard({
 
         {formError && (
           <div
+            id={errorId}
             role="alert"
+            tabIndex={-1}
             className="rounded-[var(--radius-sm)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[12.5px] text-[var(--danger)]"
           >
             {formError}
           </div>
         )}
-      </div>
 
-      <CardFooter>
-        <Button variant="ghost" onClick={onCancel} disabled={busy}>
-          {t('common.cancel', 'Cancel')}
-        </Button>
-        <div className="flex items-center gap-2">
-          <Button variant="secondary" loading={busy} onClick={onValidate}>
-            {t('common.validate', 'Validate')}
+        <CardFooter>
+          <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
+            {t('common.cancel', 'Cancel changes')}
           </Button>
-          <Button
-            variant="primary"
-            loading={busy}
-            icon={<Save className="h-3.5 w-3.5" />}
-            onClick={onSave}
-          >
-            {t('targets.ui.save_apply', '保存生效')}
-          </Button>
-        </div>
-      </CardFooter>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="secondary" loading={busy} onClick={onValidate}>
+              {t('common.validate', 'Validate')}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              loading={busy}
+              disabled={!state.writable}
+              icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
+            >
+              {t('targets.ui.save_apply', 'Save & Apply')}
+            </Button>
+          </div>
+        </CardFooter>
+      </form>
     </Card>
   );
 }

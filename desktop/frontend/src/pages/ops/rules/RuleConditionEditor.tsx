@@ -1,7 +1,8 @@
+import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
 import type { SelectOption } from '../../../components/ui';
-import { SegmentedControl, Select } from '../../../components/ui';
+import { Button, SegmentedControl, Select } from '../../../components/ui';
 import type { EventKind } from '../../../types/api';
-import type { RuleFormState, TranslateFn } from './formModel';
+import type { RuleFormErrorField, RuleFormState, TranslateFn } from './formModel';
 
 export interface RuleConditionEditorProps {
   form: RuleFormState;
@@ -9,7 +10,12 @@ export interface RuleConditionEditorProps {
   showUsbInputs: boolean;
   showSessionInput: boolean;
   showNameInput: boolean;
+  errorField: RuleFormErrorField | null;
+  errorId: string;
   onPatchForm: (patch: Partial<RuleFormState>) => void;
+  onAddExtraAttribute: () => void;
+  onUpdateExtraAttribute: (index: number, patch: { key?: string; value?: string }) => void;
+  onRemoveExtraAttribute: (index: number) => void;
   t: TranslateFn;
 }
 
@@ -19,9 +25,16 @@ export function RuleConditionEditor({
   showUsbInputs,
   showSessionInput,
   showNameInput,
+  errorField,
+  errorId,
   onPatchForm,
+  onAddExtraAttribute,
+  onUpdateExtraAttribute,
+  onRemoveExtraAttribute,
   t,
 }: RuleConditionEditorProps) {
+  const showExtraAttributes = form.triggerMode === 'event' || form.extraAttributes.length > 0;
+
   return (
     <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/60 p-3.5 space-y-3.5">
       <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
@@ -124,6 +137,8 @@ export function RuleConditionEditor({
               type="text"
               className="dk-input font-mono"
               placeholder="0x1234"
+              aria-invalid={errorField === 'vid' || undefined}
+              aria-describedby={errorField === 'vid' ? errorId : undefined}
               value={form.vid}
               onChange={(ev) => onPatchForm({ vid: ev.target.value })}
             />
@@ -140,6 +155,8 @@ export function RuleConditionEditor({
               type="text"
               className="dk-input font-mono"
               placeholder="0x5678"
+              aria-invalid={errorField === 'pid' || undefined}
+              aria-describedby={errorField === 'pid' ? errorId : undefined}
               value={form.pid}
               onChange={(ev) => onPatchForm({ pid: ev.target.value })}
             />
@@ -176,6 +193,89 @@ export function RuleConditionEditor({
               onChange={(ev) => onPatchForm({ path: ev.target.value })}
             />
           </div>
+        </div>
+      )}
+
+      {showExtraAttributes && (
+        <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+              {t('rules.extra_attributes_label', 'Extra Attributes')} (
+              {t('common.optional', 'Optional')})
+            </span>
+            {form.triggerMode === 'event' && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                onClick={onAddExtraAttribute}
+              >
+                {t('common.add', 'Add')}
+              </Button>
+            )}
+          </div>
+
+          {form.triggerMode === 'usb_state' && form.extraAttributes.length > 0 && (
+            <div
+              role="status"
+              data-testid="rules-extra-attrs-usb-warning"
+              className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2 text-[12px] text-[var(--text-primary)]"
+            >
+              <AlertTriangle
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
+                aria-hidden="true"
+              />
+              <span>
+                {t(
+                  'rules.extra_attributes_usb_warning',
+                  'Additional attributes are not used in USB presence state mode and will be omitted on save.',
+                )}
+              </span>
+            </div>
+          )}
+
+          {form.extraAttributes.map((row, idx) => (
+            <div key={row.id ?? `extra-attr-${idx}`} className="flex items-center gap-2">
+              <input
+                type="text"
+                data-rule-extra-attr-input={idx === 0 ? 'first' : undefined}
+                className="dk-input min-w-0"
+                placeholder={t('automation.attr_key', 'Key')}
+                aria-label={t(
+                  'simulator.attr_key_aria',
+                  { index: idx + 1 },
+                  `Attribute key ${idx + 1}`,
+                )}
+                aria-invalid={errorField === 'extraAttributes' || undefined}
+                aria-describedby={errorField === 'extraAttributes' ? errorId : undefined}
+                value={row.key}
+                onChange={(ev) => onUpdateExtraAttribute(idx, { key: ev.target.value })}
+              />
+              <input
+                type="text"
+                className="dk-input min-w-0"
+                placeholder={t('automation.attr_value', 'Value')}
+                aria-label={t(
+                  'simulator.attr_value_aria',
+                  { index: idx + 1 },
+                  `Attribute value ${idx + 1}`,
+                )}
+                aria-invalid={errorField === 'extraAttributes' || undefined}
+                aria-describedby={errorField === 'extraAttributes' ? errorId : undefined}
+                value={row.value}
+                onChange={(ev) => onUpdateExtraAttribute(idx, { value: ev.target.value })}
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                aria-label={t('common.remove', 'Remove')}
+                icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                onClick={() => onRemoveExtraAttribute(idx)}
+              />
+            </div>
+          ))}
         </div>
       )}
     </div>

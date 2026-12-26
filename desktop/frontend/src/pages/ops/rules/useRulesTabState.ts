@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SelectOption } from '../../../components/ui';
 import { useApp } from '../../../context/AppContext';
 import { ApiError, api } from '../../../lib/api';
@@ -8,28 +8,81 @@ import {
   buildRuleFromForm,
   createEmptyRuleForm,
   getEventKindLabel,
+  type RuleFormErrorField,
   type RuleFormState,
   ruleToForm,
+  serializeRuleFormSemantics,
   summarizeRuleTrigger,
 } from './formModel';
+
+export interface UseRulesTabStateOptions {
+  reloadToken?: number;
+  onDirtyChange?: (dirty: boolean) => void;
+  onRemoteConflict?: () => void;
+}
+
+function isConflictError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409;
+}
 
 export function useRulesTabState(
   state: RulesStateResponse,
   onStateChange: ((next: RulesStateResponse) => void) | undefined,
   onRefresh: () => Promise<void>,
+  options: UseRulesTabStateOptions = {},
 ) {
-  const { t, toast } = useApp();
+  const { reloadToken = 0, onDirtyChange, onRemoteConflict } = options;
+  const { t, toast, requestGuardedAction } = useApp();
 
   const [form, setForm] = useState<RuleFormState | null>(null);
   const initialFormSnapshotRef = useRef<string>('');
   const [formError, setFormError] = useState<string>('');
+  const [errorField, setErrorField] = useState<RuleFormErrorField | null>(null);
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AutomationRule | null>(null);
+  const attrSeqRef = useRef(0);
+  const prevReloadTokenRef = useRef(reloadToken);
+  const formRef = useRef<RuleFormState | null>(form);
+  formRef.current = form;
 
   const formDirty = useMemo(() => {
     if (!form) return false;
-    return form.isNew || JSON.stringify(form) !== initialFormSnapshotRef.current;
+    return serializeRuleFormSemantics(form) !== initialFormSnapshotRef.current;
   }, [form]);
+
+  useEffect(() => {
+    onDirtyChange?.(formDirty);
+  }, [formDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  // 远端变更点击“重新加载最新”时，同步重置在编子表单；若正编辑项已被远端删除则关闭面板
+  useEffect(() => {
+    if (reloadToken === prevReloadTokenRef.current) return;
+    prevReloadTokenRef.current = reloadToken;
+    const current = formRef.current;
+    if (!current) return;
+    setFormError('');
+    setErrorField(null);
+    if (current.isNew) {
+      setForm(null);
+      initialFormSnapshotRef.current = '';
+      return;
+    }
+    const latest = state.rules.find((item) => item.id === current.id);
+    if (!latest) {
+      setForm(null);
+      initialFormSnapshotRef.current = '';
+      return;
+    }
+    const resetForm = ruleToForm(latest);
+    initialFormSnapshotRef.current = serializeRuleFormSemantics(resetForm);
+    setForm(resetForm);
+  }, [reloadToken, state.rules]);
 
   const capabilityMap = useMemo(() => {
     const map = new Map<EventKind, (typeof state.capabilities)[number]>();
@@ -51,6 +104,23 @@ export function useRulesTabState(
     }
     return new Set(activeCapability?.filter_fields ?? []);
   }, [form, state.usb_state_filter_fields, activeCapability]);
+
+  const showUsbInputs =
+    form !== null &&
+    (form.triggerMode === 'usb_state' ||
+      form.eventKind === 'usb_added' ||
+      form.eventKind === 'usb_removed' ||
+      Array.from(activeFilterFields).some((f) => f.startsWith('usb.')));
+
+  const showSessionInput =
+    form !== null &&
+    form.triggerMode === 'event' &&
+    (form.eventKind === 'session_started' || activeFilterFields.has('attributes.session_id'));
+
+  const showNameInput =
+    form !== null &&
+    form.triggerMode === 'event' &&
+    (form.eventKind === 'timer' || form.eventKind === 'custom' || activeFilterFields.has('name'));
 
   const eventOptions: SelectOption[] = useMemo(() => {
     return ALL_EVENT_KINDS.map((kind) => {
@@ -84,26 +154,48 @@ export function useRulesTabState(
   );
 
   const buildNextRules = useCallback(
-    (draft: RuleFormState): { rules?: AutomationRule[]; rule?: AutomationRule; error?: string } => {
-      const built = buildRuleFromForm(draft, t);
+    (
+      draft: RuleFormState,
+    ): {
+      rules?: AutomationRule[];
+      rule?: AutomationRule;
+      error?: string;
+      errorField?: RuleFormErrorField;
+    } => {
+      const built = buildRuleFromForm(draft, t, {
+        showUsb: showUsbInputs,
+        showSession: showSessionInput,
+        showName: showNameInput,
+      });
       if (built.error || !built.rule) {
-        return { error: built.error };
+        return { error: built.error, errorField: built.errorField };
       }
       const rule = built.rule;
       if (draft.isNew) {
         if (state.rules.some((item) => item.id === rule.id)) {
           return {
             error: t('automation.duplicate_rule_id', 'A rule with this ID already exists.'),
+            errorField: 'id',
           };
         }
         return { rules: [...state.rules, rule], rule };
+      }
+      // 外部删项防 .map 假成功：保存前校验目标 ID 仍存在于当前服务端列表
+      if (!state.rules.some((item) => item.id === rule.id)) {
+        return {
+          error: t(
+            'rules.error.not_found_remote',
+            'This rule no longer exists on the server. Reload the list before saving.',
+          ),
+          errorField: 'id',
+        };
       }
       return {
         rules: state.rules.map((item) => (item.id === rule.id ? rule : item)),
         rule,
       };
     },
-    [state.rules, t],
+    [state.rules, t, showUsbInputs, showSessionInput, showNameInput],
   );
 
   const applyUpdated = useCallback(
@@ -118,55 +210,84 @@ export function useRulesTabState(
   );
 
   const handleCreateNew = useCallback(() => {
-    setFormError('');
-    const nextForm = createEmptyRuleForm(state);
-    initialFormSnapshotRef.current = JSON.stringify(nextForm);
-    setForm(nextForm);
-  }, [state]);
+    const open = () => {
+      setFormError('');
+      setErrorField(null);
+      const nextForm = createEmptyRuleForm(state);
+      initialFormSnapshotRef.current = serializeRuleFormSemantics(nextForm);
+      setForm(nextForm);
+    };
+    if (formDirty) {
+      requestGuardedAction(open);
+    } else {
+      open();
+    }
+  }, [state, formDirty, requestGuardedAction]);
 
-  const handleEditRule = useCallback((rule: AutomationRule) => {
-    setFormError('');
-    const nextForm = ruleToForm(rule);
-    initialFormSnapshotRef.current = JSON.stringify(nextForm);
-    setForm(nextForm);
-  }, []);
+  const handleEditRule = useCallback(
+    (rule: AutomationRule) => {
+      if (form && !form.isNew && form.id === rule.id) return;
+      const open = () => {
+        setFormError('');
+        setErrorField(null);
+        const nextForm = ruleToForm(rule);
+        initialFormSnapshotRef.current = serializeRuleFormSemantics(nextForm);
+        setForm(nextForm);
+      };
+      if (formDirty) {
+        requestGuardedAction(open);
+      } else {
+        open();
+      }
+    },
+    [form, formDirty, requestGuardedAction],
+  );
 
   const handleDiscardForm = useCallback(() => {
     setForm(null);
     setFormError('');
+    setErrorField(null);
     initialFormSnapshotRef.current = '';
   }, []);
 
   const handleValidate = useCallback(async () => {
     if (!form) return;
     setFormError('');
+    setErrorField(null);
     const next = buildNextRules(form);
     if (next.error || !next.rules) {
       setFormError(next.error || 'Invalid rule');
+      setErrorField(next.errorField ?? null);
       return;
     }
     setBusy(true);
     try {
       await api.validateRules({ generation: state.generation, rules: next.rules });
       toast({
-        title: t('rules.notice.valid', 'Rule draft validated cleanly.'),
+        title: t(
+          'rules.notice.valid',
+          "The draft is valid and has not been saved. Rule checks still use the backend's active rules.",
+        ),
         tone: 'success',
       });
     } catch (err) {
+      if (isConflictError(err)) onRemoteConflict?.();
       const msg = err instanceof ApiError ? err.message : String(err);
       setFormError(msg);
       toast({ title: msg, tone: 'danger' });
     } finally {
       setBusy(false);
     }
-  }, [form, buildNextRules, state.generation, toast, t]);
+  }, [form, buildNextRules, state.generation, toast, t, onRemoteConflict]);
 
   const handleSaveOneClick = useCallback(async (): Promise<boolean> => {
     if (!form) return true;
     setFormError('');
+    setErrorField(null);
     const next = buildNextRules(form);
     if (next.error || !next.rules || !next.rule) {
       setFormError(next.error || 'Invalid rule');
+      setErrorField(next.errorField ?? null);
       return false;
     }
     setBusy(true);
@@ -177,13 +298,15 @@ export function useRulesTabState(
       });
       await applyUpdated(updated);
       setForm(null);
+      setErrorField(null);
       initialFormSnapshotRef.current = '';
       toast({
-        title: t('rules.notice.saved_applied', '规则已保存并生效'),
+        title: t('rules.notice.saved_applied', 'Rules saved and applied'),
         tone: 'success',
       });
       return true;
     } catch (err) {
+      if (isConflictError(err)) onRemoteConflict?.();
       const msg = err instanceof ApiError ? err.message : String(err);
       setFormError(msg);
       toast({ title: msg, tone: 'danger' });
@@ -191,11 +314,21 @@ export function useRulesTabState(
     } finally {
       setBusy(false);
     }
-  }, [form, buildNextRules, state.generation, applyUpdated, toast, t]);
+  }, [form, buildNextRules, state.generation, applyUpdated, toast, t, onRemoteConflict]);
 
   const handleToggleRule = useCallback(
     async (rule: AutomationRule, enabled: boolean) => {
       if (!state.writable) return;
+      if (!state.rules.some((item) => item.id === rule.id)) {
+        toast({
+          title: t(
+            'rules.error.not_found_remote',
+            'This rule no longer exists on the server. Reload the list before saving.',
+          ),
+          tone: 'danger',
+        });
+        return;
+      }
       setBusy(true);
       try {
         const nextRules = state.rules.map((item) =>
@@ -206,12 +339,25 @@ export function useRulesTabState(
           rules: nextRules,
         });
         await applyUpdated(updated);
+        // 同步打开态编辑器中的 enabled 与基准快照，避免产生假脏状态
+        setForm((prev) => {
+          if (!prev || prev.isNew || prev.id !== rule.id) return prev;
+          try {
+            const parsed = JSON.parse(initialFormSnapshotRef.current) as Record<string, unknown>;
+            parsed.enabled = enabled;
+            initialFormSnapshotRef.current = JSON.stringify(parsed);
+          } catch {
+            // ignore snapshot parse fallback
+          }
+          return { ...prev, enabled };
+        });
         toast({
-          title: t('rules.notice.saved_applied', '规则状态已更新并生效'),
+          title: t('rules.notice.saved_applied', 'Rules saved and applied'),
           tone: 'success',
           duration: 2200,
         });
       } catch (err) {
+        if (isConflictError(err)) onRemoteConflict?.();
         toast({
           title: err instanceof ApiError ? err.message : String(err),
           tone: 'danger',
@@ -220,7 +366,7 @@ export function useRulesTabState(
         setBusy(false);
       }
     },
-    [state.writable, state.rules, state.generation, applyUpdated, toast, t],
+    [state.writable, state.rules, state.generation, applyUpdated, toast, t, onRemoteConflict],
   );
 
   const handleConfirmDelete = useCallback(async () => {
@@ -236,10 +382,13 @@ export function useRulesTabState(
       setDeleteTarget(null);
       if (form && !form.isNew && form.id === deletedId) {
         setForm(null);
+        setErrorField(null);
+        initialFormSnapshotRef.current = '';
       }
       await applyUpdated(updated);
-      toast({ title: t('rules.notice.deleted', '规则已删除'), tone: 'success' });
+      toast({ title: t('rules.notice.deleted', 'Rule deleted'), tone: 'success' });
     } catch (err) {
+      if (isConflictError(err)) onRemoteConflict?.();
       toast({
         title: err instanceof ApiError ? err.message : String(err),
         tone: 'danger',
@@ -247,24 +396,7 @@ export function useRulesTabState(
     } finally {
       setBusy(false);
     }
-  }, [deleteTarget, state.rules, state.generation, form, applyUpdated, toast, t]);
-
-  const showUsbInputs =
-    form !== null &&
-    (form.triggerMode === 'usb_state' ||
-      form.eventKind === 'usb_added' ||
-      form.eventKind === 'usb_removed' ||
-      Array.from(activeFilterFields).some((f) => f.startsWith('usb.')));
-
-  const showSessionInput =
-    form !== null &&
-    form.triggerMode === 'event' &&
-    (form.eventKind === 'session_started' || activeFilterFields.has('attributes.session_id'));
-
-  const showNameInput =
-    form !== null &&
-    form.triggerMode === 'event' &&
-    (form.eventKind === 'timer' || form.eventKind === 'custom' || activeFilterFields.has('name'));
+  }, [deleteTarget, state.rules, state.generation, form, applyUpdated, toast, t, onRemoteConflict]);
 
   const toggleDisplaySelection = useCallback((displayId: string) => {
     setForm((prev) => {
@@ -279,12 +411,49 @@ export function useRulesTabState(
     });
   }, []);
 
+  const addExtraAttribute = useCallback(() => {
+    attrSeqRef.current += 1;
+    const rowId = `rule-attr-${attrSeqRef.current}`;
+    setForm((prev) =>
+      prev
+        ? { ...prev, extraAttributes: [...prev.extraAttributes, { id: rowId, key: '', value: '' }] }
+        : prev,
+    );
+  }, []);
+
+  const updateExtraAttribute = useCallback(
+    (index: number, patch: { key?: string; value?: string }) => {
+      setForm((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          extraAttributes: prev.extraAttributes.map((item, idx) =>
+            idx === index ? { ...item, ...patch } : item,
+          ),
+        };
+      });
+    },
+    [],
+  );
+
+  const removeExtraAttribute = useCallback((index: number) => {
+    setForm((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        extraAttributes: prev.extraAttributes.filter((_, idx) => idx !== index),
+      };
+    });
+  }, []);
+
   return {
     t,
     form,
     setForm,
     formDirty,
     formError,
+    errorField,
+    setErrorField,
     busy,
     deleteTarget,
     setDeleteTarget,
@@ -296,6 +465,9 @@ export function useRulesTabState(
     showNameInput,
     summarizeTrigger,
     toggleDisplaySelection,
+    addExtraAttribute,
+    updateExtraAttribute,
+    removeExtraAttribute,
     handleCreateNew,
     handleEditRule,
     handleDiscardForm,

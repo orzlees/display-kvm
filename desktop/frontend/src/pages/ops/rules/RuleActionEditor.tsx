@@ -1,7 +1,8 @@
+import { ArrowRight } from 'lucide-react';
 import type { SelectOption } from '../../../components/ui';
-import { SegmentedControl, Select } from '../../../components/ui';
+import { Button, SegmentedControl, Select } from '../../../components/ui';
 import type { RulesStateResponse } from '../../../types/api';
-import type { RuleFormState, ScopeMode, TranslateFn } from './formModel';
+import type { RuleFormErrorField, RuleFormState, ScopeMode, TranslateFn } from './formModel';
 
 export interface RuleActionEditorProps {
   form: RuleFormState;
@@ -9,8 +10,11 @@ export interface RuleActionEditorProps {
   displays: RulesStateResponse['displays'];
   targetOptions: SelectOption[];
   groupOptions: SelectOption[];
+  errorField: RuleFormErrorField | null;
+  errorId: string;
   onPatchForm: (patch: Partial<RuleFormState>) => void;
   onToggleDisplay: (displayId: string) => void;
+  onGoToTargets?: () => void;
   t: TranslateFn;
 }
 
@@ -20,8 +24,11 @@ export function RuleActionEditor({
   displays,
   targetOptions,
   groupOptions,
+  errorField,
+  errorId,
   onPatchForm,
   onToggleDisplay,
+  onGoToTargets,
   t,
 }: RuleActionEditorProps) {
   return (
@@ -31,6 +38,32 @@ export function RuleActionEditor({
         <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
           {t('rules.which_action', 'Switch Action')}
         </div>
+
+        {targetOptions.length === 0 && (
+          <div
+            data-testid="rules-empty-targets-hint"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2 text-[12px] text-[var(--text-primary)]"
+          >
+            <span>
+              {t(
+                'automation.empty_targets_hint',
+                'No switch targets are configured yet. Create a target before enabling rules or schedules.',
+              )}
+            </span>
+            {onGoToTargets && (
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                icon={<ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />}
+                onClick={onGoToTargets}
+              >
+                {t('automation.go_to_targets', 'Go to Targets')}
+              </Button>
+            )}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <Select
             id="rule-target-select"
@@ -38,6 +71,11 @@ export function RuleActionEditor({
             options={targetOptions}
             value={form.targetId}
             placeholder={t('rules.choose_target', 'Select target…')}
+            error={
+              errorField === 'targetId'
+                ? t('rules.choose_target', 'Please choose a switch target.')
+                : undefined
+            }
             onChange={(targetId) => onPatchForm({ targetId })}
           />
           <div>
@@ -73,6 +111,11 @@ export function RuleActionEditor({
             options={groupOptions}
             value={form.groupId}
             placeholder={t('rules.choose_group', 'Select group…')}
+            error={
+              errorField === 'groupId'
+                ? t('rules.error.choose_group', 'Please select a display group.')
+                : undefined
+            }
             onChange={(groupId) => onPatchForm({ groupId })}
           />
         )}
@@ -121,6 +164,8 @@ export function RuleActionEditor({
             type="number"
             className="dk-input tabular-nums"
             placeholder="0"
+            aria-invalid={errorField === 'priority' || undefined}
+            aria-describedby={errorField === 'priority' ? errorId : undefined}
             value={form.priority}
             onChange={(ev) => onPatchForm({ priority: ev.target.value })}
           />
@@ -138,6 +183,8 @@ export function RuleActionEditor({
             min={0}
             className="dk-input tabular-nums"
             placeholder="0"
+            aria-invalid={errorField === 'debounceMs' || undefined}
+            aria-describedby={errorField === 'debounceMs' ? errorId : undefined}
             value={form.debounceMs}
             onChange={(ev) => onPatchForm({ debounceMs: ev.target.value })}
           />
@@ -155,6 +202,8 @@ export function RuleActionEditor({
             min={0}
             className="dk-input tabular-nums"
             placeholder="0"
+            aria-invalid={errorField === 'cooldownMs' || undefined}
+            aria-describedby={errorField === 'cooldownMs' ? errorId : undefined}
             value={form.cooldownMs}
             onChange={(ev) => onPatchForm({ cooldownMs: ev.target.value })}
           />

@@ -1,4 +1,4 @@
-import { Edit3, Plus, Trash2, Zap } from 'lucide-react';
+import { ArrowRight, Edit3, Plus, Trash2, Zap } from 'lucide-react';
 import { Badge, Button, Card, CardHeader, EmptyState, Switch } from '../../../components/ui';
 import type { AutomationRule, RuleCondition, RulesStateResponse } from '../../../types/api';
 import { formatOptionName, summarizeSwitchScope } from '../formatters';
@@ -12,6 +12,7 @@ export interface RulesListCardProps {
   onToggleRule: (rule: AutomationRule, enabled: boolean) => void;
   onEditRule: (rule: AutomationRule) => void;
   onRequestDelete: (rule: AutomationRule) => void;
+  onGoToTargets?: () => void;
   t: TranslateFn;
 }
 
@@ -23,6 +24,7 @@ export function RulesListCard({
   onToggleRule,
   onEditRule,
   onRequestDelete,
+  onGoToTargets,
   t,
 }: RulesListCardProps) {
   return (
@@ -38,23 +40,44 @@ export function RulesListCard({
             variant="primary"
             size="sm"
             disabled={!state.writable || busy}
-            icon={<Plus className="h-3.5 w-3.5" />}
+            icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
             onClick={onCreateNew}
           >
-            {t('rules.new', 'New Rule')}
+            {t('rules.new', 'New rule')}
           </Button>
         }
       />
 
+      {state.targets.length === 0 && (
+        <div
+          data-testid="rules-list-empty-targets-hint"
+          className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2 text-[12px] text-[var(--text-primary)]"
+        >
+          <span>
+            {t(
+              'automation.empty_targets_hint',
+              'No switch targets are configured yet. Create a target before enabling rules or schedules.',
+            )}
+          </span>
+          {onGoToTargets && (
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />}
+              onClick={onGoToTargets}
+            >
+              {t('automation.go_to_targets', 'Go to Targets')}
+            </Button>
+          )}
+        </div>
+      )}
+
       {state.rules.length === 0 ? (
         <EmptyState
           compact
-          icon={<Zap className="h-5 w-5" />}
-          title={t('automation.empty_rules', 'No automation rules')}
-          description={t(
-            'rules.empty_hint',
-            'Create a rule triggered by a USB event, wake event, or persistent USB state.',
-          )}
+          icon={<Zap className="h-5 w-5" aria-hidden="true" />}
+          title={t('automation.empty_rules', 'No automation rules yet')}
+          description={t('rules.empty_hint', 'Start a rule with an event and a target.')}
         />
       ) : (
         <div className="space-y-2.5">
@@ -65,7 +88,7 @@ export function RulesListCard({
               rule.action,
               state.groups,
               state.displays,
-              t('rules.all_displays', 'All mapped displays'),
+              t('rules.all_displays', 'All displays in target'),
             );
             return (
               <div
@@ -75,13 +98,13 @@ export function RulesListCard({
               >
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                    <span className="min-w-0 break-all text-[13.5px] font-semibold text-[var(--text-primary)]">
                       {rule.id}
                     </span>
                     <Badge tone={isStateRule ? 'accent' : 'neutral'} size="sm">
                       {isStateRule
-                        ? t('automation.mode.usb_state', 'USB State')
-                        : t('automation.mode.event', 'Event')}
+                        ? t('automation.mode.usb_state', 'USB Presence State')
+                        : t('automation.mode.event', 'Instant Event')}
                     </Badge>
                     <Badge tone={rule.enabled ? 'success' : 'neutral'} dot size="sm">
                       {rule.enabled
@@ -89,7 +112,7 @@ export function RulesListCard({
                         : t('common.disabled', 'Disabled')}
                     </Badge>
                   </div>
-                  <div className="text-[12.5px] text-[var(--text-secondary)]">
+                  <div className="min-w-0 break-words text-[12.5px] text-[var(--text-secondary)]">
                     <span>{summarizeTrigger(rule.when)}</span>
                     <span className="mx-1.5 text-[var(--text-tertiary)]">→</span>
                     <span className="font-medium text-[var(--text-primary)]">{targetLabel}</span>
@@ -124,13 +147,14 @@ export function RulesListCard({
                     size="sm"
                     checked={rule.enabled}
                     disabled={!state.writable || busy}
+                    aria-label={t('rules.toggle_aria', { id: rule.id }, `Toggle rule ${rule.id}`)}
                     onChange={(next) => onToggleRule(rule, next)}
                   />
                   <Button
                     size="sm"
                     variant="secondary"
                     disabled={!state.writable || busy}
-                    icon={<Edit3 className="h-3.5 w-3.5" />}
+                    icon={<Edit3 className="h-3.5 w-3.5" aria-hidden="true" />}
                     onClick={() => onEditRule(rule)}
                   >
                     {t('common.edit', 'Edit')}
@@ -140,7 +164,9 @@ export function RulesListCard({
                     variant="ghost"
                     disabled={!state.writable || busy}
                     aria-label={`${t('common.delete', 'Delete')} ${rule.id}`}
-                    icon={<Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />}
+                    icon={
+                      <Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" aria-hidden="true" />
+                    }
                     onClick={() => onRequestDelete(rule)}
                   />
                 </div>
