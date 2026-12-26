@@ -1,4 +1,5 @@
 import { AlertTriangle } from 'lucide-react';
+import { memo } from 'react';
 import { Badge, Card, CardHeader, Switch } from '../../components/ui';
 import type { LoginState, SettingsResponse } from '../../types/api';
 
@@ -31,7 +32,7 @@ export interface AutostartCardProps {
   t: (k: string, fb?: string) => string;
 }
 
-export function AutostartCard({
+export const AutostartCard = memo(function AutostartCard({
   settings,
   savingStartup,
   onToggleAutostart,
@@ -39,14 +40,16 @@ export function AutostartCard({
 }: AutostartCardProps) {
   const serviceStatus = loginStateSummary(settings?.service, t);
   const desktopStatus = loginStateSummary(settings?.desktop, t);
+  const serviceLabel = t('settings.autostart.service', 'Background Service (displaykvmd)');
+  const desktopLabel = t('settings.autostart.desktop', 'Desktop App');
 
   return (
     <Card>
       <CardHeader
-        title={t('settings.ui.autostart_title', 'Login Autostart')}
+        title={t('settings.ui.autostart_title', 'Login Startup')}
         tooltip={t(
           'settings.ui.autostart_hint',
-          'Control login startup independently for the background daemon and desktop app.',
+          'Background service and desktop client start independently on sign-in.',
         )}
         tooltipLabel={t('common.more_info', 'More information')}
       />
@@ -56,7 +59,7 @@ export function AutostartCard({
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                {t('settings.autostart.service', 'Background Service (displaykvmd)')}
+                {serviceLabel}
               </span>
               {!serviceStatus.available && (
                 <Badge tone="warning" size="sm">
@@ -70,6 +73,7 @@ export function AutostartCard({
           </div>
           <Switch
             id="settings-service-autostart"
+            aria-label={serviceLabel}
             checked={Boolean(settings?.service?.enabled)}
             disabled={!serviceStatus.available || savingStartup !== null}
             onChange={(checked) => onToggleAutostart('service', checked)}
@@ -80,7 +84,7 @@ export function AutostartCard({
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                {t('settings.autostart.desktop', 'Desktop App')}
+                {desktopLabel}
               </span>
               {!desktopStatus.available && (
                 <Badge tone="warning" size="sm">
@@ -94,6 +98,7 @@ export function AutostartCard({
           </div>
           <Switch
             id="settings-desktop-autostart"
+            aria-label={desktopLabel}
             checked={Boolean(settings?.desktop?.enabled)}
             disabled={!desktopStatus.available || savingStartup !== null}
             onChange={(checked) => onToggleAutostart('desktop', checked)}
@@ -105,7 +110,7 @@ export function AutostartCard({
             role="alert"
             className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2 text-[12px] text-[var(--warning)]"
           >
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-0.5">
               {settings.result.problems.map((p) => (
                 <div key={`${p.field ?? 'problem'}-${p.message}`}>{p.message}</div>
@@ -116,4 +121,4 @@ export function AutostartCard({
       </div>
     </Card>
   );
-}
+});

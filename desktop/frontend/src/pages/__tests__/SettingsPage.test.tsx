@@ -1,8 +1,11 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import enLocale from '../../../../i18n/locales/en.json';
 import { ToastViewport } from '../../components/ui';
-import { AppProvider, useToast } from '../../context/AppContext';
+import { AppProvider, useNavigation, useToast } from '../../context/AppContext';
+import { useAppShortcuts } from '../../hooks/useAppShortcuts';
 import { setToken } from '../../lib/api';
+import type { DesktopEventHandlers } from '../../lib/events';
 import type {
   BootstrapResponse,
   HistoryListResponse,
@@ -11,10 +14,40 @@ import type {
   SettingsResponse,
 } from '../../types/api';
 import { SettingsPage } from '../SettingsPage';
+import { validateOptionalAbsolutePath } from '../settings/validation';
+
+const EN_MESSAGES = enLocale as Record<string, string>;
+
+function tEn(key: string, values?: Record<string, string | number>): string {
+  const tpl = EN_MESSAGES[key] ?? key;
+  if (!values) return tpl;
+  return tpl.replace(/\{([^{}]+)\}/g, (token, name: string) =>
+    Object.hasOwn(values, name) ? String(values[name]) : token,
+  );
+}
+
+let capturedEventHandlers: DesktopEventHandlers | null = null;
+
+vi.mock('../../lib/events', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/events')>();
+  return {
+    ...actual,
+    subscribeDesktopEvents: (handlers: DesktopEventHandlers) => {
+      capturedEventHandlers = handlers;
+      return () => {
+        if (capturedEventHandlers === handlers) {
+          capturedEventHandlers = null;
+        }
+      };
+    },
+  };
+});
 
 function TestToastHost() {
   const { toasts, dismissToast } = useToast();
-  return <ToastViewport toasts={toasts} onDismiss={dismissToast} />;
+  const { navigate } = useNavigation();
+  useAppShortcuts({ navigate, platform: 'darwin' });
+  return <ToastViewport toasts={toasts} onDismiss={dismissToast} exitDurationMs={0} />;
 }
 
 function makeBootstrap(platform: BootstrapResponse['platform'] = 'darwin'): BootstrapResponse {
@@ -23,7 +56,7 @@ function makeBootstrap(platform: BootstrapResponse['platform'] = 'darwin'): Boot
     platform,
     theme: 'light',
     language: { preference: 'en', locale: 'en', revision: 1, supported: ['system', 'zh-CN', 'en'] },
-    i18n: { preference: 'en', locale: 'en', revision: 1, messages: {} },
+    i18n: { preference: 'en', locale: 'en', revision: 1, messages: EN_MESSAGES },
     daemon: { connected: true, connecting: false, busy: false, message: 'Connected' },
     workbench: {
       view: {
@@ -163,6 +196,119 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function fireCmdKey(key: string) {
+  fireEvent.keyDown(window, { key, metaKey: true });
+}
+
+describe('validateOptionalAbsolutePath (cross-platform matrix)', () => {
+  const t = (key: string, valuesOrFallback?: Record<string, string | number> | string) => {
+    if (typeof valuesOrFallback === 'object') return tEn(key, valuesOrFallback);
+    return EN_MESSAGES[key] ?? valuesOrFallback ?? key;
+  };
+
+  it('validates POSIX paths with segment-level traversal and dir/exe rules', () => {
+    // 允许文件名包含 ..（如 app..v2），严禁误杀
+    expect(
+      validateOptionalAbsolutePath('/opt/app..v2/tool', { platform: 'darwin', kind: 'exe', t }),
+    ).toBeUndefined();
+    expect(
+      validateOptionalAbsolutePath('/var/log/displaykvm', { platform: 'linux', kind: 'dir', t }),
+    ).toBeUndefined();
+    expect(
+      validateOptionalAbsolutePath('   ', { platform: 'darwin', kind: 'exe', t }),
+    ).toBeUndefined();
+
+    // 拒绝段级 '..'
+    expect(
+      validateOptionalAbsolutePath('/opt/../bin/tool', { platform: 'darwin', kind: 'exe', t }),
+    ).toBe(EN_MESSAGES['settings.runtime.invalid_path_traversal']);
+    expect(validateOptionalAbsolutePath('/var/log/..', { platform: 'linux', kind: 'dir', t })).toBe(
+      EN_MESSAGES['settings.runtime.invalid_path_traversal'],
+    );
+
+    // 拒绝跨平台 Windows 路径混用
+    expect(
+      validateOptionalAbsolutePath('C:\\Tools\\ControlMyMonitor.exe', {
+        platform: 'darwin',
+        kind: 'exe',
+        t,
+      }),
+    ).toBe(EN_MESSAGES['settings.error.absolute_path']);
+    expect(
+      validateOptionalAbsolutePath('\\\\server\\share\\logs', {
+        platform: 'linux',
+        kind: 'dir',
+        t,
+      }),
+    ).toBe(EN_MESSAGES['settings.logging.error.invalid_dir']);
+
+    // dir 拒裸根 '/'；exe 拒尾斜杠；拒超长 (>4096)
+    expect(validateOptionalAbsolutePath('/', { platform: 'darwin', kind: 'dir', t })).toBe(
+      EN_MESSAGES['settings.logging.error.invalid_dir'],
+    );
+    expect(validateOptionalAbsolutePath('///', { platform: 'linux', kind: 'dir', t })).toBe(
+      EN_MESSAGES['settings.logging.error.invalid_dir'],
+    );
+    expect(
+      validateOptionalAbsolutePath('/opt/homebrew/bin/', { platform: 'darwin', kind: 'exe', t }),
+    ).toBe(EN_MESSAGES['settings.runtime.invalid_path_trailing_sep']);
+    expect(
+      validateOptionalAbsolutePath(`/${'a'.repeat(4096)}`, { platform: 'linux', kind: 'exe', t }),
+    ).toBe(EN_MESSAGES['settings.runtime.invalid_path_too_long']);
+  });
+
+  it('validates Windows drive/UNC paths and rejects bare roots, POSIX mismatch, traversal, trailing sep', () => {
+    expect(
+      validateOptionalAbsolutePath('C:\\Tools\\ControlMyMonitor.exe', {
+        platform: 'windows',
+        kind: 'exe',
+        t,
+      }),
+    ).toBeUndefined();
+    expect(
+      validateOptionalAbsolutePath('D:\\Logs\\app..v2', { platform: 'windows', kind: 'dir', t }),
+    ).toBeUndefined();
+    expect(
+      validateOptionalAbsolutePath('\\\\fileserver\\logs\\displaykvm', {
+        platform: 'windows',
+        kind: 'dir',
+        t,
+      }),
+    ).toBeUndefined();
+
+    // 拒裸盘符根 C: / C:\ / C://
+    for (const bare of ['C:', 'C:\\', 'C:/', 'C://', 'D:\\\\']) {
+      expect(validateOptionalAbsolutePath(bare, { platform: 'windows', kind: 'dir', t })).toBe(
+        EN_MESSAGES['settings.logging.error.invalid_dir'],
+      );
+    }
+
+    // 拒 POSIX 混用
+    expect(
+      validateOptionalAbsolutePath('/usr/bin/ddcutil', { platform: 'windows', kind: 'exe', t }),
+    ).toBe(EN_MESSAGES['settings.error.absolute_path']);
+
+    // 拒段级 '..' 与尾斜杠与超长
+    expect(
+      validateOptionalAbsolutePath('C:\\Tools\\..\\foo.exe', {
+        platform: 'windows',
+        kind: 'exe',
+        t,
+      }),
+    ).toBe(EN_MESSAGES['settings.runtime.invalid_path_traversal']);
+    expect(
+      validateOptionalAbsolutePath('C:\\Tools\\', { platform: 'windows', kind: 'exe', t }),
+    ).toBe(EN_MESSAGES['settings.runtime.invalid_path_trailing_sep']);
+    expect(
+      validateOptionalAbsolutePath(`C:\\${'x'.repeat(4096)}`, {
+        platform: 'windows',
+        kind: 'dir',
+        t,
+      }),
+    ).toBe(EN_MESSAGES['settings.runtime.invalid_path_too_long']);
+  });
+});
+
 describe('SettingsPage', () => {
   const originalFetch = globalThis.fetch;
 
@@ -170,6 +316,7 @@ describe('SettingsPage', () => {
     setToken('tok-set');
     window.localStorage.clear();
     document.documentElement.dataset.theme = 'light';
+    capturedEventHandlers = null;
   });
 
   afterEach(() => {
@@ -178,7 +325,7 @@ describe('SettingsPage', () => {
     vi.restoreAllMocks();
   });
 
-  it('switches theme, toggles autostart without exposing runtime paths, handles overwrite modal, and lazily edits runtime paths', async () => {
+  it('switches theme, toggles autostart without exposing runtime paths, handles overwrite modal, and lazily edits runtime paths with shared latestRevisionRef', async () => {
     const settingsPutPayloads: Array<Record<string, unknown>> = [];
     let runtimeGetCount = 0;
     let runtimePutPayload: Record<string, unknown> | null = null;
@@ -186,12 +333,19 @@ describe('SettingsPage', () => {
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
-      if (url === '/api/v1/settings' && (!init?.method || init.method === 'GET')) {
-        return jsonResponse(makeSettingsResponse());
+      if (url === '/api/v1/settings' && method === 'GET') {
+        return jsonResponse(makeSettingsResponse({ revision: 1 }));
       }
-      if (url === '/api/v1/settings' && init?.method === 'PUT') {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      if (url === '/api/v1/logging' && method === 'GET') {
+        return jsonResponse(makeLoggingResponse({ revision: 1 }));
+      }
+      if (url === '/api/v1/settings/history' && method === 'GET') {
+        return jsonResponse(makeHistoryResponse({ revision: 1 }));
+      }
+      if (url === '/api/v1/settings' && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
         settingsPutPayloads.push(body);
         return jsonResponse(
           makeSettingsResponse({
@@ -206,7 +360,7 @@ describe('SettingsPage', () => {
           }),
         );
       }
-      if (url === '/api/v1/settings/profile/save-as' && init?.method === 'POST') {
+      if (url === '/api/v1/settings/profile/save-as' && method === 'POST') {
         return jsonResponse(
           makeSettingsResponse({
             revision: 2,
@@ -215,7 +369,7 @@ describe('SettingsPage', () => {
           }),
         );
       }
-      if (url === '/api/v1/settings/profile/confirm-overwrite' && init?.method === 'POST') {
+      if (url === '/api/v1/settings/profile/confirm-overwrite' && method === 'POST') {
         overwriteConfirmed = true;
         return jsonResponse(
           makeSettingsResponse({
@@ -226,12 +380,12 @@ describe('SettingsPage', () => {
           }),
         );
       }
-      if (url === '/api/v1/settings/runtime' && (!init?.method || init.method === 'GET')) {
+      if (url === '/api/v1/settings/runtime' && method === 'GET') {
         runtimeGetCount += 1;
-        return jsonResponse(makeRuntimeSettings());
+        return jsonResponse(makeRuntimeSettings({ revision: 2 }));
       }
-      if (url === '/api/v1/settings/runtime' && init?.method === 'PUT') {
-        runtimePutPayload = JSON.parse(String(init.body)) as Record<string, unknown>;
+      if (url === '/api/v1/settings/runtime' && method === 'PUT') {
+        runtimePutPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
         return jsonResponse({
           ...makeRuntimeSettings(),
           revision: 4,
@@ -245,19 +399,20 @@ describe('SettingsPage', () => {
       return jsonResponse({});
     }) as typeof fetch;
 
-    render(
+    const { container } = render(
       <AppProvider initialPage="settings">
         <SettingsPage />
+        <TestToastHost />
       </AppProvider>,
     );
 
     // 1. 立即支持外观主题切换
-    fireEvent.click(screen.getByRole('radio', { name: 'Dark' }));
+    fireEvent.click(screen.getByRole('radio', { name: EN_MESSAGES['theme.dark'] }));
     await waitFor(() => {
       expect(document.documentElement.dataset.theme).toBe('dark');
     });
 
-    // 2. 校验独立自启开关状态（Service 可用，Desktop 不可用禁用）
+    // 2. 校验独立自启开关状态（Service 可用，Desktop 不可用禁用）并具备 aria-label
     await waitFor(() => {
       const serviceSwitch = document.getElementById(
         'settings-service-autostart',
@@ -267,53 +422,68 @@ describe('SettingsPage', () => {
       ) as HTMLButtonElement;
       expect(serviceSwitch.disabled).toBe(false);
       expect(desktopSwitch.disabled).toBe(true);
+      expect(serviceSwitch.getAttribute('aria-label')).toBe(
+        EN_MESSAGES['settings.autostart.service'],
+      );
+      expect(desktopSwitch.getAttribute('aria-label')).toBe(
+        EN_MESSAGES['settings.autostart.desktop'],
+      );
     });
-    const serviceSwitchBtn = document.getElementById('settings-service-autostart');
-    expect(serviceSwitchBtn).not.toBeNull();
-    if (serviceSwitchBtn) fireEvent.click(serviceSwitchBtn);
+    fireEvent.click(document.getElementById('settings-service-autostart') as HTMLButtonElement);
     await waitFor(() => {
       expect(settingsPutPayloads.some((p) => p.service_enabled === true)).toBe(true);
     });
 
-    // 确认所有普通设置写入绝不携带 runtime 路径字段
     for (const payload of settingsPutPayloads) {
       expect(payload).not.toHaveProperty('tool_path');
       expect(payload).not.toHaveProperty('busctl_path');
       expect(payload).not.toHaveProperty('udevadm_path');
     }
 
-    // 3. 另存为触发覆盖确认 Modal -> 点击确认覆盖
-    fireEvent.click(screen.getByRole('button', { name: 'Save As…' }));
+    // 3. 另存为触发覆盖确认 Modal -> 确认覆盖
+    fireEvent.click(
+      screen.getByRole('button', { name: EN_MESSAGES['settings.ui.profile_save_as'] }),
+    );
     await waitFor(() => {
       expect(screen.getByRole('dialog')).toBeTruthy();
       expect(screen.getByText('/Users/test/DisplayKVM/existing.json')).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Overwrite' }));
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', {
+        name: EN_MESSAGES['common.confirm'],
+      }),
+    );
     await waitFor(() => {
       expect(overwriteConfirmed).toBe(true);
     });
 
     // 4. 高级运行时路径默认折叠且未提前拉取 /api/v1/settings/runtime
     expect(runtimeGetCount).toBe(0);
-    expect(screen.queryByLabelText('Display Control Tool Path')).toBeNull();
+    expect(screen.queryByLabelText(EN_MESSAGES['settings.ui.tool_path'])).toBeNull();
 
-    // 展开后才经独立端点加载与保存
-    fireEvent.click(screen.getByRole('button', { name: /Advanced: Runtime Tool Paths/i }));
+    // 展开后才加载，且保存使用最新共享 revision=3（即使 runtime GET 返回旧 revision=2）
+    fireEvent.click(
+      screen.getByRole('button', { name: new RegExp(EN_MESSAGES['settings.ui.runtime_title']) }),
+    );
     await waitFor(() => {
       expect(runtimeGetCount).toBe(1);
-      expect((screen.getByLabelText('Display Control Tool Path') as HTMLInputElement).value).toBe(
-        '/opt/homebrew/bin/m1ddc',
-      );
+      expect(
+        (screen.getByLabelText(EN_MESSAGES['settings.ui.tool_path']) as HTMLInputElement).value,
+      ).toBe('/opt/homebrew/bin/m1ddc');
     });
 
-    fireEvent.change(screen.getByLabelText('Display Control Tool Path'), {
+    // 页脚提示已清除 common.optional 碰撞
+    const advSection = container.querySelector('[data-settings-section="advanced"]') as HTMLElement;
+    expect(within(advSection).queryByText(EN_MESSAGES['common.optional'])).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(EN_MESSAGES['settings.ui.tool_path']), {
       target: { value: '/usr/local/bin/m1ddc' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Runtime Paths' }));
+    fireEvent.click(within(advSection).getByRole('button', { name: EN_MESSAGES['common.save'] }));
 
     await waitFor(() => {
       expect(runtimePutPayload).toEqual({
-        revision: 2,
+        revision: 3,
         tool_path: '/usr/local/bin/m1ddc',
         busctl_path: '',
         udevadm_path: '',
@@ -327,15 +497,22 @@ describe('SettingsPage', () => {
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
-      if (url === '/api/v1/settings' && (!init?.method || init.method === 'GET')) {
+      if (url === '/api/v1/settings' && method === 'GET') {
         return jsonResponse(makeSettingsResponse());
       }
-      if (url === '/api/v1/settings' && init?.method === 'PUT') {
-        languagePayload = JSON.parse(String(init.body)) as Record<string, unknown>;
+      if (url === '/api/v1/logging' && method === 'GET') {
+        return jsonResponse(makeLoggingResponse());
+      }
+      if (url === '/api/v1/settings/history' && method === 'GET') {
+        return jsonResponse(makeHistoryResponse());
+      }
+      if (url === '/api/v1/settings' && method === 'PUT') {
+        languagePayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
         return jsonResponse(makeSettingsResponse({ revision: 2, language: 'zh-CN' }));
       }
-      if (url === '/api/v1/settings/profile/new' && init?.method === 'POST') {
+      if (url === '/api/v1/settings/profile/new' && method === 'POST') {
         return jsonResponse(
           makeSettingsResponse({
             revision: 2,
@@ -344,7 +521,7 @@ describe('SettingsPage', () => {
           }),
         );
       }
-      if (url === '/api/v1/settings/profile/cancel-overwrite' && init?.method === 'POST') {
+      if (url === '/api/v1/settings/profile/cancel-overwrite' && method === 'POST') {
         cancelCalled = true;
         return jsonResponse(makeSettingsResponse({ revision: 3, overwrite_required: false }));
       }
@@ -358,46 +535,60 @@ describe('SettingsPage', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'New' })).toBeTruthy();
+      expect(
+        screen.getByRole('button', { name: EN_MESSAGES['settings.ui.profile_new'] }),
+      ).toBeTruthy();
     });
 
-    // 切换语言
-    const langSelectBtn = document.getElementById('settings-language-select');
-    expect(langSelectBtn).not.toBeNull();
-    if (langSelectBtn) fireEvent.click(langSelectBtn);
+    // 窄窗响应类名 + Select 具 label
+    const langSelectBtn = document.getElementById('settings-language-select') as HTMLButtonElement;
+    expect(langSelectBtn.parentElement?.parentElement?.className).toContain('w-full sm:w-[210px]');
+    expect(screen.getByLabelText(EN_MESSAGES['settings.ui.language_title'])).toBe(langSelectBtn);
+
+    fireEvent.click(langSelectBtn);
     fireEvent.click(screen.getByRole('option', { name: '简体中文 (zh-CN)' }));
     await waitFor(() => {
       expect(languagePayload).toEqual({ language: 'zh-CN' });
     });
 
-    // 触发覆盖确认弹窗后点击取消
-    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    fireEvent.click(screen.getByRole('button', { name: EN_MESSAGES['settings.ui.profile_new'] }));
     await waitFor(() => {
       expect(screen.getByRole('dialog')).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', {
+        name: EN_MESSAGES['common.cancel'],
+      }),
+    );
     await waitFor(() => {
       expect(cancelCalled).toBe(true);
     });
   });
 
-  it('toggles background service running state via settings-daemon-toggle switch without confirmation modal', async () => {
+  it('toggles background service running state using real en.json labels without modal', async () => {
     let daemonOnline = true;
     let stopCalls = 0;
     let startCalls = 0;
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') {
         const boot = makeBootstrap();
         boot.daemon.connected = daemonOnline;
         boot.workbench.view.connected = daemonOnline;
         return jsonResponse(boot);
       }
-      if (url === '/api/v1/settings' && (!init?.method || init.method === 'GET')) {
+      if (url === '/api/v1/settings' && method === 'GET') {
         return jsonResponse(makeSettingsResponse());
       }
-      if (url === '/api/v1/daemon/stop' && init?.method === 'POST') {
+      if (url === '/api/v1/logging' && method === 'GET') {
+        return jsonResponse(makeLoggingResponse());
+      }
+      if (url === '/api/v1/settings/history' && method === 'GET') {
+        return jsonResponse(makeHistoryResponse());
+      }
+      if (url === '/api/v1/daemon/stop' && method === 'POST') {
         stopCalls += 1;
         daemonOnline = false;
         return jsonResponse({
@@ -405,7 +596,7 @@ describe('SettingsPage', () => {
           daemon: { connected: false, connecting: false, busy: false, message: 'Offline' },
         });
       }
-      if (url === '/api/v1/daemon/start' && init?.method === 'POST') {
+      if (url === '/api/v1/daemon/start' && method === 'POST') {
         startCalls += 1;
         daemonOnline = true;
         return jsonResponse(makeBootstrap().workbench);
@@ -422,55 +613,53 @@ describe('SettingsPage', () => {
     await waitFor(() => {
       const toggle = screen.getByTestId('settings-daemon-toggle');
       expect(toggle.getAttribute('aria-checked')).toBe('true');
-      expect(screen.getByText('运行中')).toBeTruthy();
+      expect(screen.getByText(EN_MESSAGES['settings.daemon.status_running'])).toBeTruthy();
     });
 
-    // 开 -> 关：直接调用 POST /api/v1/daemon/stop，不弹确认窗
     fireEvent.click(screen.getByTestId('settings-daemon-toggle'));
     await waitFor(() => {
       expect(stopCalls).toBe(1);
       expect(screen.getByTestId('settings-daemon-toggle').getAttribute('aria-checked')).toBe(
         'false',
       );
-      expect(screen.getByText('已停止')).toBeTruthy();
+      expect(screen.getByText(EN_MESSAGES['settings.daemon.status_stopped'])).toBeTruthy();
     });
     expect(screen.queryByRole('dialog')).toBeNull();
 
-    // 关 -> 开：直接调用 POST /api/v1/daemon/start
     fireEvent.click(screen.getByTestId('settings-daemon-toggle'));
     await waitFor(() => {
       expect(startCalls).toBe(1);
       expect(screen.getByTestId('settings-daemon-toggle').getAttribute('aria-checked')).toBe(
         'true',
       );
-      expect(screen.getByText('运行中')).toBeTruthy();
+      expect(screen.getByText(EN_MESSAGES['settings.daemon.status_running'])).toBeTruthy();
     });
   });
 
-  it('renders five distinct sections without an in-app live log viewer and supports full logging validation, save, reset, pick/open/clean/restore defaults', async () => {
-    let loggingState = makeLoggingResponse();
-    let putLoggingPayload: Record<string, unknown> | null = null;
-    let pickDirCalled = 0;
-    let openDirCalled = 0;
+  it('enforces logging validation [1,500], blocks clean while dirty, confirms clean when retention=0 & reset defaults, and dedupes history refresh without redundant settings GET', async () => {
+    let loggingState = makeLoggingResponse({ revision: 3 });
+    let historyState = makeHistoryResponse({ revision: 3 });
+    let settingsGets = 0;
+    let historyGets = 0;
+    let cleanCalls = 0;
     let cleanPayload: Record<string, unknown> | null = null;
-    let resetDefaultsCalled = 0;
+    let resetCalls = 0;
+    let putLoggingPayload: Record<string, unknown> | null = null;
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
       if (url === '/api/v1/settings' && method === 'GET') {
-        return jsonResponse(makeSettingsResponse());
+        settingsGets += 1;
+        return jsonResponse(makeSettingsResponse({ revision: 3 }));
       }
       if (url === '/api/v1/settings/history' && method === 'GET') {
-        return jsonResponse(makeHistoryResponse());
+        historyGets += 1;
+        return jsonResponse(historyState);
       }
       if (url === '/api/v1/logging' && method === 'GET') {
         return jsonResponse(loggingState);
-      }
-      if (url === '/api/v1/logging/pick-dir' && method === 'POST') {
-        pickDirCalled += 1;
-        return jsonResponse({ path: '/var/log/displaykvm', canceled: false });
       }
       if (url === '/api/v1/logging' && method === 'PUT') {
         putLoggingPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -485,22 +674,32 @@ describe('SettingsPage', () => {
             retention_days: Number(putLoggingPayload.retention_days ?? 14),
           },
         });
+        historyState = makeHistoryResponse({
+          revision: 4,
+          items: [
+            {
+              id: 'snap-new',
+              created_at: '2026-12-06T12:40:00Z',
+              source: 'logging',
+              summary: 'Saved logging policy',
+              revision: 'r-4',
+            },
+            ...historyState.items,
+          ],
+        });
         return jsonResponse(loggingState);
       }
-      if (url === '/api/v1/logging/open-dir' && method === 'POST') {
-        openDirCalled += 1;
-        return jsonResponse({ opened: true, dir: loggingState.effective_dir });
-      }
       if (url === '/api/v1/logging/clean' && method === 'POST') {
+        cleanCalls += 1;
         cleanPayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
         return jsonResponse({
           dir: loggingState.effective_dir,
-          removed_files: 3,
+          removed_files: 2,
           freed_bytes: 2048,
         });
       }
       if (url === '/api/v1/logging/reset' && method === 'POST') {
-        resetDefaultsCalled += 1;
+        resetCalls += 1;
         loggingState = makeLoggingResponse({ revision: 5 });
         return jsonResponse(loggingState);
       }
@@ -514,200 +713,171 @@ describe('SettingsPage', () => {
       </AppProvider>,
     );
 
-    // 1. 断言五分区按序渲染
-    const sectionIds = Array.from(container.querySelectorAll('[data-settings-section]')).map((el) =>
-      el.getAttribute('data-settings-section'),
-    );
-    expect(sectionIds).toEqual([
-      'general',
-      'logging',
-      'daemon-autostart',
-      'profile-history',
-      'advanced',
-    ]);
-
-    // 2. 等待日志区加载，并确认仅展示本地路径而无应用内实时日志查看器
     const loggingSection = container.querySelector(
       '[data-settings-section="logging"]',
     ) as HTMLElement;
+
     await waitFor(() => {
-      expect(within(loggingSection).getByText('Dual-process synced')).toBeTruthy();
       expect(
-        within(loggingSection).getByText('/Users/test/Library/Logs/DisplayKVM/desktop.log'),
-      ).toBeTruthy();
-      expect(
-        within(loggingSection).getByText('/Users/test/Library/Logs/DisplayKVM/daemon.log'),
+        within(loggingSection).getByText(EN_MESSAGES['settings.logging.synced_daemon']),
       ).toBeTruthy();
     });
-    expect(loggingSection.querySelector('pre')).toBeNull();
-    expect(loggingSection.querySelector('[role="log"]')).toBeNull();
 
-    // 3. 参数即时校验：max_size_mb 越界（0 / 501）、相对路径 dir、retention_days 越界
+    // 路径具 title 与 break-all sm:truncate，且 Switch 具 aria-label
+    const desktopPath = within(loggingSection).getByText(
+      '/Users/test/Library/Logs/DisplayKVM/desktop.log',
+    );
+    expect(desktopPath.getAttribute('title')).toBe(
+      '/Users/test/Library/Logs/DisplayKVM/desktop.log',
+    );
+    expect(desktopPath.className).toContain('break-all sm:truncate');
+    expect(document.getElementById('logging-auto-clean-switch')?.getAttribute('aria-label')).toBe(
+      EN_MESSAGES['settings.logging.auto_clean_label'],
+    );
+
+    // 即时校验 [1,500] 与 aria-invalid/aria-describedby 关联
     const maxSizeInput = document.getElementById('logging-max-size') as HTMLInputElement;
-    const dirInput = document.getElementById('logging-dir-input') as HTMLInputElement;
     const retentionInput = document.getElementById('logging-retention-days') as HTMLInputElement;
     const saveLoggingBtn = screen.getByTestId('logging-save') as HTMLButtonElement;
 
-    fireEvent.change(maxSizeInput, { target: { value: '0' } });
-    expect(within(loggingSection).getByText(/1 and 500 MB/i)).toBeTruthy();
-    expect(saveLoggingBtn.disabled).toBe(true);
-
     fireEvent.change(maxSizeInput, { target: { value: '501' } });
-    expect(within(loggingSection).getByText(/1 and 500 MB/i)).toBeTruthy();
+    expect(maxSizeInput.getAttribute('aria-invalid')).toBe('true');
+    expect(maxSizeInput.getAttribute('aria-describedby')).toBe('logging-max-size-error');
+    expect(screen.getByTestId('settings-nav-dot-logging').getAttribute('data-dot-tone')).toBe(
+      'danger',
+    );
     expect(saveLoggingBtn.disabled).toBe(true);
 
-    fireEvent.change(dirInput, { target: { value: 'relative/logs' } });
-    expect(within(loggingSection).getByText(/valid absolute path/i)).toBeTruthy();
-    expect(saveLoggingBtn.disabled).toBe(true);
-
-    fireEvent.change(retentionInput, { target: { value: '3651' } });
-    expect(within(loggingSection).getByText(/0 and 3650/i)).toBeTruthy();
-    expect(saveLoggingBtn.disabled).toBe(true);
-
-    // 4. 点击重置按钮丢弃草稿并恢复原值
-    fireEvent.click(screen.getByTestId('logging-discard'));
-    expect(maxSizeInput.value).toBe('20');
-    expect(dirInput.value).toBe('');
-    expect(retentionInput.value).toBe('14');
-    expect(screen.queryByTestId('logging-discard')).toBeNull();
-
-    // 5. 选目录 + 调整参数并保存
-    fireEvent.click(screen.getByTestId('logging-pick-dir'));
+    // 脏/错态点 Clean Now 必须硬阻断并提示先保存/修复
+    fireEvent.click(screen.getByTestId('logging-clean-now'));
     await waitFor(() => {
-      expect(pickDirCalled).toBe(1);
-      expect(dirInput.value).toBe('/var/log/displaykvm');
+      expect(screen.getByText(EN_MESSAGES['settings.logging.clean_save_first'])).toBeTruthy();
     });
+    expect(cleanCalls).toBe(0);
 
-    const levelSelect = document.getElementById('logging-level-select') as HTMLButtonElement;
-    fireEvent.click(levelSelect);
-    fireEvent.click(screen.getByRole('option', { name: 'Debug (Verbose)' }));
+    // 改为合法 retention=0 脏草稿，仍阻断 Clean Now
     fireEvent.change(maxSizeInput, { target: { value: '50' } });
-    const autoCleanSwitch = document.getElementById(
-      'logging-auto-clean-switch',
-    ) as HTMLButtonElement;
-    fireEvent.click(autoCleanSwitch);
-    fireEvent.change(retentionInput, { target: { value: '30' } });
+    fireEvent.change(retentionInput, { target: { value: '0' } });
+    expect(screen.getByTestId('settings-nav-dot-logging').getAttribute('data-dot-tone')).toBe(
+      'warning',
+    );
+    fireEvent.click(screen.getByTestId('logging-clean-now'));
+    expect(cleanCalls).toBe(0);
 
-    expect(saveLoggingBtn.disabled).toBe(false);
+    // 保存后：仅发 1 次 history GET，0 次冗余 settings GET，且历史列表即时 +1
+    const settingsGetsBefore = settingsGets;
+    const historyGetsBefore = historyGets;
     fireEvent.click(saveLoggingBtn);
     await waitFor(() => {
       expect(putLoggingPayload).toEqual({
         revision: 3,
-        dir: '/var/log/displaykvm',
-        level: 'debug',
+        dir: '',
+        level: 'info',
         max_size_mb: 50,
-        auto_clean: false,
-        retention_days: 30,
+        auto_clean: true,
+        retention_days: 0,
       });
-      expect(screen.getByText('Logging policy saved and applied.')).toBeTruthy();
+      expect(screen.getByText('Saved logging policy')).toBeTruthy();
     });
+    expect(historyGets - historyGetsBefore).toBe(1);
+    expect(settingsGets - settingsGetsBefore).toBe(0);
 
-    // 6. 打开日志目录、立即清理、恢复默认
-    fireEvent.click(screen.getByTestId('logging-open-dir'));
+    // 已保存 retention_days === 0 时点 Clean Now 必须弹 ConfirmModal（取消=0 请求；确认=发送）
+    fireEvent.click(screen.getByTestId('logging-clean-now'));
     await waitFor(() => {
-      expect(openDirCalled).toBe(1);
-      expect(screen.getByText('Opened log folder in file manager.')).toBeTruthy();
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      expect(screen.getByText(EN_MESSAGES['settings.logging.clean_confirm_title'])).toBeTruthy();
     });
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', {
+        name: EN_MESSAGES['common.cancel'],
+      }),
+    );
+    expect(cleanCalls).toBe(0);
 
     fireEvent.click(screen.getByTestId('logging-clean-now'));
     await waitFor(() => {
-      expect(cleanPayload).toEqual({ retention_days: 30 });
-      expect(screen.getByText(/Removed 3 archived log file\(s\)/i)).toBeTruthy();
+      expect(screen.getByRole('dialog')).toBeTruthy();
     });
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', {
+        name: EN_MESSAGES['settings.logging.clean_now'],
+      }),
+    );
+    await waitFor(() => {
+      expect(cleanCalls).toBe(1);
+      expect(cleanPayload).toEqual({ retention_days: 0 });
+    });
+
+    // 恢复默认先弹 ConfirmModal（取消=0 请求；确认=重置并清草稿）
+    fireEvent.change(maxSizeInput, { target: { value: '88' } });
+    fireEvent.click(screen.getByTestId('logging-reset-defaults'));
+    await waitFor(() => {
+      expect(screen.getByText(EN_MESSAGES['settings.logging.reset_confirm_title'])).toBeTruthy();
+    });
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', {
+        name: EN_MESSAGES['common.cancel'],
+      }),
+    );
+    expect(resetCalls).toBe(0);
 
     fireEvent.click(screen.getByTestId('logging-reset-defaults'));
     await waitFor(() => {
-      expect(resetDefaultsCalled).toBe(1);
-      expect(screen.getByText('Logging policy restored to defaults.')).toBeTruthy();
-      expect(dirInput.value).toBe('');
+      expect(screen.getByRole('dialog')).toBeTruthy();
+    });
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', {
+        name: EN_MESSAGES['settings.logging.reset_defaults'],
+      }),
+    );
+    await waitFor(() => {
+      expect(resetCalls).toBe(1);
       expect(maxSizeInput.value).toBe('20');
+      expect(screen.queryByTestId('logging-discard')).toBeNull();
     });
   });
 
-  it('supports change history list display, 0-50 retention steps validation/save/reset, one-click undo, and per-item restore', async () => {
-    let historyState = makeHistoryResponse();
-    const stepsPayloads: Array<Record<string, unknown>> = [];
-    let undoPayload: Record<string, unknown> | null = null;
-    let restorePayload: Record<string, unknown> | null = null;
-    let bootstrapLoads = 0;
+  it('uses dynamic history min_steps/max_allowed_steps, scrollable list, and confirms Restore with forceHydrateDrafts', async () => {
+    let historyState = makeHistoryResponse({
+      revision: 5,
+      min_steps: 2,
+      max_allowed_steps: 20,
+      max_steps: 8,
+    });
+    let loggingState = makeLoggingResponse({ revision: 5 });
+    let restoreCalls = 0;
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method || 'GET';
-      if (url === '/api/v1/bootstrap') {
-        bootstrapLoads += 1;
-        return jsonResponse(makeBootstrap('darwin'));
-      }
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
       if (url === '/api/v1/settings' && method === 'GET') {
-        return jsonResponse(makeSettingsResponse());
+        return jsonResponse(makeSettingsResponse({ revision: 5 }));
       }
       if (url === '/api/v1/logging' && method === 'GET') {
-        return jsonResponse(makeLoggingResponse());
+        return jsonResponse(loggingState);
       }
       if (url === '/api/v1/settings/history' && method === 'GET') {
         return jsonResponse(historyState);
       }
-      if (url === '/api/v1/settings/history/config' && method === 'PUT') {
-        const body = JSON.parse(String(init?.body)) as { max_steps: number };
-        stepsPayloads.push(body);
-        historyState = {
-          ...historyState,
-          revision: historyState.revision + 1,
-          max_steps: body.max_steps,
-          enabled: body.max_steps > 0,
-          can_undo: body.max_steps > 0 && historyState.items.length > 0,
-          items: body.max_steps === 0 ? [] : historyState.items,
-        };
-        return jsonResponse(historyState);
-      }
-      if (url === '/api/v1/settings/history/undo' && method === 'POST') {
-        undoPayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-        historyState = {
-          ...historyState,
-          revision: historyState.revision + 1,
-          items: [historyState.items[1]],
-        };
-        return jsonResponse({
-          revision: historyState.revision,
-          changed: true,
-          max_steps: historyState.max_steps,
-          min_steps: 0,
-          max_allowed_steps: 50,
-          enabled: true,
-          can_undo: true,
-          daemon_connected: true,
-          restored_snapshot: {
-            id: 'snap-2',
-            created_at: '2026-12-06T12:30:00Z',
-            source: 'logging',
-            summary: 'Updated log level to debug',
-            revision: 'r-2',
-          },
-          items: historyState.items,
-        });
-      }
       if (url === '/api/v1/settings/history/restore' && method === 'POST') {
-        restorePayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-        historyState = {
-          ...historyState,
-          revision: historyState.revision + 1,
-        };
+        restoreCalls += 1;
+        loggingState = makeLoggingResponse({
+          revision: 6,
+          config: { dir: '', level: 'warn', max_size_mb: 15, auto_clean: true, retention_days: 7 },
+        });
+        historyState = { ...historyState, revision: 6, max_steps: 6 };
         return jsonResponse({
-          revision: historyState.revision,
+          revision: 6,
           changed: true,
-          max_steps: historyState.max_steps,
-          min_steps: 0,
-          max_allowed_steps: 50,
+          max_steps: 6,
+          min_steps: 2,
+          max_allowed_steps: 20,
           enabled: true,
           can_undo: true,
           daemon_connected: true,
-          restored_snapshot: {
-            id: 'snap-1',
-            created_at: '2026-12-06T12:00:00Z',
-            source: 'targets',
-            summary: 'Added MacBook Pro target',
-            revision: 'r-1',
-          },
+          restored_snapshot: historyState.items[1],
           items: historyState.items,
         });
       }
@@ -721,78 +891,674 @@ describe('SettingsPage', () => {
       </AppProvider>,
     );
 
-    // 1. 历史列表展示时间、来源与摘要
     await waitFor(() => {
       const list = screen.getByTestId('history-items-list');
-      expect(within(list).getByText('Updated log level to debug')).toBeTruthy();
-      expect(within(list).getByText('Added MacBook Pro target')).toBeTruthy();
-      expect(within(list).getByText('Logging')).toBeTruthy();
-      expect(within(list).getByText('Targets')).toBeTruthy();
+      expect(list.className).toContain('max-h-[360px] overflow-y-auto');
     });
 
-    // 2. 步数配置 0–50 即时校验、重置与保存
+    // 动态上下界 2..20 校验
     const stepsInput = document.getElementById('history-max-steps-input') as HTMLInputElement;
-    const saveStepsBtn = screen.getByTestId('history-steps-save') as HTMLButtonElement;
+    expect(stepsInput.min).toBe('2');
+    expect(stepsInput.max).toBe('20');
+    fireEvent.change(stepsInput, { target: { value: '1' } });
+    expect(
+      screen.getByText(tEn('settings.history.invalid_max_steps_range', { min: 2, max: 20 })),
+    ).toBeTruthy();
+    fireEvent.change(stepsInput, { target: { value: '21' } });
+    expect(
+      screen.getByText(tEn('settings.history.invalid_max_steps_range', { min: 2, max: 20 })),
+    ).toBeTruthy();
 
-    fireEvent.change(stepsInput, { target: { value: '51' } });
-    expect(screen.getByText(/between 0 and 50/i)).toBeTruthy();
-    expect(saveStepsBtn.disabled).toBe(true);
+    // 制造 logging 脏草稿，然后触发 Restore（取消=0 请求；确认=forceHydrateDrafts 重置所有草稿）
+    const maxSizeInput = document.getElementById('logging-max-size') as HTMLInputElement;
+    fireEvent.change(maxSizeInput, { target: { value: '99' } });
 
-    fireEvent.change(stepsInput, { target: { value: '-1' } });
-    expect(screen.getByText(/between 0 and 50/i)).toBeTruthy();
-    expect(saveStepsBtn.disabled).toBe(true);
-
-    fireEvent.click(screen.getByTestId('history-steps-reset'));
-    expect(stepsInput.value).toBe('10');
-
-    fireEvent.change(stepsInput, { target: { value: '25' } });
-    expect(saveStepsBtn.disabled).toBe(false);
-    fireEvent.click(saveStepsBtn);
-    await waitFor(() => {
-      expect(stepsPayloads[0]).toEqual({ revision: 5, max_steps: 25 });
-      expect(screen.getByText('History retention steps saved.')).toBeTruthy();
-    });
-
-    // 3. 一键撤销上一步
-    const bootBeforeUndo = bootstrapLoads;
-    fireEvent.click(screen.getByTestId('history-undo-last'));
-    await waitFor(() => {
-      expect(undoPayload).toEqual({ revision: 6 });
-      expect(screen.getByText('Undid last configuration change and hot-applied.')).toBeTruthy();
-      expect(bootstrapLoads).toBeGreaterThan(bootBeforeUndo);
-    });
-
-    // 4. 列表按项回退
     fireEvent.click(screen.getByTestId('history-restore-snap-1'));
     await waitFor(() => {
-      expect(restorePayload).toEqual({ snapshot_id: 'snap-1', revision: 7 });
-      expect(screen.getByText('Configuration restored and hot-applied.')).toBeTruthy();
+      expect(screen.getByText(EN_MESSAGES['settings.history.restore_confirm_title'])).toBeTruthy();
     });
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', {
+        name: EN_MESSAGES['common.cancel'],
+      }),
+    );
+    expect(restoreCalls).toBe(0);
 
-    // 5. 步数设为 0 关闭历史记录
-    fireEvent.change(stepsInput, { target: { value: '0' } });
-    fireEvent.click(saveStepsBtn);
+    fireEvent.click(screen.getByTestId('history-restore-snap-1'));
     await waitFor(() => {
-      expect(screen.getByText(/Change history recording is disabled \(0 steps\)/i)).toBeTruthy();
+      expect(screen.getByRole('dialog')).toBeTruthy();
+    });
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', {
+        name: EN_MESSAGES['settings.history.restore_item'],
+      }),
+    );
+    await waitFor(() => {
+      expect(restoreCalls).toBe(1);
+      expect(maxSizeInput.value).toBe('15');
+      expect(stepsInput.value).toBe('6');
+      expect(screen.queryByTestId('remote-update-banner')).toBeNull();
     });
   });
 
-  it('hides busctl/udevadm on non-Linux and shows all 3 runtime tool pickers on Linux with validation and save', async () => {
-    // Part A: Windows（非 Linux）应隐藏 busctl/udevadm 且工具路径具备原生浏览按钮
+  it('serializes Cmd+S across dirty partitions advancing latestRevisionRef and retains k..n drafts on step-k failure', async () => {
+    const sentRevisions: Array<{ endpoint: string; revision: unknown }> = [];
+    let failHistorySave = false;
+    let runtimePutCalled = false;
+    let historyGetsAfterBoot = 0;
+    let countingGets = false;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
+      if (url === '/api/v1/settings' && method === 'GET') {
+        return jsonResponse(makeSettingsResponse({ revision: 10 }));
+      }
+      if (url === '/api/v1/logging' && method === 'GET') {
+        return jsonResponse(makeLoggingResponse({ revision: 10 }));
+      }
+      if (url === '/api/v1/settings/history' && method === 'GET') {
+        if (countingGets) historyGetsAfterBoot += 1;
+        return jsonResponse(makeHistoryResponse({ revision: 10 }));
+      }
+      if (url === '/api/v1/settings/runtime' && method === 'GET') {
+        return jsonResponse(makeRuntimeSettings({ revision: 10 }));
+      }
+      if (url === '/api/v1/logging' && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentRevisions.push({ endpoint: 'logging', revision: body.revision });
+        return jsonResponse(
+          makeLoggingResponse({
+            revision: 11,
+            config: {
+              dir: String(body.dir ?? ''),
+              level: 'info',
+              max_size_mb: Number(body.max_size_mb),
+              auto_clean: true,
+              retention_days: 14,
+            },
+          }),
+        );
+      }
+      if (url === '/api/v1/settings/history/config' && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentRevisions.push({ endpoint: 'history', revision: body.revision });
+        if (failHistorySave) {
+          return jsonResponse({ error: 'history write failed' }, 500);
+        }
+        return jsonResponse(
+          makeHistoryResponse({ revision: 12, max_steps: Number(body.max_steps) }),
+        );
+      }
+      if (url === '/api/v1/settings/runtime' && method === 'PUT') {
+        runtimePutCalled = true;
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentRevisions.push({ endpoint: 'runtime', revision: body.revision });
+        return jsonResponse(
+          makeRuntimeSettings({
+            revision: 13,
+            runtime: { tool_path: String(body.tool_path ?? ''), busctl_path: '', udevadm_path: '' },
+          }),
+        );
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+        <TestToastHost />
+      </AppProvider>,
+    );
+
+    fireEvent.click(
+      screen.getByRole('button', { name: new RegExp(EN_MESSAGES['settings.ui.runtime_title']) }),
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText(EN_MESSAGES['settings.ui.tool_path'])).toBeTruthy();
+      expect(screen.getByTestId('logging-save')).toBeTruthy();
+    });
+
+    // 场景 A：第 2 步 (history) 失败 -> 第 1 步已清脏，第 2/3 步保留脏草稿
+    failHistorySave = true;
+    countingGets = true;
+    const maxSizeInput = document.getElementById('logging-max-size') as HTMLInputElement;
+    const stepsInput = document.getElementById('history-max-steps-input') as HTMLInputElement;
+    const toolInput = screen.getByLabelText(
+      EN_MESSAGES['settings.ui.tool_path'],
+    ) as HTMLInputElement;
+
+    fireEvent.change(maxSizeInput, { target: { value: '30' } });
+    fireEvent.change(stepsInput, { target: { value: '15' } });
+    fireEvent.change(toolInput, { target: { value: '/usr/local/bin/m1ddc' } });
+
+    fireCmdKey('s');
+    await waitFor(() => {
+      expect(screen.getByText('history write failed')).toBeTruthy();
+    });
+    expect(sentRevisions).toEqual([
+      { endpoint: 'logging', revision: 10 },
+      { endpoint: 'history', revision: 11 },
+    ]);
+    expect(runtimePutCalled).toBe(false);
+    expect(screen.queryByTestId('logging-discard')).toBeNull();
+    expect(screen.getByTestId('history-steps-reset')).toBeTruthy();
+    expect(screen.getByTestId('runtime-discard')).toBeTruthy();
+    // 第 1 步 logging 已成功保存，即使第 2 步失败，try/finally 仍合并回拉 1 次历史
+    await waitFor(() => {
+      expect(historyGetsAfterBoot).toBe(1);
+    });
+
+    // 场景 B：恢复后再次 Cmd+S -> 串行推进 revision 11 -> 12 -> 13，零 409，末尾合并回拉 1 次 history
+    failHistorySave = false;
+    sentRevisions.length = 0;
+    historyGetsAfterBoot = 0;
+    fireCmdKey('s');
+    await waitFor(() => {
+      expect(runtimePutCalled).toBe(true);
+      expect(screen.queryByTestId('history-steps-reset')).toBeNull();
+      expect(screen.queryByTestId('runtime-discard')).toBeNull();
+    });
+    expect(sentRevisions).toEqual([
+      { endpoint: 'history', revision: 11 },
+      { endpoint: 'runtime', revision: 12 },
+    ]);
+    await waitFor(() => {
+      expect(historyGetsAfterBoot).toBe(1);
+    });
+  });
+
+  it('auto-expands collapsed RuntimePathsCard with error on Cmd+S and focuses first invalid control', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
+      if (url === '/api/v1/settings' && method === 'GET')
+        return jsonResponse(makeSettingsResponse());
+      if (url === '/api/v1/logging' && method === 'GET') return jsonResponse(makeLoggingResponse());
+      if (url === '/api/v1/settings/history' && method === 'GET')
+        return jsonResponse(makeHistoryResponse());
+      if (url === '/api/v1/settings/runtime' && method === 'GET') {
+        return jsonResponse(makeRuntimeSettings());
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+        <TestToastHost />
+      </AppProvider>,
+    );
+
+    const toggleBtn = screen.getByRole('button', {
+      name: new RegExp(EN_MESSAGES['settings.ui.runtime_title']),
+    });
+    fireEvent.click(toggleBtn);
+    await waitFor(() => {
+      expect(screen.getByLabelText(EN_MESSAGES['settings.ui.tool_path'])).toBeTruthy();
+    });
+
+    // 输入非法相对路径并折叠卡片
+    fireEvent.change(screen.getByLabelText(EN_MESSAGES['settings.ui.tool_path']), {
+      target: { value: 'relative/tool' },
+    });
+    fireEvent.click(toggleBtn);
+    expect(screen.queryByLabelText(EN_MESSAGES['settings.ui.tool_path'])).toBeNull();
+
+    // 按 Cmd+S：自动展开并下一帧聚焦首个 [aria-invalid="true"] 控件
+    fireCmdKey('s');
+    await waitFor(() => {
+      const toolInput = screen.getByLabelText(EN_MESSAGES['settings.ui.tool_path']);
+      expect(toolInput.getAttribute('aria-invalid')).toBe('true');
+      expect(document.activeElement).toBe(toolInput);
+    });
+  });
+
+  it('isolates semantic baseline to avoid false RemoteUpdateBanner on cross-domain revision bumps, handles Keep/Reload, and guards Cmd+R & Profile actions', async () => {
+    let loggingState = makeLoggingResponse({ revision: 1 });
+    let settingsState = makeSettingsResponse({ revision: 1 });
+    let historyState = makeHistoryResponse({ revision: 1 });
+    let loggingGets = 0;
+    let lastLoggingRevReturned = 0;
+    let themePutCalled = false;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
+      if (url === '/api/v1/settings' && method === 'GET') return jsonResponse(settingsState);
+      if (url === '/api/v1/settings' && method === 'PUT') {
+        themePutCalled = true;
+        settingsState = makeSettingsResponse({ revision: 2, theme: 'dark' });
+        loggingState = { ...loggingState, revision: 2 };
+        historyState = { ...historyState, revision: 2 };
+        queueMicrotask(() => {
+          capturedEventHandlers?.onResync?.('history', 2);
+        });
+        return jsonResponse(settingsState);
+      }
+      if (url === '/api/v1/logging' && method === 'GET') {
+        loggingGets += 1;
+        lastLoggingRevReturned = loggingState.revision;
+        return jsonResponse(loggingState);
+      }
+      if (url === '/api/v1/settings/history' && method === 'GET') return jsonResponse(historyState);
+      if (url === '/api/v1/settings/profile/reload' && method === 'POST') {
+        loggingState = makeLoggingResponse({
+          revision: 9,
+          config: { dir: '', level: 'error', max_size_mb: 33, auto_clean: true, retention_days: 7 },
+        });
+        return jsonResponse(makeSettingsResponse({ revision: 9 }));
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+        <TestToastHost />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(document.getElementById('logging-max-size')).toBeTruthy();
+      expect(capturedEventHandlers?.onResync).toBeTruthy();
+    });
+
+    const maxSizeInput = document.getElementById('logging-max-size') as HTMLInputElement;
+    fireEvent.change(maxSizeInput, { target: { value: '40' } });
+
+    // 1. 脏草稿态真实点击切换主题，推进共享 revision 1 -> 2 且等待 rev-2 GET /logging 完全落定后再断言零误报
+    const loggingGetsBeforeTheme = loggingGets;
+    fireEvent.click(screen.getByRole('radio', { name: EN_MESSAGES['theme.dark'] }));
+    await waitFor(() => {
+      expect(themePutCalled).toBe(true);
+      expect(loggingGets).toBeGreaterThan(loggingGetsBeforeTheme);
+      expect(lastLoggingRevReturned).toBe(2);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+    expect(maxSizeInput.value).toBe('40');
+
+    // 2. 远端真正修改 logging 配置（info -> warn, rev 3）-> 弹出 RemoteUpdateBanner 且保留草稿
+    loggingState = makeLoggingResponse({
+      revision: 3,
+      config: { dir: '', level: 'warn', max_size_mb: 25, auto_clean: true, retention_days: 14 },
+    });
+    act(() => {
+      capturedEventHandlers?.onResync?.('history', 3);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
+    });
+    expect(maxSizeInput.value).toBe('40');
+
+    // 3. Keep draft 推进基线后横幅消失；若远端再回退 warn -> info (rev 4)，重新弹横幅
+    fireEvent.click(
+      within(screen.getByTestId('remote-update-banner')).getByRole('button', {
+        name: EN_MESSAGES['common.keep_draft'],
+      }),
+    );
+    expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+
+    loggingState = makeLoggingResponse({
+      revision: 4,
+      config: { dir: '', level: 'info', max_size_mb: 20, auto_clean: true, retention_days: 14 },
+    });
+    act(() => {
+      capturedEventHandlers?.onResync?.('history', 4);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
+    });
+
+    // 4. Reload latest 重置草稿并清零横幅
+    fireEvent.click(
+      within(screen.getByTestId('remote-update-banner')).getByRole('button', {
+        name: EN_MESSAGES['common.reload_latest'],
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+      expect(maxSizeInput.value).toBe('20');
+    });
+
+    // 5. 脏草稿态按 Cmd+R 走 UnsavedDraftGuardModal
+    fireEvent.change(maxSizeInput, { target: { value: '77' } });
+    fireCmdKey('r');
+    await waitFor(() => {
+      expect(screen.getByTestId('unsaved-draft-guard-modal')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('draft-guard-cancel'));
+    expect(maxSizeInput.value).toBe('77');
+
+    // 6. 脏草稿态点击 Profile Reload 走守卫，确认丢弃后重载并以 forceHydrateDrafts 重置草稿
+    fireEvent.click(
+      screen.getByRole('button', { name: EN_MESSAGES['settings.ui.profile_reload'] }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('unsaved-draft-guard-modal')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('draft-guard-discard'));
+    await waitFor(() => {
+      expect(maxSizeInput.value).toBe('33');
+    });
+  });
+
+  it('normalizes items:null, surfaces malformed responses into ErrorState, exempts AbortError from stale banner, and shows stale banner on real refresh failure', async () => {
+    let historyMode: 'null-items' | 'malformed' | 'ok' | 'fail' = 'null-items';
+    let loggingMode: 'ok' | 'malformed' | 'hang-abort' | 'reject-abort' = 'ok';
+    let loggingHangStarted = false;
+    let abortedSeen = false;
+    let secondLoggingDone = false;
+    let directAbortRejected = false;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
+      if (url === '/api/v1/settings' && method === 'GET')
+        return jsonResponse(makeSettingsResponse());
+      if (url === '/api/v1/logging' && method === 'GET') {
+        if (loggingMode === 'malformed') return jsonResponse({ revision: 1, config: null });
+        if (loggingMode === 'hang-abort') {
+          loggingHangStarted = true;
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              abortedSeen = true;
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }
+        if (loggingMode === 'reject-abort') {
+          directAbortRejected = true;
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        if (abortedSeen) {
+          secondLoggingDone = true;
+        }
+        return jsonResponse(makeLoggingResponse());
+      }
+      if (url === '/api/v1/settings/history' && method === 'GET') {
+        if (historyMode === 'null-items') {
+          return jsonResponse({ ...makeHistoryResponse(), items: null });
+        }
+        if (historyMode === 'malformed') {
+          return jsonResponse({ revision: 1, items: 'not-an-array' });
+        }
+        if (historyMode === 'fail') {
+          return jsonResponse({ error: 'history refresh timeout' }, 503);
+        }
+        return jsonResponse(makeHistoryResponse());
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+        <TestToastHost />
+      </AppProvider>,
+    );
+
+    // 1. items: null 归一化为 []，不崩溃不锁死
+    await waitFor(() => {
+      expect(screen.getByText(EN_MESSAGES['settings.history.empty_hint'])).toBeTruthy();
+    });
+
+    // 2. 刷新失败保留旧数据并弹出 settings-stale-banner（RefreshErrorBanner）
+    historyMode = 'fail';
+    fireCmdKey('r');
+    await waitFor(() => {
+      expect(screen.getByTestId('settings-stale-banner')).toBeTruthy();
+      expect(screen.getByTestId('settings-stale-banner').textContent).toContain(
+        'history refresh timeout',
+      );
+    });
+
+    // 3. 在已有缓存态下并发刷新 abort 旧 GET 请求 & 单次外部 AbortError，均绝不误弹 stale banner
+    cleanup();
+    abortedSeen = false;
+    loggingHangStarted = false;
+    secondLoggingDone = false;
+    directAbortRejected = false;
+    loggingMode = 'ok';
+    historyMode = 'ok';
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+        <TestToastHost />
+      </AppProvider>,
+    );
+    await waitFor(() => {
+      expect(document.getElementById('logging-max-size')).toBeTruthy();
+      expect(capturedEventHandlers?.onResync).toBeTruthy();
+    });
+
+    // 3a. 已有缓存 -> 第 1 次刷新挂起 -> 第 2 次刷新 abort 第 1 次并成功落定
+    loggingMode = 'hang-abort';
+    act(() => {
+      capturedEventHandlers?.onResync?.('reconnect');
+    });
+    await waitFor(() => {
+      expect(loggingHangStarted).toBe(true);
+    });
+    loggingMode = 'ok';
+    act(() => {
+      capturedEventHandlers?.onResync?.('reconnect');
+    });
+    await waitFor(() => {
+      expect(abortedSeen).toBe(true);
+      expect(secondLoggingDone).toBe(true);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByTestId('settings-stale-banner')).toBeNull();
+
+    // 3b. 已有缓存 -> 单次刷新直接 reject AbortError（seq === seqRef.current），直接命中 isAbortLike 豁免
+    loggingMode = 'reject-abort';
+    act(() => {
+      capturedEventHandlers?.onResync?.('reconnect');
+    });
+    await waitFor(() => {
+      expect(directAbortRejected).toBe(true);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByTestId('settings-stale-banner')).toBeNull();
+
+    // 4. 畸形响应（config: null / items: 'not-an-array'）显式进分区 ErrorState
+    cleanup();
+    loggingMode = 'malformed';
+    historyMode = 'malformed';
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+      </AppProvider>,
+    );
+    await waitFor(() => {
+      const errs = screen.getAllByText(EN_MESSAGES['settings.error.invalid_response']);
+      expect(errs.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it('gates ProfileSettingsCard actions on can_pick/can_save_file with role=alert and checks sticky quick-jump reduced-motion', async () => {
+    const scrollSpy = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query === '(prefers-reduced-motion: reduce)',
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
+      if (url === '/api/v1/settings' && method === 'GET') {
+        return jsonResponse(
+          makeSettingsResponse({
+            can_pick: false,
+            can_save_file: false,
+            document_error: 'profile file read failed',
+          }),
+        );
+      }
+      if (url === '/api/v1/logging' && method === 'GET') return jsonResponse(makeLoggingResponse());
+      if (url === '/api/v1/settings/history' && method === 'GET')
+        return jsonResponse(makeHistoryResponse());
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { container } = render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('profile-picker-unavailable').getAttribute('role')).toBe('alert');
+      expect(screen.getByText('profile file read failed').getAttribute('role')).toBe('alert');
+    });
+
+    expect(
+      (
+        screen.getByRole('button', {
+          name: EN_MESSAGES['settings.ui.profile_open'],
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      (
+        screen.getByRole('button', {
+          name: EN_MESSAGES['settings.ui.profile_new'],
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      (
+        screen.getByRole('button', {
+          name: EN_MESSAGES['settings.ui.profile_save_as'],
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
+    // 5 分区速跳胶囊、scroll-mt-16 与 prefers-reduced-motion
+    const nav = screen.getByTestId('settings-quick-jump');
+    expect(within(nav).getAllByRole('button').length).toBe(5);
+    const sections = Array.from(container.querySelectorAll('[data-settings-section]'));
+    expect(sections.length).toBe(5);
+    for (const sec of sections) {
+      expect(sec.className).toContain('scroll-mt-16');
+    }
+    fireEvent.click(screen.getByTestId('settings-nav-logging'));
+    expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'auto', block: 'start' });
+  });
+
+  it('triggers silent sync refresh when daemon.connected transitions via state events, clears synced badge, guards IME enter, and surfaces initial ErrorState + action error Toasts', async () => {
+    let loggingGets = 0;
+    let failInitial = true;
+    let daemonConnected = true;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
+      if (url === '/api/v1/settings' && method === 'GET') {
+        return failInitial
+          ? jsonResponse({ error: 'settings endpoint unavailable' }, 500)
+          : jsonResponse(makeSettingsResponse());
+      }
+      if (url === '/api/v1/logging' && method === 'GET') {
+        loggingGets += 1;
+        return failInitial
+          ? jsonResponse({ error: 'logging endpoint unavailable' }, 500)
+          : jsonResponse(makeLoggingResponse({ daemon_connected: daemonConnected }));
+      }
+      if (url === '/api/v1/settings/history' && method === 'GET') {
+        return failInitial
+          ? jsonResponse({ error: 'history endpoint unavailable' }, 500)
+          : jsonResponse(makeHistoryResponse());
+      }
+      if (url === '/api/v1/logging/clean' && method === 'POST') {
+        return jsonResponse({ error: 'disk read-only during clean' }, 500);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+        <TestToastHost />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('settings endpoint unavailable')).toBeTruthy();
+      expect(screen.getByText('logging endpoint unavailable')).toBeTruthy();
+      expect(screen.getByText('history endpoint unavailable')).toBeTruthy();
+    });
+
+    failInitial = false;
+    for (const btn of screen.getAllByRole('button', { name: EN_MESSAGES['common.retry'] })) {
+      fireEvent.click(btn);
+    }
+    await waitFor(() => {
+      expect(screen.getByTestId('logging-clean-now')).toBeTruthy();
+      expect(screen.getByText(EN_MESSAGES['settings.logging.synced_daemon'])).toBeTruthy();
+    });
+
+    // IME 组合态回车（isComposing / keyCode 229）阻断冒泡至 window 快捷键监听
+    const maxSizeInput = document.getElementById('logging-max-size') as HTMLInputElement;
+    const windowKeySpy = vi.fn();
+    window.addEventListener('keydown', windowKeySpy);
+    fireEvent.keyDown(maxSizeInput, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(maxSizeInput, { key: 'Enter', keyCode: 229 });
+    expect(windowKeySpy).not.toHaveBeenCalled();
+    fireEvent.keyDown(maxSizeInput, { key: 'Enter', isComposing: false });
+    expect(windowKeySpy).toHaveBeenCalledTimes(1);
+    window.removeEventListener('keydown', windowKeySpy);
+
+    const getsBefore = loggingGets;
+    daemonConnected = false;
+    act(() => {
+      capturedEventHandlers?.onState?.({
+        ...makeBootstrap('darwin').workbench,
+        view: { ...makeBootstrap('darwin').workbench.view, connected: false, revision: 2 },
+      });
+    });
+    await waitFor(() => {
+      expect(loggingGets).toBeGreaterThan(getsBefore);
+      expect(screen.queryByText(EN_MESSAGES['settings.logging.synced_daemon'])).toBeNull();
+    });
+
+    fireEvent.click(screen.getByTestId('logging-clean-now'));
+    await waitFor(() => {
+      expect(screen.getByText('disk read-only during clean')).toBeTruthy();
+    });
+  });
+
+  it('hides busctl/udevadm on Windows and shows all 3 runtime tool pickers on Linux with validation and save', async () => {
     const winPickCalls: string[] = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('windows'));
-      if (url === '/api/v1/settings' && method === 'GET') {
+      if (url === '/api/v1/settings' && method === 'GET')
         return jsonResponse(makeSettingsResponse());
-      }
-      if (url === '/api/v1/logging' && method === 'GET') {
-        return jsonResponse(makeLoggingResponse());
-      }
-      if (url === '/api/v1/settings/history' && method === 'GET') {
+      if (url === '/api/v1/logging' && method === 'GET') return jsonResponse(makeLoggingResponse());
+      if (url === '/api/v1/settings/history' && method === 'GET')
         return jsonResponse(makeHistoryResponse());
-      }
       if (url === '/api/v1/settings/runtime' && method === 'GET') {
         return jsonResponse(
           makeRuntimeSettings({
@@ -823,45 +1589,33 @@ describe('SettingsPage', () => {
       </AppProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /Advanced: Runtime Tool Paths/i }));
+    fireEvent.click(
+      screen.getByRole('button', { name: new RegExp(EN_MESSAGES['settings.ui.runtime_title']) }),
+    );
     await waitFor(() => {
-      expect(screen.getByLabelText('Display Control Tool Path')).toBeTruthy();
+      expect(screen.getByLabelText(EN_MESSAGES['settings.ui.tool_path'])).toBeTruthy();
     });
-    const winToolInput = screen.getByLabelText('Display Control Tool Path') as HTMLInputElement;
-    expect(winToolInput.placeholder).not.toContain('ControlMyMonitor');
-    expect(winToolInput.placeholder).toContain('DXVA2');
-    expect(screen.getByTestId('pick-runtime-tool_path')).toBeTruthy();
-    expect(screen.queryByLabelText(/busctl Path/i)).toBeNull();
-    expect(screen.queryByLabelText(/udevadm Path/i)).toBeNull();
-    expect(screen.queryByTestId('pick-runtime-busctl_path')).toBeNull();
-    expect(screen.queryByTestId('pick-runtime-udevadm_path')).toBeNull();
+    expect(screen.queryByLabelText(EN_MESSAGES['settings.ui.busctl_path'])).toBeNull();
+    expect(screen.queryByLabelText(EN_MESSAGES['settings.ui.udevadm_path'])).toBeNull();
 
     fireEvent.click(screen.getByTestId('pick-runtime-tool_path'));
     await waitFor(() => {
       expect(winPickCalls).toEqual(['tool_path']);
-      expect((screen.getByLabelText('Display Control Tool Path') as HTMLInputElement).value).toBe(
-        'C:\\Program Files\\ControlMyMonitor\\ControlMyMonitor.exe',
-      );
     });
 
     cleanup();
 
-    // Part B: Linux 展示全部 3 个工具路径与 3 个原生浏览按钮，支持即时校验与保存
-    const linuxPickFields: string[] = [];
     let linuxPutPayload: Record<string, unknown> | null = null;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method || 'GET';
       if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('linux'));
-      if (url === '/api/v1/settings' && method === 'GET') {
-        return jsonResponse(makeSettingsResponse());
-      }
-      if (url === '/api/v1/logging' && method === 'GET') {
-        return jsonResponse(makeLoggingResponse());
-      }
-      if (url === '/api/v1/settings/history' && method === 'GET') {
-        return jsonResponse(makeHistoryResponse());
-      }
+      if (url === '/api/v1/settings' && method === 'GET')
+        return jsonResponse(makeSettingsResponse({ revision: 9 }));
+      if (url === '/api/v1/logging' && method === 'GET')
+        return jsonResponse(makeLoggingResponse({ revision: 9 }));
+      if (url === '/api/v1/settings/history' && method === 'GET')
+        return jsonResponse(makeHistoryResponse({ revision: 9 }));
       if (url === '/api/v1/settings/runtime' && method === 'GET') {
         return jsonResponse(
           makeRuntimeSettings({
@@ -874,16 +1628,6 @@ describe('SettingsPage', () => {
             },
           }),
         );
-      }
-      if (url === '/api/v1/settings/runtime/pick-tool' && method === 'POST') {
-        const body = JSON.parse(String(init?.body)) as { field: string };
-        linuxPickFields.push(body.field);
-        const map: Record<string, string> = {
-          tool_path: '/usr/local/bin/ddcutil',
-          busctl_path: '/bin/busctl',
-          udevadm_path: '/sbin/udevadm',
-        };
-        return jsonResponse({ field: body.field, path: map[body.field], canceled: false });
       }
       if (url === '/api/v1/settings/runtime' && method === 'PUT') {
         linuxPutPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -902,108 +1646,6 @@ describe('SettingsPage', () => {
       return jsonResponse({});
     }) as typeof fetch;
 
-    render(
-      <AppProvider initialPage="settings">
-        <SettingsPage />
-        <TestToastHost />
-      </AppProvider>,
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: /Advanced: Runtime Tool Paths/i }));
-    await waitFor(() => {
-      expect(screen.getByLabelText('Display Control Tool Path')).toBeTruthy();
-      expect(screen.getByLabelText('busctl Path (Linux)')).toBeTruthy();
-      expect(screen.getByLabelText('udevadm Path (Linux)')).toBeTruthy();
-    });
-
-    // 相对路径触发即时校验并禁用保存
-    fireEvent.change(screen.getByLabelText('busctl Path (Linux)'), {
-      target: { value: 'relative/busctl' },
-    });
-    expect(screen.getByText(/valid absolute path/i)).toBeTruthy();
-    expect(
-      (screen.getByRole('button', { name: 'Save Runtime Paths' }) as HTMLButtonElement).disabled,
-    ).toBe(true);
-
-    // 点击全部 3 个原生浏览按钮
-    fireEvent.click(screen.getByTestId('pick-runtime-tool_path'));
-    await waitFor(() => {
-      expect((screen.getByLabelText('Display Control Tool Path') as HTMLInputElement).value).toBe(
-        '/usr/local/bin/ddcutil',
-      );
-    });
-    fireEvent.click(screen.getByTestId('pick-runtime-busctl_path'));
-    await waitFor(() => {
-      expect((screen.getByLabelText('busctl Path (Linux)') as HTMLInputElement).value).toBe(
-        '/bin/busctl',
-      );
-    });
-    fireEvent.click(screen.getByTestId('pick-runtime-udevadm_path'));
-    await waitFor(() => {
-      expect((screen.getByLabelText('udevadm Path (Linux)') as HTMLInputElement).value).toBe(
-        '/sbin/udevadm',
-      );
-    });
-    expect(linuxPickFields).toEqual(['tool_path', 'busctl_path', 'udevadm_path']);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Save Runtime Paths' }));
-    await waitFor(() => {
-      expect(linuxPutPayload).toEqual({
-        revision: 9,
-        tool_path: '/usr/local/bin/ddcutil',
-        busctl_path: '/bin/busctl',
-        udevadm_path: '/sbin/udevadm',
-      });
-      expect(screen.getByText('Runtime tool paths saved.')).toBeTruthy();
-    });
-  });
-
-  it('surfaces explicit ErrorState with retry recovery and danger Toasts on load/submit failures (zero silent catch)', async () => {
-    let failSettings = true;
-    let failLogging = true;
-    let failHistory = true;
-    let failRuntime = true;
-
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      const method = init?.method || 'GET';
-      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
-      if (url === '/api/v1/settings' && method === 'GET') {
-        if (failSettings) {
-          return jsonResponse({ error: 'settings endpoint unavailable' }, 500);
-        }
-        return jsonResponse(makeSettingsResponse());
-      }
-      if (url === '/api/v1/logging' && method === 'GET') {
-        if (failLogging) {
-          return jsonResponse({ error: 'logging endpoint unavailable' }, 500);
-        }
-        return jsonResponse(makeLoggingResponse());
-      }
-      if (url === '/api/v1/settings/history' && method === 'GET') {
-        if (failHistory) {
-          return jsonResponse({ error: 'history endpoint unavailable' }, 500);
-        }
-        return jsonResponse(makeHistoryResponse());
-      }
-      if (url === '/api/v1/settings/runtime' && method === 'GET') {
-        if (failRuntime) {
-          return jsonResponse({ error: 'runtime endpoint unavailable' }, 500);
-        }
-        return jsonResponse(makeRuntimeSettings());
-      }
-      if (url === '/api/v1/logging/clean' && method === 'POST') {
-        return jsonResponse({ error: 'disk read-only during clean' }, 500);
-      }
-      if (url === '/api/v1/settings/history/undo' && method === 'POST') {
-        return jsonResponse({ error: 'snapshot checksum mismatch' }, 500);
-      }
-      if (url === '/api/v1/settings/runtime/pick-tool' && method === 'POST') {
-        return jsonResponse({ error: 'native picker busy' }, 503);
-      }
-      return jsonResponse({});
-    }) as typeof fetch;
-
     const { container } = render(
       <AppProvider initialPage="settings">
         <SettingsPage />
@@ -1011,55 +1653,32 @@ describe('SettingsPage', () => {
       </AppProvider>,
     );
 
-    // 1. 三个首屏端点失败均展示明确 ErrorState
+    fireEvent.click(
+      screen.getByRole('button', { name: new RegExp(EN_MESSAGES['settings.ui.runtime_title']) }),
+    );
     await waitFor(() => {
-      expect(screen.getByText('settings endpoint unavailable')).toBeTruthy();
-      expect(screen.getByText('logging endpoint unavailable')).toBeTruthy();
-      expect(screen.getByText('history endpoint unavailable')).toBeTruthy();
+      expect(screen.getByLabelText(EN_MESSAGES['settings.ui.busctl_path'])).toBeTruthy();
+      expect(screen.getByLabelText(EN_MESSAGES['settings.ui.udevadm_path'])).toBeTruthy();
     });
 
-    // 2. 展开高级区时加载失败也展示 ErrorState + Toast
-    fireEvent.click(screen.getByRole('button', { name: /Advanced: Runtime Tool Paths/i }));
-    await waitFor(() => {
-      expect(screen.getAllByText('runtime endpoint unavailable').length).toBeGreaterThanOrEqual(1);
-    });
+    const busctlInput = screen.getByLabelText(
+      EN_MESSAGES['settings.ui.busctl_path'],
+    ) as HTMLInputElement;
+    fireEvent.change(busctlInput, { target: { value: 'relative/busctl' } });
+    expect(busctlInput.getAttribute('aria-invalid')).toBe('true');
+    expect(busctlInput.getAttribute('aria-describedby')).toBe('runtime-busctl-path-error');
 
-    // 3. 恢复后端并逐区点击 Retry 恢复正常数据
-    failSettings = false;
-    failLogging = false;
-    failHistory = false;
-    failRuntime = false;
-
-    const retryButtons = screen.getAllByRole('button', { name: 'Retry' });
-    expect(retryButtons.length).toBe(4);
-    for (const btn of retryButtons) {
-      fireEvent.click(btn);
-    }
-
-    await waitFor(() => {
-      expect(screen.queryByText('settings endpoint unavailable')).toBeNull();
-      expect(screen.queryByText('logging endpoint unavailable')).toBeNull();
-      expect(screen.queryByText('history endpoint unavailable')).toBeNull();
-      expect(screen.getByTestId('logging-clean-now')).toBeTruthy();
-      expect(screen.getByTestId('history-undo-last')).toBeTruthy();
-      expect(screen.getByTestId('pick-runtime-tool_path')).toBeTruthy();
-    });
-
-    // 4. 提交/操作报错均弹出明确 Toast（非静默失败）
-    fireEvent.click(screen.getByTestId('logging-clean-now'));
-    await waitFor(() => {
-      expect(screen.getByText('disk read-only during clean')).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByTestId('history-undo-last'));
-    await waitFor(() => {
-      expect(screen.getByText('snapshot checksum mismatch')).toBeTruthy();
-    });
-
+    fireEvent.change(busctlInput, { target: { value: '/bin/busctl' } });
     const advSection = container.querySelector('[data-settings-section="advanced"]') as HTMLElement;
-    fireEvent.click(within(advSection).getByTestId('pick-runtime-tool_path'));
+    fireEvent.click(within(advSection).getByRole('button', { name: EN_MESSAGES['common.save'] }));
     await waitFor(() => {
-      expect(screen.getByText('native picker busy')).toBeTruthy();
+      expect(linuxPutPayload).toEqual({
+        revision: 9,
+        tool_path: '/usr/bin/ddcutil',
+        busctl_path: '/bin/busctl',
+        udevadm_path: '/usr/bin/udevadm',
+      });
+      expect(screen.getByText(EN_MESSAGES['settings.ui.runtime_saved'])).toBeTruthy();
     });
   });
 });

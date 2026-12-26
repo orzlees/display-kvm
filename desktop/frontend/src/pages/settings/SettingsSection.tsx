@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useId } from 'react';
+import { memo, useId } from 'react';
 import { InfoTooltip } from '../../components/ui';
 
 export interface SettingsSectionProps {
@@ -12,7 +12,7 @@ export interface SettingsSectionProps {
   children: React.ReactNode;
 }
 
-export function SettingsSection({
+export const SettingsSection = memo(function SettingsSection({
   id,
   icon,
   title,
@@ -23,7 +23,12 @@ export function SettingsSection({
 }: SettingsSectionProps) {
   const headingId = useId();
   return (
-    <section data-settings-section={id} aria-labelledby={headingId} className="space-y-3">
+    <section
+      id={`settings-section-${id}`}
+      data-settings-section={id}
+      aria-labelledby={headingId}
+      className="scroll-mt-16 space-y-3"
+    >
       <div className="flex items-center justify-between gap-2 px-0.5 pt-1">
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-[var(--text-tertiary)] shrink-0" aria-hidden="true">
@@ -42,4 +47,4 @@ export function SettingsSection({
       <div className="space-y-3">{children}</div>
     </section>
   );
-}
+});

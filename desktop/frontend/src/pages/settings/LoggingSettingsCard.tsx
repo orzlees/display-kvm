@@ -1,4 +1,5 @@
 import { ExternalLink, FolderOpen, RotateCcw, Save, Trash2, Undo2 } from 'lucide-react';
+import { memo, useMemo } from 'react';
 import type { SelectOption } from '../../components/ui';
 import {
   Badge,
@@ -13,6 +14,7 @@ import {
   Switch,
 } from '../../components/ui';
 import type { LoggingResponse, LogLevel } from '../../types/api';
+import { stopImeComposingKeyEvent } from './validation';
 
 export interface LoggingDraft {
   dir: string;
@@ -49,7 +51,7 @@ export interface LoggingSettingsCardProps {
   t: (k: string, fb?: string) => string;
 }
 
-export function LoggingSettingsCard({
+export const LoggingSettingsCard = memo(function LoggingSettingsCard({
   loading,
   error,
   state,
@@ -68,18 +70,23 @@ export function LoggingSettingsCard({
   onSave,
   t,
 }: LoggingSettingsCardProps) {
-  const levelOptions: SelectOption[] = [
-    { value: 'debug', label: t('settings.logging.level.debug', 'Debug (Verbose)') },
-    { value: 'info', label: t('settings.logging.level.info', 'Info (Standard)') },
-    {
-      value: 'warn',
-      label: t('settings.logging.level.warn', 'Warn (Default, Warnings & Errors)'),
-    },
-    { value: 'error', label: t('settings.logging.level.error', 'Error (Errors Only)') },
-  ];
+  const levelOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: 'debug', label: t('settings.logging.level.debug', 'Debug (Verbose)') },
+      { value: 'info', label: t('settings.logging.level.info', 'Info (Standard)') },
+      {
+        value: 'warn',
+        label: t('settings.logging.level.warn', 'Warn (Default, Warnings & Errors)'),
+      },
+      { value: 'error', label: t('settings.logging.level.error', 'Error (Errors Only)') },
+    ],
+    [t],
+  );
 
   const hasValidationErrors = Object.values(validationErrors).some(Boolean);
   const anyBusy = saving || busyAction !== null;
+  const effectiveDir = state ? state.effective_dir || state.default_dir : '';
+  const autoCleanLabel = t('settings.logging.auto_clean_label', 'Auto-clean Expired Logs');
 
   return (
     <Card>
@@ -129,51 +136,44 @@ export function LoggingSettingsCard({
         />
       ) : (
         <div className="space-y-4">
-          {error && (
-            <ErrorState
-              compact
-              title={t('common.error_load_failed', 'Failed to load data')}
-              description={error}
-              retryLabel={t('common.retry', 'Retry')}
-              onRetry={onRetryLoad}
-            />
-          )}
-
           {/* 生效目录与活动日志文件元信息（纯本地文件路径，不内嵌实时日志流） */}
           {state && (
             <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2.5 space-y-1.5 text-[12px]">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-0.5 sm:gap-2">
                 <span className="text-[var(--text-secondary)] shrink-0">
                   {t('settings.logging.effective_dir', 'Effective Directory')}
                 </span>
                 <code
                   data-selectable="true"
-                  className="font-mono text-[var(--text-primary)] truncate"
+                  title={effectiveDir}
+                  className="min-w-0 font-mono text-[var(--text-primary)] break-all sm:truncate"
                 >
-                  {state.effective_dir || state.default_dir}
+                  {effectiveDir}
                 </code>
               </div>
               {state.desktop_active_path && (
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-0.5 sm:gap-2">
                   <span className="text-[var(--text-secondary)] shrink-0">
                     {t('settings.logging.desktop_file', 'Desktop Log File')}
                   </span>
                   <code
                     data-selectable="true"
-                    className="font-mono text-[11.5px] text-[var(--text-secondary)] truncate"
+                    title={state.desktop_active_path}
+                    className="min-w-0 font-mono text-[11.5px] text-[var(--text-secondary)] break-all sm:truncate"
                   >
                     {state.desktop_active_path}
                   </code>
                 </div>
               )}
               {state.daemon_active_path && (
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-0.5 sm:gap-2">
                   <span className="text-[var(--text-secondary)] shrink-0">
                     {t('settings.logging.daemon_file', 'Daemon Log File')}
                   </span>
                   <code
                     data-selectable="true"
-                    className="font-mono text-[11.5px] text-[var(--text-secondary)] truncate"
+                    title={state.daemon_active_path}
+                    className="min-w-0 font-mono text-[11.5px] text-[var(--text-secondary)] break-all sm:truncate"
                   >
                     {state.daemon_active_path}
                   </code>
@@ -204,15 +204,11 @@ export function LoggingSettingsCard({
                 id="logging-level-select"
                 options={levelOptions}
                 value={draft.level}
+                error={validationErrors.level}
                 placeholder={t('common.select_placeholder', 'Select…')}
                 onChange={(val) => onUpdateDraft({ level: val as LogLevel })}
                 disabled={anyBusy}
               />
-              {validationErrors.level && (
-                <p role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">
-                  {validationErrors.level}
-                </p>
-              )}
             </div>
 
             <div>
@@ -237,13 +233,20 @@ export function LoggingSettingsCard({
                 min={1}
                 max={500}
                 step={1}
+                aria-invalid={validationErrors.maxSizeMB ? true : undefined}
+                aria-describedby={validationErrors.maxSizeMB ? 'logging-max-size-error' : undefined}
                 className="dk-input tabular-nums"
                 value={draft.maxSizeMB}
                 disabled={anyBusy}
+                onKeyDown={stopImeComposingKeyEvent}
                 onChange={(ev) => onUpdateDraft({ maxSizeMB: ev.target.value })}
               />
               {validationErrors.maxSizeMB && (
-                <p role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">
+                <p
+                  id="logging-max-size-error"
+                  role="alert"
+                  className="mt-1 text-[11.5px] text-[var(--danger)]"
+                >
                   {validationErrors.maxSizeMB}
                 </p>
               )}
@@ -271,6 +274,8 @@ export function LoggingSettingsCard({
               <input
                 id="logging-dir-input"
                 type="text"
+                aria-invalid={validationErrors.dir ? true : undefined}
+                aria-describedby={validationErrors.dir ? 'logging-dir-error' : undefined}
                 className="dk-input font-mono text-[12px] flex-1 min-w-0"
                 placeholder={
                   state?.default_dir ||
@@ -278,6 +283,7 @@ export function LoggingSettingsCard({
                 }
                 value={draft.dir}
                 disabled={anyBusy}
+                onKeyDown={stopImeComposingKeyEvent}
                 onChange={(ev) => onUpdateDraft({ dir: ev.target.value })}
               />
               <Button
@@ -286,14 +292,18 @@ export function LoggingSettingsCard({
                 data-testid="logging-pick-dir"
                 loading={busyAction === 'pick'}
                 disabled={anyBusy || state?.can_pick_dir === false}
-                icon={<FolderOpen className="h-3.5 w-3.5" />}
+                icon={<FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />}
                 onClick={onPickDir}
               >
                 {t('settings.logging.choose_dir', 'Browse…')}
               </Button>
             </div>
             {validationErrors.dir && (
-              <p role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">
+              <p
+                id="logging-dir-error"
+                role="alert"
+                className="mt-1 text-[11.5px] text-[var(--danger)]"
+              >
                 {validationErrors.dir}
               </p>
             )}
@@ -304,7 +314,7 @@ export function LoggingSettingsCard({
             <div className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/70 px-3.5 py-2.5">
               <div className="min-w-0 flex items-center gap-1.5">
                 <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  {t('settings.logging.auto_clean_label', 'Auto-clean Expired Logs')}
+                  {autoCleanLabel}
                 </span>
                 <InfoTooltip
                   content={t(
@@ -316,6 +326,7 @@ export function LoggingSettingsCard({
               </div>
               <Switch
                 id="logging-auto-clean-switch"
+                aria-label={autoCleanLabel}
                 checked={draft.autoClean}
                 disabled={anyBusy}
                 onChange={(checked) => onUpdateDraft({ autoClean: checked })}
@@ -344,13 +355,22 @@ export function LoggingSettingsCard({
                 min={0}
                 max={3650}
                 step={1}
+                aria-invalid={validationErrors.retentionDays ? true : undefined}
+                aria-describedby={
+                  validationErrors.retentionDays ? 'logging-retention-days-error' : undefined
+                }
                 className="dk-input tabular-nums"
                 value={draft.retentionDays}
                 disabled={anyBusy}
+                onKeyDown={stopImeComposingKeyEvent}
                 onChange={(ev) => onUpdateDraft({ retentionDays: ev.target.value })}
               />
               {validationErrors.retentionDays && (
-                <p role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">
+                <p
+                  id="logging-retention-days-error"
+                  role="alert"
+                  className="mt-1 text-[11.5px] text-[var(--danger)]"
+                >
                   {validationErrors.retentionDays}
                 </p>
               )}
@@ -365,7 +385,7 @@ export function LoggingSettingsCard({
               data-testid="logging-open-dir"
               loading={busyAction === 'open'}
               disabled={anyBusy || state?.can_open_dir === false}
-              icon={<ExternalLink className="h-3.5 w-3.5" />}
+              icon={<ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />}
               onClick={onOpenDir}
             >
               {t('settings.logging.open_dir', 'Open Log Folder')}
@@ -376,7 +396,7 @@ export function LoggingSettingsCard({
               data-testid="logging-clean-now"
               loading={busyAction === 'clean'}
               disabled={anyBusy}
-              icon={<Trash2 className="h-3.5 w-3.5" />}
+              icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
               onClick={onCleanNow}
             >
               {t('settings.logging.clean_now', 'Clean Now')}
@@ -387,7 +407,7 @@ export function LoggingSettingsCard({
               data-testid="logging-reset-defaults"
               loading={busyAction === 'reset'}
               disabled={anyBusy}
-              icon={<RotateCcw className="h-3.5 w-3.5" />}
+              icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
               onClick={onResetDefaults}
             >
               {t('settings.logging.reset_defaults', 'Restore Defaults')}
@@ -407,7 +427,7 @@ export function LoggingSettingsCard({
                   variant="ghost"
                   data-testid="logging-discard"
                   disabled={anyBusy}
-                  icon={<Undo2 className="h-3.5 w-3.5" />}
+                  icon={<Undo2 className="h-3.5 w-3.5" aria-hidden="true" />}
                   onClick={onDiscardDraft}
                 >
                   {t('common.reset', 'Reset')}
@@ -419,7 +439,7 @@ export function LoggingSettingsCard({
                 data-testid="logging-save"
                 loading={saving}
                 disabled={!dirty || hasValidationErrors || anyBusy}
-                icon={<Save className="h-3.5 w-3.5" />}
+                icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
                 onClick={onSave}
               >
                 {t('settings.logging.save', 'Save Logging Settings')}
@@ -430,4 +450,4 @@ export function LoggingSettingsCard({
       )}
     </Card>
   );
-}
+});

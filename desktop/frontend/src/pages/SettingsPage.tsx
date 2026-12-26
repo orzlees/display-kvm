@@ -1,19 +1,39 @@
 import { FileText, FolderCog, Power, SlidersHorizontal, Wrench } from 'lucide-react';
+import { useCallback, useMemo } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
-import { ConfirmModal, ErrorState } from '../components/ui';
-import { useUnsavedDraftGuard } from '../context/AppContext';
+import { ConfirmModal, ErrorState, RemoteUpdateBanner } from '../components/ui';
+import { useNavigation, useUnsavedDraftGuard } from '../context/AppContext';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
+import type { SettingsResponse } from '../types/api';
+import { RefreshErrorBanner } from './ops/RefreshErrorBanner';
 import { AutostartCard } from './settings/AutostartCard';
 import { DaemonStatusCard } from './settings/DaemonStatusCard';
 import { GeneralSettingsCards } from './settings/GeneralSettingsCards';
 import { HistorySettingsCard } from './settings/HistorySettingsCard';
 import { LoggingSettingsCard } from './settings/LoggingSettingsCard';
-import { ProfileSettingsCard } from './settings/ProfileSettingsCard';
+import { type ProfileActionMeta, ProfileSettingsCard } from './settings/ProfileSettingsCard';
 import { RuntimePathsCard } from './settings/RuntimePathsCard';
 import { SettingsSection } from './settings/SettingsSection';
+import type { SettingsSectionId } from './settings/types';
 import { useSettingsState } from './settings/useSettingsState';
 
+const SECTION_ICONS = {
+  general: <SlidersHorizontal className="h-4 w-4" />,
+  logging: <FileText className="h-4 w-4" />,
+  daemonAutostart: <Power className="h-4 w-4" />,
+  profileHistory: <FolderCog className="h-4 w-4" />,
+  advanced: <Wrench className="h-4 w-4" />,
+} as const;
+
+interface QuickJumpItem {
+  id: SettingsSectionId;
+  label: string;
+  dirty: boolean;
+  hasError: boolean;
+}
+
 export function SettingsPage() {
+  const { requestGuardedAction } = useNavigation();
   const {
     theme,
     language,
@@ -22,8 +42,16 @@ export function SettingsPage() {
     daemon,
     daemonTransitioning,
     t,
+    refreshing,
     settings,
     loadError,
+    staleError,
+    remoteUpdated,
+    handleReloadLatestRemote,
+    handleKeepDraftRemote,
+    confirmAction,
+    handleCloseConfirm,
+    handleExecuteConfirm,
     loadSettings,
     refreshAllSections,
     savingStartup,
@@ -50,6 +78,8 @@ export function SettingsPage() {
     historyError,
     historyMaxStepsInput,
     setHistoryMaxStepsInput,
+    historyMinSteps,
+    historyMaxAllowedSteps,
     historyStepsError,
     historyStepsDirty,
     historySavingSteps,
@@ -90,6 +120,82 @@ export function SettingsPage() {
     handleSaveAllDirty,
   } = useSettingsState();
 
+  const handleRetrySettings = useCallback(() => {
+    void loadSettings({ notifyOnError: true });
+  }, [loadSettings]);
+  const handleRetryLogging = useCallback(() => {
+    void loadLogging({ notifyOnError: true });
+  }, [loadLogging]);
+  const handleRetryHistory = useCallback(() => {
+    void loadHistory({ notifyOnError: true });
+  }, [loadHistory]);
+  const handleRetryRuntime = useCallback(() => {
+    void loadRuntimeSettings({ notifyOnError: true });
+  }, [loadRuntimeSettings]);
+  const handleRetryAll = useCallback(() => {
+    void refreshAllSections({ notifyOnError: true });
+  }, [refreshAllSections]);
+  const handleThemeChangeCb = useCallback(
+    (next: Parameters<typeof handleThemeChange>[0]) => {
+      void handleThemeChange(next);
+    },
+    [handleThemeChange],
+  );
+  const handleLanguageChangeCb = useCallback(
+    (next: string) => {
+      void handleLanguageChange(next);
+    },
+    [handleLanguageChange],
+  );
+  const handlePickLogDirCb = useCallback(() => {
+    void handlePickLogDir();
+  }, [handlePickLogDir]);
+  const handleOpenLogDirCb = useCallback(() => {
+    void handleOpenLogDir();
+  }, [handleOpenLogDir]);
+  const handleCleanLogsCb = useCallback(() => {
+    void handleCleanLogs();
+  }, [handleCleanLogs]);
+  const handleSaveLoggingCb = useCallback(() => {
+    void handleSaveLogging();
+  }, [handleSaveLogging]);
+  const handleToggleDaemonCb = useCallback(
+    (checked: boolean) => {
+      void handleToggleDaemon(checked);
+    },
+    [handleToggleDaemon],
+  );
+  const handleToggleAutostartCb = useCallback(
+    (kind: 'service' | 'desktop', checked: boolean) => {
+      void handleToggleAutostart(kind, checked);
+    },
+    [handleToggleAutostart],
+  );
+  const handleSaveHistoryStepsCb = useCallback(() => {
+    void handleSaveHistorySteps();
+  }, [handleSaveHistorySteps]);
+  const handleUndoHistoryCb = useCallback(() => {
+    void handleUndoHistory();
+  }, [handleUndoHistory]);
+  const handlePickRuntimeToolCb = useCallback(
+    (field: Parameters<typeof handlePickRuntimeTool>[0]) => {
+      void handlePickRuntimeTool(field);
+    },
+    [handlePickRuntimeTool],
+  );
+  const handleSaveRuntimeCb = useCallback(() => {
+    void handleSaveRuntime();
+  }, [handleSaveRuntime]);
+  const handleCancelOverwriteCb = useCallback(() => {
+    void handleCancelOverwrite();
+  }, [handleCancelOverwrite]);
+  const handleConfirmOverwriteCb = useCallback(() => {
+    void handleConfirmOverwrite();
+  }, [handleConfirmOverwrite]);
+  const handleExecuteConfirmCb = useCallback(() => {
+    void handleExecuteConfirm();
+  }, [handleExecuteConfirm]);
+
   const overwritePath = settings?.pending_overwrite?.path;
   const showOverwriteModal = Boolean(settings?.overwrite_required || overwritePath);
 
@@ -123,10 +229,124 @@ export function SettingsPage() {
   const anyDraftDirty = loggingDirty || historyStepsDirty || runtimeDirty;
   const anyDraftSaving = loggingSaving || historySavingSteps || runtimeSaving;
 
+  // Cmd+R 刷新统一走脏草稿守卫，防止静默覆写或丢弃未保存编辑
+  const handleGuardedRefresh = useCallback(() => {
+    requestGuardedAction(() => {
+      void refreshAllSections({ forceHydrateDrafts: true });
+    });
+  }, [requestGuardedAction, refreshAllSections]);
+
   usePageShortcuts({
     onSave: anyDraftDirty && !anyDraftSaving ? () => void handleSaveAllDirty() : undefined,
-    onRefresh: () => void refreshAllSections(),
+    onRefresh: handleGuardedRefresh,
   });
+
+  const handleProfileAction = useCallback(
+    (action: () => Promise<SettingsResponse>, successMsg: string, meta?: ProfileActionMeta) => {
+      const execute = () => {
+        void runProfileAction(action, successMsg, {
+          forceHydrateDrafts: meta?.forceHydrateDrafts,
+        });
+      };
+      if (meta?.guard) {
+        requestGuardedAction(execute);
+        return;
+      }
+      execute();
+    },
+    [requestGuardedAction, runProfileAction],
+  );
+
+  const quickJumpItems = useMemo<QuickJumpItem[]>(
+    () => [
+      {
+        id: 'general',
+        label: t('settings.section.general', 'General'),
+        dirty: false,
+        hasError: false,
+      },
+      {
+        id: 'logging',
+        label: t('settings.section.logging', 'Logging'),
+        dirty: loggingDirty,
+        hasError: hasLoggingErrors,
+      },
+      {
+        id: 'daemon-autostart',
+        label: t('settings.section.daemon_autostart', 'Background Service & Autostart'),
+        dirty: false,
+        hasError: false,
+      },
+      {
+        id: 'profile-history',
+        label: t('settings.section.profile_history', 'Configuration & Change History'),
+        dirty: historyStepsDirty,
+        hasError: Boolean(historyStepsError),
+      },
+      {
+        id: 'advanced',
+        label: t('settings.section.advanced', 'Advanced'),
+        dirty: runtimeDirty,
+        hasError: hasRuntimeErrors,
+      },
+    ],
+    [
+      t,
+      loggingDirty,
+      hasLoggingErrors,
+      historyStepsDirty,
+      historyStepsError,
+      runtimeDirty,
+      hasRuntimeErrors,
+    ],
+  );
+
+  const handleJumpToSection = useCallback((sectionId: SettingsSectionId) => {
+    const target = document.getElementById(`settings-section-${sectionId}`);
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    target?.scrollIntoView?.({
+      behavior: prefersReduced ? 'auto' : 'smooth',
+      block: 'start',
+    });
+  }, []);
+
+  const confirmModalCopy = useMemo(() => {
+    if (!confirmAction) return null;
+    if (confirmAction.kind === 'clean-logs-zero') {
+      return {
+        title: t('settings.logging.clean_confirm_title', 'Clean Log Files'),
+        description: t(
+          'settings.logging.clean_confirm_desc',
+          'Retention days is set to 0, which will remove all eligible rotated log files. Continue?',
+        ),
+        confirmLabel: t('settings.logging.clean_now', 'Clean Now'),
+        loading: loggingAction === 'clean',
+      };
+    }
+    if (confirmAction.kind === 'reset-logging') {
+      return {
+        title: t('settings.logging.reset_confirm_title', 'Restore Default Logging Settings'),
+        description: t(
+          'settings.logging.reset_confirm_desc',
+          'This will reset logging level, directory, file size, and retention settings to defaults.',
+        ),
+        confirmLabel: t('settings.logging.reset_defaults', 'Restore Defaults'),
+        loading: loggingAction === 'reset',
+      };
+    }
+    return {
+      title: t('settings.history.restore_confirm_title', 'Restore Configuration Snapshot'),
+      description: t(
+        'settings.history.restore_confirm_desc',
+        'This will overwrite the current configuration with the selected snapshot and apply it immediately.',
+      ),
+      confirmLabel: t('settings.history.restore_item', 'Restore'),
+      loading: historyAction === 'restore',
+    };
+  }, [confirmAction, loggingAction, historyAction, t]);
 
   return (
     <section data-page="settings" className="space-y-6">
@@ -138,25 +358,86 @@ export function SettingsPage() {
         )}
         tooltip={t(
           'settings.ui.subtitle',
-          '调整界面外观与语言、配置文件日志策略、控制后台与开机自启、管理配置与改动历史回退，以及按需指定底层工具路径。',
+          'Configure appearance, language, file logging policy, background service & login autostart, unified settings & change history rollback, and optional control tool paths.',
         )}
         tooltipLabel={t('common.more_info', 'More information')}
       />
 
-      {loadError && (
+      {/* 5 分区吸顶速跳胶囊（目标带 scroll-mt-16，脏点遇校验错升级为 --danger） */}
+      <nav
+        aria-label={t('settings.nav.quick_jump', 'Quick jump')}
+        data-testid="settings-quick-jump"
+        className="sticky top-0 z-10 -mx-1 px-1 py-2 bg-[var(--bg-app)]/90 backdrop-blur-sm border-b border-[var(--border-subtle)]/70 flex items-center gap-1.5 overflow-x-auto"
+      >
+        {quickJumpItems.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            data-testid={`settings-nav-${item.id}`}
+            onClick={() => handleJumpToSection(item.id)}
+            className="shrink-0 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-default)] transition-colors cursor-pointer"
+          >
+            <span>{item.label}</span>
+            {(item.dirty || item.hasError) && (
+              <>
+                <span
+                  data-testid={`settings-nav-dot-${item.id}`}
+                  data-dot-tone={item.hasError ? 'danger' : 'warning'}
+                  aria-hidden="true"
+                  title={t('settings.nav.dirty_dot', 'Unsaved changes')}
+                  className={[
+                    'h-1.5 w-1.5 rounded-full shrink-0',
+                    item.hasError ? 'bg-[var(--danger)]' : 'bg-[var(--warning-dot)]',
+                  ].join(' ')}
+                />
+                <span className="sr-only">{t('settings.nav.dirty_dot', 'Unsaved changes')}</span>
+              </>
+            )}
+          </button>
+        ))}
+      </nav>
+
+      {staleError && (
+        <RefreshErrorBanner
+          testId="settings-stale-banner"
+          message={`${t('settings.stale_refresh_error', 'Showing cached settings because the latest refresh failed.')} (${staleError})`}
+          copyText={staleError}
+          copyLabel={t('common.copy', 'Copy')}
+          copiedLabel={t('common.copied', 'Copied')}
+          copyFailedLabel={t('common.copy_failed', 'Copy failed')}
+          retryLabel={t('common.retry', 'Retry')}
+          retrying={refreshing}
+          onRetry={handleRetryAll}
+        />
+      )}
+
+      {remoteUpdated && (
+        <RemoteUpdateBanner
+          message={t(
+            'settings.remote_update_message',
+            'Settings changed in the background while you have unsaved edits.',
+          )}
+          reloadLabel={t('common.reload_latest', 'Reload latest')}
+          keepLabel={t('common.keep_draft', 'Keep draft')}
+          onReload={handleReloadLatestRemote}
+          onKeep={handleKeepDraftRemote}
+        />
+      )}
+
+      {loadError && !settings && (
         <ErrorState
           compact
           title={t('common.error_load_failed', 'Failed to load data')}
           description={loadError}
           retryLabel={t('common.retry', 'Retry')}
-          onRetry={() => void loadSettings({ notifyOnError: true })}
+          onRetry={handleRetrySettings}
         />
       )}
 
       {/* 分区 1：常规（外观主题与语言即时生效） */}
       <SettingsSection
         id="general"
-        icon={<SlidersHorizontal className="h-4 w-4" />}
+        icon={SECTION_ICONS.general}
         title={t('settings.section.general', 'General')}
         tooltip={t(
           'settings.section.general_tooltip',
@@ -167,8 +448,8 @@ export function SettingsPage() {
         <GeneralSettingsCards
           theme={theme}
           language={language}
-          onThemeChange={(next) => void handleThemeChange(next)}
-          onLanguageChange={(next) => void handleLanguageChange(next)}
+          onThemeChange={handleThemeChangeCb}
+          onLanguageChange={handleLanguageChangeCb}
           t={t}
         />
       </SettingsSection>
@@ -176,7 +457,7 @@ export function SettingsPage() {
       {/* 分区 2：日志（纯本地轮转落盘策略与目录工具，不含应用内实时日志查看器） */}
       <SettingsSection
         id="logging"
-        icon={<FileText className="h-4 w-4" />}
+        icon={SECTION_ICONS.logging}
         title={t('settings.section.logging', 'Logging')}
         tooltip={t(
           'settings.section.logging_tooltip',
@@ -193,14 +474,14 @@ export function SettingsPage() {
           dirty={loggingDirty}
           saving={loggingSaving}
           busyAction={loggingAction}
-          onRetryLoad={() => void loadLogging({ notifyOnError: true })}
+          onRetryLoad={handleRetryLogging}
           onUpdateDraft={updateLoggingDraft}
-          onPickDir={() => void handlePickLogDir()}
-          onOpenDir={() => void handleOpenLogDir()}
-          onCleanNow={() => void handleCleanLogs()}
-          onResetDefaults={() => void handleResetLogDefaults()}
+          onPickDir={handlePickLogDirCb}
+          onOpenDir={handleOpenLogDirCb}
+          onCleanNow={handleCleanLogsCb}
+          onResetDefaults={handleResetLogDefaults}
           onDiscardDraft={handleDiscardLogDraft}
-          onSave={() => void handleSaveLogging()}
+          onSave={handleSaveLoggingCb}
           t={t}
         />
       </SettingsSection>
@@ -208,7 +489,7 @@ export function SettingsPage() {
       {/* 分区 3：后台与自启 */}
       <SettingsSection
         id="daemon-autostart"
-        icon={<Power className="h-4 w-4" />}
+        icon={SECTION_ICONS.daemonAutostart}
         title={t('settings.section.daemon_autostart', 'Background Service & Autostart')}
         tooltip={t(
           'settings.section.daemon_autostart_tooltip',
@@ -219,13 +500,13 @@ export function SettingsPage() {
         <DaemonStatusCard
           daemon={daemon}
           daemonTransitioning={daemonTransitioning}
-          onToggleDaemon={(checked) => void handleToggleDaemon(checked)}
+          onToggleDaemon={handleToggleDaemonCb}
           t={t}
         />
         <AutostartCard
           settings={settings}
           savingStartup={savingStartup}
-          onToggleAutostart={(kind, checked) => void handleToggleAutostart(kind, checked)}
+          onToggleAutostart={handleToggleAutostartCb}
           t={t}
         />
       </SettingsSection>
@@ -233,7 +514,7 @@ export function SettingsPage() {
       {/* 分区 4：配置与改动历史 */}
       <SettingsSection
         id="profile-history"
-        icon={<FolderCog className="h-4 w-4" />}
+        icon={SECTION_ICONS.profileHistory}
         title={t('settings.section.profile_history', 'Configuration & Change History')}
         tooltip={t(
           'settings.section.profile_history_tooltip',
@@ -244,7 +525,7 @@ export function SettingsPage() {
         <ProfileSettingsCard
           settings={settings}
           profileBusy={profileBusy}
-          onRunProfileAction={(action, msg) => void runProfileAction(action, msg)}
+          onRunProfileAction={handleProfileAction}
           t={t}
         />
         <HistorySettingsCard
@@ -252,18 +533,20 @@ export function SettingsPage() {
           error={historyError}
           state={historyState}
           maxStepsInput={historyMaxStepsInput}
+          minSteps={historyMinSteps}
+          maxAllowedSteps={historyMaxAllowedSteps}
           maxStepsError={historyStepsError}
           maxStepsDirty={historyStepsDirty}
           savingMaxSteps={historySavingSteps}
           busyAction={historyAction}
           restoringId={restoringSnapshotId}
           locale={locale}
-          onRetryLoad={() => void loadHistory({ notifyOnError: true })}
+          onRetryLoad={handleRetryHistory}
           onMaxStepsChange={setHistoryMaxStepsInput}
           onDiscardMaxSteps={handleDiscardHistorySteps}
-          onSaveMaxSteps={() => void handleSaveHistorySteps()}
-          onUndo={() => void handleUndoHistory()}
-          onRestore={(snapshotId) => void handleRestoreHistory(snapshotId)}
+          onSaveMaxSteps={handleSaveHistoryStepsCb}
+          onUndo={handleUndoHistoryCb}
+          onRestore={handleRestoreHistory}
           t={t}
         />
       </SettingsSection>
@@ -271,7 +554,7 @@ export function SettingsPage() {
       {/* 分区 5：高级（默认折叠的运行时工具路径，按 OS 显隐并配原生浏览） */}
       <SettingsSection
         id="advanced"
-        icon={<Wrench className="h-4 w-4" />}
+        icon={SECTION_ICONS.advanced}
         title={t('settings.section.advanced', 'Advanced')}
         tooltip={t(
           'settings.section.advanced_tooltip',
@@ -293,13 +576,13 @@ export function SettingsPage() {
           validationErrors={runtimeValidationErrors}
           dirty={runtimeDirty}
           onToggleOpen={handleToggleRuntimeSection}
-          onRetryLoad={() => void loadRuntimeSettings({ notifyOnError: true })}
+          onRetryLoad={handleRetryRuntime}
           onToolPathChange={setToolPath}
           onBusctlPathChange={setBusctlPath}
           onUdevadmPathChange={setUdevadmPath}
-          onPickTool={(field) => void handlePickRuntimeTool(field)}
+          onPickTool={handlePickRuntimeToolCb}
           onDiscard={handleDiscardRuntime}
-          onSave={() => void handleSaveRuntime()}
+          onSave={handleSaveRuntimeCb}
           t={t}
         />
       </SettingsSection>
@@ -307,15 +590,15 @@ export function SettingsPage() {
       {/* 配置文件覆盖确认弹窗 */}
       <ConfirmModal
         open={showOverwriteModal}
-        onClose={() => void handleCancelOverwrite()}
-        onConfirm={() => void handleConfirmOverwrite()}
-        title={t('settings.ui.overwrite_title', 'Overwrite existing configuration file?')}
+        onClose={handleCancelOverwriteCb}
+        onConfirm={handleConfirmOverwriteCb}
+        title={t('settings.ui.overwrite_title', 'Overwrite existing file?')}
         description={t(
           'settings.ui.overwrite_desc',
-          'The selected file already exists. Confirm to overwrite it with your current configuration.',
+          'The target file already exists. Confirm replacing it with the current configuration.',
         )}
-        confirmLabel={t('common.confirm', 'Overwrite')}
-        cancelLabel={t('common.cancel', 'Cancel')}
+        confirmLabel={t('common.confirm', 'Confirm')}
+        cancelLabel={t('common.cancel', 'Cancel changes')}
         closeLabel={t('common.close', 'Close')}
         danger
         loading={profileBusy}
@@ -329,6 +612,20 @@ export function SettingsPage() {
           </code>
         )}
       </ConfirmModal>
+
+      {/* 危险操作确认弹窗（retention_days===0 清理 / 日志恢复默认 / 历史快照恢复） */}
+      <ConfirmModal
+        open={Boolean(confirmModalCopy)}
+        onClose={handleCloseConfirm}
+        onConfirm={handleExecuteConfirmCb}
+        title={confirmModalCopy?.title ?? ''}
+        description={confirmModalCopy?.description}
+        confirmLabel={confirmModalCopy?.confirmLabel ?? t('common.confirm', 'Confirm')}
+        cancelLabel={t('common.cancel', 'Cancel changes')}
+        closeLabel={t('common.close', 'Close')}
+        danger
+        loading={confirmModalCopy?.loading ?? false}
+      />
     </section>
   );
 }

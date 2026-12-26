@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Badge, Card, CardHeader, Switch } from '../../components/ui';
 import type { DaemonStatus } from '../../types/api';
 
@@ -8,7 +9,7 @@ export interface DaemonStatusCardProps {
   t: (k: string, fb?: string) => string;
 }
 
-export function DaemonStatusCard({
+export const DaemonStatusCard = memo(function DaemonStatusCard({
   daemon,
   daemonTransitioning,
   onToggleDaemon,
@@ -20,7 +21,7 @@ export function DaemonStatusCard({
         className="mb-0"
         title={
           <span className="inline-flex flex-wrap items-center gap-2">
-            <span>{t('settings.daemon.title', '后台服务运行状态')}</span>
+            <span>{t('settings.daemon.title', 'Background Service Status')}</span>
             <Badge
               tone={daemonTransitioning ? 'warning' : daemon.connected ? 'success' : 'neutral'}
               dot
@@ -28,24 +29,24 @@ export function DaemonStatusCard({
               size="sm"
             >
               {daemonTransitioning
-                ? t('settings.daemon.status_transitioning', '切换中')
+                ? t('settings.daemon.status_transitioning', 'Switching')
                 : daemon.connected
-                  ? t('settings.daemon.status_running', '运行中')
-                  : t('settings.daemon.status_stopped', '已停止')}
+                  ? t('settings.daemon.status_running', 'Running')
+                  : t('settings.daemon.status_stopped', 'Stopped')}
             </Badge>
           </span>
         }
         description={t('settings.daemon.short_hint', 'Start or stop the background service')}
         tooltip={t(
           'settings.daemon.hint',
-          '关闭后台将暂停切屏控制、全局快捷键与自动规则/日程（不影响开机自启配置；仅关闭桌面窗口或退出桌面程序不会停止后台）。',
+          'Stopping the background service pauses display switching, global hotkeys, and automation rules/schedules (login autostart settings are unaffected; closing the window or quitting the desktop app alone will not stop the service).',
         )}
         tooltipLabel={t('common.more_info', 'More information')}
         action={
           <Switch
             id="settings-daemon-toggle"
             data-testid="settings-daemon-toggle"
-            aria-label={t('settings.daemon.title', '后台服务运行状态')}
+            aria-label={t('settings.daemon.title', 'Background Service Status')}
             checked={daemon.connected}
             disabled={daemonTransitioning}
             onChange={onToggleDaemon}
@@ -54,4 +55,4 @@ export function DaemonStatusCard({
       />
     </Card>
   );
-}
+});
