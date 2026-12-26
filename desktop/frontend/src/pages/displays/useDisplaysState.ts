@@ -21,6 +21,7 @@ import {
 import {
   buildRebindOrSwapBindings,
   type DetailTab,
+  defaultCandidateName,
   isDisplaysConfigEqual,
   normalizeTestInputFeedback,
   type OnboardDraftItem,
@@ -78,7 +79,7 @@ export function useDisplaysState() {
   const [candidateBindError, setCandidateBindError] = useState('');
   const [batchPanelOpen, setBatchPanelOpen] = useState(false);
   const [batchDrafts, setBatchDrafts] = useState<
-    Record<string, { displayId: string; name: string }>
+    Record<string, { displayId?: string; name?: string }>
   >({});
   const [batchError, setBatchError] = useState('');
   const [sidebarSwapDisplayId, setSidebarSwapDisplayId] = useState<DisplayID | null>(null);
@@ -127,14 +128,19 @@ export function useDisplaysState() {
     );
     for (const [backendId, draftName] of Object.entries(candidateNameDrafts)) {
       const cand = candidatesByBackend.get(backendId);
-      const defaultName = cand?.name ?? backendId;
+      const defaultName = cand ? defaultCandidateName(cand) : backendId;
       if (draftName !== defaultName) return true;
     }
     for (const draftId of Object.values(candidateIdDrafts)) {
       if (draftId.trim() !== '') return true;
     }
-    for (const entry of Object.values(batchDrafts)) {
-      if (entry.displayId.trim() !== '' || entry.name.trim() !== '') return true;
+    for (const [backendId, entry] of Object.entries(batchDrafts)) {
+      if ((entry.displayId ?? '').trim() !== '') return true;
+      if (entry.name !== undefined) {
+        const cand = candidatesByBackend.get(backendId);
+        const defaultName = cand ? defaultCandidateName(cand) : backendId;
+        if (entry.name !== defaultName) return true;
+      }
     }
     return false;
   }, [candidateNameDrafts, candidateIdDrafts, batchDrafts, liveState?.candidates]);
@@ -183,6 +189,20 @@ export function useDisplaysState() {
     () => overlayDisplaysRuntimeState(synced.draft ?? (!isPageDirty ? liveState : null), liveState),
     [synced.draft, isPageDirty, liveState],
   );
+
+  // 本页主动变更成功时同步推进 synced.draft 与 liveState，避免脏草稿期间被旧配置骨架拦截或误弹冲突横幅
+  const applyLocalMutationState = useCallback(
+    (next: DisplaysStateResponse) => {
+      synced.setDraft(next);
+      setLiveState(next);
+    },
+    [synced.setDraft],
+  );
+
+  // 保留草稿仅追平远端配置骨架与 generation，不清空局部表单与候选草稿
+  const handleKeepDraft = useCallback(() => {
+    synced.acceptRemote();
+  }, [synced.acceptRemote]);
 
   const syncSelection = useCallback((next: DisplaysStateResponse) => {
     setSelection((prev) => {
@@ -429,7 +449,7 @@ export function useDisplaysState() {
     try {
       const next = await api.scanDisplays(state?.generation || undefined);
       if (!mountedRef.current || scanSeq !== reqSeqRef.current) return;
-      setLiveState(next);
+      applyLocalMutationState(next);
       const unclaimed = next.candidates.filter((c) => !c.claimed);
       toast({
         title: t(
@@ -448,7 +468,7 @@ export function useDisplaysState() {
     } finally {
       if (mountedRef.current) setScanning(false);
     }
-  }, [connected, state, selection, notifyActionError, t, toast]);
+  }, [connected, state, selection, applyLocalMutationState, notifyActionError, t, toast]);
 
   const handleQuickBind = useCallback(
     async (candidate: DisplayCandidateView, existingDisplayId?: DisplayID) => {
@@ -456,9 +476,7 @@ export function useDisplaysState() {
       setCandidateBindError('');
       const customId = (candidateIdDrafts[candidate.backend_id] ?? '').trim();
       const customName = (
-        candidateNameDrafts[candidate.backend_id] ??
-        candidate.name ??
-        candidate.backend_id
+        candidateNameDrafts[candidate.backend_id] ?? defaultCandidateName(candidate)
       ).trim();
 
       // 若用户填写了自定义新逻辑 ID，走 bindDisplaysBatch + onboard 强校验防碰撞静默覆写
@@ -489,7 +507,7 @@ export function useDisplaysState() {
           clearDisplayVcpCache();
           syncWorkbenchSilently();
           if (!mountedRef.current || reqSeq !== reqSeqRef.current) return;
-          setLiveState(next);
+          applyLocalMutationState(next);
           clearBindDrafts();
           setSelection({ type: 'display', id: customId });
           setDetailTab('ports');
@@ -537,7 +555,7 @@ export function useDisplaysState() {
         clearDisplayVcpCache();
         syncWorkbenchSilently();
         if (!mountedRef.current || reqSeq !== reqSeqRef.current) return;
-        setLiveState(next);
+        applyLocalMutationState(next);
         clearBindDrafts();
         const newlyAdded = existingDisplayId
           ? next.displays.find((d) => d.id === existingDisplayId)
@@ -569,6 +587,7 @@ export function useDisplaysState() {
       candidateIdDrafts,
       candidateNameDrafts,
       clearBindDrafts,
+      applyLocalMutationState,
       syncWorkbenchSilently,
       notifyActionError,
       t,
@@ -604,7 +623,7 @@ export function useDisplaysState() {
         clearDisplayVcpCache();
         syncWorkbenchSilently();
         if (!mountedRef.current || reqSeq !== reqSeqRef.current) return;
-        setLiveState(next);
+        applyLocalMutationState(next);
         clearBindDrafts();
         const firstId = validation.bindings[0]?.display_id;
         if (firstId && next.displays.some((d) => d.id === firstId)) {
@@ -627,7 +646,16 @@ export function useDisplaysState() {
         if (mountedRef.current) setBatchBinding(false);
       }
     },
-    [connected, state, clearBindDrafts, syncWorkbenchSilently, notifyActionError, t, toast],
+    [
+      connected,
+      state,
+      clearBindDrafts,
+      applyLocalMutationState,
+      syncWorkbenchSilently,
+      notifyActionError,
+      t,
+      toast,
+    ],
   );
 
   const handleRebindExisting = useCallback(
@@ -657,7 +685,7 @@ export function useDisplaysState() {
         clearDisplayVcpCache();
         syncWorkbenchSilently();
         if (!mountedRef.current || reqSeq !== reqSeqRef.current) return;
-        setLiveState(next);
+        applyLocalMutationState(next);
         setSidebarSwapDisplayId(null);
         setSelection({ type: 'display', id: display.id });
         toast({
@@ -682,7 +710,7 @@ export function useDisplaysState() {
         if (mountedRef.current) setRebindingDisplayId(null);
       }
     },
-    [connected, state, syncWorkbenchSilently, notifyActionError, t, toast],
+    [connected, state, applyLocalMutationState, syncWorkbenchSilently, notifyActionError, t, toast],
   );
 
   const handleSaveScheme = useCallback(async (): Promise<boolean> => {
@@ -701,7 +729,7 @@ export function useDisplaysState() {
       });
       syncWorkbenchSilently();
       if (!mountedRef.current || reqSeq !== reqSeqRef.current) return true;
-      setLiveState(next);
+      applyLocalMutationState(next);
       markFormSaved();
       toast({
         title: t('displays.notice.scheme_saved', '输入端口已保存并生效'),
@@ -721,6 +749,7 @@ export function useDisplaysState() {
     parseFormPortInputs,
     markFormSaved,
     setPortFormError,
+    applyLocalMutationState,
     syncWorkbenchSilently,
     notifyActionError,
     t,
@@ -823,7 +852,7 @@ export function useDisplaysState() {
       const next = await api.deleteDisplayScheme(selectedDisplay.id, deletingScheme.id);
       syncWorkbenchSilently();
       if (!mountedRef.current || reqSeq !== reqSeqRef.current) return;
-      setLiveState(next);
+      applyLocalMutationState(next);
       setDeletingScheme(null);
       toast({
         title: t('displays.notice.scheme_deleted', '输入端口方案已删除'),
@@ -835,7 +864,15 @@ export function useDisplaysState() {
     } finally {
       if (mountedRef.current) setDeleteBusy(false);
     }
-  }, [selectedDisplay, deletingScheme, syncWorkbenchSilently, notifyActionError, t, toast]);
+  }, [
+    selectedDisplay,
+    deletingScheme,
+    applyLocalMutationState,
+    syncWorkbenchSilently,
+    notifyActionError,
+    t,
+    toast,
+  ]);
 
   // 跨屏汇总方案引用目标（不再过滤他屏），防止删除方案时遗漏跨屏影响
   const schemeTargetsMap = useMemo(() => {
@@ -956,7 +993,7 @@ export function useDisplaysState() {
     isPageDirty,
     remoteUpdated: synced.remoteUpdated,
     onReloadRemote: handleReloadRemote,
-    onKeepDraft: synced.dismissRemoteUpdate,
+    onKeepDraft: handleKeepDraft,
     selectedDisplay,
     unclaimedCandidates,
     selectedCandidate,

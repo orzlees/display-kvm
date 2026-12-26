@@ -41,6 +41,7 @@ export interface DraftGroup extends Group {
 export const MAX_TARGET_NAME_LENGTH = 64;
 
 interface TargetsConfigSnapshot {
+  generation: string;
   displays: Array<{ id: DisplayID; name: string }>;
   input_schemes: InputScheme[];
   targets: Target[];
@@ -53,6 +54,7 @@ interface TargetsDraftSnapshot {
 }
 
 const EMPTY_CONFIG: TargetsConfigSnapshot = {
+  generation: '',
   displays: [],
   input_schemes: [],
   targets: [],
@@ -88,11 +90,12 @@ function toDraftSnapshot(targets: Target[], groups: Group[]): TargetsDraftSnapsh
 }
 
 /**
- * 投影纯配置快照，剔除 revision、generation、preview、presence、commit 等运行态易变字段，
- * 避免热键切屏或预览轮询在脏草稿态误弹 RemoteUpdateBanner。
+ * 投影纯配置快照，剔除 revision、preview、presence、commit 等运行态易变字段；
+ * generation 随 editBase 独立锁定草稿分叉基线（不参与 isTargetsConfigEqual 比较）。
  */
 function extractConfig(state: TargetsStateResponse): TargetsConfigSnapshot {
   return {
+    generation: state.generation,
     displays: state.displays.map((d) => ({ id: d.id, name: d.name })),
     input_schemes: state.input_schemes.map((sc) => ({
       id: sc.id,
@@ -320,10 +323,11 @@ export function useTargetsState() {
       !isPageDirty &&
       isTargetsConfigEqual(synced.baseline, remoteCfg) &&
       (!isTargetsConfigEqual(editBase, synced.baseline) ||
-        !isTargetsConfigEqual(synced.draft, synced.baseline))
+        !isTargetsConfigEqual(synced.draft, synced.baseline) ||
+        editBase.generation !== remoteCfg.generation)
     ) {
       synced.acceptRemote();
-      setEditBase(synced.baseline);
+      setEditBase({ ...synced.baseline, generation: remoteCfg.generation });
       setLocalDraft(toDraftSnapshot(synced.baseline.targets, synced.baseline.groups));
     }
   }, [state, isPageDirty, remoteCfg, editBase, synced.baseline, synced.draft, synced.acceptRemote]);
@@ -720,11 +724,19 @@ export function useTargetsState() {
 
   const handleDiscardDraft = useCallback(() => {
     const latest = synced.baseline;
-    setEditBase(latest);
+    setEditBase({ ...latest, generation: state?.generation ?? latest.generation });
     setLocalDraft(toDraftSnapshot(latest.targets, latest.groups));
     synced.acceptRemote();
     setSaveError('');
-  }, [synced]);
+  }, [synced, state?.generation]);
+
+  // 显式点击「保留草稿」后才将 editBase.generation 推进至最新 state.generation，避免静默回拉绕过 409 乐观锁
+  const handleKeepDraft = useCallback(() => {
+    if (state) {
+      setEditBase((prev) => ({ ...prev, generation: state.generation }));
+    }
+    synced.dismissRemoteUpdate();
+  }, [state, synced.dismissRemoteUpdate]);
 
   const handleSaveOneClick = useCallback(async (): Promise<boolean> => {
     if (!state) return false;
@@ -859,7 +871,7 @@ export function useTargetsState() {
     setSaving(true);
     try {
       const next = await api.saveTargets({
-        generation: state.generation || undefined,
+        generation: editBase.generation || undefined,
         targets: cleanTargets,
         groups: cleanGroups,
         auto_schemes: autoSchemes.length > 0 ? autoSchemes : undefined,
@@ -922,7 +934,17 @@ export function useTargetsState() {
     } finally {
       if (mountedRef.current) setSaving(false);
     }
-  }, [state, localDraft, presetBySchemeId, syncAllFromServer, setWorkbench, loadTargets, t, toast]);
+  }, [
+    state,
+    editBase.generation,
+    localDraft,
+    presetBySchemeId,
+    syncAllFromServer,
+    setWorkbench,
+    loadTargets,
+    t,
+    toast,
+  ]);
 
   const handleConfirmDelete = useCallback(() => {
     if (!confirmAction) return;
@@ -947,6 +969,7 @@ export function useTargetsState() {
     daemon,
     navigate,
     t,
+    toast,
     reconnect,
     startDaemon,
     startingDaemon,
@@ -970,6 +993,7 @@ export function useTargetsState() {
     draftGroups: localDraft.groups,
     dirty: isPageDirty,
     remoteUpdated: synced.remoteUpdated,
+    handleKeepDraft,
     dismissRemoteUpdate: synced.dismissRemoteUpdate,
     displayNames,
     targetNames,

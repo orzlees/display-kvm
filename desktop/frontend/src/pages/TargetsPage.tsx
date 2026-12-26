@@ -1,4 +1,4 @@
-import { AlertTriangle, Layers, Play, Power, RefreshCw, Save } from 'lucide-react';
+import { AlertTriangle, Copy, Layers, Play, Power, RefreshCw, Save } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
 import {
   Button,
@@ -10,6 +10,7 @@ import {
 } from '../components/ui';
 import { useUnsavedDraftGuard } from '../context/AppContext';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
+import { copyToClipboard } from './core/format';
 import { TargetsPreviewCard } from './core/TargetsPreviewCard';
 import { GroupsCard } from './targets/GroupsCard';
 import { TargetsDraftBar } from './targets/TargetsDraftBar';
@@ -21,6 +22,7 @@ export function TargetsPage() {
     daemon,
     navigate,
     t,
+    toast,
     reconnect,
     startDaemon,
     startingDaemon,
@@ -29,6 +31,7 @@ export function TargetsPage() {
     loadError,
     loadErrorCopyText,
     staleError,
+    staleErrorCopyText,
     retryLoad,
     saving,
     reloading,
@@ -43,7 +46,7 @@ export function TargetsPage() {
     draftGroups,
     dirty,
     remoteUpdated,
-    dismissRemoteUpdate,
+    handleKeepDraft,
     displayNames,
     targetNames,
     schemeOptions,
@@ -190,14 +193,35 @@ export function TargetsPage() {
                   {` (${staleError})`}
                 </span>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<RefreshCw className="h-3.5 w-3.5" />}
-                onClick={() => void retryLoad()}
-              >
-                {t('common.retry', 'Retry')}
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                {staleErrorCopyText && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={<Copy className="h-3.5 w-3.5" />}
+                    onClick={() => {
+                      void copyToClipboard(staleErrorCopyText).then((ok) => {
+                        toast({
+                          title: ok
+                            ? t('common.copied', 'Copied')
+                            : t('common.copy_failed', 'Copy failed'),
+                          tone: ok ? 'success' : 'warning',
+                        });
+                      });
+                    }}
+                  >
+                    {t('common.copy_details', 'Copy details')}
+                  </Button>
+                )}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<RefreshCw className="h-3.5 w-3.5" />}
+                  onClick={() => void retryLoad()}
+                >
+                  {t('common.retry', 'Retry')}
+                </Button>
+              </div>
             </div>
           )}
 
@@ -212,7 +236,7 @@ export function TargetsPage() {
               keepLabel={t('common.keep_draft', 'Keep draft')}
               reloading={reloading}
               onReload={() => void handleReload()}
-              onKeep={dismissRemoteUpdate}
+              onKeep={handleKeepDraft}
             />
           )}
 

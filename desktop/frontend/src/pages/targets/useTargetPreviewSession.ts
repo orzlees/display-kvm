@@ -52,6 +52,7 @@ export function useTargetPreviewSession({
   const [queryingPreview, setQueryingPreview] = useState(false);
   const [pollHalted, setPollHalted] = useState(false);
   const [pollError, setPollError] = useState('');
+  const [pollKick, setPollKick] = useState(0);
 
   const previewSeqRef = useRef(0);
   const manualQuerySeqRef = useRef(0);
@@ -110,6 +111,7 @@ export function useTargetPreviewSession({
     prevConnectedRef.current = daemonConnected;
   }, [daemonConnected, resetPollBackoff]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pollKick 用于手动查询返回仍活跃后重武装递归轮询
   useEffect(() => {
     if (!daemonConnected || !previewActive || pollHalted) {
       clearScheduledPoll();
@@ -208,6 +210,7 @@ export function useTargetPreviewSession({
     previewActive,
     previewSessionId,
     pollHalted,
+    pollKick,
     mountedRef,
     clearScheduledPoll,
     abortActivePoll,
@@ -245,27 +248,46 @@ export function useTargetPreviewSession({
   );
 
   const handleQueryPreview = useCallback(async () => {
-    resetPollBackoff();
     clearScheduledPoll();
     abortActivePoll();
     const seq = ++previewSeqRef.current;
     const manualSeq = ++manualQuerySeqRef.current;
+    const wasHalted = pollHaltedRef.current;
     manualInFlightRef.current = true;
     setQueryingPreview(true);
     try {
       const pv = await api.getTargetPreviewStatus(previewSessionIdRef.current);
       if (!mountedRef.current || seq !== previewSeqRef.current) return;
+      resetPollBackoff();
       onPreviewUpdateRef.current(pv);
+      // 仅在手动查询成功且预览仍处于活跃/待定态时重武装递归轮询
+      if (pv.active || pv.pending) {
+        setPollKick((n) => n + 1);
+      }
     } catch (err) {
       if (!mountedRef.current || seq !== previewSeqRef.current) return;
+      const msg = extractErrorMessage(err);
       toastRef.current({
-        title: extractErrorMessage(err),
+        title: msg,
         tone: 'danger',
         copyText: buildErrorCopyText(err, 'targets.preview.query'),
         copyLabel: tRef.current('common.copy_details', 'Copy details'),
         copiedLabel: tRef.current('common.copied', 'Copied'),
         copyFailedLabel: tRef.current('common.copy_failed', 'Copy failed'),
       });
+      if (wasHalted) {
+        // 止损态手动重试仍失败时保持 pollHalted = true，避免后台重新连发失败轮询
+        setPollError(msg);
+      } else {
+        consecutiveFailuresRef.current += 1;
+        if (consecutiveFailuresRef.current >= MAX_CONSECUTIVE_PREVIEW_POLL_FAILURES) {
+          pollHaltedRef.current = true;
+          setPollHalted(true);
+          setPollError(msg);
+        } else {
+          setPollKick((n) => n + 1);
+        }
+      }
     } finally {
       if (manualSeq === manualQuerySeqRef.current) {
         manualInFlightRef.current = false;

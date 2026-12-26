@@ -1387,4 +1387,281 @@ describe('DisplaysPage', () => {
     expect(screen.getByTestId('probe-wb-connected').textContent).toBe('false');
     expect(screen.getByTestId('probe-wb-revision').textContent).not.toBe('99');
   });
+
+  it('keeps batch onboard default name when editing only Display ID, falls back empty cand.name to backend_id on quick-bind, and clears dirty state when reverted', async () => {
+    const initial = makeProbedState({
+      can_bind: true,
+      candidates: [
+        {
+          backend_id: 'b-new',
+          name: 'New Monitor',
+          identity: { path: 'p-new' },
+          claimed: false,
+        },
+        {
+          backend_id: 'b-empty-name',
+          name: '',
+          identity: { path: 'p-empty' },
+          claimed: false,
+        },
+      ],
+    });
+    const batchBodies: Array<{
+      bindings: Array<{ display_id: string; name?: string; backend_id: string }>;
+    }> = [];
+    const quickBindBodies: Array<{ backend_id: string; name?: string }> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(initial);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST') return jsonResponse(initial);
+      if (url === '/api/v1/displays/bind-batch' && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as {
+          bindings: Array<{ display_id: string; name?: string; backend_id: string }>;
+        };
+        batchBodies.push(body);
+        return jsonResponse({ ...initial, generation: 'gen-11' });
+      }
+      if (url === '/api/v1/displays/quick-bind' && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as { backend_id: string; name?: string };
+        quickBindBodies.push(body);
+        return jsonResponse({
+          ...initial,
+          generation: 'gen-12',
+          displays: [
+            ...initial.displays,
+            {
+              id: 'disp-empty',
+              name: body.name ?? body.backend_id,
+              identity: { path: 'p-empty' },
+              match_status: 'matched',
+              mapped_targets: [],
+              calibrations: [],
+            },
+          ],
+          candidates: initial.candidates.map((c) =>
+            c.backend_id === body.backend_id ? { ...c, claimed: true } : c,
+          ),
+        });
+      }
+      if (url === '/api/v1/workbench') return jsonResponse(makeBootstrap().workbench);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <NavAndWorkbenchProbe />
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('toggle-batch-onboard')).toBeTruthy();
+    });
+
+    // ③ 改名后改回默认名并清空 ID，切页不应触发 unsaved-draft-guard-modal
+    fireEvent.click(screen.getByTestId('toggle-batch-onboard'));
+    const batchPanel = screen.getByTestId('batch-onboard-panel');
+    const batchNameInput = within(batchPanel).getByLabelText(
+      '显示器名称 b-new',
+    ) as HTMLInputElement;
+    const batchIdInput = within(batchPanel).getByLabelText('Display ID b-new') as HTMLInputElement;
+    expect(batchNameInput.value).toBe('New Monitor');
+    fireEvent.change(batchNameInput, { target: { value: 'Temp Name' } });
+    fireEvent.change(batchNameInput, { target: { value: 'New Monitor' } });
+    fireEvent.change(batchIdInput, { target: { value: '' } });
+    fireEvent.click(screen.getByTestId('probe-nav-workbench'));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('unsaved-draft-guard-modal')).toBeNull();
+
+    // ① 仅填 Display ID 不改名直接提交批量绑定（另一台空名候选默认回退 backend_id）
+    fireEvent.change(batchIdInput, { target: { value: 'disp-c' } });
+    expect(batchNameInput.value).toBe('New Monitor');
+    fireEvent.change(within(batchPanel).getByLabelText('Display ID b-empty-name'), {
+      target: { value: 'disp-d' },
+    });
+    fireEvent.click(within(batchPanel).getByRole('button', { name: 'Bind All Listed' }));
+
+    await waitFor(() => {
+      expect(batchBodies).toHaveLength(1);
+    });
+    expect(batchBodies[0].bindings).toEqual([
+      { display_id: 'disp-c', name: 'New Monitor', backend_id: 'b-new' },
+      { display_id: 'disp-d', name: 'b-empty-name', backend_id: 'b-empty-name' },
+    ]);
+
+    // ② cand.name === "" 侧栏一键纳管回退 backend_id 成功
+    const emptyCandCard = document.querySelector(
+      '[data-candidate-item="b-empty-name"]',
+    ) as HTMLElement;
+    fireEvent.click(within(emptyCandCard).getByRole('button', { name: '一键纳管' }));
+    await waitFor(() => {
+      expect(quickBindBodies).toEqual([
+        { backend_id: 'b-empty-name', name: 'b-empty-name', generation: 'gen-11' },
+      ]);
+    });
+  });
+
+  it('syncs local mutations into synced.draft while dirty and advances generation on Keep draft to avoid 409 deadlock', async () => {
+    const listeners = new Map<string, Set<(ev: { name: string; data: unknown }) => void>>();
+    window.wails = {
+      Events: {
+        On: <T = unknown>(event: string, cb: (ev: { name: string; data: T }) => void) => {
+          const set = listeners.get(event) ?? new Set();
+          const wrapped = cb as (ev: { name: string; data: unknown }) => void;
+          set.add(wrapped);
+          listeners.set(event, set);
+          return () => {
+            set.delete(wrapped);
+          };
+        },
+      },
+    };
+    const emitResync = () => {
+      for (const cb of Array.from(listeners.get('settings:history') ?? [])) {
+        cb({ name: 'settings:history', data: { action: 'resync', revision: 99 } });
+      }
+    };
+
+    let serverState = makeProbedState({
+      generation: 'gen-10',
+      can_scan: true,
+      can_bind: true,
+    });
+    const scannedState = makeProbedState({
+      generation: 'gen-11',
+      can_scan: true,
+      can_bind: true,
+      candidates: [
+        {
+          backend_id: 'fresh-cand',
+          name: 'Fresh Monitor',
+          identity: { path: 'p-fresh' },
+          claimed: false,
+        },
+      ],
+    });
+    const bindBatchBodies: Array<{ generation?: string; bindings: unknown[] }> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && method === 'GET') return jsonResponse(serverState);
+      if (url === '/api/v1/displays/probe-all' && method === 'POST')
+        return jsonResponse(serverState);
+      if (url === '/api/v1/displays/scan' && method === 'POST') {
+        serverState = scannedState;
+        return jsonResponse(scannedState);
+      }
+      if (url === '/api/v1/displays/bind-batch' && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as {
+          generation?: string;
+          bindings: Array<{ display_id: string; name?: string; backend_id: string }>;
+        };
+        bindBatchBodies.push(body);
+        if (body.generation !== serverState.generation) {
+          return jsonResponse(
+            { code: 'invalid_request', field: 'generation', message: 'Stale generation' },
+            409,
+          );
+        }
+        serverState = {
+          ...serverState,
+          generation: 'gen-13',
+          displays: [
+            ...serverState.displays,
+            {
+              id: body.bindings[0].display_id,
+              name: body.bindings[0].name ?? 'Fresh Monitor',
+              identity: { path: 'p-fresh' },
+              match_status: 'matched',
+              mapped_targets: [],
+              calibrations: [],
+            },
+          ],
+          candidates: serverState.candidates.map((c) => ({ ...c, claimed: true })),
+        };
+        return jsonResponse(serverState);
+      }
+      if (url === '/api/v1/workbench') return jsonResponse(makeBootstrap().workbench);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('add-port-form')).toBeTruthy();
+    });
+
+    // ① portName 脏态点击扫描返回新候选：立即渲染、不弹 remote-update-banner 且 portName 仍在
+    const portNameInput = document.getElementById('port-name-input') as HTMLInputElement;
+    fireEvent.change(portNameInput, { target: { value: 'Draft Port' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Scan Displays' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Fresh Monitor')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+    expect(portNameInput.value).toBe('Draft Port');
+
+    // ② 候选草稿脏态遇后台升代弹出横幅，点 Keep draft 后携带新 generation 一次成功且自定义名称/ID 未丢
+    fireEvent.click(screen.getByText('Fresh Monitor'));
+    const bindPanel = screen.getByTestId('candidate-bind-panel');
+    const nameInput = within(bindPanel).getByLabelText('显示器名称') as HTMLInputElement;
+    const idInput = within(bindPanel).getByLabelText('Display ID (optional)') as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: 'Custom Desk Screen' } });
+    fireEvent.change(idInput, { target: { value: 'disp-custom' } });
+
+    serverState = {
+      ...serverState,
+      generation: 'gen-12',
+      input_schemes: [
+        ...serverState.input_schemes,
+        { id: 'in-remote-2', protocol: 'vcp', vcp_code: 0x60, value: 18 },
+      ],
+    };
+    await act(async () => {
+      emitResync();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
+    });
+
+    fireEvent.click(
+      within(screen.getByTestId('remote-update-banner')).getByRole('button', {
+        name: 'Keep draft',
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+    });
+    expect(nameInput.value).toBe('Custom Desk Screen');
+    expect(idInput.value).toBe('disp-custom');
+
+    fireEvent.click(within(bindPanel).getByRole('button', { name: '一键纳管' }));
+    await waitFor(() => {
+      expect(bindBatchBodies).toEqual([
+        {
+          confirmed: true,
+          generation: 'gen-12',
+          bindings: [
+            { display_id: 'disp-custom', name: 'Custom Desk Screen', backend_id: 'fresh-cand' },
+          ],
+        },
+      ]);
+      expect(screen.getByRole('heading', { level: 2, name: 'Custom Desk Screen' })).toBeTruthy();
+    });
+
+    window.wails = undefined;
+  });
 });

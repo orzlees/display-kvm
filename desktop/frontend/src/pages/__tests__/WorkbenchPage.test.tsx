@@ -697,16 +697,49 @@ describe('WorkbenchPage', () => {
     });
     expect(briSlider.value).toBe('50');
 
-    // ① 拖亮度至 80 挂 180ms 防抖 → 点击「重新读取」挂起 GET → 防抖触发 PUT 中止 GET 并从缓存恢复非 loading
+    // ① 拖亮度至 80 挂 180ms 防抖 → 点击「重新读取」挂起 GET：pending 防抖应被清理（不发 PUT 80 中止手动重读）
+    let resolveHangingGet: ((res: Response) => void) | null = null;
+    const origFetchImpl = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (
+        url.includes('/vcp?') &&
+        (!init?.method || init.method === 'GET') &&
+        getPhase === 'hang'
+      ) {
+        return new Promise<Response>((resolve, reject) => {
+          resolveHangingGet = resolve;
+          init?.signal?.addEventListener('abort', () => {
+            rereadAborted = true;
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      return origFetchImpl(input, init);
+    }) as typeof fetch;
+
     fireEvent.change(briSlider, { target: { value: '80' } });
     getPhase = 'hang';
     fireEvent.click(screen.getByRole('button', { name: '重新读取' }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 220));
+    });
+    expect(rereadAborted).toBe(false);
+    expect(putBodies).toHaveLength(0);
+
+    // 挂起 GET 返回硬件值后恢复正常渲染，且亮度为 50（未被已取消的防抖写覆盖）
+    getPhase = 'initial';
+    await act(async () => {
+      resolveHangingGet?.(
+        jsonResponse({
+          display_id: 'disp-r',
+          result: { code: 0x10, value: 50, observation: { value: 50, max_value: 100 } },
+        }),
+      );
+    });
     await waitFor(() => {
-      expect(rereadAborted).toBe(true);
-      expect(putBodies).toContainEqual({ code: 0x10, value: 80 });
       expect(document.querySelectorAll('input[type="range"]').length).toBe(3);
     });
-    // 亮度写失败后必须回滚到 50，且重读按钮恢复可用
     expect(document.querySelectorAll<HTMLInputElement>('input[type="range"]')[0].value).toBe('50');
     expect((screen.getByRole('button', { name: '重新读取' }) as HTMLButtonElement).disabled).toBe(
       false,
@@ -785,6 +818,7 @@ describe('WorkbenchPage', () => {
     const countdown = screen.getByTestId('preview-countdown');
     expect(countdown.getAttribute('role')).toBe('status');
     expect(countdown.getAttribute('aria-live')).toBe('polite');
+    expect(countdown.querySelector('[aria-hidden="true"]')?.textContent).toContain('remaining');
 
     act(() => {
       vi.advanceTimersByTime(600);

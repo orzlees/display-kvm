@@ -138,7 +138,11 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
         setState((prev) => {
           if (prev.loading) return prev;
           const nextView = updater(prev);
-          if (!nextView.loading && capturedEpoch === vcpCacheEpoch) {
+          if (
+            !nextView.loading &&
+            capturedEpoch === vcpCacheEpoch &&
+            vcpClientCache.has(targetDisplayId)
+          ) {
             vcpClientCache.set(targetDisplayId, nextView);
           }
           return nextView;
@@ -298,6 +302,28 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
   }, [flushTimers]);
 
   const readSerial = useCallback(async (targetDisplayId: DisplayID, force: boolean) => {
+    if (force) {
+      // 强制重读前取消当前显示器待发防抖定时器，避免到期写请求中止手动重读；并回退仅停留在乐观态的缓存值
+      const q = getWriteQueue(targetDisplayId);
+      for (const [timerKey, entry] of Array.from(timersRef.current.entries())) {
+        if (entry.displayId !== targetDisplayId) continue;
+        window.clearTimeout(entry.timer);
+        timersRef.current.delete(timerKey);
+        const cached = vcpClientCache.get(targetDisplayId);
+        const rollbackVal = q.confirmed[entry.key];
+        if (
+          cached &&
+          !cached.loading &&
+          !q.pending.has(entry.key) &&
+          typeof rollbackVal === 'number'
+        ) {
+          vcpClientCache.set(targetDisplayId, {
+            ...cached,
+            [entry.key]: { ...cached[entry.key], value: rollbackVal },
+          });
+        }
+      }
+    }
     // 自动与手动重读共用 readAbortRef 单飞取消
     readAbortRef.current?.abort();
     const controller = new AbortController();

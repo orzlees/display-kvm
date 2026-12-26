@@ -9,6 +9,7 @@ import type {
 } from '../../types/api';
 import {
   ddcBadgeInfo,
+  defaultCandidateName,
   getDisplayCandidatePlans,
   getDisplayCurrentBackendId,
   isDisplayOnline,
@@ -30,7 +31,7 @@ export interface DisplaySidebarProps {
   rebindingDisplayId: DisplayID | null;
   sidebarSwapDisplayId: DisplayID | null;
   batchPanelOpen: boolean;
-  batchDrafts: Record<string, { displayId: string; name: string }>;
+  batchDrafts: Record<string, { displayId?: string; name?: string }>;
   batchError: string;
   onSelect: (next: SelectionKind) => void;
   onQuickBind: (candidate: DisplayCandidateView) => void;
@@ -73,7 +74,7 @@ export function DisplaySidebar({
       return {
         backend_id: cand.backend_id,
         display_id: draft?.displayId ?? '',
-        name: draft?.name ?? cand.name ?? '',
+        name: draft?.name ?? defaultCandidateName(cand),
       };
     });
     onBatchOnboard(items);
@@ -179,7 +180,7 @@ export function DisplaySidebar({
                               className="flex items-center justify-between gap-2 text-[11.5px]"
                             >
                               <span className="min-w-0 flex-1 truncate font-mono text-[var(--text-secondary)]">
-                                {candidate.name || candidate.backend_id}
+                                {defaultCandidateName(candidate)}
                                 {ownerId ? ` (${ownerId})` : ''}
                               </span>
                               <Button
@@ -262,8 +263,8 @@ export function DisplaySidebar({
                         type="text"
                         aria-label={`${t('devices.display_name', '显示器名称')} ${cand.backend_id}`}
                         className="dk-input text-[12px]"
-                        placeholder={cand.name || cand.backend_id}
-                        value={draft?.name ?? cand.name ?? ''}
+                        placeholder={defaultCandidateName(cand)}
+                        value={draft?.name ?? defaultCandidateName(cand)}
                         onChange={(ev) =>
                           onBatchDraftChange(cand.backend_id, { name: ev.target.value })
                         }
@@ -318,7 +319,7 @@ export function DisplaySidebar({
                     className="w-full text-left cursor-pointer"
                   >
                     <div className="text-[13px] font-medium text-[var(--text-primary)] truncate">
-                      {cand.name || cand.backend_id}
+                      {defaultCandidateName(cand)}
                     </div>
                     <div className="text-[11px] font-mono text-[var(--text-tertiary)] truncate mt-0.5">
                       {[cand.identity.manufacturer, cand.identity.serial, cand.backend_id]

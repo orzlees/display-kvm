@@ -62,6 +62,15 @@ export function isValidDisplayId(value: string): boolean {
   return VALID_DISPLAY_ID_RE.test(value);
 }
 
+/**
+ * 统一解析候选显示器的默认显示名，兼容后端返回空串 name: "" 时回退至 backend_id。
+ */
+export function defaultCandidateName(
+  candidate: Pick<DisplayCandidateView, 'name' | 'backend_id'>,
+): string {
+  return candidate.name.trim() || candidate.backend_id;
+}
+
 export function normalizeTestInputFeedback(
   resp: DisplayTestInputResponse,
   fallbackMessage: string,

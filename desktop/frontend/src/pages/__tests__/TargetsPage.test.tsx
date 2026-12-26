@@ -1163,4 +1163,231 @@ describe('TargetsPage', () => {
       '请先保存草稿后再预览',
     );
   });
+
+  it('pins save generation to editBase.generation until Keep draft is clicked after background resync', async () => {
+    const wails = installFakeWailsEvents();
+    let serverState = makeTargetsState({ generation: 'gen-20' });
+    const saveGenerations: Array<string | undefined> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/targets') return jsonResponse(serverState);
+      if (url === '/api/v1/targets/save' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as {
+          generation?: string;
+          targets: TargetsStateResponse['targets'];
+          groups: TargetsStateResponse['groups'];
+        };
+        saveGenerations.push(body.generation);
+        if (body.generation !== serverState.generation) {
+          return jsonResponse(
+            { code: 'invalid_request', field: 'generation', message: 'generation mismatch' },
+            409,
+          );
+        }
+        serverState = {
+          ...serverState,
+          generation: 'gen-22',
+          targets: body.targets,
+          groups: body.groups,
+        };
+        return jsonResponse(serverState);
+      }
+      if (url === '/api/v1/workbench') return jsonResponse(makeWorkbench());
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="targets">
+        <TargetsPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('targets-matrix')).toBeTruthy();
+    });
+
+    const nameInput = screen.getByLabelText('Target Name tgt-1') as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: 'MacBook Edited' } });
+
+    serverState = makeTargetsState({
+      generation: 'gen-21',
+      targets: [
+        ...serverState.targets,
+        {
+          id: 'tgt-3',
+          name: 'Remote Added',
+          inputs: [{ display_id: 'disp-1', scheme_id: 'dp-15' }],
+        },
+      ],
+    });
+    await act(async () => {
+      wails.emit('settings:history', { action: 'resync', revision: 200 });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
+    });
+
+    // ① 未点 Keep draft 直接保存：必须携带原基线 gen-20 被 409 拦截
+    fireEvent.click(
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+    );
+    await waitFor(() => {
+      expect(saveGenerations).toEqual(['gen-20']);
+    });
+    expect(screen.getByTestId('draft-save-bar')).toBeTruthy();
+
+    // ② 点 Keep draft 推进 editBase.generation 至 gen-21 后再保存：成功
+    fireEvent.click(
+      within(screen.getByTestId('remote-update-banner')).getByRole('button', {
+        name: 'Keep draft',
+      }),
+    );
+    fireEvent.click(
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+    );
+    await waitFor(() => {
+      expect(saveGenerations).toEqual(['gen-20', 'gen-21']);
+      expect(screen.queryByTestId('draft-save-bar')).toBeNull();
+    });
+
+    wails.uninstall();
+  });
+
+  it('re-arms polling after manual query during active preview and keeps pollHalted on failed retry', async () => {
+    const activeState = makeTargetsState({
+      preview: {
+        session_id: 'pv-kick',
+        active: true,
+        unknown: false,
+        pending: false,
+        status: {
+          state: 'running',
+          phase: 'holding',
+          target_id: 'tgt-1',
+          started_at: '2026-12-26T00:00:00Z',
+          hold_until: '2026-12-26T00:00:05Z',
+          displays: [],
+        },
+      },
+    });
+    let pollCallCount = 0;
+    let statusMode: 'restoring' | 'done' | 'fail' = 'restoring';
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return Promise.resolve(jsonResponse(makeBootstrap()));
+      if (url === '/api/v1/targets') return Promise.resolve(jsonResponse(activeState));
+      if (url.startsWith('/api/v1/targets/preview/status')) {
+        pollCallCount += 1;
+        if (statusMode === 'fail') {
+          return Promise.resolve(jsonResponse({ message: 'poll down' }, 500));
+        }
+        if (statusMode === 'restoring') {
+          return Promise.resolve(
+            jsonResponse({
+              ...activeState.preview,
+              active: true,
+              status: {
+                state: 'running',
+                phase: 'restoring',
+                target_id: 'tgt-1',
+                started_at: '2026-12-26T00:00:00Z',
+                hold_until: '2026-12-26T00:00:05Z',
+                displays: [],
+              },
+            } satisfies TargetPreviewView),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            ...activeState.preview,
+            active: false,
+            status: {
+              state: 'completed',
+              phase: 'finished',
+              target_id: 'tgt-1',
+              started_at: '2026-12-26T00:00:00Z',
+              displays: [
+                {
+                  display_id: 'disp-1',
+                  original_input: 15,
+                  target_input: 17,
+                  observed_input: 15,
+                  switch_status: 'verified',
+                  restore_status: 'restored',
+                },
+              ],
+            },
+          } satisfies TargetPreviewView),
+        );
+      }
+      return Promise.resolve(jsonResponse({}));
+    }) as typeof fetch;
+
+    vi.useFakeTimers();
+
+    render(
+      <AppProvider initialPage="targets">
+        <TargetsPage />
+      </AppProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(screen.getByTestId('targets-preview-card')).toBeTruthy();
+
+    // ① holding 态点 Query Status 返回仍活跃（restoring），推进 600ms 自动轮询继续并收敛
+    const queryBtn = within(screen.getByTestId('targets-preview-card')).getByRole('button', {
+      name: /query/i,
+    });
+    await act(async () => {
+      fireEvent.click(queryBtn);
+      await Promise.resolve();
+    });
+    const afterManualCount = pollCallCount;
+    expect(afterManualCount).toBe(1);
+
+    statusMode = 'done';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600);
+    });
+    expect(pollCallCount).toBe(afterManualCount + 1);
+    expect(screen.getByText('restored')).toBeTruthy();
+
+    // 单独渲染一轮验证 ② pollHalted === true 点 Retry 返回 500，推进 2000ms 仅发出本次 1 次请求
+    cleanup();
+    pollCallCount = 0;
+    statusMode = 'fail';
+    render(
+      <AppProvider initialPage="targets">
+        <TargetsPage />
+      </AppProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(screen.getByTestId('preview-poll-halted-banner')).toBeTruthy();
+    const beforeRetryCount = pollCallCount;
+
+    const retryBtn = within(screen.getByTestId('preview-poll-halted-banner')).getByRole('button', {
+      name: 'Retry',
+    });
+    await act(async () => {
+      fireEvent.click(retryBtn);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pollCallCount).toBe(beforeRetryCount + 1);
+    expect(screen.getByTestId('preview-poll-halted-banner')).toBeTruthy();
+  });
 });

@@ -200,7 +200,10 @@ export function TargetsPreviewCard({
             <span className="text-[var(--text-secondary)]">
               {phaseLabel || t('targets.ui.preview_running', 'Preview in progress…')}
             </span>
-            <span className="font-mono font-medium text-[var(--accent)] tabular-nums">
+            <span
+              className="font-mono font-medium text-[var(--accent)] tabular-nums"
+              aria-hidden="true"
+            >
               {remainingSec > 0
                 ? t(
                     'targets.ui.preview_remaining',

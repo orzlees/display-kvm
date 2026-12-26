@@ -27,6 +27,7 @@ import { DisplaySidebar } from './displays/DisplaySidebar';
 import {
   type DetailTab,
   ddcBadgeInfo,
+  defaultCandidateName,
   resolveDisplayDiag,
   schemeReadableTitle,
 } from './displays/helpers';
@@ -285,10 +286,7 @@ export function DisplaysPage() {
                 setBatchError('');
                 setBatchDrafts((prev) => ({
                   ...prev,
-                  [backendId]: {
-                    displayId: patch.displayId ?? prev[backendId]?.displayId ?? '',
-                    name: patch.name ?? prev[backendId]?.name ?? '',
-                  },
+                  [backendId]: { ...prev[backendId], ...patch },
                 }));
               }}
               onBatchOnboard={(items) => void handleBatchOnboard(items)}
@@ -369,8 +367,7 @@ export function DisplaysPage() {
                   candidate={selectedCandidate}
                   draftName={
                     candidateNameDrafts[selectedCandidate.backend_id] ??
-                    selectedCandidate.name ??
-                    selectedCandidate.backend_id
+                    defaultCandidateName(selectedCandidate)
                   }
                   draftDisplayId={candidateIdDrafts[selectedCandidate.backend_id] ?? ''}
                   canBind={canBind}
