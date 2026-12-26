@@ -6,8 +6,11 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "typecheck": "tsc --noEmit",
-    "lint": "biome check .",
+    "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.json --noEmit",
+    "lint": "biome check . && npm run guard:frontend -- --skip-artifacts",
+    "licenses:export": "node scripts/export-frontend-licenses.mjs",
+    "guard:frontend": "node scripts/check-frontend-guards.mjs",
+    "test:scripts": "node scripts/export-frontend-licenses.mjs --selftest && node scripts/check-frontend-guards.mjs --selftest",
     "format": "biome format --write .",
     "format:check": "biome format .",
     "test": "vitest"

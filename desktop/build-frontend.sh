@@ -12,6 +12,8 @@ repo_root=$(CDPATH='' cd "$desktop_root/.." && pwd -P)
 frontend_dir="$repo_root/desktop/frontend"
 dist_dir="$repo_root/desktop/uiassets/dist"
 dist_index="$dist_dir/index.html"
+licenses_dir="$repo_root/desktop/uiassets/dist-licenses"
+licenses_manifest="$licenses_dir/frontend-licenses.json"
 
 skip_install=0
 while [ "$#" -gt 0 ]; do
@@ -41,13 +43,22 @@ else
   [ -d "$frontend_dir/node_modules" ] || die "使用 --skip-install 前需先安装依赖：$frontend_dir/node_modules 不存在"
 fi
 
-npm --prefix "$frontend_dir" run build
+if [ -L "$repo_root/desktop" ] || [ -L "$repo_root/desktop/uiassets" ] || [ -L "$dist_dir" ] || [ -L "$licenses_dir" ]; then
+  die "前端构建输出路径包含符号链接"
+fi
 
-if [ -L "$dist_dir" ] || [ -L "$dist_index" ]; then
+npm --prefix "$frontend_dir" run build
+node "$frontend_dir/scripts/export-frontend-licenses.mjs" --frontend-dir "$frontend_dir" --out-dir "$licenses_dir"
+node "$frontend_dir/scripts/check-frontend-guards.mjs" --src-dir "$frontend_dir/src" --dist-dir "$dist_dir" --licenses-dir "$licenses_dir"
+
+if [ -L "$dist_dir" ] || [ -L "$dist_index" ] || [ -L "$licenses_dir" ] || [ -L "$licenses_manifest" ]; then
   die "前端构建产物路径包含符号链接：$dist_index"
 fi
 if [ ! -f "$dist_index" ] || [ ! -s "$dist_index" ]; then
   die "前端构建未生成有效的 desktop/uiassets/dist/index.html"
 fi
+if [ ! -f "$licenses_manifest" ] || [ ! -s "$licenses_manifest" ]; then
+  die "前端构建未生成有效的 desktop/uiassets/dist-licenses/frontend-licenses.json"
+fi
 
-printf '前端构建产物已就绪：%s\n' "$dist_index"
+printf '前端构建产物已就绪：%s\n前端许可清单已就绪：%s\n' "$dist_index" "$licenses_manifest"
