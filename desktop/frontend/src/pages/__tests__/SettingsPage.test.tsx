@@ -215,6 +215,13 @@ describe('validateOptionalAbsolutePath (cross-platform matrix)', () => {
       validateOptionalAbsolutePath('/var/log/displaykvm', { platform: 'linux', kind: 'dir', t }),
     ).toBeUndefined();
     expect(
+      validateOptionalAbsolutePath('/run/user/1000/doc/abc/ddcutil', {
+        platform: 'linux',
+        kind: 'exe',
+        t,
+      }),
+    ).toBeUndefined();
+    expect(
       validateOptionalAbsolutePath('   ', { platform: 'darwin', kind: 'exe', t }),
     ).toBeUndefined();
 
@@ -270,6 +277,13 @@ describe('validateOptionalAbsolutePath (cross-platform matrix)', () => {
     ).toBeUndefined();
     expect(
       validateOptionalAbsolutePath('\\\\fileserver\\logs\\displaykvm', {
+        platform: 'windows',
+        kind: 'dir',
+        t,
+      }),
+    ).toBeUndefined();
+    expect(
+      validateOptionalAbsolutePath('\\\\server\\share\\logs', {
         platform: 'windows',
         kind: 'dir',
         t,
@@ -939,6 +953,27 @@ describe('SettingsPage', () => {
       expect(stepsInput.value).toBe('6');
       expect(screen.queryByTestId('remote-update-banner')).toBeNull();
     });
+
+    // enabled: false (max_steps: 0) 渲染 disabled_hint 文案
+    cleanup();
+    historyState = makeHistoryResponse({
+      revision: 7,
+      enabled: false,
+      max_steps: 0,
+      can_undo: false,
+      items: [],
+    });
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+      </AppProvider>,
+    );
+    await waitFor(() => {
+      expect((document.getElementById('history-max-steps-input') as HTMLInputElement).value).toBe(
+        '0',
+      );
+      expect(screen.getByText(EN_MESSAGES['settings.history.disabled_hint'])).toBeTruthy();
+    });
   });
 
   it('serializes Cmd+S across dirty partitions advancing latestRevisionRef and retains k..n drafts on step-k failure', async () => {
@@ -1606,6 +1641,7 @@ describe('SettingsPage', () => {
     cleanup();
 
     let linuxPutPayload: Record<string, unknown> | null = null;
+    const linuxPickCalls: string[] = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method || 'GET';
@@ -1628,6 +1664,17 @@ describe('SettingsPage', () => {
             },
           }),
         );
+      }
+      if (url === '/api/v1/settings/runtime/pick-tool' && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as { field: string };
+        linuxPickCalls.push(body.field);
+        const pickedPath =
+          body.field === 'busctl_path' ? '/usr/local/bin/busctl' : '/usr/local/bin/udevadm';
+        return jsonResponse({
+          field: body.field,
+          path: pickedPath,
+          canceled: false,
+        });
       }
       if (url === '/api/v1/settings/runtime' && method === 'PUT') {
         linuxPutPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -1664,6 +1711,20 @@ describe('SettingsPage', () => {
     const busctlInput = screen.getByLabelText(
       EN_MESSAGES['settings.ui.busctl_path'],
     ) as HTMLInputElement;
+    const udevadmInput = screen.getByLabelText(
+      EN_MESSAGES['settings.ui.udevadm_path'],
+    ) as HTMLInputElement;
+
+    fireEvent.click(screen.getByTestId('pick-runtime-busctl_path'));
+    await waitFor(() => {
+      expect(busctlInput.value).toBe('/usr/local/bin/busctl');
+    });
+    fireEvent.click(screen.getByTestId('pick-runtime-udevadm_path'));
+    await waitFor(() => {
+      expect(udevadmInput.value).toBe('/usr/local/bin/udevadm');
+      expect(linuxPickCalls).toEqual(['busctl_path', 'udevadm_path']);
+    });
+
     fireEvent.change(busctlInput, { target: { value: 'relative/busctl' } });
     expect(busctlInput.getAttribute('aria-invalid')).toBe('true');
     expect(busctlInput.getAttribute('aria-describedby')).toBe('runtime-busctl-path-error');
@@ -1676,7 +1737,7 @@ describe('SettingsPage', () => {
         revision: 9,
         tool_path: '/usr/bin/ddcutil',
         busctl_path: '/bin/busctl',
-        udevadm_path: '/usr/bin/udevadm',
+        udevadm_path: '/usr/local/bin/udevadm',
       });
       expect(screen.getByText(EN_MESSAGES['settings.ui.runtime_saved'])).toBeTruthy();
     });

@@ -11,11 +11,6 @@ const PAGE_STEP = 100;
 
 type OutcomeFilter = 'all' | 'success' | 'warning' | 'danger';
 
-function cmpStr(a: string, b: string): number {
-  if (a === b) return 0;
-  return a < b ? -1 : 1;
-}
-
 function outcomeTone(record: AutomationRecord): BadgeTone {
   if (record.error) return 'danger';
   switch (record.decision.reason) {
@@ -136,10 +131,8 @@ export function RecordsTab({
       const bNaN = Number.isNaN(tb);
       if (aNaN !== bNaN) return aNaN ? 1 : -1;
       if (!aNaN && tb !== ta) return tb - ta;
-      if (b.order !== a.order) return b.order - a.order;
-      const ruleCmp = cmpStr(a.rec.decision.rule_id ?? '', b.rec.decision.rule_id ?? '');
-      if (ruleCmp !== 0) return ruleCmp;
-      return cmpStr(a.rec.event?.id ?? '', b.rec.event?.id ?? '');
+      // order 为原始数组索引且唯一，同时间戳时以 b.order - a.order 作为唯一确定性决胜键（最新追加优先）
+      return b.order - a.order;
     });
   }, [records, searchQuery, outcomeFilter, targetMap]);
 

@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import enLocale from '../../../../../i18n/locales/en.json';
 import zhLocale from '../../../../../i18n/locales/zh-CN.json';
 import { formatTimestamp } from '../formatters';
-import { captureKeyboardEvent, resolveMainKey, splitAcceleratorParts } from '../hotkeyFormat';
+import {
+  captureKeyboardEvent,
+  isImeComposingKey,
+  resolveMainKey,
+  splitAcceleratorParts,
+} from '../hotkeyFormat';
 import { buildCleanUsbFilter, normalizeEventAttributes } from '../sharedModels';
 
 const K01_KEYS = [
@@ -214,6 +219,29 @@ describe('timezones.ts static baseline cache', () => {
 });
 
 describe('hotkeyFormat.ts normalization and IME guard', () => {
+  it.each([
+    { label: 'isComposing=true', ev: { key: 'a', isComposing: true, keyCode: 65 }, expected: true },
+    { label: "key==='Process'", ev: { key: 'Process', isComposing: false }, expected: true },
+    {
+      label: 'keyCode===229',
+      ev: { key: 'Enter', isComposing: false, keyCode: 229 },
+      expected: true,
+    },
+    {
+      label: 'normal Escape',
+      ev: { key: 'Escape', isComposing: false, keyCode: 27 },
+      expected: false,
+    },
+    { label: 'normal letter', ev: { key: 'a', isComposing: false, keyCode: 65 }, expected: false },
+    {
+      label: 'normal Enter',
+      ev: { key: 'Enter', isComposing: false, keyCode: 13 },
+      expected: false,
+    },
+  ])('isImeComposingKey handles $label', ({ ev, expected }) => {
+    expect(isImeComposingKey(makeKeyEvent(ev))).toBe(expected);
+  });
+
   it('blocks IME composition events without cancelling or capturing', () => {
     const composing = makeKeyEvent({ key: 'a', code: 'KeyA', metaKey: true, isComposing: true });
     const processKey = makeKeyEvent({ key: 'Process', code: 'KeyA', ctrlKey: true });
