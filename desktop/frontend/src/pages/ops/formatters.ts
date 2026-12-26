@@ -25,20 +25,43 @@ export function formatHexUint16(value?: number): string {
   return `0x${value.toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
+const MAX_DATE_FORMATTER_CACHE = 16;
+const dateFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getDateTimeFormatter(locale?: string): Intl.DateTimeFormat {
+  const key = locale || '__default__';
+  const cached = dateFormatterCache.get(key);
+  if (cached) {
+    // LRU：命中后移到 Map 尾部，避免高频 locale 被淘汰
+    dateFormatterCache.delete(key);
+    dateFormatterCache.set(key, cached);
+    return cached;
+  }
+  const formatter = new Intl.DateTimeFormat(locale || undefined, {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  if (dateFormatterCache.size >= MAX_DATE_FORMATTER_CACHE) {
+    const oldestKey = dateFormatterCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      dateFormatterCache.delete(oldestKey);
+    }
+  }
+  dateFormatterCache.set(key, formatter);
+  return formatter;
+}
+
 export function formatTimestamp(iso?: string, locale?: string): string {
   if (!iso) return '—';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   try {
-    return new Intl.DateTimeFormat(locale || undefined, {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    }).format(date);
+    return getDateTimeFormatter(locale).format(date);
   } catch {
     return iso;
   }

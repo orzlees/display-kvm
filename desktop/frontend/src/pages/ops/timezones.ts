@@ -40,6 +40,42 @@ export function detectLocalTimezone(fallback = 'UTC'): string {
   return fallback && fallback !== 'Local' ? fallback : 'UTC';
 }
 
+let cachedBaseTimezones: string[] | null = null;
+
+function getBaseTimezones(): string[] {
+  if (cachedBaseTimezones !== null) {
+    return cachedBaseTimezones;
+  }
+  const seen = new Set<string>();
+  const base: string[] = [];
+
+  const push = (tz?: string) => {
+    const trimmed = tz?.trim();
+    if (!trimmed || trimmed === 'Local' || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    base.push(trimmed);
+  };
+
+  for (const tz of CURATED_TIMEZONES) {
+    push(tz);
+  }
+
+  // 合并现代浏览器/WebView 内置完整 IANA 时区清单（仅计算并缓存一次）
+  const intlAny = Intl as unknown as { supportedValuesOf?: (key: string) => string[] };
+  if (typeof intlAny.supportedValuesOf === 'function') {
+    try {
+      for (const tz of intlAny.supportedValuesOf('timeZone')) {
+        push(tz);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  cachedBaseTimezones = base;
+  return base;
+}
+
 export function listTimezones(extra: Array<string | undefined> = []): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
@@ -54,20 +90,9 @@ export function listTimezones(extra: Array<string | undefined> = []): string[] {
   for (const tz of extra) {
     push(tz);
   }
-  for (const tz of CURATED_TIMEZONES) {
+  // 始终返回新数组，避免调用方 push/sort 污染静态缓存
+  for (const tz of getBaseTimezones()) {
     push(tz);
-  }
-
-  // 合并现代浏览器/WebView 内置完整 IANA 时区清单
-  const intlAny = Intl as unknown as { supportedValuesOf?: (key: string) => string[] };
-  if (typeof intlAny.supportedValuesOf === 'function') {
-    try {
-      for (const tz of intlAny.supportedValuesOf('timeZone')) {
-        push(tz);
-      }
-    } catch {
-      // ignore
-    }
   }
 
   return result;

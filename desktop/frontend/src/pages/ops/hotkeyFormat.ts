@@ -8,7 +8,22 @@ export interface CapturedHotkeyResult {
   accelerator?: string;
 }
 
-const MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta', 'OS', 'AltGraph']);
+const MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta', 'OS', 'Super', 'AltGraph']);
+
+const CODE_PUNCTUATION_MAP: Record<string, string> = {
+  Backquote: '`',
+  Minus: '-',
+  Equal: '=',
+  NumpadAdd: '=',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+};
 
 const SPECIAL_KEY_MAP: Record<string, string> = {
   ' ': 'Space',
@@ -28,7 +43,11 @@ const SPECIAL_KEY_MAP: Record<string, string> = {
   ArrowRight: 'Right',
 };
 
-function resolveMainKey(ev: KeyboardEvent): string | null {
+export function resolveMainKey(ev: KeyboardEvent): string | null {
+  if (ev.isComposing || ev.key === 'Process') {
+    return null;
+  }
+
   if (SPECIAL_KEY_MAP[ev.key]) {
     return SPECIAL_KEY_MAP[ev.key];
   }
@@ -46,6 +65,13 @@ function resolveMainKey(ev: KeyboardEvent): string | null {
   if (/^F([1-9]|1[0-9]|20)$/i.test(ev.code)) {
     return ev.code.toUpperCase();
   }
+  // 覆盖 macOS Option+标点 产生的变音符，并将 Equal/NumpadAdd 统一折叠为 '=' 对齐后端 hotkeys_parse.go
+  if (CODE_PUNCTUATION_MAP[ev.code]) {
+    return CODE_PUNCTUATION_MAP[ev.code];
+  }
+  if (ev.key === '+') {
+    return '=';
+  }
   if (ev.key.length === 1) {
     const code = ev.key.charCodeAt(0);
     if (code >= 0x21 && code <= 0x7e) {
@@ -56,6 +82,11 @@ function resolveMainKey(ev: KeyboardEvent): string | null {
 }
 
 export function captureKeyboardEvent(ev: KeyboardEvent, platform: string): CapturedHotkeyResult {
+  // 兼容 Batch-10 useHotkeysState.ts 直接读取 captured.kind，返回 modifier_only 静默忽略 IME 组合事件
+  if (ev.isComposing || ev.key === 'Process') {
+    return { kind: 'modifier_only' };
+  }
+
   const hasModifiers = ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey;
 
   if (ev.key === 'Escape' && !hasModifiers) {
