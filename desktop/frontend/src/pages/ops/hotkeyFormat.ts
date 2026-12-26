@@ -43,8 +43,12 @@ const SPECIAL_KEY_MAP: Record<string, string> = {
   ArrowRight: 'Right',
 };
 
+export function isImeComposingKey(ev: KeyboardEvent): boolean {
+  return ev.isComposing || ev.key === 'Process' || ev.keyCode === 229;
+}
+
 export function resolveMainKey(ev: KeyboardEvent): string | null {
-  if (ev.isComposing || ev.key === 'Process') {
+  if (isImeComposingKey(ev)) {
     return null;
   }
 
@@ -83,7 +87,7 @@ export function resolveMainKey(ev: KeyboardEvent): string | null {
 
 export function captureKeyboardEvent(ev: KeyboardEvent, platform: string): CapturedHotkeyResult {
   // 兼容 Batch-10 useHotkeysState.ts 直接读取 captured.kind，返回 modifier_only 静默忽略 IME 组合事件
-  if (ev.isComposing || ev.key === 'Process') {
+  if (isImeComposingKey(ev)) {
     return { kind: 'modifier_only' };
   }
 

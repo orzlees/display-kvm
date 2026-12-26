@@ -11,6 +11,11 @@ const PAGE_STEP = 100;
 
 type OutcomeFilter = 'all' | 'success' | 'warning' | 'danger';
 
+function cmpStr(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
 function outcomeTone(record: AutomationRecord): BadgeTone {
   if (record.error) return 'danger';
   switch (record.decision.reason) {
@@ -97,6 +102,7 @@ export function RecordsTab({
     const q = searchQuery.trim().toLowerCase();
     const keyed = records.map((rec, order) => ({
       rec,
+      order,
       rowKey: `${rec.at}-${rec.event?.id || rec.trigger}-${rec.decision.rule_id || 'none'}-${rec.decision.reason}-${order}`,
     }));
     const matched = keyed.filter(({ rec }) => {
@@ -126,10 +132,14 @@ export function RecordsTab({
     return [...matched].sort((a, b) => {
       const ta = Date.parse(a.rec.at);
       const tb = Date.parse(b.rec.at);
-      if (Number.isNaN(ta) && Number.isNaN(tb)) return 0;
-      if (Number.isNaN(ta)) return 1;
-      if (Number.isNaN(tb)) return -1;
-      return tb - ta;
+      const aNaN = Number.isNaN(ta);
+      const bNaN = Number.isNaN(tb);
+      if (aNaN !== bNaN) return aNaN ? 1 : -1;
+      if (!aNaN && tb !== ta) return tb - ta;
+      if (b.order !== a.order) return b.order - a.order;
+      const ruleCmp = cmpStr(a.rec.decision.rule_id ?? '', b.rec.decision.rule_id ?? '');
+      if (ruleCmp !== 0) return ruleCmp;
+      return cmpStr(a.rec.event?.id ?? '', b.rec.event?.id ?? '');
     });
   }, [records, searchQuery, outcomeFilter, targetMap]);
 

@@ -459,8 +459,12 @@ export function AutomationPage() {
   const hasLoadFailure = !isOffline && !initialLoading && !rulesState && !schedulesState;
   const activeStaleError =
     activeTab === 'schedules'
-      ? schedulesStaleError || (rulesState ? rulesStaleError : '')
-      : rulesStaleError || (schedulesState ? schedulesStaleError : '');
+      ? schedulesState
+        ? schedulesStaleError
+        : ''
+      : rulesState
+        ? rulesStaleError
+        : '';
   const activeRemoteUpdated =
     activeTab === 'schedules'
       ? schedulesRemoteUpdated

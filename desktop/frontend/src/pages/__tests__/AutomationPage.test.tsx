@@ -1686,4 +1686,180 @@ describe('AutomationPage', () => {
     expect(idInput.getAttribute('aria-describedby')).toBe('rule-form-error');
     expect(document.activeElement).toBe(idInput);
   });
+
+  it('orders same-timestamp records deterministically across PAGE_STEP=100 and breaks Simulator ties by code-point target_id + order', async () => {
+    const sameTs = '2026-12-01T10:00:00Z';
+    const tiedRecords: AutomationRecord[] = Array.from({ length: 105 }, (_, i) => ({
+      at: sameTs,
+      trigger: 'event',
+      event: {
+        id: `evt-${String(i).padStart(3, '0')}`,
+        kind: 'usb_added',
+        source: 'iokit',
+        observed_at: sameTs,
+      },
+      decision: {
+        rule_id: `rule-${String(i).padStart(3, '0')}`,
+        reason: 'submitted',
+        request: { target_id: 'target-mac' },
+      },
+    }));
+
+    const tiedDecisions: RuleDecision[] = [
+      {
+        rule_id: 'dup-rule',
+        reason: 'ready',
+        request: { target_id: 'target-z' },
+        display_ids: ['disp-1'],
+      },
+      {
+        rule_id: 'dup-rule',
+        reason: 'ready',
+        request: { target_id: 'target-a' },
+        display_ids: ['disp-1'],
+      },
+      {
+        rule_id: 'dup-rule',
+        reason: 'ready',
+        request: { target_id: 'target-m' },
+        display_ids: ['disp-2'],
+      },
+      {
+        rule_id: 'dup-rule',
+        reason: 'ready',
+        request: { target_id: 'target-a' },
+        display_ids: ['disp-2'],
+      },
+    ];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/rules') return jsonResponse(makeRulesState({ records: tiedRecords }));
+      if (url === '/api/v1/schedules') return jsonResponse(makeSchedulesState());
+      if (url === '/api/v1/rules/preview' && init?.method === 'POST') {
+        return jsonResponse({ generation: 'gen-1', decisions: tiedDecisions });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="automation">
+        <AutomationPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('radio', { name: enMessages['automation.tab.records'] }),
+      ).toBeTruthy();
+    });
+
+    // RecordsTab: 105 条同秒级时间戳，首屏精确为 rule-104..rule-005
+    fireEvent.click(screen.getByRole('radio', { name: enMessages['automation.tab.records'] }));
+    const showMore = await screen.findByTestId('records-show-more');
+    expect(showMore.textContent).toContain('Showing 100 of 105');
+
+    const getRowRuleIds = () =>
+      Array.from(document.querySelectorAll('tbody tr')).map(
+        (tr) => tr.querySelectorAll('td')[2]?.textContent?.split('→')[0]?.trim() ?? '',
+      );
+
+    const expectedAll = Array.from(
+      { length: 105 },
+      (_, idx) => `rule-${String(104 - idx).padStart(3, '0')}`,
+    );
+    expect(getRowRuleIds()).toEqual(expectedAll.slice(0, 100));
+
+    // 点击 records-show-more 后出现 rule-004..rule-000，且完整顺序为 rule-104..rule-000
+    fireEvent.click(showMore);
+    await waitFor(() => {
+      expect(getRowRuleIds()).toEqual(expectedAll);
+    });
+
+    // SimulatorTab: 同 (rule_id, reason) 按 target_id 码点升序，同 target_id 按原始 order 升序
+    fireEvent.click(screen.getByRole('radio', { name: enMessages['automation.tab.simulator'] }));
+    fireEvent.click(screen.getByRole('button', { name: enMessages['automation.run_simulation'] }));
+    await waitFor(() => {
+      expect(screen.getAllByText('dup-rule')).toHaveLength(4);
+    });
+    const simRows = screen
+      .getAllByText('dup-rule')
+      .map((el) => el.parentElement?.textContent ?? '');
+    expect(simRows).toEqual([
+      'dup-ruletarget-a · Left Monitor',
+      'dup-ruletarget-a · Right Monitor',
+      'dup-ruletarget-m · Right Monitor',
+      'dup-ruletarget-z · Left Monitor',
+    ]);
+  });
+
+  it('isolates automation-stale-banner to the active tab domain (rules/records/simulator vs schedules)', async () => {
+    const wails = installFakeWailsEvents();
+    let failRules = false;
+    let failSchedules = false;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/rules') {
+        return failRules
+          ? jsonResponse({ error: 'rules refresh boom' }, 502)
+          : jsonResponse(makeRulesState());
+      }
+      if (url === '/api/v1/schedules') {
+        return failSchedules
+          ? jsonResponse({ error: 'schedules refresh boom' }, 502)
+          : jsonResponse(makeSchedulesState());
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="automation">
+        <AutomationPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('wake-work')).toBeTruthy();
+    });
+
+    // 仅 rules 刷新失败：rules/records/simulator 显示横幅，schedules 隔离不显示
+    failRules = true;
+    await act(async () => {
+      wails.emit('settings:history', { action: 'resync', revision: 50 });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('automation-stale-banner').textContent).toContain(
+        'rules refresh boom',
+      );
+    });
+    fireEvent.click(screen.getByRole('radio', { name: enMessages['automation.tab.schedules'] }));
+    expect(screen.queryByTestId('automation-stale-banner')).toBeNull();
+
+    fireEvent.click(screen.getByRole('radio', { name: enMessages['automation.tab.records'] }));
+    expect(screen.getByTestId('automation-stale-banner').textContent).toContain(
+      'rules refresh boom',
+    );
+    fireEvent.click(screen.getByRole('radio', { name: enMessages['automation.tab.simulator'] }));
+    expect(screen.getByTestId('automation-stale-banner').textContent).toContain(
+      'rules refresh boom',
+    );
+
+    // 仅 schedules 刷新失败：rules/records/simulator 不显示横幅，schedules 显示
+    failRules = false;
+    failSchedules = true;
+    await act(async () => {
+      wails.emit('settings:history', { action: 'resync', revision: 51 });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('automation-stale-banner')).toBeNull();
+    });
+    fireEvent.click(screen.getByRole('radio', { name: enMessages['automation.tab.schedules'] }));
+    expect(screen.getByTestId('automation-stale-banner').textContent).toContain(
+      'schedules refresh boom',
+    );
+    wails.uninstall();
+  });
 });

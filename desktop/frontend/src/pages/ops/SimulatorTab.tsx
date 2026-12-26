@@ -52,6 +52,11 @@ function isValidIsoTimestamp(raw: string): boolean {
   return !Number.isNaN(Date.parse(trimmed));
 }
 
+function cmpStr(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
 function decisionTone(reason: string): BadgeTone {
   switch (reason) {
     case 'ready':
@@ -176,6 +181,7 @@ export function SimulatorTab({ state, isActive = true }: SimulatorTabProps) {
     const q = decisionFilter.trim().toLowerCase();
     const keyed = decisions.map((dec, order) => ({
       dec,
+      order,
       rowKey: `${dec.rule_id || 'rule'}-${dec.event_id || 'ev'}-${dec.reason}-${dec.request?.target_id || ''}-${order}`,
     }));
     const matched = q
@@ -190,10 +196,13 @@ export function SimulatorTab({ state, isActive = true }: SimulatorTabProps) {
       : keyed;
 
     return [...matched].sort((a, b) => {
-      const ra = a.dec.rule_id ?? '';
-      const rb = b.dec.rule_id ?? '';
-      if (ra !== rb) return ra.localeCompare(rb);
-      return (a.dec.reason ?? '').localeCompare(b.dec.reason ?? '');
+      const ruleCmp = cmpStr(a.dec.rule_id ?? '', b.dec.rule_id ?? '');
+      if (ruleCmp !== 0) return ruleCmp;
+      const reasonCmp = cmpStr(a.dec.reason ?? '', b.dec.reason ?? '');
+      if (reasonCmp !== 0) return reasonCmp;
+      const targetCmp = cmpStr(a.dec.request?.target_id ?? '', b.dec.request?.target_id ?? '');
+      if (targetCmp !== 0) return targetCmp;
+      return a.order - b.order;
     });
   }, [decisions, decisionFilter, targetMap]);
 

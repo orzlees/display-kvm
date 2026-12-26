@@ -68,6 +68,7 @@ function makeKeyEvent(init: Partial<KeyboardEvent> & { key: string }): KeyboardE
   return {
     key: init.key,
     code: init.code ?? '',
+    keyCode: init.keyCode ?? 0,
     metaKey: Boolean(init.metaKey),
     ctrlKey: Boolean(init.ctrlKey),
     altKey: Boolean(init.altKey),
@@ -216,11 +217,35 @@ describe('hotkeyFormat.ts normalization and IME guard', () => {
   it('blocks IME composition events without cancelling or capturing', () => {
     const composing = makeKeyEvent({ key: 'a', code: 'KeyA', metaKey: true, isComposing: true });
     const processKey = makeKeyEvent({ key: 'Process', code: 'KeyA', ctrlKey: true });
+    const imeEsc229 = makeKeyEvent({
+      key: 'Escape',
+      code: 'Escape',
+      isComposing: false,
+      keyCode: 229,
+    });
+    const imeMetaA229 = makeKeyEvent({
+      key: 'a',
+      code: 'KeyA',
+      metaKey: true,
+      isComposing: false,
+      keyCode: 229,
+    });
+    const pureEsc = makeKeyEvent({
+      key: 'Escape',
+      code: 'Escape',
+      isComposing: false,
+      keyCode: 27,
+    });
 
     expect(resolveMainKey(composing)).toBeNull();
     expect(resolveMainKey(processKey)).toBeNull();
+    expect(resolveMainKey(imeEsc229)).toBeNull();
+    expect(resolveMainKey(imeMetaA229)).toBeNull();
     expect(captureKeyboardEvent(composing, 'darwin')).toEqual({ kind: 'modifier_only' });
     expect(captureKeyboardEvent(processKey, 'win32')).toEqual({ kind: 'modifier_only' });
+    expect(captureKeyboardEvent(imeEsc229, 'darwin')).toEqual({ kind: 'modifier_only' });
+    expect(captureKeyboardEvent(imeMetaA229, 'darwin')).toEqual({ kind: 'modifier_only' });
+    expect(captureKeyboardEvent(pureEsc, 'darwin')).toEqual({ kind: 'cancel' });
   });
 
   it('normalizes Equal, NumpadAdd, and literal + to =', () => {

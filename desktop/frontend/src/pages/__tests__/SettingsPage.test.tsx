@@ -1681,4 +1681,236 @@ describe('SettingsPage', () => {
       expect(screen.getByText(EN_MESSAGES['settings.ui.runtime_saved'])).toBeTruthy();
     });
   });
+
+  it('covers history-undo-last with latestRevisionRef, reloadBootstrap, and success/500 toasts', async () => {
+    let bootstrapCalls = 0;
+    const undoPayloads: Array<Record<string, unknown>> = [];
+    let undoShouldFail = false;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') {
+        bootstrapCalls += 1;
+        return jsonResponse(makeBootstrap('darwin'));
+      }
+      if (url === '/api/v1/settings' && method === 'GET') {
+        return jsonResponse(makeSettingsResponse({ revision: 5 }));
+      }
+      if (url === '/api/v1/logging' && method === 'GET') {
+        return jsonResponse(makeLoggingResponse({ revision: 5 }));
+      }
+      if (url === '/api/v1/logging' && method === 'PUT') {
+        // 推进共享 latestRevisionRef 至 7（高于 historyState.revision=6）
+        return jsonResponse(
+          makeLoggingResponse({
+            revision: 7,
+            config: {
+              dir: '',
+              level: 'info',
+              max_size_mb: 32,
+              auto_clean: true,
+              retention_days: 14,
+            },
+          }),
+        );
+      }
+      if (url === '/api/v1/settings/history' && method === 'GET') {
+        return jsonResponse(makeHistoryResponse({ revision: 6 }));
+      }
+      if (url === '/api/v1/settings/history/undo' && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        undoPayloads.push(body);
+        if (undoShouldFail) {
+          return jsonResponse({ error: 'undo backend failed' }, 500);
+        }
+        return jsonResponse({
+          revision: 8,
+          changed: true,
+          max_steps: 10,
+          min_steps: 0,
+          max_allowed_steps: 50,
+          enabled: true,
+          can_undo: true,
+          daemon_connected: true,
+          restored_snapshot: {
+            id: 'snap-2',
+            created_at: '2026-12-06T12:30:00Z',
+            source: 'logging',
+            summary: 'Reverted logging change',
+            revision: 'r-2',
+          },
+          items: makeHistoryResponse({ revision: 8 }).items,
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+        <TestToastHost />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('history-undo-last')).toBeTruthy();
+      expect(document.getElementById('logging-max-size')).toBeTruthy();
+    });
+
+    // 保存 logging 将 latestRevisionRef 推至 7，高于 historyState.revision(6)
+    fireEvent.change(document.getElementById('logging-max-size') as HTMLInputElement, {
+      target: { value: '32' },
+    });
+    fireEvent.click(screen.getByTestId('logging-save'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('logging-discard')).toBeNull();
+    });
+
+    const bootstrapBeforeUndo = bootstrapCalls;
+    fireEvent.click(screen.getByTestId('history-undo-last'));
+    await waitFor(() => {
+      expect(undoPayloads).toEqual([{ revision: 7 }]);
+      expect(bootstrapCalls).toBeGreaterThan(bootstrapBeforeUndo);
+      expect(screen.getByText(EN_MESSAGES['settings.history.undone'])).toBeTruthy();
+    });
+
+    // 500 失败弹出错误 Toast 且携带新 revision=8
+    undoShouldFail = true;
+    fireEvent.click(screen.getByTestId('history-undo-last'));
+    await waitFor(() => {
+      expect(undoPayloads).toEqual([{ revision: 7 }, { revision: 8 }]);
+      expect(screen.getByText('undo backend failed')).toBeTruthy();
+    });
+  });
+
+  it('covers logging-pick-dir, logging-open-dir dirty/invalid/clean gating, and all three draft reset buttons', async () => {
+    let pickCanceled = false;
+    const openPayloads: Array<Record<string, unknown>> = [];
+    const loggingState = makeLoggingResponse({
+      revision: 4,
+      config: {
+        dir: '/var/log/custom',
+        level: 'info',
+        max_size_mb: 20,
+        auto_clean: true,
+        retention_days: 14,
+      },
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
+      if (url === '/api/v1/settings' && method === 'GET') {
+        return jsonResponse(makeSettingsResponse({ revision: 4 }));
+      }
+      if (url === '/api/v1/logging' && method === 'GET') {
+        return jsonResponse(loggingState);
+      }
+      if (url === '/api/v1/logging/pick-dir' && method === 'POST') {
+        return jsonResponse(
+          pickCanceled
+            ? { canceled: true, path: '' }
+            : { canceled: false, path: '/Users/test/PickedLogs' },
+        );
+      }
+      if (url === '/api/v1/logging/open-dir' && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        openPayloads.push(body);
+        return jsonResponse({ dir: String(body.dir || loggingState.effective_dir) });
+      }
+      if (url === '/api/v1/settings/history' && method === 'GET') {
+        return jsonResponse(makeHistoryResponse({ revision: 4, max_steps: 10 }));
+      }
+      if (url === '/api/v1/settings/runtime' && method === 'GET') {
+        return jsonResponse(makeRuntimeSettings({ revision: 4 }));
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+        <TestToastHost />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect((document.getElementById('logging-dir-input') as HTMLInputElement)?.value).toBe(
+        '/var/log/custom',
+      );
+    });
+
+    const dirInput = document.getElementById('logging-dir-input') as HTMLInputElement;
+
+    // 1. 干净合法态 open-dir 发送 { dir: '/var/log/custom' }
+    fireEvent.click(screen.getByTestId('logging-open-dir'));
+    await waitFor(() => {
+      expect(openPayloads).toEqual([{ dir: '/var/log/custom' }]);
+    });
+
+    // 2. pick-dir 选中回填（变成脏草稿）
+    fireEvent.click(screen.getByTestId('logging-pick-dir'));
+    await waitFor(() => {
+      expect(dirInput.value).toBe('/Users/test/PickedLogs');
+    });
+
+    // 3. pick-dir 取消零污染
+    pickCanceled = true;
+    fireEvent.click(screen.getByTestId('logging-pick-dir'));
+    await waitFor(() => {
+      expect(screen.getByText(EN_MESSAGES['settings.notice.cancel_choose'])).toBeTruthy();
+    });
+    expect(dirInput.value).toBe('/Users/test/PickedLogs');
+
+    // 4. 脏草稿态 open-dir 仅发 {}
+    fireEvent.click(screen.getByTestId('logging-open-dir'));
+    await waitFor(() => {
+      expect(openPayloads).toEqual([{ dir: '/var/log/custom' }, {}]);
+    });
+
+    // 5. 非法路径态 open-dir 仅发 {}
+    fireEvent.change(dirInput, { target: { value: 'relative/logs' } });
+    fireEvent.click(screen.getByTestId('logging-open-dir'));
+    await waitFor(() => {
+      expect(openPayloads).toEqual([{ dir: '/var/log/custom' }, {}, {}]);
+    });
+
+    // 6. logging-discard 点击回退并清除脏标记
+    expect(screen.getByTestId('logging-discard')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('logging-discard'));
+    await waitFor(() => {
+      expect(dirInput.value).toBe('/var/log/custom');
+      expect(screen.queryByTestId('logging-discard')).toBeNull();
+    });
+
+    // 7. history-steps-reset 点击回退并清除脏标记
+    const stepsInput = document.getElementById('history-max-steps-input') as HTMLInputElement;
+    fireEvent.change(stepsInput, { target: { value: '25' } });
+    expect(screen.getByTestId('history-steps-reset')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('history-steps-reset'));
+    await waitFor(() => {
+      expect(stepsInput.value).toBe('10');
+      expect(screen.queryByTestId('history-steps-reset')).toBeNull();
+    });
+
+    // 8. runtime-discard 点击回退并清除脏标记
+    fireEvent.click(
+      screen.getByRole('button', { name: new RegExp(EN_MESSAGES['settings.ui.runtime_title']) }),
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText(EN_MESSAGES['settings.ui.tool_path'])).toBeTruthy();
+    });
+    const toolInput = screen.getByLabelText(
+      EN_MESSAGES['settings.ui.tool_path'],
+    ) as HTMLInputElement;
+    fireEvent.change(toolInput, { target: { value: '/usr/local/bin/custom-m1ddc' } });
+    expect(screen.getByTestId('runtime-discard')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('runtime-discard'));
+    await waitFor(() => {
+      expect(toolInput.value).toBe('/opt/homebrew/bin/m1ddc');
+      expect(screen.queryByTestId('runtime-discard')).toBeNull();
+    });
+  });
 });
