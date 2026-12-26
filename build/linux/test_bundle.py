@@ -494,6 +494,29 @@ class BundleHardeningTests(unittest.TestCase):
         self.assertEqual(rec1["original_sha256"], hashlib.sha256(lib1_bytes).hexdigest())
         self.assertEqual(rec2["original_sha256"], hashlib.sha256(lib2_bytes).hexdigest())
 
+    def test_debian_collector_deb_index_logs_tar_error_when_returncode_zero(self):
+        root = self._tmp_root()
+        work = root / "work"
+        payload = root / "payload"
+        work.mkdir()
+        payload.mkdir()
+        log = work / "build.log"
+        log.touch()
+        deb_path = payload / "corrupt.deb"
+        deb_path.write_bytes(b"fake-deb")
+
+        collector = bundle.DebianCollector(work, payload, "amd64", log)
+        with mock.patch(
+            "bundle.subprocess.Popen",
+            side_effect=lambda *a, **kw: _FakeDebProc(b"not-a-valid-tar-stream" * 50, returncode=0),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                collector.deb_index(deb_path)
+        self.assertIn("退出码0", str(ctx.exception))
+        self.assertIn("流式解析异常", str(ctx.exception))
+        log_text = log.read_text(encoding="utf-8")
+        self.assertIn("tar_error:", log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

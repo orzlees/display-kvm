@@ -599,8 +599,16 @@ def publish_release(args):
     # 第三步：转正前重读远端状态，强验 isDraft、targetCommitish 以及 22 份资产 {name: size} 1:1 匹配。
     _verify_remote_release_for_publish(gh_bin, tag, commit, local_sizes)
 
-    # 第四步：执行转正发布。
-    edited = _run_cmd([gh_bin, "release", "edit", tag, "--draft=false", "--verify-tag"])
+    # 第四步：执行转正发布，并显式同步标题、说明与预发布标志（避免草稿续传遗留旧元数据）。
+    edit_cmd = [
+        gh_bin, "release", "edit", tag,
+        "--draft=false",
+        "--verify-tag",
+        "--title", tag,
+        "--notes-file", str(notes_file),
+        f"--prerelease={'true' if prerelease_args else 'false'}",
+    ]
+    edited = _run_cmd(edit_cmd)
     if edited.returncode != 0:
         raise RuntimeError(
             f"将草稿 Release 转正失败（exit {edited.returncode}）：{edited.stderr.strip()}"

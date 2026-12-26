@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -63,6 +64,9 @@ func TestValidateToolchainAllowsMinimumAndOptionalOverride(t *testing.T) {
 
 func TestValidateToolchainDifferentialWithCommonSH(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX common.sh 差分仅在 Unix 运行；Windows 53 向量由 build/test_ci_artifacts.py 覆盖")
+	}
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -98,12 +102,12 @@ func TestValidateToolchainDifferentialWithCommonSH(t *testing.T) {
 	baseEnv := make([]string, 0, len(os.Environ())+2)
 	for _, entry := range os.Environ() {
 		k, _, _ := strings.Cut(entry, "=")
-		if k == "PATH" || k == "DISPLAYKVM_GO_VERSION" || k == "DISPLAYKVM_TEST_ACTUAL_GO" {
+		if strings.EqualFold(k, "DISPLAYKVM_GO_VERSION") || strings.EqualFold(k, "DISPLAYKVM_TEST_ACTUAL_GO") {
 			continue
 		}
 		baseEnv = append(baseEnv, entry)
 	}
-	baseEnv = append(baseEnv, "PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	baseEnv = replaceEnvVar(baseEnv, "PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	for _, tc := range doc.Cases {
 		_, goErr := validateToolchain(tc.Actual, tc.Actual, tc.Override)

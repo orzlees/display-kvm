@@ -394,8 +394,17 @@ class DebianCollector:
         with self.log.open("ab") as stream:
             log_start = stream.tell()
             stream.write(("\n$ " + shlex.join(["dpkg-deb", "--fsys-tarfile", archive_key]) + "\n").encode())
+            if tar_error is not None:
+                stream.write((f"tar_error: {type(tar_error).__name__}: {tar_error}\n").encode())
             stream.write(re.sub(rb"(?:https?|ftp)://[^\s'\"<>]+", b"<source-url-redacted>", stderr_bytes))
         if tar_error is not None or returncode != 0:
+            if tar_error is not None:
+                summary = f"{type(tar_error).__name__}: {tar_error}"
+                fail(
+                    f"命令失败：dpkg-deb；退出码{returncode}（流式解析异常：{summary}），详见本次work/build.log",
+                    log=self.log,
+                    log_start=log_start,
+                )
             fail("命令失败：dpkg-deb；退出码%d，详见本次work/build.log" % returncode,
                  log=self.log, log_start=log_start)
         self.deb_indexes[archive_key] = index

@@ -21,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_ARTIFACTS_PATH = REPO_ROOT / "build" / "ci-artifacts.py"
 WINDOWS_PS1_PATH = REPO_ROOT / "build" / "ci" / "windows-native.ps1"
 UNIX_GO_TEST_PATH = REPO_ROOT / "build" / "ci" / "unix-go-test.sh"
+COMMON_SH_PATH = REPO_ROOT / "build" / "lib" / "common.sh"
 VECTORS_PATH = REPO_ROOT / "build" / "testdata" / "go-version-vectors.json"
 
 _SPEC = importlib.util.spec_from_file_location("ci_artifacts", CI_ARTIFACTS_PATH)
@@ -202,7 +203,36 @@ if len(args) >= 3 and args[0] == "release" and args[1] == "edit":
         sys.stderr.write("edit requires --draft=false and --verify-tag\\n")
         sys.exit(2)
     rel = state["release"]
+    title = None
+    notes_file = None
+    prerelease = None
+    i = 3
+    while i < len(args):
+        tok = args[i]
+        if tok in ("--draft=false", "--verify-tag"):
+            i += 1
+        elif tok == "--title":
+            title = args[i + 1]
+            i += 2
+        elif tok == "--notes-file":
+            notes_file = args[i + 1]
+            i += 2
+        elif tok == "--prerelease=true":
+            prerelease = True
+            i += 1
+        elif tok == "--prerelease=false":
+            prerelease = False
+            i += 1
+        else:
+            sys.stderr.write(f"unexpected edit flag: {{tok}}\\n")
+            sys.exit(2)
+    if title is None or notes_file is None or prerelease is None:
+        sys.stderr.write("edit missing metadata flags\\n")
+        sys.exit(2)
     rel["isDraft"] = False
+    rel["name"] = title
+    rel["notesFile"] = notes_file
+    rel["isPrerelease"] = prerelease
     state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
@@ -540,7 +570,12 @@ class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
         self.assertIn("--prerelease", create_cmd)
         idx = create_cmd.index("--target")
         self.assertEqual(create_cmd[idx + 1], VALID_COMMIT)
+        edit_cmd = calls[3]
+        self.assertEqual(edit_cmd[edit_cmd.index("--title") + 1], "v1.2.3-rc.1")
+        self.assertTrue(edit_cmd[edit_cmd.index("--notes-file") + 1].endswith("RELEASE-NOTES.txt"))
+        self.assertIn("--prerelease=true", edit_cmd)
         self.assertFalse(final_state["release"]["isDraft"])
+        self.assertTrue(final_state["release"]["isPrerelease"])
         self.assertEqual(final_state["release"]["targetCommitish"], VALID_COMMIT)
         self.assertEqual(len(final_state["release"]["assets"]), 22)
 
@@ -578,9 +613,37 @@ class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual([c[1] for c in calls], ["view", "upload", "view", "edit"])
         self.assertIn("--clobber", calls[1])
+        edit_cmd = calls[3]
+        self.assertEqual(edit_cmd[edit_cmd.index("--title") + 1], "v1.2.3")
+        self.assertTrue(edit_cmd[edit_cmd.index("--notes-file") + 1].endswith("RELEASE-NOTES.txt"))
+        self.assertIn("--prerelease=false", edit_cmd)
         self.assertFalse(final_state["release"]["isDraft"])
+        self.assertFalse(final_state["release"]["isPrerelease"])
         remote_map = {a["name"]: a["size"] for a in final_state["release"]["assets"]}
         self.assertEqual(remote_map, local_sizes)
+
+    def test_existing_prerelease_draft_syncs_metadata_on_edit(self):
+        tmp = self._tmp_root()
+        rel_dir, local_sizes = self._prepare_release_dir(tmp)
+        state = {
+            "release": {
+                "tagName": "v1.2.3-rc.1",
+                "isDraft": True,
+                "isPrerelease": False,
+                "targetCommitish": VALID_COMMIT,
+                "assets": [],
+            }
+        }
+        err, calls, final_state = self._run_publish(tmp, state, tag="v1.2.3-rc.1", release_dir=rel_dir)
+        self.assertIsNone(err)
+        self.assertEqual([c[1] for c in calls], ["view", "upload", "view", "edit"])
+        edit_cmd = calls[3]
+        self.assertEqual(edit_cmd[edit_cmd.index("--title") + 1], "v1.2.3-rc.1")
+        self.assertTrue(edit_cmd[edit_cmd.index("--notes-file") + 1].endswith("RELEASE-NOTES.txt"))
+        self.assertIn("--prerelease=true", edit_cmd)
+        self.assertFalse(final_state["release"]["isDraft"])
+        self.assertTrue(final_state["release"]["isPrerelease"])
+        self.assertEqual({a["name"]: a["size"] for a in final_state["release"]["assets"]}, local_sizes)
 
     def test_http_502_fails_without_calling_create(self):
         tmp = self._tmp_root()
@@ -755,6 +818,67 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("DISPLAYKVM_GO_VERSION", proc.stderr)
+
+
+class CommonSHGuardTests(_TmpMixin, unittest.TestCase):
+    def _run_sh(self, body, *args):
+        return subprocess.run(
+            ["/bin/sh", "-c", f'. "$1" && {body}', "common-sh-test", str(COMMON_SH_PATH), *args],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    @unittest.skipIf(os.name == "nt", "POSIX common.sh 守卫仅在 Unix 运行")
+    def test_no_links_handles_trailing_slash_and_dangling_parent(self):
+        tmp = self._tmp_root()
+        real_dir = tmp / "real"
+        real_dir.mkdir()
+        link_dir = tmp / "link"
+        link_dir.symlink_to(real_dir)
+
+        ok = self._run_sh('no_links "$2"', str(real_dir / "not-created" / "child"))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        for bad in (str(link_dir), f"{link_dir}/", str(link_dir / "missing" / "child")):
+            with self.subTest(path=bad):
+                res = self._run_sh('no_links "$2"', bad)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("符号链接", res.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX common.sh 守卫仅在 Unix 运行")
+    def test_valid_label_boundaries(self):
+        for good in ("v1.2.3-rc_1", "a" * 64):
+            with self.subTest(label=good):
+                res = self._run_sh('valid_label "$2" 版本', good)
+                self.assertEqual(res.returncode, 0, res.stderr)
+        for bad in ("", ".hidden", "-dash", "v1$bad", "a" * 65):
+            with self.subTest(label=bad):
+                res = self._run_sh('valid_label "$2" 版本', bad)
+                self.assertNotEqual(res.returncode, 0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX common.sh 守卫仅在 Unix 运行")
+    def test_verify_dist_tree_rejects_nested_symlink_and_fifo(self):
+        tmp = self._tmp_root()
+        clean = tmp / "clean"
+        (clean / "sub").mkdir(parents=True)
+        (clean / "sub" / "ok.txt").write_text("ok", encoding="utf-8")
+        res = self._run_sh('verify_dist_tree "$2" 测试树', str(clean))
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        linked = tmp / "linked"
+        (linked / "a" / "b").mkdir(parents=True)
+        (linked / "a" / "b" / "sym").symlink_to(clean / "sub" / "ok.txt")
+        res_link = self._run_sh('verify_dist_tree "$2" 测试树', str(linked))
+        self.assertNotEqual(res_link.returncode, 0)
+        self.assertIn("符号链接", res_link.stderr)
+
+        fifo_dir = tmp / "fifo"
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / "pipe")
+        res_fifo = self._run_sh('verify_dist_tree "$2" 测试树', str(fifo_dir))
+        self.assertNotEqual(res_fifo.returncode, 0)
+        self.assertIn("非常规文件", res_fifo.stderr)
 
 
 if __name__ == "__main__":

@@ -102,9 +102,19 @@ export function stripCommentsPreservingLayout(code) {
     if (state === 'singleQuote' || state === 'doubleQuote') {
       const quote = state === 'singleQuote' ? "'" : '"';
       if (ch === '\\' && i + 1 < code.length) {
-        pushBlank(ch);
-        pushBlank(next);
-        i += 2;
+        // 兼容反斜杠转义续行（含 CRLF 步长 3），避免将换行符误判为未闭合字符串行尾。
+        const step = next === '\r' && code[i + 2] === '\n' ? 3 : 2;
+        for (let k = 0; k < step; k += 1) {
+          pushBlank(code[i + k]);
+        }
+        i += step;
+        continue;
+      }
+      if (ch === '\n' || ch === '\r') {
+        // 单双引号字面量不可跨未转义换行；遇行尾回退至 normal，防止 JSX 撇号吞掉后续代码行。
+        out.push(ch);
+        state = 'normal';
+        i += 1;
         continue;
       }
       if (ch === quote) {
@@ -470,6 +480,9 @@ function runSelftest() {
       ['正则字面量含引号同行赋值', 'const r = /"/; el.innerHTML = x;'],
       ['JSX 闭合标签同行赋值', 'const x = <div>hi</div>; el.innerHTML = y;'],
       ['JSX 自闭合标签同行赋值', 'const x = <Comp a={1}/>; el.innerHTML = y;'],
+      ['JSX 撇号跨行赋值(LF)', "const x = <div>Don't unplug</div>;\nel.innerHTML = y;"],
+      ['JSX 撇号跨行赋值(CRLF)', "const x = <div>Don't unplug</div>;\r\nel.innerHTML = y;"],
+      ['JSX 双引号跨行赋值(LF)', 'const x = <div>say "hi</div>;\nel.innerHTML = y;'],
       ['insertAdjacentHTML', "el.insertAdjacentHTML('beforeend', x);"],
       ['document.write', 'document.write(x);'],
       ['document.writeln', 'document.writeln(x);'],
@@ -477,6 +490,9 @@ function runSelftest() {
     for (const [label, code] of mustCatch) {
       const hits = scanCodeForDangerousHtml(code, `${label}.ts`);
       assert.equal(hits.length >= 1, true, `应当拦截用例：${label} (${code})`);
+      if (label.startsWith('JSX 撇号跨行赋值')) {
+        assert.equal(hits[0].line, 2, `JSX 撇号跨行用例应精准命中第 2 行：${label}`);
+      }
     }
 
     const mustAllow = [
@@ -485,6 +501,8 @@ function runSelftest() {
       ['相等比较 ==', 'if (el.innerHTML == "") return;'],
       ['严格相等 ===', 'if (el.innerHTML === "ok") return;'],
       ['普通字符串字面量', 'const msg = "avoid el.innerHTML = x";'],
+      ['反斜杠续行字符串(LF)', "const msg = 'line1 \\\nel.innerHTML = x';"],
+      ['反斜杠续行字符串(CRLF)', "const msg = 'line1 \\\r\nel.innerHTML = x';"],
     ];
     for (const [label, code] of mustAllow) {
       const hits = scanCodeForDangerousHtml(code, `${label}.ts`);

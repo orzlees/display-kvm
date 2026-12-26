@@ -1264,6 +1264,9 @@ func readPlist(path string) (map[string]string, error) {
 				continue
 			}
 			if dictDepth == 0 {
+				if !inPlist {
+					return nil, errors.New("Info.plist缺少plist根元素")
+				}
 				if local == "dict" {
 					if seenTopDict {
 						return nil, errors.New("Info.plist存在多个顶层dict")
@@ -1324,7 +1327,7 @@ func readPlist(path string) (map[string]string, error) {
 			}
 		}
 	}
-	if !seenTopDict || dictDepth != 0 || key != "" {
+	if !inPlist || !seenTopDict || dictDepth != 0 || key != "" {
 		return nil, errors.New("Info.plist结构不完整")
 	}
 	return values, nil

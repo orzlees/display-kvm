@@ -18,6 +18,8 @@ const PKG_KEYS = ['dev', 'integrity', 'license', 'license_files', 'name', 'versi
 const FILE_KEYS = ['path', 'sha256'];
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const NAME_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+// 输出相对路径严格收敛到安全 ASCII 子集，100% 满足 Go 侧 linuxPath 校验及跨平台文件系统约束。
+const SAFE_LICENSE_REL_RE = /^texts\/[A-Za-z0-9.@_-]+\/[A-Za-z0-9._-]+$/;
 const LICENSE_PREFIXES = ['LICENSE', 'LICENCE', 'COPYING', 'NOTICE'];
 
 function isPlainObject(value) {
@@ -42,6 +44,21 @@ function lstatIfExists(targetPath) {
       return null;
     }
     throw err;
+  }
+}
+
+function assertNoSymlinkAncestors(targetPath, label) {
+  let current = path.resolve(targetPath);
+  while (true) {
+    const stat = lstatIfExists(current);
+    if (stat?.isSymbolicLink()) {
+      throw new Error(`${label} 路径包含符号链接：${current}`);
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
   }
 }
 
@@ -374,6 +391,7 @@ function verifyOutputSchemaAndTree(outDir, manifest) {
       assert.deepEqual(lfKeys, FILE_KEYS, `license_files 键不匹配：${lfKeys.join(',')}`);
       assert.equal(typeof lf.path, 'string');
       assert.equal(lf.path.startsWith('texts/'), true);
+      assert.equal(SAFE_LICENSE_REL_RE.test(lf.path), true, `许可原文路径含不安全字符：${lf.path}`);
       assert.equal(SHA256_HEX_RE.test(lf.sha256), true);
       const lower = lf.path.toLowerCase();
       assert.equal(expectedFiles.has(lf.path), false, `重复路径：${lf.path}`);
@@ -413,6 +431,8 @@ export function exportFrontendLicenses({ frontendDir, outDir }) {
   if (relToDist === '' || (!relToDist.startsWith('..') && !path.isAbsolute(relToDist))) {
     throw new Error(`许可输出目录不得位于 dist/ 内：${resolvedOut}`);
   }
+
+  assertNoSymlinkAncestors(resolvedOut, '许可输出路径');
 
   const outStat = lstatIfExists(resolvedOut);
   if (outStat?.isSymbolicLink()) {
@@ -523,7 +543,8 @@ export function exportFrontendLicenses({ frontendDir, outDir }) {
     const licenseFiles = [];
 
     for (const f of collected.files) {
-      const relPath = `texts/${encodedDir}/${f.fileName}`;
+      // 对许可文件名同样走可逆无碰撞编码，避免空格、括号、+ 等字符越过 Go linuxPath 或引发跨平台差异。
+      const relPath = `texts/${encodedDir}/${encodeSegment(f.fileName)}`;
       const lower = relPath.toLowerCase();
       if (seenRelPaths.has(relPath) || seenRelPathsLower.has(lower)) {
         throw new Error(`许可原文目标路径冲突：${relPath}`);
@@ -915,6 +936,62 @@ function runSelftest() {
       assert.throws(
         () => exportFrontendLicenses({ frontendDir: intoDist.frontendDir, outDir: badOut }),
         /dist\//,
+      );
+    }
+
+    // 11. 含空格/括号/+ 等特殊字符的许可文件名编码后仅含安全字符，且与下划线文件无碰撞
+    {
+      const specialName = makeFixture(
+        'special-license-name',
+        {
+          packages: {
+            'node_modules/special-pkg': { version: '1.0.0', license: 'MIT' },
+          },
+        },
+        {
+          'node_modules/special-pkg/LICENSE (MIT).txt': 'MIT with parens\n',
+          'node_modules/special-pkg/LICENSE+NOTICE.txt': 'MIT plus notice\n',
+          'node_modules/special-pkg/LICENSE_RAW.txt': 'MIT underscore\n',
+        },
+      );
+      const manifest = exportFrontendLicenses(specialName);
+      verifyOutputSchemaAndTree(specialName.outDir, manifest);
+      const relPaths = manifest.packages[0].license_files.map((lf) => lf.path);
+      assert.equal(relPaths.length, 3);
+      for (const rel of relPaths) {
+        assert.equal(SAFE_LICENSE_REL_RE.test(rel), true, `应仅含 linuxPath 安全字符：${rel}`);
+        assert.equal(/[\s()+\\]/.test(rel), false, `不应含空格/括号/+：${rel}`);
+      }
+      assert.equal(
+        relPaths.includes(`texts/special-pkg@1.0.0/${encodeSegment('LICENSE (MIT).txt')}`),
+        true,
+      );
+    }
+
+    // 12. 输出路径祖先目录为符号链接（目标尚未创建）必须被拦截
+    {
+      const ancestor = makeFixture(
+        'symlink-ancestor-out',
+        {
+          packages: {
+            'node_modules/okpkg': { version: '1.0.0', license: 'MIT' },
+          },
+        },
+        {
+          'node_modules/okpkg/LICENSE': 'OK MIT\n',
+        },
+      );
+      const realBase = path.join(ancestor.root, 'real-base');
+      const linkBase = path.join(ancestor.root, 'link-base');
+      fs.mkdirSync(realBase, { recursive: true });
+      fs.symlinkSync(realBase, linkBase);
+      assert.throws(
+        () =>
+          exportFrontendLicenses({
+            frontendDir: ancestor.frontendDir,
+            outDir: path.join(linkBase, 'nested', 'dist-licenses'),
+          }),
+        /符号链接/,
       );
     }
 

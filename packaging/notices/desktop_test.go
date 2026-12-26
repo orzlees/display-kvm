@@ -168,16 +168,71 @@ func TestDesktopBinariesRejectNonMachOPrograms(t *testing.T) {
 	}
 }
 
+// replaceEnvVar 按大小写不敏感键名去重替换环境变量，避免 Windows 下 PATH/Path 双键共存导致劫持失效。
+func replaceEnvVar(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		k, _, _ := strings.Cut(entry, "=")
+		if strings.EqualFold(k, key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, key+"="+value)
+}
+
+// buildFakeGoStub 编译跨平台假 go 可执行桩（Windows 为 go.exe，Unix 为 go），
+// 避免 Windows PATHEXT 无法解析无后缀 POSIX shebang 脚本。
+func buildFakeGoStub(t *testing.T, dir, body string) string {
+	t.Helper()
+	exe := filepath.Join(dir, "go")
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	src := filepath.Join(noticeTempDir(t), "fakego.go")
+	if err := os.WriteFile(src, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", exe, src).CombinedOutput(); err != nil {
+		t.Fatalf("编译假 go 桩失败：%v\n%s", err, out)
+	}
+	return exe
+}
+
 func TestLinkedModulesKeepsCGOCoreEntryInRoot(t *testing.T) {
 	repo, run := noticeTempDir(t), noticeTempDir(t)
 	trace := filepath.Join(run, "query.txt")
-	goPath := filepath.Join(run, "go")
 	// 假Go只记录查询参数并返回已知模块；不编译程序，也不访问本机模块缓存。
-	script := "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" \"CGO_ENABLED=$CGO_ENABLED\" > \"$DISPLAYKVM_NOTICE_TEST_TRACE\"\nprintf '%s\\n' \"$DISPLAYKVM_NOTICE_TEST_MODULES\"\n"
-	if err := os.WriteFile(goPath, []byte(script), 0755); err != nil {
-		t.Fatal(err)
+	stubBody := `package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+func main() {
+	wd, err := os.Getwd()
+	if err != nil {
+		os.Exit(1)
 	}
-	t.Setenv("PATH", run+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var b strings.Builder
+	b.WriteString(wd)
+	b.WriteByte('\n')
+	for _, arg := range os.Args[1:] {
+		b.WriteString(arg)
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "CGO_ENABLED=%s\n", os.Getenv("CGO_ENABLED"))
+	if err := os.WriteFile(os.Getenv("DISPLAYKVM_NOTICE_TEST_TRACE"), []byte(b.String()), 0644); err != nil {
+		os.Exit(1)
+	}
+	fmt.Println(os.Getenv("DISPLAYKVM_NOTICE_TEST_MODULES"))
+}
+`
+	buildFakeGoStub(t, run, stubBody)
+	pathEnv := replaceEnvVar(os.Environ(), "PATH", run+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PATH", strings.TrimPrefix(pathEnv[len(pathEnv)-1], "PATH="))
 	t.Setenv("DISPLAYKVM_NOTICE_TEST_TRACE", trace)
 	for _, entry := range []string{projectModule + "/cmd/displaykvmd", projectModule + "/cmd/displaykvm", projectModule + "/desktop"} {
 		modulePath, queryDir, pkg, tags := projectModule, repo, "./cmd/"+filepath.Base(entry), ""
@@ -299,6 +354,7 @@ func TestReadPlistStateMachine(t *testing.T) {
 		{"multiple-top-dicts", `<plist><dict><key>A</key><string>1</string></dict><dict><key>B</key><string>2</string></dict></plist>`},
 		{"nested-plist", `<plist><plist><dict/></plist></plist>`},
 		{"missing-dict", `<plist><array/></plist>`},
+		{"missing-plist-root", `<dict><key>CFBundleExecutable</key><string>displaykvm</string></dict>`},
 	}
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {

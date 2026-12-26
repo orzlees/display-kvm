@@ -1,14 +1,11 @@
 #!/bin/sh
 set -eu
 
-die() {
-  printf '%s\n' "$*" >&2
-  exit 1
-}
-
 # 解析脚本与仓库真实根目录，避免相对调用路径导致 npm --prefix 偏移。
 desktop_root=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 repo_root=$(CDPATH='' cd "$desktop_root/.." && pwd -P)
+# shellcheck source=../build/lib/common.sh
+. "$repo_root/build/lib/common.sh"
 frontend_dir="$repo_root/desktop/frontend"
 dist_dir="$repo_root/desktop/uiassets/dist"
 dist_index="$dist_dir/index.html"
@@ -43,17 +40,18 @@ else
   [ -d "$frontend_dir/node_modules" ] || die "使用 --skip-install 前需先安装依赖：$frontend_dir/node_modules 不存在"
 fi
 
-if [ -L "$repo_root/desktop" ] || [ -L "$repo_root/desktop/uiassets" ] || [ -L "$dist_dir" ] || [ -L "$licenses_dir" ]; then
-  die "前端构建输出路径包含符号链接"
-fi
+no_links "$frontend_dir"
+no_links "$dist_dir"
+no_links "$licenses_dir"
 
 npm --prefix "$frontend_dir" run build
 node "$frontend_dir/scripts/export-frontend-licenses.mjs" --frontend-dir "$frontend_dir" --out-dir "$licenses_dir"
 node "$frontend_dir/scripts/check-frontend-guards.mjs" --src-dir "$frontend_dir/src" --dist-dir "$dist_dir" --licenses-dir "$licenses_dir"
 
-if [ -L "$dist_dir" ] || [ -L "$dist_index" ] || [ -L "$licenses_dir" ] || [ -L "$licenses_manifest" ]; then
-  die "前端构建产物路径包含符号链接：$dist_index"
-fi
+no_links "$dist_dir"
+no_links "$dist_index"
+no_links "$licenses_dir"
+no_links "$licenses_manifest"
 if [ ! -f "$dist_index" ] || [ ! -s "$dist_index" ]; then
   die "前端构建未生成有效的 desktop/uiassets/dist/index.html"
 fi

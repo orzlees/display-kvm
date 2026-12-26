@@ -582,16 +582,42 @@ func TestLinkedModulesLinuxDesktopCGODoesNotInjectDarwinFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	trace := filepath.Join(run, "query.txt")
-	goPath := filepath.Join(run, "go")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" \"GOOS=$GOOS\" \"GOARCH=$GOARCH\" \"CGO_ENABLED=$CGO_ENABLED\" \"MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-}\" \"CGO_CFLAGS=${CGO_CFLAGS:-}\" \"CGO_LDFLAGS=${CGO_LDFLAGS:-}\" > \"$DISPLAYKVM_NOTICE_TEST_TRACE\"\nprintf '%s\\n' \"$DISPLAYKVM_NOTICE_TEST_MODULES\"\n"
-	if err := os.WriteFile(goPath, []byte(script), 0755); err != nil {
-		t.Fatal(err)
+	stubBody := `package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+func main() {
+	wd, err := os.Getwd()
+	if err != nil {
+		os.Exit(1)
 	}
+	var b strings.Builder
+	b.WriteString(wd)
+	b.WriteByte('\n')
+	for _, arg := range os.Args[1:] {
+		b.WriteString(arg)
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "GOOS=%s\nGOARCH=%s\nCGO_ENABLED=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nCGO_CFLAGS=%s\nCGO_LDFLAGS=%s\n",
+		os.Getenv("GOOS"), os.Getenv("GOARCH"), os.Getenv("CGO_ENABLED"),
+		os.Getenv("MACOSX_DEPLOYMENT_TARGET"), os.Getenv("CGO_CFLAGS"), os.Getenv("CGO_LDFLAGS"))
+	if err := os.WriteFile(os.Getenv("DISPLAYKVM_NOTICE_TEST_TRACE"), []byte(b.String()), 0644); err != nil {
+		os.Exit(1)
+	}
+	fmt.Println(os.Getenv("DISPLAYKVM_NOTICE_TEST_MODULES"))
+}
+`
+	buildFakeGoStub(t, run, stubBody)
 	// 显式注入 macOS CI 环境变量，确保无外部环境变量时也能稳定回归验证剥离逻辑。
 	t.Setenv("MACOSX_DEPLOYMENT_TARGET", "13.0")
 	t.Setenv("CGO_CFLAGS", "-mmacosx-version-min=13.0")
 	t.Setenv("CGO_LDFLAGS", "-mmacosx-version-min=13.0")
-	t.Setenv("PATH", run+string(os.PathListSeparator)+os.Getenv("PATH"))
+	pathEnv := replaceEnvVar(os.Environ(), "PATH", run+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PATH", strings.TrimPrefix(pathEnv[len(pathEnv)-1], "PATH="))
 	t.Setenv("DISPLAYKVM_NOTICE_TEST_TRACE", trace)
 	entry := projectModule + "/desktop"
 	data, err := json.Marshal(listPackage{ImportPath: entry, Module: &listModule{Path: entry, Dir: desktopDir}})
