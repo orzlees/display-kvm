@@ -6,6 +6,7 @@ import { setToken } from '../../lib/api';
 import { type BootstrapResponse, type DisplaysStateResponse, VCP_CODE } from '../../types/api';
 import { clearDisplayVcpCache } from '../core/DisplayVcpStrip';
 import { DisplaysPage } from '../DisplaysPage';
+import { buildRebindLookupContext, getDisplayCandidatePlans } from '../displays/helpers';
 
 function NavAndWorkbenchProbe() {
   const { navigate, workbench, setWorkbench } = useApp();
@@ -29,6 +30,22 @@ function NavAndWorkbenchProbe() {
         }
       >
         Force Offline
+      </button>
+      <button
+        type="button"
+        data-testid="probe-go-online"
+        onClick={() =>
+          setWorkbench((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  view: { ...prev.view, connected: true, revision: prev.view.revision + 1 },
+                }
+              : prev,
+          )
+        }
+      >
+        Force Online
       </button>
       <span data-testid="probe-wb-revision">{workbench?.view.revision ?? 0}</span>
       <span data-testid="probe-wb-connected">{String(workbench?.view.connected ?? false)}</span>
@@ -1842,5 +1859,136 @@ describe('DisplaysPage', () => {
 
     await runScenario('Reload latest');
     await runScenario('Keep draft');
+  });
+
+  it('keeps dirty candidate draft and shows RemoteUpdateBanner when retrying from displays-stale-banner returns remote claim changes', async () => {
+    const v1 = makeDisplaysState({
+      connected: true,
+      generation: 'gen-10',
+      can_bind: true,
+      candidates: [
+        {
+          backend_id: 'cand-retry',
+          name: 'Pending LG',
+          identity: { path: 'i2c-9' },
+          claimed: false,
+        },
+      ],
+    });
+    const v2 = makeDisplaysState({
+      connected: true,
+      generation: 'gen-11',
+      can_bind: true,
+      displays: [
+        ...v1.displays,
+        {
+          id: 'disp-remote',
+          name: 'Remote Claimed LG',
+          identity: { path: 'i2c-9' },
+          match_status: 'matched',
+          mapped_targets: [],
+          calibrations: [],
+        },
+      ],
+      candidates: [
+        {
+          backend_id: 'cand-retry',
+          name: 'Pending LG',
+          identity: { path: 'i2c-9' },
+          claimed: true,
+        },
+      ],
+    });
+
+    let getCount = 0;
+    let probeCount = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays' && method === 'GET') {
+        getCount += 1;
+        if (getCount === 1) return jsonResponse(v1);
+        if (getCount === 2)
+          return jsonResponse({ error: 'temporary offline', code: 'transport' }, 503);
+        return jsonResponse(v2);
+      }
+      if (url === '/api/v1/displays/probe-all' && method === 'POST') {
+        probeCount += 1;
+        return jsonResponse(probeCount === 1 ? v1 : v2);
+      }
+      if (url === '/api/v1/workbench') return jsonResponse(makeBootstrap().workbench);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <NavAndWorkbenchProbe />
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Pending LG')).toBeTruthy();
+    });
+
+    // 选中未纳管候选并修改名称使页面进入脏态
+    fireEvent.click(screen.getByText('Pending LG'));
+    const bindPanel = await screen.findByTestId('candidate-bind-panel');
+    const nameInput = within(bindPanel).getByLabelText('显示器名称') as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: 'Draft LG' } });
+
+    // 断线再重连（initialLoadDoneRef 被置为 false），重连首拉返回 503 -> 真实呈现 displays-stale-banner
+    fireEvent.click(screen.getByTestId('probe-go-offline'));
+    await waitFor(() => {
+      expect(screen.getByTestId('probe-wb-connected').textContent).toBe('false');
+    });
+    fireEvent.click(screen.getByTestId('probe-go-online'));
+    const staleBanner = await screen.findByTestId('displays-stale-banner');
+
+    // 点击 stale 横幅重试返回远端已纳管变更（v2）：不得静默覆写 activeConfigBase/选区，须暴露 RemoteUpdateBanner
+    fireEvent.click(within(staleBanner).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('displays-stale-banner')).toBeNull();
+      expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
+    });
+    const persistedPanel = screen.getByTestId('candidate-bind-panel');
+    expect((within(persistedPanel).getByLabelText('显示器名称') as HTMLInputElement).value).toBe(
+      'Draft LG',
+    );
+  });
+
+  it('reuses buildRebindLookupContext consistently with getDisplayCandidatePlans', () => {
+    const state = makeDisplaysState({
+      can_bind: true,
+      displays: [
+        {
+          id: 'disp-a',
+          name: 'Display A',
+          identity: { path: 'p-1' },
+          match_status: 'matched',
+          mapped_targets: [],
+          calibrations: [],
+        },
+        {
+          id: 'disp-b',
+          name: 'Display B',
+          identity: { path: 'p-2' },
+          match_status: 'matched',
+          mapped_targets: [],
+          calibrations: [],
+        },
+      ],
+      candidates: [
+        { backend_id: 'b-1', name: 'Cand 1', identity: { path: 'p-1' }, claimed: true },
+        { backend_id: 'b-2', name: 'Cand 2', identity: { path: 'p-2' }, claimed: true },
+      ],
+    });
+    const ctx = buildRebindLookupContext(state);
+    expect(ctx.uniqueCandidateByPath.get('p-1')?.backend_id).toBe('b-1');
+    expect(ctx.ownerByBackend.get('b-2')).toBe('disp-b');
+    expect(getDisplayCandidatePlans(state.displays[0], state, ctx)).toEqual(
+      getDisplayCandidatePlans(state.displays[0], state),
+    );
   });
 });

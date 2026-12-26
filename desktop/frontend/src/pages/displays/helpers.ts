@@ -360,22 +360,27 @@ export function buildRebindOrSwapBindings(
   return null;
 }
 
-export function getDisplayCandidatePlans(
-  display: DisplayItemView,
-  state: DisplaysStateResponse,
-): DisplayCandidatePlan[] {
-  // 入口预构建一次唯一路径与归属映射，避免多屏多候选循环内重复建表
+export function buildRebindLookupContext(state: DisplaysStateResponse): RebindLookupContext {
   const uniqueCandidateByPath = buildUniqueCandidateByPath(state.candidates);
   const ownerByBackend = buildOwnerByBackend(
     state.displays,
     state.candidates,
     uniqueCandidateByPath,
   );
-  const ctx: RebindLookupContext = { uniqueCandidateByPath, ownerByBackend };
+  return { uniqueCandidateByPath, ownerByBackend };
+}
+
+export function getDisplayCandidatePlans(
+  display: DisplayItemView,
+  state: DisplaysStateResponse,
+  ctx?: RebindLookupContext,
+): DisplayCandidatePlan[] {
+  // 入口预构建或复用唯一路径与归属映射，避免多屏多候选循环内重复 O(N) 建表
+  const resolvedCtx = ctx ?? buildRebindLookupContext(state);
   return state.candidates.map((candidate) => ({
     candidate,
-    ownerId: ownerByBackend.get(candidate.backend_id),
-    plan: buildRebindOrSwapBindings(display, candidate, state, ctx),
+    ownerId: resolvedCtx.ownerByBackend.get(candidate.backend_id),
+    plan: buildRebindOrSwapBindings(display, candidate, state, resolvedCtx),
   }));
 }
 

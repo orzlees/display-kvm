@@ -839,4 +839,83 @@ describe('HotkeysPage', () => {
       expect(screen.getByTestId('current-page').textContent).toBe('workbench');
     });
   });
+
+  it('advances baseline on Keep draft so a subsequent remote revert v2 -> v1 re-opens RemoteUpdateBanner', async () => {
+    const v1 = makeHotkeysResponse({
+      bindings: [
+        {
+          id: 'hk-work',
+          enabled: true,
+          accelerator: 'Cmd+Shift+1',
+          action: { target_id: 'target-mac' },
+        },
+      ],
+      statuses: [{ id: 'hk-work', accelerator: 'Cmd+Shift+1', enabled: true, state: 'active' }],
+    });
+    const v2 = makeHotkeysResponse({
+      bindings: [
+        {
+          id: 'hk-work',
+          enabled: true,
+          accelerator: 'Cmd+Shift+1',
+          action: { target_id: 'target-mac', group_id: 'grp-desk' },
+        },
+      ],
+      statuses: [{ id: 'hk-work', accelerator: 'Cmd+Shift+1', enabled: true, state: 'active' }],
+    });
+    let currentRemote = v1;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/hotkeys') return jsonResponse(currentRemote);
+      if (url === '/api/v1/hotkeys/pause') return jsonResponse({ paused: true, supported: true });
+      if (url === '/api/v1/hotkeys/resume') return jsonResponse({ paused: false, supported: true });
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="hotkeys">
+        <HotkeysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('hk-work')).toBeTruthy();
+      expect(capturedEventHandlers?.onResync).toBeTruthy();
+    });
+
+    // 用户切换开关进入脏草稿态
+    const enabledSwitch = screen.getByRole('switch', { name: 'Enabled hk-work' });
+    fireEvent.click(enabledSwitch);
+    await waitFor(() => {
+      expect(enabledSwitch.getAttribute('aria-checked')).toBe('false');
+    });
+
+    // 远端 v1 -> v2，弹出 RemoteUpdateBanner
+    currentRemote = v2;
+    act(() => {
+      capturedEventHandlers?.onResync?.('reconnect');
+    });
+    const banner = await screen.findByTestId('remote-update-banner');
+
+    // 点击 Keep draft：保留本地草稿且收起横幅
+    fireEvent.click(screen.getByRole('button', { name: 'Keep draft' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+    });
+    expect(banner.isConnected).toBe(false);
+    expect(enabledSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(screen.queryByRole('combobox', { name: 'Display group hk-work' })).toBeNull();
+
+    // 远端再回退 v2 -> v1：若旧逻辑仅 dismissRemoteUpdate 未推进 synced 基线，此处不会重新弹出
+    currentRemote = v1;
+    act(() => {
+      capturedEventHandlers?.onResync?.('reconnect');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
+    });
+    expect(enabledSwitch.getAttribute('aria-checked')).toBe('false');
+  });
 });

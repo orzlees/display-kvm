@@ -29,7 +29,7 @@ export function HotkeysPage() {
     scopeById,
     remoteUpdated,
     handleReloadRemote,
-    handleDismissRemoteUpdate,
+    handleKeepDraft,
     recordingId,
     recordHint,
     deleteTarget,
@@ -130,7 +130,7 @@ export function HotkeysPage() {
           reloadLabel={t('hotkeys.reload_latest', 'Reload latest')}
           keepLabel={t('hotkeys.keep_draft', 'Keep draft')}
           onReload={handleReloadRemote}
-          onKeep={handleDismissRemoteUpdate}
+          onKeep={handleKeepDraft}
         />
       )}
 

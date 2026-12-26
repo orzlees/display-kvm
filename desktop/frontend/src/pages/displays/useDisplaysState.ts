@@ -333,10 +333,13 @@ export function useDisplaysState() {
         const next = await api.getDisplays(signal);
         if (signal?.aborted || !mountedRef.current || capturedSeq !== reqSeqRef.current) return;
         setLiveState(next);
-        setActiveConfigBase(next);
+        // 与 refreshDisplaysSilently / 自动探测分支一致：脏态重试（含断线重连后 stale 横幅重试，此时 initialLoadDoneRef 已被重置为 false）绝不覆写 activeConfigBase/选区，确保远端变更经 RemoteUpdateBanner 暴露
+        if (!isPageDirtyRef.current) {
+          setActiveConfigBase(next);
+          syncSelection(next);
+        }
         setLoadError('');
         setLoadErrorCopyText('');
-        syncSelection(next);
         setLoading(false);
         initialLoadDoneRef.current = true;
 

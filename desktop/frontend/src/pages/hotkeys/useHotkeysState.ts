@@ -709,6 +709,11 @@ export function useHotkeysState() {
     applyBindingsSnapshot(latest);
   }, [exitRecording, synced, applyBindingsSnapshot]);
 
+  const handleKeepDraft = useCallback(() => {
+    // HotkeysPage 实际渲染独立 localDraft：保留草稿时推进 synced 基线但不覆写 localDraft，避免远端回退 v2->v1 被吞掉
+    synced.acceptRemote();
+  }, [synced]);
+
   const handleDiscard = useCallback(() => {
     handleReloadRemote();
   }, [handleReloadRemote]);
@@ -726,6 +731,7 @@ export function useHotkeysState() {
     scopeById,
     remoteUpdated: synced.remoteUpdated,
     handleReloadRemote,
+    handleKeepDraft,
     handleDismissRemoteUpdate: synced.dismissRemoteUpdate,
     recordingId,
     recordHint,

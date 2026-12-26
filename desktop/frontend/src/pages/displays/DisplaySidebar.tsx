@@ -1,4 +1,5 @@
 import { ArrowLeftRight, Layers, Link2 } from 'lucide-react';
+import { useMemo } from 'react';
 import { Badge, Button, Card } from '../../components/ui';
 import type {
   DisplayCandidateView,
@@ -8,11 +9,11 @@ import type {
   DisplaysStateResponse,
 } from '../../types/api';
 import {
+  buildRebindLookupContext,
   ddcBadgeInfo,
   defaultCandidateName,
   getDisplayCandidatePlans,
   getDisplayCurrentBackendId,
-  isDisplayOnline,
   type OnboardDraftItem,
   resolveDisplayDiag,
   type SelectionKind,
@@ -67,6 +68,8 @@ export function DisplaySidebar({
   onBatchOnboard,
   t,
 }: DisplaySidebarProps) {
+  const lookupCtx = useMemo(() => (state ? buildRebindLookupContext(state) : null), [state]);
+
   const handleBatchSubmit = (ev: React.FormEvent) => {
     ev.preventDefault();
     const items: OnboardDraftItem[] = unclaimedCandidates.map((cand) => {
@@ -102,17 +105,21 @@ export function DisplaySidebar({
               const isSelected = selection?.type === 'display' && selection.id === disp.id;
               const badge = ddcBadgeInfo(disp, diagnostics, probing, t);
               const diag = resolveDisplayDiag(disp, diagnostics);
-              // 双屏路径互换入口放行在线 'matched' 屏（K03）
-              const currentBackendId = state ? getDisplayCurrentBackendId(disp, state) : undefined;
-              const swapCandidates = state
-                ? getDisplayCandidatePlans(disp, state).filter(
-                    (entry) => entry.candidate.backend_id !== currentBackendId,
-                  )
-                : [];
+              // 双屏路径互换入口放行在线 'matched' 屏（K03），复用顶层预建索引避免列表循环内重复建表
+              const currentBackendId =
+                state && lookupCtx
+                  ? getDisplayCurrentBackendId(disp, state, lookupCtx.uniqueCandidateByPath)
+                  : undefined;
+              const swapCandidates =
+                state && lookupCtx
+                  ? getDisplayCandidatePlans(disp, state, lookupCtx).filter(
+                      (entry) => entry.candidate.backend_id !== currentBackendId,
+                    )
+                  : [];
               const hasSwapOption =
                 state !== null &&
                 swapCandidates.some((entry) => entry.plan?.kind === 'swap') &&
-                isDisplayOnline(disp, state);
+                Boolean(currentBackendId);
               const showSwapEntry =
                 hasSwapOption ||
                 (disp.match_status !== 'matched' && swapCandidates.length > 0 && canBind);
