@@ -967,13 +967,21 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
             self.assertIsNotNone(m, f"超长失败日志必须含截断计数提示: {unescaped[-200:]}")
             total, shown = int(m.group(1)), int(m.group(2))
             self.assertLess(shown, total)
-            self.assertIn("FAIL\tgithub.com/orzlee/displayKvm/pkg1", unescaped)
-            self.assertIn("    --- FAIL: TestOuter/Sub", unescaped)
-            self.assertIn("# github.com/orzlee/displayKvm/pkg3", unescaped)
-            self.assertIn("\ta.go:42 +0x1a", unescaped)
-            self.assertNotIn("127.0.0.1:8080: ok", unescaped)
+            summary_marker = "\n失败摘要：\n"
+            tail_marker = "\n末尾（至多六行）：\n"
+            summary_start = unescaped.find(summary_marker)
+            tail_start = unescaped.find(tail_marker)
+            self.assertNotEqual(summary_start, -1, f"缺少失败摘要段标记: {unescaped[:200]}")
+            self.assertNotEqual(tail_start, -1, f"缺少末尾段标记: {unescaped[-200:]}")
+            self.assertLess(summary_start + len(summary_marker), tail_start, "失败摘要段与末尾段顺序错误")
+            summary_section = unescaped[summary_start + len(summary_marker):tail_start]
+            self.assertIn("FAIL\tgithub.com/orzlee/displayKvm/pkg1", summary_section)
+            self.assertIn("    --- FAIL: TestOuter/Sub", summary_section)
+            self.assertIn("# github.com/orzlee/displayKvm/pkg3", summary_section)
+            self.assertIn("\ta.go:42 +0x1a", summary_section)
+            self.assertNotIn("127.0.0.1:8080: ok", summary_section)
             self.assertNotIn("C:/Users/alice", unescaped)
-            self.assertIn(":42:", unescaped)
+            self.assertIn(":42:", summary_section)
             return
 
         # 无 pwsh 环境：在剥离注释后的 code_only 上核验真实常量/兜底语句 + 提取字面量正则做 Python 等价仿真对拍。
@@ -1055,6 +1063,7 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
                 need_detail = False
 
         # 验证状态机精确捕获与排除规则。
+        self.assertGreater(len(first_error), 0)
         self.assertIn("FAIL\tgithub.com/orzlee/displayKvm/pkg1\t0.10s", failed_summary)
         self.assertIn("    --- FAIL: TestOuter/Sub (0.01s)", failed_summary)
         self.assertIn("# github.com/orzlee/displayKvm/pkg3", failed_summary)

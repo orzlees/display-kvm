@@ -649,7 +649,7 @@ func redactString(s string) string {
 	hasEqual := strings.IndexByte(s, '=') >= 0
 	hasColon := strings.IndexByte(s, ':') >= 0
 	hasQuerySep := hasEqual && (strings.IndexByte(s, '?') >= 0 || strings.IndexByte(s, '&') >= 0)
-	hasSpace := len(s) >= 7 && strings.IndexAny(s, " \t\n\r\f") >= 0
+	hasSpace := len(s) >= 7 && strings.ContainsAny(s, " \t\n\r\f")
 	hasJWTHint := len(s) >= 29 && strings.Contains(s, "eyJ") && strings.IndexByte(s, '.') >= 0
 
 	if !hasEqual && !hasColon && !hasSpace && !hasJWTHint {
@@ -664,7 +664,7 @@ func redactString(s string) string {
 		out = inlineSecretKVPattern.ReplaceAllString(out, "${1}${2}${3}${4}"+RedactedValue)
 	}
 	// 用 b/B 而非 ASCII lowercase("basic") 过滤：Unicode SimpleFold 中 b/B 闭合互折叠，可避免漏掉含 ſ(U+017F) 的 (?i)basic。
-	if hasSpace && strings.IndexAny(out, "bB") >= 0 {
+	if hasSpace && strings.ContainsAny(out, "bB") {
 		out = bearerOrBasicPattern.ReplaceAllString(out, "${1} "+RedactedValue)
 	}
 	if hasJWTHint {

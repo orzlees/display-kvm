@@ -206,7 +206,6 @@ func TestMaxSchedulesBoundaryAndCachedTimezones(t *testing.T) {
 	if !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig || validation.Field != "schedules" {
 		t.Fatalf("超过 MaxSchedules 应被 ValidateSchedules 拒绝并标记 schedules 字段: %v", err)
 	}
-	err = nil
 	_, err = LoadSchedules(strings.NewReader(encode(overMax)))
 	if !errors.As(err, &validation) || validation.Code != model.CodeInvalidConfig || validation.Field != "schedules" {
 		t.Fatalf("超过 MaxSchedules 应被 LoadSchedules 拒绝并标记 schedules 字段: %v", err)

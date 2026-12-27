@@ -135,11 +135,33 @@ func TestRegistrationRescanUsesFreshRoundAndRunWaitsForOwnedResources(t *testing
 	case <-time.After(time.Second):
 		t.Fatal("补扫阻塞")
 	}
+	select {
+	case <-d.Ready():
+	case err := <-done:
+		t.Fatalf("守护进程在就绪前提前退出: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("守护进程就绪超时")
+	}
 	if err := d.RegisterEventSource(factory); err == nil {
 		t.Fatal("Run后仍允许注册来源")
 	}
 	if err := d.RegisterAutomation(func(AutomationRuntime) (Automation, error) { return nil, nil }); err == nil {
 		t.Fatal("Run后仍允许注册自动化")
+	}
+	mu.Lock()
+	snapshot := append([]*fakeSource(nil), sources...)
+	mu.Unlock()
+	if len(snapshot) != 3 {
+		t.Fatalf("来源轮次%d", len(snapshot))
+	}
+	for i, source := range snapshot {
+		select {
+		case <-source.ready:
+		case err := <-done:
+			t.Fatalf("来源%d就绪前守护进程提前退出: %v", i, err)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("来源%d未进入Run", i)
+		}
 	}
 	cancel()
 	select {

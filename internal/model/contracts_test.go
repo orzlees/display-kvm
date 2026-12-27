@@ -540,7 +540,7 @@ func TestDecodeJSONStrictKeysAndRules(t *testing.T) {
 	t.Run("精确区分json短横线忽略与字面键名", func(t *testing.T) {
 		type dash struct {
 			Ignore string `json:"-"`
-			Dash   string `json:"-,"`
+			Dash   string `json:"-,"` //nolint:staticcheck // SA5008: 刻意验证 json:"-," 字面键名 "-"
 		}
 		var out dash
 		if err := model.DecodeJSON([]byte(`{"-":"literal"}`), &out); err != nil || out.Dash != "literal" {

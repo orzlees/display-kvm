@@ -372,7 +372,6 @@ func TestHistoryStoreConcurrentAccessAndLatestNoTOCTOU(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, 64)
 	for g := 0; g < 4; g++ {
-		g := g
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

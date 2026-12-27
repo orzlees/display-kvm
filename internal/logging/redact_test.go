@@ -343,7 +343,7 @@ type sampleStruct struct {
 	SecretCode string `json:"code"`
 	AliasTok   string `json:"access_token"`
 	Ignored    string `json:"-"`
-	DashField  string `json:"-,"`
+	DashField  string `json:"-,"` //nolint:staticcheck // SA5008: 刻意验证 json:"-," 字面键名 "-"
 	Note       string
 	unexported string
 }
