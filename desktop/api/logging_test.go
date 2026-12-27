@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -849,52 +851,73 @@ func TestLoggingAPISentinelErrorsAndOpenDirWhitelist(t *testing.T) {
 	}
 	defer srv.Close()
 
-	// 1. 符号链接日志目录 -> 403 permission_denied。
-	realTarget := filepath.Join(root, "sym-target")
-	if err := os.MkdirAll(realTarget, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	symDir := filepath.Join(root, "logs-sym")
-	if err := os.Symlink(realTarget, symDir); err != nil {
-		t.Skipf("当前环境不支持创建软链: %v", err)
-	}
-	rec := doJSON(t, srv, http.MethodPut, "/api/v1/logging", srv.Token(), map[string]any{"dir": symDir})
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("软链日志目录应返回 403: got=%d body=%s", rec.Code, rec.Body.String())
-	}
-	var errResp struct {
-		Code string `json:"code"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Code != string(model.CodePermissionDenied) {
-		t.Fatalf("软链日志目录错误码应为 permission_denied: got=%+v", errResp)
-	}
+	// 1. 符号链接日志目录：PUT -> 403 permission_denied；open-dir -> 400 且零调用打开器。
+	// 放入独立子测试，避免非 CI Windows 缺软链权限时连带跳过后续断言。
+	t.Run("symlink_rejected", func(t *testing.T) {
+		realTarget := filepath.Join(root, "sym-target")
+		if err := os.MkdirAll(realTarget, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		symDir := filepath.Join(root, "logs-sym")
+		if err := os.Symlink(realTarget, symDir); err != nil {
+			// 非 CI Windows 缺少创建软链权限（os.ErrPermission 或 ERROR_PRIVILEGE_NOT_HELD=1314）时跳过；CI 或其他错误直接失败。
+			if runtime.GOOS == "windows" && os.Getenv("CI") == "" && os.Getenv("GITHUB_ACTIONS") != "true" &&
+				(errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(1314))) {
+				t.Skipf("当前非 CI Windows 环境无创建符号链接权限: %v", err)
+			}
+			t.Fatalf("创建符号链接失败: %v", err)
+		}
+		rec := doJSON(t, srv, http.MethodPut, "/api/v1/logging", srv.Token(), map[string]any{"dir": symDir})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("软链日志目录应返回 403: got=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var errResp struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Code != string(model.CodePermissionDenied) {
+			t.Fatalf("软链日志目录错误码应为 permission_denied: got=%+v", errResp)
+		}
+		symOpenRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": symDir})
+		if symOpenRec.Code != http.StatusBadRequest || dialogs.openDirCalls != 0 {
+			t.Fatalf("软链目录应返回 400 且零调用打开器: code=%d calls=%d body=%s", symOpenRec.Code, dialogs.openDirCalls, symOpenRec.Body.String())
+		}
+	})
 
 	// 2. 0777 弱权限日志目录 -> 403 permission_denied。
-	weakDir := filepath.Join(root, "logs-weak")
-	if err := os.MkdirAll(weakDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(weakDir, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	rec = doJSON(t, srv, http.MethodPut, "/api/v1/logging", srv.Token(), map[string]any{"dir": weakDir})
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("0777 日志目录应返回 403: got=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Code != string(model.CodePermissionDenied) {
-		t.Fatalf("0777 日志目录错误码应为 permission_denied: got=%+v", errResp)
+	// Windows 不使用 POSIX 0777 权限模型，仅在非 root Unix 上校验。
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		weakDir := filepath.Join(root, "logs-weak")
+		if err := os.MkdirAll(weakDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(weakDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		rec := doJSON(t, srv, http.MethodPut, "/api/v1/logging", srv.Token(), map[string]any{"dir": weakDir})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("0777 日志目录应返回 403: got=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var errResp struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Code != string(model.CodePermissionDenied) {
+			t.Fatalf("0777 日志目录错误码应为 permission_denied: got=%+v", errResp)
+		}
 	}
 
 	// 3. 非法配置参数 -> 400 invalid_config。
-	rec = doJSON(t, srv, http.MethodPut, "/api/v1/logging", srv.Token(), map[string]any{"max_size_mb": 0})
+	rec := doJSON(t, srv, http.MethodPut, "/api/v1/logging", srv.Token(), map[string]any{"max_size_mb": 0})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("非法 max_size_mb 应返回 400: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var errResp struct {
+		Code string `json:"code"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Code != string(model.CodeInvalidConfig) {
 		t.Fatalf("非法 max_size_mb 错误码应为 invalid_config: got=%+v", errResp)
 	}
 
-	// 4. open-dir 拒绝 UNC 路径（含混合斜杠）、白名单外目录与软链目录（均不调用 OpenDirectory）。
+	// 4. open-dir 拒绝 UNC 路径（含混合斜杠）与白名单外目录（均不调用 OpenDirectory）。
 	for _, badUNC := range []string{`\\127.0.0.1\share\logs`, `\/192.0.2.1/share/logs`, `/\192.0.2.1/share/logs`, `//192.0.2.1/share/logs`} {
 		uncRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": badUNC})
 		if uncRec.Code != http.StatusBadRequest || dialogs.openDirCalls != 0 {
@@ -908,10 +931,6 @@ func TestLoggingAPISentinelErrorsAndOpenDirWhitelist(t *testing.T) {
 	otherRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": otherDir})
 	if otherRec.Code != http.StatusBadRequest || dialogs.openDirCalls != 0 {
 		t.Fatalf("非白名单目录应返回 400 且零调用打开器: code=%d calls=%d body=%s", otherRec.Code, dialogs.openDirCalls, otherRec.Body.String())
-	}
-	symOpenRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": symDir})
-	if symOpenRec.Code != http.StatusBadRequest || dialogs.openDirCalls != 0 {
-		t.Fatalf("软链目录应返回 400 且零调用打开器: code=%d calls=%d body=%s", symOpenRec.Code, dialogs.openDirCalls, symOpenRec.Body.String())
 	}
 	okRec := doJSON(t, srv, http.MethodPost, "/api/v1/logging/open-dir", srv.Token(), map[string]any{"dir": validDir})
 	if okRec.Code != http.StatusOK || dialogs.openDirCalls != 1 {

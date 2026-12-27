@@ -14,14 +14,19 @@ import (
 	"github.com/orzlee/displayKvm/internal/settings"
 )
 
-func loadContractsDoc(t *testing.T) string {
+func loadContractsDocFrom(t *testing.T, path string) string {
 	t.Helper()
-	path := filepath.Join("..", "..", "docs", "contracts.md")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("读取 %s 失败: %v", path, err)
 	}
-	return string(data)
+	// 仅归一化 Windows CRLF (\r\n -> \n)，保留前导 UTF-8 BOM 与孤立 \r 供 validateContractsDoc 显式拦截。
+	return strings.ReplaceAll(string(data), "\r\n", "\n")
+}
+
+func loadContractsDoc(t *testing.T) string {
+	t.Helper()
+	return loadContractsDocFrom(t, filepath.Join("..", "..", "docs", "contracts.md"))
 }
 
 func sectionBetween(doc, startHeading, endHeading string) (string, bool) {
@@ -71,6 +76,14 @@ func extractAllBacktickCodes(section string) map[string]bool {
 
 func validateContractsDoc(doc string) []string {
 	var errs []string
+
+	// 0. 显式拒绝前导 UTF-8 BOM 与未归一化的孤立 CR。
+	if strings.HasPrefix(doc, "\xef\xbb\xbf") {
+		errs = append(errs, "文档包含前导 UTF-8 BOM")
+	}
+	if strings.ContainsRune(doc, '\r') {
+		errs = append(errs, "文档包含孤立 CR 字符")
+	}
 
 	// 1. 抬头不得残留旧任务初稿待评审描述。
 	header, _, _ := strings.Cut(doc, "## 1.")
@@ -290,9 +303,8 @@ func TestContractsDocMatchesCode(t *testing.T) {
 	}
 }
 
-func TestContractsDocDetectsDrift(t *testing.T) {
-	t.Parallel()
-	base := loadContractsDoc(t)
+func runContractsDocDriftSuite(t *testing.T, base string) {
+	t.Helper()
 	if errs := validateContractsDoc(base); len(errs) > 0 {
 		t.Fatalf("基线文档校验未通过: %v", errs)
 	}
@@ -408,6 +420,83 @@ func TestContractsDocDetectsDrift(t *testing.T) {
 				}
 			}
 			t.Fatalf("期望包含 %q 的漂移错误，实际得到: %v", tc.wantError, errs)
+		})
+	}
+}
+
+func TestContractsDocDetectsDrift(t *testing.T) {
+	t.Parallel()
+	base := loadContractsDoc(t)
+
+	crlfPath := filepath.Join(t.TempDir(), "contracts-crlf.md")
+	crlfContent := strings.ReplaceAll(base, "\n", "\r\n")
+	if crlfContent == base {
+		t.Fatal("CRLF 转换夹具未生效")
+	}
+	if err := os.WriteFile(crlfPath, []byte(crlfContent), 0o600); err != nil {
+		t.Fatalf("写入 CRLF 副本失败: %v", err)
+	}
+	crlfBase := loadContractsDocFrom(t, crlfPath)
+	if crlfBase != base {
+		t.Fatal("CRLF 副本归一化后与 LF 基线不一致")
+	}
+
+	t.Run("lf", func(t *testing.T) {
+		t.Parallel()
+		runContractsDocDriftSuite(t, base)
+	})
+	t.Run("crlf", func(t *testing.T) {
+		t.Parallel()
+		runContractsDocDriftSuite(t, crlfBase)
+	})
+}
+
+func TestContractsDocRejectsBOMAndLoneCR(t *testing.T) {
+	t.Parallel()
+	base := loadContractsDoc(t)
+
+	cases := []struct {
+		name      string
+		mutate    func(string) string
+		wantError string
+	}{
+		{
+			name: "前导UTF8_BOM",
+			mutate: func(s string) string {
+				return "\xef\xbb\xbf" + s
+			},
+			wantError: "UTF-8 BOM",
+		},
+		{
+			name: "孤立CR字符",
+			mutate: func(s string) string {
+				// 避免命中空行 "\n\n" 误造出合法 "\r\n"；将正文词内插入孤立 \r。
+				return strings.Replace(s, "DisplayKVM", "Display\rKVM", 1)
+			},
+			wantError: "孤立 CR",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mutated := tc.mutate(base)
+			if mutated == base {
+				t.Fatalf("负测夹具未生效: %s", tc.name)
+			}
+			// 写入磁盘并经 loadContractsDocFrom 读回，同时护住加载层不误剥 BOM / 不误替孤立 CR 与校验层显式拦截。
+			mutatedPath := filepath.Join(t.TempDir(), "mutated.md")
+			if err := os.WriteFile(mutatedPath, []byte(mutated), 0o600); err != nil {
+				t.Fatalf("写入负测夹具失败: %v", err)
+			}
+			loaded := loadContractsDocFrom(t, mutatedPath)
+			errs := validateContractsDoc(loaded)
+			for _, err := range errs {
+				if strings.Contains(err, tc.wantError) {
+					return
+				}
+			}
+			t.Fatalf("期望包含 %q 的错误，实际得到: %v", tc.wantError, errs)
 		})
 	}
 }

@@ -152,7 +152,10 @@ no_links "$app_parent"
 mkdir "$app_bundle" || die '应用目标已存在，拒绝覆盖'
 notices_tmp=
 # 失败只报告本次独占的新目标，不删除失败现场或用户已有成果；仓外临时 notices 目录始终清理。
+# 将中断信号显式转发为 exit，确保触发 EXIT/0 trap 清理 notices_tmp。
 trap 'build_status=$?; if [ -n "${notices_tmp:-}" ] && [ -d "$notices_tmp" ]; then rm -rf "$notices_tmp"; fi; if [ "$build_status" -ne 0 ]; then printf "构建失败，保留现场：%s\n" "$app_bundle" >&2; fi; exit "$build_status"' 0
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 mkdir "$app_bundle/Contents" "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 cp "$desktop_root/build/darwin/Info.plist" "$app_bundle/Contents/Info.plist"
 cp "$app_icon" "$app_bundle/Contents/Resources/AppIcon.icns"
@@ -265,7 +268,7 @@ pin_file "$app_bundle/Contents/MacOS/m1ddc" "$native_sha"
 # 将临时 notices 编译至仓外物理路径（规避 macOS /tmp 符号链接导致 no_links 拒绝），
 # 在 codesign 成功后写入外部构建快照（K03），不污染工作树或 .app 签名封印。
 notices_base=$(CDPATH= cd /tmp && pwd -P)
-notices_tmp=$(TMPDIR="$notices_base" mktemp -d)
+notices_tmp=$(mktemp -d "${notices_base%/}/displaykvm-notices.XXXXXX")
 no_links "$notices_tmp"
 GOOS=$(go env GOHOSTOS) GOARCH=arm64 CGO_ENABLED=0 \
   go -C "$repo_root" build -mod=readonly -trimpath -buildvcs=false \

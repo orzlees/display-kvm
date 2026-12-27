@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -513,27 +515,35 @@ func TestDaemonLoggingErrorClassificationAndRequireJSONFields(t *testing.T) {
 	}
 
 	// 符号链接目录拒绝并返回 CodePermissionDenied。
-	realDir := filepath.Join(root, "logs-real")
-	if err := os.MkdirAll(realDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	symDir := filepath.Join(root, "logs-symlink")
-	if err := os.Symlink(realDir, symDir); err != nil {
-		t.Fatalf("创建符号链接失败: %v", err)
-	}
-	_, symErr := connection.UpdateLogging(context.Background(), model.ManagementLoggingConfig{
-		Dir:           symDir,
-		Level:         "warn",
-		MaxSizeMB:     10,
-		AutoClean:     true,
-		RetentionDays: 7,
+	t.Run("symlink_rejected", func(t *testing.T) {
+		realDir := filepath.Join(root, "logs-real")
+		if err := os.MkdirAll(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		symDir := filepath.Join(root, "logs-symlink")
+		if err := os.Symlink(realDir, symDir); err != nil {
+			// 非 CI Windows 缺少创建软链权限（os.ErrPermission 或 ERROR_PRIVILEGE_NOT_HELD=1314）时跳过；CI 或其他错误直接失败。
+			if runtime.GOOS == "windows" && os.Getenv("CI") == "" && os.Getenv("GITHUB_ACTIONS") != "true" &&
+				(errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(1314))) {
+				t.Skipf("当前非 CI Windows 环境无创建符号链接权限: %v", err)
+			}
+			t.Fatalf("创建符号链接失败: %v", err)
+		}
+		_, symErr := connection.UpdateLogging(context.Background(), model.ManagementLoggingConfig{
+			Dir:           symDir,
+			Level:         "warn",
+			MaxSizeMB:     10,
+			AutoClean:     true,
+			RetentionDays: 7,
+		})
+		if model.CodeOf(symErr) != model.CodePermissionDenied {
+			t.Fatalf("symlink UpdateLogging code=%s want=%s err=%v", model.CodeOf(symErr), model.CodePermissionDenied, symErr)
+		}
 	})
-	if model.CodeOf(symErr) != model.CodePermissionDenied {
-		t.Fatalf("symlink UpdateLogging code=%s want=%s err=%v", model.CodeOf(symErr), model.CodePermissionDenied, symErr)
-	}
 
 	// 0777 弱权限目录拒绝并返回 CodePermissionDenied（UpdateLogging 与 CleanLogs）。
-	if os.Geteuid() != 0 {
+	// Windows 不使用 POSIX 0777 权限模型（os.Geteuid 恒为 -1 且 chmod 无法构造 POSIX 弱权限），仅在非 root Unix 上校验。
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		weakDir := filepath.Join(root, "logs-weak")
 		if err := os.MkdirAll(weakDir, 0o700); err != nil {
 			t.Fatal(err)

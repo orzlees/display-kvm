@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -21,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_ARTIFACTS_PATH = REPO_ROOT / "build" / "ci-artifacts.py"
 WINDOWS_PS1_PATH = REPO_ROOT / "build" / "ci" / "windows-native.ps1"
 UNIX_GO_TEST_PATH = REPO_ROOT / "build" / "ci" / "unix-go-test.sh"
+MACOS_BUILD_SH_PATH = REPO_ROOT / "desktop" / "build-macos.sh"
 COMMON_SH_PATH = REPO_ROOT / "build" / "lib" / "common.sh"
 VECTORS_PATH = REPO_ROOT / "build" / "testdata" / "go-version-vectors.json"
 
@@ -863,14 +866,412 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
         self.assertIn("DISPLAYKVM_GO_VERSION", proc.stderr)
 
 
+_FORBIDDEN_TMP_VAR_RE = re.compile(r"(?:^|[=:])/(?:tmp|var)(?:/|$)")
+
+
+def _extract_mktemp_commands(line):
+    """提取单行 shell 语句中的全部 mktemp 参数列表，区分双引号字面量与命令替换并处理 $(mktemp ...) 粘连。"""
+    invocations = []
+    n = len(line)
+    # 栈元素为 [mode, paren_depth]：
+    # mode 取值 "cmd"（顶层）、"subst_paren"（$(...)）、"subst_backtick"（`...`）、"dq"（双引号字面量）、"sq"（单引号字面量）。
+    stack = [["cmd", 0]]
+    escaped = False
+    i = 0
+
+    def _is_word_delim(ch):
+        return ch.isspace() or ch in ";|&()`"
+
+    def _in_cmd_context():
+        return stack[-1][0] in ("cmd", "subst_paren", "subst_backtick")
+
+    while i < n:
+        ch = line[i]
+        mode = stack[-1][0]
+
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+
+        if mode == "sq":
+            if ch == "'":
+                stack.pop()
+            i += 1
+            continue
+
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+
+        if mode == "dq":
+            if ch == '"':
+                stack.pop()
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and line[i + 1] == "(":
+                stack.append(["subst_paren", 0])
+                i += 2
+                continue
+            if ch == "`":
+                stack.append(["subst_backtick", 0])
+                i += 1
+                continue
+            i += 1
+            continue
+
+        # 以下处于命令上下文（"cmd" / "subst_paren" / "subst_backtick"）。
+        if ch == "#" and (i == 0 or line[i - 1].isspace()):
+            break
+        if ch == "'":
+            stack.append(["sq", 0])
+            i += 1
+            continue
+        if ch == '"':
+            stack.append(["dq", 0])
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "(":
+            stack.append(["subst_paren", 0])
+            i += 2
+            continue
+        if ch == "`":
+            if mode == "subst_backtick":
+                stack.pop()
+            else:
+                stack.append(["subst_backtick", 0])
+            i += 1
+            continue
+        if mode == "subst_paren":
+            if ch == "(":
+                stack[-1][1] += 1
+                i += 1
+                continue
+            if ch == ")":
+                if stack[-1][1] == 0:
+                    stack.pop()
+                else:
+                    stack[-1][1] -= 1
+                i += 1
+                continue
+
+        is_cmd_start = (i == 0 or _is_word_delim(line[i - 1]))
+        if _in_cmd_context() and is_cmd_start and line.startswith("mktemp", i):
+            after = i + len("mktemp")
+            if after == n or _is_word_delim(line[after]):
+                # 向后扫描至命令结束边界，保留引号/转义并跟踪 $(...) 嵌套深度。
+                j = after
+                seg_stack = [["cmd", 0]]
+                seg_escaped = False
+                while j < n:
+                    c = line[j]
+                    seg_mode = seg_stack[-1][0]
+                    if seg_escaped:
+                        seg_escaped = False
+                        j += 1
+                        continue
+                    if seg_mode == "sq":
+                        if c == "'":
+                            seg_stack.pop()
+                        j += 1
+                        continue
+                    if c == "\\":
+                        seg_escaped = True
+                        j += 1
+                        continue
+                    if seg_mode == "dq":
+                        if c == '"':
+                            seg_stack.pop()
+                        elif c == "$" and j + 1 < n and line[j + 1] == "(":
+                            seg_stack.append(["subst_paren", 0])
+                            j += 2
+                            continue
+                        elif c == "`":
+                            seg_stack.append(["subst_backtick", 0])
+                        j += 1
+                        continue
+                    if c == "'":
+                        seg_stack.append(["sq", 0])
+                        j += 1
+                        continue
+                    if c == '"':
+                        seg_stack.append(["dq", 0])
+                        j += 1
+                        continue
+                    if c == "$" and j + 1 < n and line[j + 1] == "(":
+                        seg_stack.append(["subst_paren", 0])
+                        j += 2
+                        continue
+                    if c == "`":
+                        if seg_mode == "subst_backtick":
+                            seg_stack.pop()
+                            j += 1
+                            continue
+                        if len(seg_stack) == 1:
+                            break
+                        seg_stack.append(["subst_backtick", 0])
+                        j += 1
+                        continue
+                    if c == "(":
+                        if seg_mode == "subst_paren":
+                            seg_stack[-1][1] += 1
+                        elif len(seg_stack) == 1:
+                            break
+                        j += 1
+                        continue
+                    if c == ")":
+                        if seg_mode == "subst_paren":
+                            if seg_stack[-1][1] == 0:
+                                seg_stack.pop()
+                            else:
+                                seg_stack[-1][1] -= 1
+                            j += 1
+                            continue
+                        if len(seg_stack) == 1:
+                            break
+                    if len(seg_stack) == 1:
+                        if c in ";|&":
+                            break
+                        if c == "#" and (j == after or line[j - 1].isspace()):
+                            break
+                    j += 1
+                raw_args = line[after:j].strip()
+                invocations.append(shlex.split(raw_args, posix=True))
+                i = j
+                continue
+        i += 1
+    return invocations
+
+
+def _validate_mktemp_args(args):
+    """校验单次 mktemp 调用参数：禁 -t/--tmpdir、禁字面量 /tmp 或 /var（含 -- 之后与 -p）、禁无模板且须以 .XXXXXX 结尾。"""
+    errors = []
+    positionals = []
+    after_double_dash = False
+    skip_next_as_dir = False
+    for tok in args:
+        if _FORBIDDEN_TMP_VAR_RE.search(tok):
+            errors.append(f"禁止字面量 /tmp 或 /var 路径: {tok!r}")
+        if skip_next_as_dir:
+            skip_next_as_dir = False
+            continue
+        if after_double_dash:
+            positionals.append(tok)
+            continue
+        if tok == "--":
+            after_double_dash = True
+            continue
+        if tok == "-t" or (tok.startswith("-") and not tok.startswith("--") and "t" in tok[1:]):
+            errors.append(f"禁止使用 -t 参数: {args!r}")
+        if tok == "--tmpdir" or tok.startswith("--tmpdir="):
+            errors.append(f"禁止使用 --tmpdir 参数: {args!r}")
+            continue
+        if tok == "-p" or (tok.startswith("-") and not tok.startswith("--") and tok.endswith("p")):
+            skip_next_as_dir = True
+            continue
+        if tok.startswith("-p") and len(tok) > 2:
+            if _FORBIDDEN_TMP_VAR_RE.search(tok[2:]):
+                errors.append(f"禁止字面量 /tmp 或 /var 路径: {tok!r}")
+            continue
+        if not tok.startswith("-"):
+            positionals.append(tok)
+    if not positionals:
+        errors.append(f"禁止无模板 mktemp 调用: {args!r}")
+    elif not any(re.search(r"\.X{6}$", p) for p in positionals):
+        errors.append(f"mktemp 模板必须以 .XXXXXX 结尾: {args!r}")
+    return errors
+
+
+def _extract_macos_notices_snippet():
+    """从 desktop/build-macos.sh 真实提取 notices_tmp 清理 trap 与目录创建/校验语句。"""
+    text = MACOS_BUILD_SH_PATH.read_text(encoding="utf-8")
+    exit_trap_m = re.search(r"^trap '.*notices_tmp.*' 0$", text, re.MULTILINE)
+    int_trap_m = re.search(r"^trap 'exit 130' INT$", text, re.MULTILINE)
+    term_trap_m = re.search(r"^trap 'exit 143' TERM HUP$", text, re.MULTILINE)
+    base_m = re.search(r"^notices_base=\$\(.+$", text, re.MULTILINE)
+    tmp_m = re.search(r"^notices_tmp=\$\(.+$", text, re.MULTILINE)
+    check_m = re.search(r'^no_links "\$notices_tmp"$', text, re.MULTILINE)
+    if not all((exit_trap_m, int_trap_m, term_trap_m, base_m, tmp_m, check_m)):
+        raise AssertionError("无法从 desktop/build-macos.sh 提取完整的 notices_tmp / trap 片段")
+    return {
+        "exit_trap": exit_trap_m.group(0),
+        "int_trap": int_trap_m.group(0),
+        "term_trap": term_trap_m.group(0),
+        "notices_base": base_m.group(0),
+        "notices_tmp": tmp_m.group(0),
+        "no_links": check_m.group(0),
+    }
+
+
 class CommonSHGuardTests(_TmpMixin, unittest.TestCase):
-    def _run_sh(self, body, *args):
+    def _run_sh(self, body, *args, env=None):
         return subprocess.run(
             ["/bin/sh", "-c", f'. "$1" && {body}', "common-sh-test", str(COMMON_SH_PATH), *args],
+            env=env,
             text=True,
             capture_output=True,
             check=False,
         )
+
+    def test_shell_scripts_mktemp_physical_template_guard(self):
+        # 变异自检，确保提取器与校验器不会因 $(mktemp ...) 粘连、双引号文本或选项绕过而误报/漏检。
+        self.assertEqual(
+            _extract_mktemp_commands('notices_tmp=$(mktemp -d "${notices_base%/}/displaykvm-notices.XXXXXX")'),
+            [["-d", "${notices_base%/}/displaykvm-notices.XXXXXX"]],
+        )
+        self.assertEqual(_extract_mktemp_commands('die "call mktemp failed"'), [])
+        self.assertEqual(_extract_mktemp_commands('echo "see $(mktemp -d)"'), [["-d"]])
+        self.assertEqual(
+            _extract_mktemp_commands('notices_tmp="$(mktemp -d "${notices_base%/}/displaykvm-notices.XXXXXX")"'),
+            [["-d", "${notices_base%/}/displaykvm-notices.XXXXXX"]],
+        )
+        self.assertEqual(_extract_mktemp_commands("x=`mktemp -d`"), [["-d"]])
+        for bad_line in (
+            "x=$(mktemp -d)",
+            "x=$(mktemp -t foo.XXXXXX)",
+            "x=$(mktemp -d /tmp/foo.XXXXXX)",
+            "x=$(mktemp -d /var/tmp/foo.XXXXXX)",
+            'x=$(mktemp -d "${base}/foo")',
+            "mktemp -d -- /tmp/foo.XXXXXX",
+            "mktemp -d -- /var/tmp/foo.XXXXXX",
+            "mktemp -d -p /tmp foo.XXXXXX",
+            "mktemp -d --tmpdir=/tmp foo.XXXXXX",
+            "mktemp -d --tmpdir foo.XXXXXX",
+        ):
+            with self.subTest(bad_mktemp=bad_line):
+                extracted = _extract_mktemp_commands(bad_line)
+                self.assertEqual(len(extracted), 1, f"未能提取待检 mktemp 调用: {bad_line}")
+                self.assertTrue(_validate_mktemp_args(extracted[0]), f"未能拦截非法 mktemp 调用: {bad_line}")
+
+        found_total = 0
+        scanned = set()
+        violations = []
+        # 跳过本地构建产物、依赖缓存与打包暂存目录（如 build/out 与 desktop/.cache 内的第三方模块源码）。
+        skip_dirs = {".cache", "out", "bin", "dist", "dist-licenses", "node_modules", "__pycache__"}
+        for root_name in ("build", "desktop", "packaging"):
+            root_dir = REPO_ROOT / root_name
+            if not root_dir.exists():
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+                for fname in sorted(filenames):
+                    if not fname.endswith(".sh"):
+                        continue
+                    sh_path = Path(dirpath) / fname
+                    scanned.add(sh_path)
+                    for lineno, line in enumerate(sh_path.read_text(encoding="utf-8").splitlines(), 1):
+                        if line.lstrip().startswith("#"):
+                            continue
+                        for args in _extract_mktemp_commands(line):
+                            found_total += 1
+                            errs = _validate_mktemp_args(args)
+                            for err in errs:
+                                violations.append(f"{sh_path.relative_to(REPO_ROOT)}:{lineno}: {err}")
+        self.assertIn(MACOS_BUILD_SH_PATH, scanned, "静态守卫未扫描 desktop/build-macos.sh")
+        self.assertGreaterEqual(found_total, 1, "未扫描到任何 mktemp 调用，静态守卫失效")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    @unittest.skipIf(os.name == "nt", "POSIX notices_tmp 运行时守卫仅在 Unix 运行")
+    def test_macos_notices_tmp_ignores_polluted_tmpdir_and_cleans_up(self):
+        snippet = _extract_macos_notices_snippet()
+        polluted_tmp = self._tmp_root() / "repo-inside-tmpdir"
+        polluted_tmp.mkdir()
+        env = os.environ.copy()
+        env["TMPDIR"] = str(polluted_tmp)
+        body = "\n".join([
+            "set -eu",
+            'app_bundle="/nonexistent/DisplayKvm.app"',
+            "notices_tmp=",
+            snippet["exit_trap"],
+            snippet["int_trap"],
+            snippet["term_trap"],
+            snippet["notices_base"],
+            snippet["notices_tmp"],
+            snippet["no_links"],
+            'printf "%s\\n" "$notices_tmp"',
+        ])
+        res = self._run_sh(body, env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        created = Path(res.stdout.strip())
+        self.assertTrue(created.is_absolute(), f"notices_tmp 必须为绝对路径: {created}")
+        physical_tmp = Path("/tmp").resolve()
+        self.assertTrue(created.is_relative_to(physical_tmp), f"notices_tmp 应位于物理 /tmp 下: {created} (期望前缀 {physical_tmp})")
+        self.assertFalse(created.is_relative_to(REPO_ROOT), f"notices_tmp 不得位于仓内: {created}")
+        self.assertFalse(created.is_relative_to(polluted_tmp), f"notices_tmp 不得受污染 TMPDIR 影响: {created}")
+        self.assertFalse(created.exists(), f"脚本退出后应销毁 notices_tmp: {created}")
+
+    @unittest.skipIf(os.name == "nt", "POSIX 信号清理守卫仅在 Unix 运行")
+    def test_macos_notices_tmp_cleaned_on_sigterm(self):
+        snippet = _extract_macos_notices_snippet()
+        env = os.environ.copy()
+        body = "\n".join([
+            "set -eu",
+            'app_bundle="/nonexistent/DisplayKvm.app"',
+            "notices_tmp=",
+            snippet["exit_trap"],
+            snippet["int_trap"],
+            snippet["term_trap"],
+            snippet["notices_base"],
+            snippet["notices_tmp"],
+            snippet["no_links"],
+            'printf "%s\\n" "$notices_tmp"',
+            "sleep 30 >/dev/null 2>&1 &",
+            "wait $!",
+        ])
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", f'. "$1" && {body}', "common-sh-sigterm-test", str(COMMON_SH_PATH)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        try:
+            line = proc.stdout.readline().strip()
+            if not line:
+                self.fail(f"子进程未输出 notices_tmp 路径，stderr={proc.stderr.read()}")
+            created = Path(line)
+            self.assertTrue(created.is_dir(), f"收到 SIGTERM 前目录应存在: {created}")
+            proc.send_signal(signal.SIGTERM)
+            exit_code = proc.wait(timeout=5)
+            self.assertEqual(exit_code, 143, f"SIGTERM 应返回退出码 143，实际={exit_code}")
+            self.assertFalse(created.exists(), f"收到 SIGTERM 后应销毁 notices_tmp: {created}")
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
+
+    @unittest.skipIf(os.name == "nt", "POSIX no_links 变异负测仅在 Unix 运行")
+    def test_macos_notices_tmp_mutation_pwd_l_rejected_by_no_links(self):
+        snippet = _extract_macos_notices_snippet()
+        tmp = self._tmp_root()
+        real_dir = tmp / "real-tmp"
+        real_dir.mkdir()
+        sym_tmp = tmp / "sym-tmp"
+        sym_tmp.symlink_to(real_dir)
+
+        mutated_base = snippet["notices_base"].replace("/tmp", '"$2"').replace("pwd -P", "pwd -L")
+        self.assertNotEqual(mutated_base, snippet["notices_base"], "pwd -P -> pwd -L 变异夹具未生效")
+        body = "\n".join([
+            "set -eu",
+            'app_bundle="/nonexistent/DisplayKvm.app"',
+            "notices_tmp=",
+            snippet["exit_trap"],
+            mutated_base,
+            snippet["notices_tmp"],
+            snippet["no_links"],
+        ])
+        res = self._run_sh(body, str(sym_tmp))
+        self.assertNotEqual(res.returncode, 0, "变异为 pwd -L 后软链目录必须被 no_links 拦截")
+        self.assertIn("符号链接", res.stderr)
 
     @unittest.skipIf(os.name == "nt", "POSIX common.sh 守卫仅在 Unix 运行")
     def test_no_links_handles_trailing_slash_and_dangling_parent(self):
