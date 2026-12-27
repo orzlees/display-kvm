@@ -16,6 +16,8 @@ name: 跨平台 CI 测试与静态检查门禁
       - 'go.sum'
       - '.golangci.yml'
       - '.github/workflows/**'
+      - '.githooks/**'
+      - '.gitattributes'
   pull_request:
     paths:
       - 'cmd/**'
@@ -30,6 +32,8 @@ name: 跨平台 CI 测试与静态检查门禁
       - 'go.sum'
       - '.golangci.yml'
       - '.github/workflows/**'
+      - '.githooks/**'
+      - '.gitattributes'
   workflow_dispatch:
 
 permissions:
@@ -50,6 +54,7 @@ env:
 jobs:
   go-test:
     name: Go test & vet (${{ matrix.platform }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -101,6 +106,7 @@ jobs:
 
   go-lint:
     name: Go lint (golangci-lint & Windows vet)
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,28 +118,82 @@ jobs:
           check-latest: false
           cache: false
       - name: 运行 golangci-lint（根模块）
+        id: lint-root
+        continue-on-error: true
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
           args: ./cmd/... ./internal/... ./packaging/...
       - name: 运行 golangci-lint（desktop 模块 purego）
+        id: lint-desktop
+        continue-on-error: true
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
           working-directory: desktop
           args: --config=../.golangci.yml --build-tags purego ./...
       - name: 交叉校验 Windows 与 macOS 静态检查（go vet）
+        id: cross-vet
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
+          fail=0
+          run_vet() {
+            local label=$1
+            shift
+            echo "==> cross-vet: $label"
+            if "$@"; then
+              echo "PASS: $label"
+            else
+              echo "::error::cross-vet failed: $label"
+              fail=$((fail + 1))
+            fi
+          }
           for arch in amd64 arm64; do
-            GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go vet ./cmd/... ./internal/... ./packaging/...
-            GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go -C desktop vet ./...
-            GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go vet ./cmd/... ./internal/... ./packaging/...
+            run_vet "windows/${arch} root" env GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go vet ./cmd/... ./internal/... ./packaging/...
+            run_vet "windows/${arch} desktop" env GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go -C desktop vet ./...
+            run_vet "darwin/${arch} root" env GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go vet ./cmd/... ./internal/... ./packaging/...
+            run_vet "darwin/${arch} desktop (purego)" env GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go -C desktop vet -tags purego ./...
           done
+          echo "cross-vet total failures: $fail"
+          [ "$fail" -eq 0 ]
+      - name: 汇总 go-lint 检查结果
+        id: lint-summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          LINT_ROOT: ${{ steps.lint-root.outcome }}
+          LINT_DESKTOP: ${{ steps.lint-desktop.outcome }}
+          CROSS_VET: ${{ steps.cross-vet.outcome }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### go-lint 汇总"
+              echo ""
+              echo "| 检查项 | 结果 |"
+              echo "| --- | --- |"
+              echo "| lint-root | ${LINT_ROOT:-unknown} |"
+              echo "| lint-desktop | ${LINT_DESKTOP:-unknown} |"
+              echo "| cross-vet | ${CROSS_VET:-unknown} |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          failed=0
+          for item in "lint-root:${LINT_ROOT:-}" "lint-desktop:${LINT_DESKTOP:-}" "cross-vet:${CROSS_VET:-}"; do
+            name=${item%%:*}
+            outcome=${item#*:}
+            echo "go-lint summary: ${name}=${outcome:-<empty>}"
+            if [ "$outcome" != "success" ]; then
+              echo "::error::go-lint step did not succeed: ${name} (outcome=${outcome:-<empty>})"
+              failed=$((failed + 1))
+            fi
+          done
+          [ "$failed" -eq 0 ]
 
   frontend-check:
     name: Frontend lint, typecheck, test & build
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -163,4 +223,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py

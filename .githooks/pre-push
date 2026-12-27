@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# 本地 pre-push 门禁钩子：推送前自动执行与 CI 对齐的静态检查，避免低级 lint/vet 问题流入远端。
+set -euo pipefail
+
+repo_root="$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)"
+
+# shellcheck source=build/lib/common.sh
+. "$repo_root/build/lib/common.sh"
+
+local_check="$repo_root/build/ci/local-check.sh"
+no_links "$local_check"
+[ -f "$local_check" ] || die "pre-push: 缺少本地检查脚本：$local_check"
+
+if [ "${DISPLAYKVM_SKIP_PREPUSH:-0}" = "1" ]; then
+  echo "pre-push: 检测到 DISPLAYKVM_SKIP_PREPUSH=1，已跳过本地门禁检查。"
+  exit 0
+fi
+
+# 严格解析 git pre-push stdin（<local_ref> <local_oid> <remote_ref> <remote_oid>）：
+# 仅当读到 >=1 条严格 4 字段记录且全部 local_oid 为 40/64 位全 0（纯删远端分支/标签）时放行；
+# 空 stdin、残缺/多余字段、混合删除+更新、末行无换行非零更新均执行校验。
+zero40="0000000000000000000000000000000000000000"
+zero64="0000000000000000000000000000000000000000000000000000000000000000"
+line_count=0
+all_deletes=1
+
+while IFS=' ' read -r local_ref local_oid remote_ref remote_oid extra || [ -n "${local_ref}${local_oid}${remote_ref}${remote_oid}${extra}" ]; do
+  line_count=$((line_count + 1))
+  if [ -z "$local_ref" ] || [ -z "$local_oid" ] || [ -z "$remote_ref" ] || [ -z "$remote_oid" ] || [ -n "$extra" ]; then
+    all_deletes=0
+    continue
+  fi
+  if [ "$local_oid" != "$zero40" ] && [ "$local_oid" != "$zero64" ]; then
+    all_deletes=0
+  fi
+done
+
+if [ "$line_count" -ge 1 ] && [ "$all_deletes" -eq 1 ]; then
+  echo "pre-push: 仅检测到远端引用删除（${line_count} 条），跳过本地门禁检查。"
+  exit 0
+fi
+
+args=()
+if [ "${DISPLAYKVM_PREPUSH_FULL:-0}" = "1" ]; then
+  args+=(--full)
+else
+  args+=(--lint)
+fi
+
+if [ "${DISPLAYKVM_PREPUSH_OFFLINE:-0}" = "1" ]; then
+  args+=(--offline)
+fi
+
+exec bash "$local_check" "${args[@]}" </dev/null
