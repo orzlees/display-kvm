@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -135,6 +136,9 @@ func TestCommandEnvFiltersSensitiveAndSystemdOverrides(t *testing.T) {
 }
 
 func TestRunStreamMergesNonZeroExitAfterDrainingStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh 流式命令夹具仅在 Unix 运行")
+	}
 	r := execRunner{}
 	var captured strings.Builder
 	err := r.runStream(context.Background(), "/bin/sh", []string{"-c", "printf 'hello-stream'; printf 'boom' >&2; exit 3"}, func(rd io.Reader) error {

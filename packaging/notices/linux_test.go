@@ -66,6 +66,7 @@ func linuxTestELF(machine elf.Machine, needed []string, runpath string, interpre
 }
 
 func TestLinuxELFRejectsWrongMachineAndMissingClosure(t *testing.T) {
+	requirePOSIXExecBits(t)
 	dir := noticeTempDir(t)
 	path := filepath.Join(dir, "ddcutil")
 	write := func(data []byte) {
@@ -92,6 +93,7 @@ func TestLinuxELFRejectsWrongMachineAndMissingClosure(t *testing.T) {
 }
 
 func TestLinuxELFRejectsHostPathsAndNewerGLIBC(t *testing.T) {
+	requirePOSIXExecBits(t)
 	for _, tc := range []struct{ name, runpath, dependency, interpreter string }{
 		{"absolute-runpath", "/usr/lib", "libc.so.6", "/lib64/ld-linux-x86-64.so.2"},
 		{"fallback-runpath", "$ORIGIN/lib:/usr/lib", "libc.so.6", "/lib64/ld-linux-x86-64.so.2"},
@@ -147,6 +149,7 @@ func TestLinuxELFInterpreterPolicy(t *testing.T) {
 					name, runpath := "libinterpreter-test.so.1", "$ORIGIN"
 					var sonames []string
 					if tc.program {
+						requirePOSIXExecBits(t)
 						name, runpath = "tool", "$ORIGIN/lib"
 					} else {
 						sonames = []string{name}
@@ -205,9 +208,7 @@ func TestLinuxInventoryRejectsLinksAndChangedBytes(t *testing.T) {
 	if err := linuxInventory(dir, []licenseFile{{File: "file", SHA256: strings.Repeat("a", 64)}}); err == nil {
 		t.Fatal("哈希变化必须拒绝")
 	}
-	if err := os.Symlink(path, filepath.Join(dir, "link")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlinkOrSkipNonCIWindows(t, path, filepath.Join(dir, "link"))
 	hash, err := digest(path)
 	if err != nil {
 		t.Fatal(err)

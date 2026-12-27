@@ -122,6 +122,7 @@ func TestBundledToolsRejectReplacedTool(t *testing.T) {
 }
 
 func TestBundledToolsRejectWrongArchitecture(t *testing.T) {
+	requirePOSIXExecBits(t)
 	app, manifest := bundledToolsFixture(t)
 	path := filepath.Join(app, "Contents", "MacOS", "m1ddc")
 	writeBundledMachO(t, path, macho.CpuAmd64)
@@ -182,6 +183,7 @@ func TestBundledToolsRejectUnpinnedSourceOrLicense(t *testing.T) {
 }
 
 func TestBundledToolsRecordAndArchiveContainPinnedFiles(t *testing.T) {
+	requirePOSIXExecBits(t)
 	app, manifest := bundledToolsFixture(t)
 	tools, err := bundledTools(app)
 	if err != nil {
@@ -271,6 +273,7 @@ func TestBundledToolsRecordAndArchiveContainPinnedFiles(t *testing.T) {
 }
 
 func TestBundledToolsRejectChangedPayloadCopy(t *testing.T) {
+	requirePOSIXExecBits(t)
 	app, _ := bundledToolsFixture(t)
 	tools, err := bundledTools(app)
 	if err != nil {
@@ -289,6 +292,7 @@ func TestBundledToolsRejectChangedPayloadCopy(t *testing.T) {
 }
 
 func TestBundledToolsKeepGoProgramsStrict(t *testing.T) {
+	requirePOSIXExecBits(t)
 	app, _ := bundledToolsFixture(t)
 	for _, name := range []string{"displaykvm", "displaykvmd", "displaykvm-cli"} {
 		writeBundledMachO(t, filepath.Join(app, "Contents", "MacOS", name), macho.CpuArm64)
@@ -299,6 +303,7 @@ func TestBundledToolsKeepGoProgramsStrict(t *testing.T) {
 }
 
 func TestBundledToolsRejectUserDataAndUnknownExecutables(t *testing.T) {
+	requirePOSIXExecBits(t)
 	for _, rel := range []string{"Contents/Resources/config.json", "Contents/MacOS/other-tool", "Contents/Resources/private/startup.json"} {
 		t.Run(rel, func(t *testing.T) {
 			app, _ := bundledToolsFixture(t)
@@ -317,6 +322,7 @@ func TestBundledToolsRejectUserDataAndUnknownExecutables(t *testing.T) {
 }
 
 func TestBundledToolsAllowsAppIconAndRejectsUnexpectedResources(t *testing.T) {
+	requirePOSIXExecBits(t)
 	t.Run("allow-app-icon-regular-file", func(t *testing.T) {
 		app, _ := bundledToolsFixture(t)
 		iconPath := filepath.Join(app, "Contents", "Resources", "AppIcon.icns")

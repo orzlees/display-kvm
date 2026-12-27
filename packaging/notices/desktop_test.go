@@ -4,14 +4,35 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"testing"
 )
+
+func requirePOSIXExecBits(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX 0111 执行位校验仅在 Unix 宿主运行")
+	}
+}
+
+func mustSymlinkOrSkipNonCIWindows(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		// 非 CI Windows 缺少创建软链权限（os.ErrPermission 或 ERROR_PRIVILEGE_NOT_HELD=1314）时跳过；CI 或其他错误直接失败。
+		if runtime.GOOS == "windows" && os.Getenv("CI") == "" && os.Getenv("GITHUB_ACTIONS") != "true" &&
+			(errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(1314))) {
+			t.Skipf("当前非 CI Windows 环境无创建符号链接权限: %v", err)
+		}
+		t.Fatalf("创建符号链接失败: %v", err)
+	}
+}
 
 func noticeTempDir(t *testing.T) string {
 	t.Helper()
@@ -78,15 +99,14 @@ func TestDesktopAppPathRejectsEscapeAndLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	link := filepath.Join(repo, "build", "out", "linked")
-	if err := os.Symlink(outside, link); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlinkOrSkipNonCIWindows(t, outside, link)
 	if _, err := desktopAppPath(repo, filepath.Join(link, "DisplayKvm.app")); err == nil {
 		t.Fatal("候选路径跟随了符号链接")
 	}
 }
 
 func TestDesktopBinariesRequireCompanionPrograms(t *testing.T) {
+	requirePOSIXExecBits(t)
 	for _, missing := range []string{"displaykvmd", "displaykvm-cli"} {
 		t.Run(missing, func(t *testing.T) {
 			app := noticeTempDir(t)
@@ -109,6 +129,7 @@ func TestDesktopBinariesRequireCompanionPrograms(t *testing.T) {
 }
 
 func TestDesktopBinariesRejectInvalidCompanion(t *testing.T) {
+	requirePOSIXExecBits(t)
 	for _, kind := range []string{"directory", "symlink", "not-executable"} {
 		t.Run(kind, func(t *testing.T) {
 			app := noticeTempDir(t)
@@ -126,9 +147,7 @@ func TestDesktopBinariesRejectInvalidCompanion(t *testing.T) {
 						}
 						continue
 					case "symlink":
-						if err := os.Symlink(filepath.Join(macOS, "displaykvm"), path); err != nil {
-							t.Fatal(err)
-						}
+						mustSymlinkOrSkipNonCIWindows(t, filepath.Join(macOS, "displaykvm"), path)
 						continue
 					case "not-executable":
 						if err := os.WriteFile(path, []byte("fixture"), 0644); err != nil {
@@ -153,6 +172,7 @@ func TestDesktopBinariesRejectInvalidCompanion(t *testing.T) {
 }
 
 func TestDesktopBinariesRejectNonMachOPrograms(t *testing.T) {
+	requirePOSIXExecBits(t)
 	app := noticeTempDir(t)
 	macOS := filepath.Join(app, "Contents", "MacOS")
 	if err := os.MkdirAll(macOS, 0755); err != nil {
@@ -656,9 +676,7 @@ func TestCollectFrontendLicensesPositiveAndNegative(t *testing.T) {
 			_ = os.WriteFile(target, []byte("MIT License React\n"), 0644)
 			p := filepath.Join(dir, "texts", "react@19.3.1", "LICENSE")
 			_ = os.Remove(p)
-			if err := os.Symlink(target, p); err != nil {
-				t.Fatal(err)
-			}
+			mustSymlinkOrSkipNonCIWindows(t, target, p)
 		}},
 		{"empty-text-file-rejected", func(t *testing.T, _, dir, manifestPath string) {
 			p := filepath.Join(dir, "texts", "react@19.3.1", "LICENSE")

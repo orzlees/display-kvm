@@ -194,9 +194,6 @@ func TestBuildSourceExcludesNodeModulesAndFrontendDist(t *testing.T) {
 	if err := os.MkdirAll(binDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("../pkg/bin.js", filepath.Join(binDir, "vite")); err != nil {
-		t.Fatal(err)
-	}
 
 	winRev, winMod, winHash, err := buildSource(repo)
 	if err != nil {
@@ -216,6 +213,20 @@ func TestBuildSourceExcludesNodeModulesAndFrontendDist(t *testing.T) {
 	if _, err := windowsCompanions(gui, core); err != nil {
 		t.Fatalf("相同源码树下 windowsCompanions 应通过：%v", err)
 	}
+
+	// 软链检查独立成子测试，避免非 CI 无权限 Windows 跳过后续非软链校验。
+	t.Run("node_modules_symlink_excluded", func(t *testing.T) {
+		viteLink := filepath.Join(binDir, "vite")
+		mustSymlinkOrSkipNonCIWindows(t, "../pkg/bin.js", viteLink)
+		t.Cleanup(func() { _ = os.Remove(viteLink) })
+		symRev, symMod, symHash, err := buildSource(repo)
+		if err != nil {
+			t.Fatalf("含 node_modules 内部符号链接时 buildSource 失败：%v", err)
+		}
+		if symRev != coreRev || symMod != coreMod || symHash != coreHash || symMod {
+			t.Fatalf("node_modules 符号链接不应影响来源摘要：core=(%q,%v,%q) got=(%q,%v,%q)", coreRev, coreMod, coreHash, symRev, symMod, symHash)
+		}
+	})
 
 	// 3. 修改真实前端源码必须改变 SourceContentSHA256，防止不同源码树被误配。
 	if err := os.WriteFile(filepath.Join(repo, "desktop", "frontend", "src", "App.tsx"), []byte("export function App() { return 'v2'; }\n"), 0644); err != nil {
@@ -256,12 +267,12 @@ func TestBuildSourceExcludesNodeModulesAndFrontendDist(t *testing.T) {
 		}
 		prevHash = h2
 	}
-	if err := os.Symlink("m1ddc/README.md", filepath.Join(repo, "third_party", "link")); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, _, err := buildSource(repo); err == nil {
-		t.Fatal("third_party 存在符号链接时 buildSource 必须拒绝")
-	}
+	t.Run("third_party_symlink_rejected", func(t *testing.T) {
+		mustSymlinkOrSkipNonCIWindows(t, "m1ddc/README.md", filepath.Join(repo, "third_party", "link"))
+		if _, _, _, err := buildSource(repo); err == nil {
+			t.Fatal("third_party 存在符号链接时 buildSource 必须拒绝")
+		}
+	})
 }
 
 func TestGitReadOnlyArgsIncludesSafeDirectory(t *testing.T) {

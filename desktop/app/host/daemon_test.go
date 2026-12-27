@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -580,6 +581,18 @@ func TestSpawnDetachedDaemonCapturesWaitErrorAndBoundedStderr(t *testing.T) {
 	})
 }
 
+func mustSymlinkOrSkipNonCIWindows(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		// 非 CI Windows 缺少创建软链权限（os.ErrPermission 或 ERROR_PRIVILEGE_NOT_HELD=1314）时跳过；CI 或其他错误直接失败。
+		if runtime.GOOS == "windows" && os.Getenv("CI") == "" && os.Getenv("GITHUB_ACTIONS") != "true" &&
+			(errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(1314))) {
+			t.Skipf("当前非 CI Windows 环境无创建符号链接权限: %v", err)
+		}
+		t.Fatalf("创建符号链接失败: %v", err)
+	}
+}
+
 func TestDaemonLauncherResolveOrCreateSettingsPathSecurityAndFallback(t *testing.T) {
 	t.Run("档案读取非ErrNotExist错误直接阻断且不创建默认配置", func(t *testing.T) {
 		home := t.TempDir()
@@ -608,9 +621,6 @@ func TestDaemonLauncherResolveOrCreateSettingsPathSecurityAndFallback(t *testing
 		}
 		dirPath := t.TempDir()
 		symlinkPath := filepath.Join(t.TempDir(), "link-settings.json")
-		if err := os.Symlink(targetFile, symlinkPath); err != nil {
-			t.Skipf("当前环境不支持创建软链: %v", err)
-		}
 		cases := []struct {
 			name string
 			path string
@@ -622,6 +632,9 @@ func TestDaemonLauncherResolveOrCreateSettingsPathSecurityAndFallback(t *testing
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				if tc.name == "symlink" {
+					mustSymlinkOrSkipNonCIWindows(t, targetFile, tc.path)
+				}
 				launcher := NewDaemonLauncher(fakeProfileReader{
 					profile: loginstart.ServiceProfile{Version: 2, ConfigPath: tc.path},
 				})
@@ -641,51 +654,61 @@ func TestDaemonLauncherResolveOrCreateSettingsPathSecurityAndFallback(t *testing
 	})
 
 	t.Run("默认路径预置软链或目录时在写入前阻断", func(t *testing.T) {
-		home := t.TempDir()
-		cfgDir := filepath.Join(home, ".config", "displaykvm")
-		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
-			t.Fatal(err)
+		newDefault := func(t *testing.T) (string, string) {
+			t.Helper()
+			home := t.TempDir()
+			cfgDir := filepath.Join(home, ".config", "displaykvm")
+			if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return home, filepath.Join(cfgDir, "settings.json")
 		}
-		defaultPath := filepath.Join(cfgDir, "settings.json")
 
-		realTarget := filepath.Join(t.TempDir(), "victim.json")
-		original := []byte("original-content")
-		if err := os.WriteFile(realTarget, original, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(realTarget, defaultPath); err != nil {
-			t.Skipf("当前环境不支持创建软链: %v", err)
-		}
-		launcher := NewDaemonLauncher(fakeProfileReader{err: os.ErrNotExist})
-		launcher.homeDir = func() (string, error) { return home, nil }
+		t.Run("directory", func(t *testing.T) {
+			home, defaultPath := newDefault(t)
+			// 目录占位同样必须被阻断。
+			if err := os.Mkdir(defaultPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			launcher := NewDaemonLauncher(fakeProfileReader{err: os.ErrNotExist})
+			launcher.homeDir = func() (string, error) { return home, nil }
 
-		if _, err := launcher.ResolveOrCreateSettingsPath(context.Background(), ""); model.CodeOf(err) != model.CodeInvalidConfig {
-			t.Fatalf("默认路径为软链时必须阻断并返回 CodeInvalidConfig: %v", err)
-		}
-		got, err := os.ReadFile(realTarget)
-		if err != nil || !bytes.Equal(got, original) {
-			t.Fatalf("软链目标不得被写入或破坏: content=%q err=%v", string(got), err)
-		}
-		if err := os.Remove(defaultPath); err != nil {
-			t.Fatal(err)
-		}
-		// 悬空软链同样必须被 os.Lstat 拦截。
-		if err := os.Symlink(filepath.Join(t.TempDir(), "dangling.json"), defaultPath); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := launcher.ResolveOrCreateSettingsPath(context.Background(), ""); model.CodeOf(err) != model.CodeInvalidConfig {
-			t.Fatalf("默认路径为悬空软链时必须阻断并返回 CodeInvalidConfig: %v", err)
-		}
-		if err := os.Remove(defaultPath); err != nil {
-			t.Fatal(err)
-		}
-		// 目录占位同样必须被阻断。
-		if err := os.Mkdir(defaultPath, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := launcher.ResolveOrCreateSettingsPath(context.Background(), ""); model.CodeOf(err) != model.CodeInvalidConfig {
-			t.Fatalf("默认路径为目录时必须阻断并返回 CodeInvalidConfig: %v", err)
-		}
+			if _, err := launcher.ResolveOrCreateSettingsPath(context.Background(), ""); model.CodeOf(err) != model.CodeInvalidConfig {
+				t.Fatalf("默认路径为目录时必须阻断并返回 CodeInvalidConfig: %v", err)
+			}
+		})
+
+		t.Run("symlink", func(t *testing.T) {
+			home, defaultPath := newDefault(t)
+			realTarget := filepath.Join(t.TempDir(), "victim.json")
+			original := []byte("original-content")
+			if err := os.WriteFile(realTarget, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mustSymlinkOrSkipNonCIWindows(t, realTarget, defaultPath)
+			launcher := NewDaemonLauncher(fakeProfileReader{err: os.ErrNotExist})
+			launcher.homeDir = func() (string, error) { return home, nil }
+
+			if _, err := launcher.ResolveOrCreateSettingsPath(context.Background(), ""); model.CodeOf(err) != model.CodeInvalidConfig {
+				t.Fatalf("默认路径为软链时必须阻断并返回 CodeInvalidConfig: %v", err)
+			}
+			got, err := os.ReadFile(realTarget)
+			if err != nil || !bytes.Equal(got, original) {
+				t.Fatalf("软链目标不得被写入或破坏: content=%q err=%v", string(got), err)
+			}
+		})
+
+		t.Run("dangling_symlink", func(t *testing.T) {
+			home, defaultPath := newDefault(t)
+			// 悬空软链同样必须被 os.Lstat 拦截。
+			mustSymlinkOrSkipNonCIWindows(t, filepath.Join(t.TempDir(), "dangling.json"), defaultPath)
+			launcher := NewDaemonLauncher(fakeProfileReader{err: os.ErrNotExist})
+			launcher.homeDir = func() (string, error) { return home, nil }
+
+			if _, err := launcher.ResolveOrCreateSettingsPath(context.Background(), ""); model.CodeOf(err) != model.CodeInvalidConfig {
+				t.Fatalf("默认路径为悬空软链时必须阻断并返回 CodeInvalidConfig: %v", err)
+			}
+		})
 	})
 
 	t.Run("homeDir失败时回退userConfigDir且双失败返回CodePermissionDenied", func(t *testing.T) {
@@ -716,9 +739,7 @@ func TestDaemonLauncherLookPathSecurityValidation(t *testing.T) {
 		realBin := filepath.Join(dir, "real-displaykvmd")
 		writeFakeExecutable(t, realBin)
 		linkBin := filepath.Join(dir, "displaykvmd")
-		if err := os.Symlink(realBin, linkBin); err != nil {
-			t.Skipf("当前环境不支持创建软链: %v", err)
-		}
+		mustSymlinkOrSkipNonCIWindows(t, realBin, linkBin)
 
 		launcher := NewDaemonLauncher(nil)
 		launcher.executable = func() (string, error) { return "", errors.New("no sibling") }

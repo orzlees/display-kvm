@@ -584,6 +584,11 @@ func TestSettingsSetOnlineCoordinatorAndGuards(t *testing.T) {
 		if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{ToolPath: strPtr(active.ToolPath)}); err != nil {
 			t.Fatalf("还原显式 activeRuntime 失败: %v", err)
 		}
+	} else {
+		// Windows 无工具路径切换步骤，补 1 次非 runtime 字段真实变更，确保第 7 步裁剪前置历史 >= 2 条且不干扰第 8–9 步 Theme 断言。
+		if _, err := callSettingsSet(model.ManagementSettingsUpdateRequest{Language: strPtr("zh-CN")}); err != nil {
+			t.Fatalf("Windows 补充非 runtime 配置变更失败: %v", err)
+		}
 	}
 
 	// 6. 非法热键目标引用由 candidateDoc.Validate 拒绝，磁盘与历史零污染。

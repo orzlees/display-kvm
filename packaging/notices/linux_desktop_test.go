@@ -145,6 +145,8 @@ func TestValidateBinaryBuildInfoAllowsLinuxDesktopCGOAndRejectsOthers(t *testing
 }
 
 func TestLinuxDesktopELFValidation(t *testing.T) {
+	// NTFS 无法区分 0755 与 0644 POSIX 执行位，整组 ELF 执行位校验仅在 Unix 宿主运行。
+	requirePOSIXExecBits(t)
 	for _, tc := range []struct {
 		name    string
 		arch    string
@@ -337,9 +339,7 @@ func TestLinuxDesktopStageAndPayloadWhitelists(t *testing.T) {
 	})
 	t.Run("stage-symlink", func(t *testing.T) {
 		stage := makeStage(t)
-		if err := os.Symlink("displaykvm", filepath.Join(stage, "extra-link")); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlinkOrSkipNonCIWindows(t, "displaykvm", filepath.Join(stage, "extra-link"))
 		if err := verifyLinuxDesktopStageWhitelist(stage); err == nil {
 			t.Fatal("含符号链接的暂存目录必须被拒绝")
 		}
@@ -452,6 +452,7 @@ func TestLinuxDesktopInputRequiresOwnedBoundedBuild(t *testing.T) {
 }
 
 func TestVerifyLinuxDesktopArchiveWhitelistAndChecksums(t *testing.T) {
+	requirePOSIXExecBits(t)
 	version, arch := "0.0.1-test", "amd64"
 	rootName := "displaykvm-desktop-" + version + "-linux-" + arch
 	buildFixtureArchive := func(t *testing.T, mutate func(payload string)) string {
@@ -652,9 +653,19 @@ func main() {
 }
 
 func TestCIArtifactsCollectReleaseRequiresElevenPackages(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 不可用，跳过 ci-artifacts.py 11 包收集校验")
+	var python string
+	for _, candidate := range []string{"python3", "python"} {
+		p, err := exec.LookPath(candidate)
+		if err != nil {
+			continue
+		}
+		if out, err := exec.Command(p, "--version").CombinedOutput(); err == nil && strings.Contains(string(out), "Python 3.") {
+			python = p
+			break
+		}
+	}
+	if python == "" {
+		t.Skip("可用的 Python 3 不可用，跳过 ci-artifacts.py 11 包收集校验")
 	}
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
