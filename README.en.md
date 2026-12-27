@@ -19,7 +19,7 @@
 ---
 
 > [!NOTE]
-> **Prerelease candidate & verification boundaries:** Historical rc12 builds, CI, Linux dual-arch bundled-tool gates, and release checksum verification passed. The rebuilt desktop console, file-only rotating logging with dual-process live reload, configuration change history with one-click Undo, app-wide shortcuts, unsaved-draft guards, and cross-platform unit tests are now in source. **New 11-archive candidate builds, trusted distribution signing/notarization, and real-hardware verification on Windows, Linux, and macOS global hotkeys / USB events / login startup are still pending manual verification.** See [Compatibility & Evidence](docs/compatibility.md) (Chinese).
+> **Prerelease candidate & verification boundaries:** Full-repo Batch-01..12 audit hardening, cross-platform CI static checks and test gates, frontend runtime license export, the rebuilt desktop console, file-only rotating logging with dual-process live reload, configuration change history with one-click Undo, app-wide shortcuts, and unsaved-draft guards are complete in source. **New candidate archive releases, trusted distribution signing/notarization, and real-hardware verification on Windows, Linux, and macOS global hotkeys / USB events / login startup are not yet complete.** See [Compatibility & Evidence](docs/compatibility.md) (Chinese).
 
 Manage monitor input sources and standard DDC/CI controls through a refined native desktop console, an aligned CLI client, and a local background daemon. **Each computer controls only its own physical monitor connections—no network remote-control service is required.**
 
@@ -39,7 +39,7 @@ Manage monitor input sources and standard DDC/CI controls through a refined nati
 | --- | --- |
 | **Ready-to-Use Native Desktop** | Built with **React 19 + Tailwind CSS v4 + Wails v3.1.0**, featuring persisted Light/Dark/System themes, instant Chinese/English language switching, and **Windows 11 Mica** translucent backdrop support. Launching the desktop automatically locates sibling `displaykvmd`, reuses or initializes `~/.config/displaykvm/settings.json`, and starts the daemon; gracefully start or stop the daemon from the sidebar pill, Settings toggle, or grouped system tray menu. |
 | **File-Only Rotating Logs & Live Reload** | Daemon and desktop write directly to `displaykvmd.log` and `desktop.log` under `<TempDir>/displaykvm/logs` by default (`warn` level, `10 MB` rotation, `7`-day allowlisted auto-cleanup, and automatic token/secret redaction). **No in-app live log viewer by design**—Settings provides Open Log Folder, Clean Now, and dual-process live reload. The CLI creates no log files by default and records temporary `displaykvm.log` only when `--log-level` or `--log-dir` is explicitly passed. |
-| **Change History & One-Click Undo** | One unified settings document stores displays, rules, schedules, logging, and desktop preferences with configurable `history_max_steps` (`0–50`, default `10`). Every substantive save records a private snapshot beforehand, enabling **one-click Undo Last Change** or atomic rollback to any recent snapshot with live reload (automatically backing up pre-restore state). Four draft-editing pages include unsaved-change leave guards. |
+| **Change History & One-Click Undo** | One unified settings document stores displays, rules, schedules, logging, and desktop preferences with configurable `history_max_steps` (`0–50`, default `10`). Every substantive save records a private snapshot beforehand, enabling **one-click Undo Last Change** or atomic rollback to any recent snapshot with live reload (automatically backing up pre-restore state). Five draft-editing pages (Targets & Groups, Hotkeys, Automation, Settings, Displays) include unsaved-change leave guards. |
 | **One-Click Switching, Safe Preview & Serial VCP** | Supports standard MCCS `VCP 0x60` and the `LG Native Input Protocol (lg_input_alt)` (direct single-display testing without target binding, built-in HDMI/DP/USB-C presets), daemon-managed **5-second safe preview** for saved targets, and strictly serial on-demand VCP control (brightness `0x10`, contrast `0x12`, volume `0x62`, mute `0x8D`) with in-memory caching to prevent concurrent DDC from flickering LG OSDs. |
 | **On-Demand Automation & Shortcuts** | Supports instant events, `usb_present` / `usb_absent` presence rules, direct-action schedules (`action`), and `timer` event mode (explicit IANA timezone, fixed `skip` policy), staying on standby when rules/schedules are empty. Includes Wails native **Global Hotkeys** with live OS conflict status and **in-app shortcuts** (`Cmd/Ctrl+1..7`, `Cmd/Ctrl+,`, `Cmd/Ctrl+S`, `Cmd/Ctrl+R`). |
 | **Native Save-As Diagnostics & Full CLI Parity** | Diagnostics summarizes daemon health and platform stacks, runs backend/per-display checks, and exports redacted JSON bundles via the OS native **Save As** dialog. The `displaykvm` CLI covers switching, preview, VCP, rules, schedules, config checks, login startup, calibration, and diagnostics with a stable `--json` envelope. |
@@ -56,7 +56,7 @@ Manage monitor input sources and standard DDC/CI controls through a refined nati
 | Shortcut | Module | Capabilities |
 | --- | --- | --- |
 | `Cmd/Ctrl + 1` | **Workbench** | Focused one-click group and single-display switching, current port status, per-display evidence, and inline "I see the picture" confirmation; two-step onboarding when unconfigured; one-click daemon start and reconnect when offline. |
-| `Cmd/Ctrl + 2` | **Displays** | Automatic non-forced probe on open with in-memory cache (plus manual Re-probe) and one-click monitor binding. Split into **Input Ports & Test** (`VCP 0x60` / `lg_input_alt` presets & direct single-display testing) and **Picture & Volume** (strictly serial on-demand brightness/contrast/volume/mute controls). |
+| `Cmd/Ctrl + 2` | **Displays** | Automatic non-forced probe on open with in-memory cache (plus manual Re-probe) and one-click monitor binding. Split into **Input Ports & Test** (`VCP 0x60` / `lg_input_alt` presets & direct single-display testing) and **Picture & Volume** (strictly serial on-demand brightness/contrast/volume/mute controls), with unsaved-draft leave guard. |
 | `Cmd/Ctrl + 3` | **Targets & Groups** | Multi-select display groups and target-by-display mapping matrix with quick port presets (auto-creating matching input schemes on save), 5-second safe preview for saved targets, one-click Save & Apply via hot reload, and unsaved-draft guard. |
 | `Cmd/Ctrl + 4` | **Automation** | Four unified tabs: **Event Rules** (instant events & `usb_present`/`usb_absent`), **Schedules** (direct `action` or `timer` mode with IANA timezone), **Execution Records** timeline, and read-only **Event Simulator**. Standby when empty, auto-started on first saved rule/schedule, with unsaved-draft guard. |
 | `Cmd/Ctrl + 5` | **Hotkeys** | Focus-based global shortcut recorder (temporarily pauses active hotkeys while recording), target/scope binding, live OS registration badges (`active` / `conflict` / `unsupported` / `disabled`), and unsaved-draft guard. |
@@ -68,12 +68,12 @@ Manage monitor input sources and standard DDC/CI controls through a refined nati
 | Section | Contents & Behavior |
 | --- | --- |
 | **1. General** | Appearance theme (System / Light / Dark, synced with native window backdrop and Windows 11 Mica) and Chinese/English interface language—**applied immediately**. |
-| **2. Logging** | Shows effective directory and active log file paths (`desktop.log` / `displaykvmd.log`, no in-app log viewer); configures log level (`debug` / `info` / `warn` / `error`), single-file limit (`1–500 MB`), custom directory (native browse), auto-clean toggle, and retention days; provides Open Log Folder, Clean Now, Restore Defaults, and **dual-process live reload** on save. |
+| **2. Logging** | Shows effective directory and active log file paths (`desktop.log` / `displaykvmd.log`, no in-app log viewer); configures log level (`debug` / `info` / `warn` / `error`), single-file limit (`1–500 MB`), custom directory (native browse), auto-clean toggle, and retention days (`0–3650`; setting `0` requires confirmation and removes rotated archives only while protecting active logs); provides Open Log Folder, Clean Now, Restore Defaults, and **dual-process live reload** on save. |
 | **3. Background Service & Autostart** | Independent "Background Service Status" master toggle (pauses switching, global hotkeys, and automation when stopped) plus separate per-user login autostart toggles for the background service and desktop app. |
 | **4. Configuration & Change History** | Unified settings file actions (native New / Open / Save As / Reload dialogs with overwrite confirmation) plus Change History & Rollback (`0–50` retention steps, **Undo Last Change**, and per-snapshot atomic restore). |
 | **5. Advanced** | Collapsed by default; reveals OS-appropriate absolute executable path overrides (`tool_path`, plus `busctl_path` / `udevadm_path` on Linux) with native file pickers. |
 
-> **In-app shortcuts:** Beyond `Cmd/Ctrl + 1..7` (switch pages) and `Cmd/Ctrl + ,` (open Settings), press `Cmd/Ctrl + S` to save the active page draft and `Cmd/Ctrl + R` to refresh the active view. Automatically suppressed inside text inputs, IME composition, global hotkey recording, and modal dialogs.
+> **In-app shortcuts:** Beyond `Cmd/Ctrl + 1..7` (switch pages) and `Cmd/Ctrl + ,` (open Settings), press `Cmd/Ctrl + S` to save the active page draft, `Cmd/Ctrl + R` to refresh the active view, `?` to open the keyboard shortcuts quick-reference dialog, and `Escape` to collapse the narrow-window navigation drawer. Primary modifiers are scoped by OS: **macOS responds only to `Cmd`, and non-macOS responds only to `Ctrl`**. Automatically suppressed inside text inputs, IME composition, global hotkey recording, modal dialogs, and open dropdown listboxes (`listbox`).
 
 ---
 
@@ -101,12 +101,11 @@ Manage monitor input sources and standard DDC/CI controls through a refined nati
 
 ## Download a Candidate
 
-**[Get the latest prerelease candidate (v0.0.1-rc.20261109.1) →](https://github.com/orzlees/display-kvm/releases/tag/v0.0.1-rc.20261109.1)**
+**[Browse GitHub Releases for the latest prerelease candidates and downloads →](https://github.com/orzlees/display-kvm/releases)**
 
 Pick the archive matching your OS, CPU architecture, and package type, and verify its accompanying `SHA-256` checksum file:
 
-- Historical rc12 includes 9 archives and checksum files (its [build and release run](https://github.com/orzlees/display-kvm/actions/runs/42381983666) passed).
-- The updated release pipeline targets **11 archives** (6 core + macOS arm64 desktop + Windows amd64/arm64 desktop + Linux amd64/arm64 GTK3 desktop). Candidate archives containing the new logging system, change history rollback, and refined desktop UI are pending CI generation and release verification.
+- The release pipeline organizes **11 archives** (6 core + macOS arm64 desktop + Windows amd64/arm64 desktop + Linux amd64/arm64 GTK3 desktop); refer to each release page for the exact published assets and checksums.
 - Prerelease archives have no trusted distribution signature (macOS is ad-hoc signed and unnotarized) and are intended for local evaluation and manual verification.
 
 ---
@@ -226,7 +225,7 @@ Saved targets can be tested safely from **Targets & Groups** or via `displaykvm 
 <details>
 <summary>Source development, desktop builds, and candidate packaging commands</summary>
 
-Requires **Go `>= 1.26.10`** (optionally pinned via `DISPLAYKVM_GO_VERSION`). The desktop app is a separate Go module; `-tags production` builds require running `sh desktop/build-frontend.sh` with Node.js / npm first to generate `desktop/uiassets/dist/` (pure Go tests `go -C desktop test ./...` need no Node.js). macOS desktop builds also require Xcode/Clang and CGO (`GOTOOLCHAIN=local`).
+Requires **Go `>= 1.26.10`** (optionally pinned via `DISPLAYKVM_GO_VERSION`). The desktop app is a separate Go module; `-tags production` builds require running `sh desktop/build-frontend.sh` with **Node.js 22 LTS** / npm first (pass `--skip-install` when dependencies are already installed). In addition to generating `desktop/uiassets/dist/`, the script exports runtime licenses to `desktop/uiassets/dist-licenses/frontend-licenses.json` and runs `desktop/frontend/scripts/check-frontend-guards.mjs` (pure Go tests `go -C desktop test ./...` need no Node.js). macOS desktop builds also require Xcode/Clang and CGO (`GOTOOLCHAIN=local`); `build/build-core.sh` automatically enables `CGO_ENABLED=1` and `MACOSX_DEPLOYMENT_TARGET=13.0` when building native-arch `displaykvmd` on a macOS host.
 
 ```sh
 # 1. Source development: create/check settings, launch daemon, and run CLI
@@ -241,13 +240,25 @@ sh desktop/build-macos.sh
 sh packaging/package.sh desktop --app desktop/bin/DisplayKvm.app --run-id local-desktop
 
 # 3. Build and package a core candidate (pass native --linux-tools-run-id for Linux targets)
+# Native-arch displaykvmd on macOS automatically uses CGO_ENABLED=1 and MACOSX_DEPLOYMENT_TARGET=13.0
 sh build/build-core.sh --target darwin-arm64 --version 0.0.1-dev --run-id local-core
 sh packaging/package.sh core --run-id local-core
 
-# 4. Build and package the Linux GTK3 desktop candidate on native Debian 12 (amd64/arm64)
+# 4. Cross-build and package the Windows desktop candidate (requires matching core & frontend builds)
+sh desktop/build-frontend.sh
+sh build/build-windows.sh --target windows-amd64 --version 0.0.1-dev --run-id local-win-gui
+sh packaging/package.sh windows --app build/out/local-win-gui/displaykvm.exe --core-run-id local-win-core --run-id local-win-desktop
+
+# 5. Build and package the Linux GTK3 desktop candidate on native Debian 12 (amd64/arm64)
 sh desktop/build-frontend.sh
 sh build/build-linux-desktop.sh --target linux-amd64 --version 0.0.1-dev --run-id local-linux-gui
 sh packaging/package.sh linux-desktop --app build/out/local-linux-gui/stage/displaykvm --run-id local-linux-desktop
+
+# 6. Local CI-equivalent tests and verification gates
+bash build/ci/unix-go-test.sh --mode macos --race --offline   # or --mode linux
+pwsh -NoProfile -File build/ci/windows-native.ps1 -BuildArch amd64   # or arm64
+(cd desktop/frontend && npm run lint && npm run typecheck && npx vitest run && npm run test:scripts)
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py
 ```
 
 See the [Build Guide](build/README.md) and [Packaging Guide](packaging/README.md) (both Chinese) for prerequisites and flags.
@@ -273,4 +284,4 @@ See the [Build Guide](build/README.md) and [Packaging Guide](packaging/README.md
 
 ## Licenses
 
-Project core code is licensed under the [MIT License](LICENSE). Go, Wails, React, `m1ddc`, and bundled third-party components retain their own licenses—keep the notices, licenses, source materials, manifests, and checksums under `packaging/` and `third_party/` when redistributing.
+Project core code is licensed under the [MIT License](LICENSE). Go, Wails, React, `m1ddc`, and bundled third-party components retain their own licenses. Desktop production builds automatically export the frontend runtime dependency license manifest and texts (`frontend-licenses.json` and `texts/`), which `packaging/notices` validates and bundles under `licenses/displaykvm-desktop/frontend/` in distribution archives; keep the notices, licenses, source materials, manifests, and checksums under `packaging/` and `third_party/` when redistributing.

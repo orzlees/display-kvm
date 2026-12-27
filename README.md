@@ -19,7 +19,7 @@
 ---
 
 > [!NOTE]
-> **预发布候选与验证边界**：历史 rc12 归档的构建、CI、Linux 双架构随包工具门禁与下载校验已通过；本轮新版桌面控制台、纯文件滚动日志与双端热生效、配置改动历史与一键撤销、全应用快捷键、防误丢保护及跨平台单元测试均已落地源码。**新版 11 份归档候选发布、正式分发签名/公证，以及 Windows / Linux 真机与 macOS 真实全局热键 / USB 事件 / 登录自启仍待人工实机验收。** 完整边界见 [兼容与实测证据](docs/compatibility.md)。
+> **预发布候选与验证边界**：已完成全仓 Batch-01..12 审计加固、跨平台 CI 静态检查与测试门禁、前端运行时许可导出，以及新版桌面控制台、纯文件滚动日志与双端热生效、配置改动历史与一键撤销、全应用快捷键和防误丢保护。**新版候选归档发布、正式分发签名/公证，以及 Windows / Linux 真机与 macOS 真实全局热键 / USB 事件 / 登录自启等硬件环境验收尚未完成。** 完整边界见 [兼容与实测证据](docs/compatibility.md)。
 
 通过精炼原生桌面控制台、对齐的命令行客户端与本机后台进程管理显示器输入源及常用 DDC/CI 特性。**每台电脑仅控制自身直连的显示器通道，无需网络远控服务。**
 
@@ -39,7 +39,7 @@
 | --- | --- |
 | **开箱即用的原生桌面端** | 基于 **React 19 + Tailwind CSS v4 + Wails v3.1.0**，支持深/浅/跟随系统主题持久化、中英界面热切换与 **Windows 11 Mica** 透明材质适配；打开桌面即自动定位同目录随包 `displaykvmd`、复用或初始化 `~/.config/displaykvm/settings.json` 并拉起后台；侧边栏状态胶囊、设置总开关与分组托盘菜单三处均可优雅启停后台。 |
 | **纯文件滚动日志与双端热生效** | 后台与桌面分别写入 `displaykvmd.log`、`desktop.log`，默认位于 `<TempDir>/displaykvm/logs`（默认 `warn`、`10 MB` 单文件轮转、保留 `7` 天按白名单自动清理，自动脱敏敏感令牌）；**坚持纯本地文件、不内嵌应用内实时日志查看器**，在设置页提供一键打开日志目录、立即清理与双端热生效；CLI 默认不写日志文件，排障时显式传 `--log-level` / `--log-dir` 临时记录 `displaykvm.log`。 |
-| **配置改动历史与一键撤销** | 完整配置文档统一保存业务、规则、日程、日志与桌面偏好，内置 `history_max_steps`（`0–50` 步，默认 `10` 步）；每次实质保存前自动留存私钥级历史快照，支持设置页**一键撤销上一步**或按历史列表原子回退并热生效（回退前自动生成回退前备份）；四大草稿编辑页均内置离开防误丢拦截。 |
+| **配置改动历史与一键撤销** | 完整配置文档统一保存业务、规则、日程、日志与桌面偏好，内置 `history_max_steps`（`0–50` 步，默认 `10` 步）；每次实质保存前自动留存私有权限历史快照，支持设置页**一键撤销上一步**或按历史列表原子回退并热生效（回退前自动生成回退前备份）；五大草稿编辑页（目标与分组、快捷键、自动化、设置、显示器）均内置离开防误丢拦截。 |
 | **一键切屏、安全预览与串行 VCP** | 支持标准 MCCS `VCP 0x60` 与 `LG 专用输入协议（lg_input_alt）`（免绑目标直测，内置 HDMI/DP/USB-C 常用预设）；已保存目标支持后台托管的**五秒安全预览**；亮度（`0x10`）、对比度（`0x12`）、音量（`0x62`）、静音（`0x8D`）采用按需严格串行读写与内存缓存，避免并发 DDC 触发 LG OSD 跳动。 |
 | **按需自动化与全应用快捷键** | 支持瞬时事件、`usb_present` / `usb_absent` 状态规则、直连切屏定时任务（`action`）与 `timer` 事件模式（IANA 时区、错过固定 `skip`），空规则/空日程时自动待机；同时提供 Wails 原生跨平台**全局热键**录制（实时冲突反馈）与**应用内快捷键**（`Cmd/Ctrl+1..7`、`Cmd/Ctrl+,`、`Cmd/Ctrl+S`、`Cmd/Ctrl+R`）。 |
 | **原生另存为诊断与完整 CLI 对齐** | 诊断中心汇总后台健康与平台能力栈，支持后台/单屏诊断并通过系统原生**「另存为」**对话框一键导出脱敏 JSON 诊断包；`displaykvm` CLI 完整覆盖切屏、预览、VCP、规则、日程、配置校验、登录自启、校准与诊断，支持 `--json` 稳定输出信封。 |
@@ -56,7 +56,7 @@
 | 快捷键 | 模块 | 核心能力 |
 | --- | --- | --- |
 | `Cmd/Ctrl + 1` | **工作台** | 专注按屏组与单屏一键切屏、展示当前端口状态与逐屏证据及「我已看到画面」内联确认；无目标时展示两步新手引导；后台离线时支持一键启动后台与重连。 |
-| `Cmd/Ctrl + 2` | **显示器** | 打开自动非强制探测并内存缓存（支持手动重新探测），一键纳管物理显示器；二级 Tab 拆分为 **「输入端口与测试」**（`VCP 0x60` / `lg_input_alt` 预设与免绑目标直测）与 **「画质与音量」**（按屏严格串行读写亮度/对比度/音量/静音）。 |
+| `Cmd/Ctrl + 2` | **显示器** | 打开自动非强制探测并内存缓存（支持手动重新探测），一键纳管物理显示器；二级 Tab 拆分为 **「输入端口与测试」**（`VCP 0x60` / `lg_input_alt` 预设与免绑目标直测）与 **「画质与音量」**（按屏严格串行读写亮度/对比度/音量/静音）；支持未保存草稿离开防误丢保护。 |
 | `Cmd/Ctrl + 3` | **目标与分组** | 屏组成员多选与目标×显示器映射矩阵（内置常用端口快选，保存时原子创建对应输入方案），支持已保存目标 5 秒安全预览、一键保存热重载与未保存草稿防误丢保护。 |
 | `Cmd/Ctrl + 4` | **自动化** | 四标签统一管理：**事件规则**（瞬时事件与 `usb_present`/`usb_absent`）、**定时任务**（直连 `action` 或 `timer` 事件 + IANA 时区）、**执行记录**时间线与只读**事件模拟器**；空配置待机，保存首条后自动拉起；支持草稿防误丢保护。 |
 | `Cmd/Ctrl + 5` | **快捷键** | 聚焦录制跨平台全局快捷键（录制期间自动暂挂已注册热键防误触），绑定目标主机与范围，实时展示系统状态（生效 / 冲突 / 平台受限 / 已停用）；支持草稿防误丢保护。 |
@@ -68,12 +68,12 @@
 | 分区 | 涵盖内容与生效方式 |
 | --- | --- |
 | **1. 常规** | 外观主题（跟随系统 / 浅色 / 深色，同步原生窗口底色与 Windows 11 Mica 材质）与中英界面语言，**切换即刻生效**。 |
-| **2. 日志** | 展示当前生效目录与活跃文件路径（`desktop.log` / `displaykvmd.log`，无内置查看器），配置日志级别（`debug` / `info` / `warn` / `error`）、单文件上限（`1–500 MB`）、自定义目录（原生浏览）、自动清理与保留天数；提供「打开日志目录」「立即清理」「恢复默认」及保存后**双端热生效**。 |
+| **2. 日志** | 展示当前生效目录与活跃文件路径（`desktop.log` / `displaykvmd.log`，无内置查看器），配置日志级别（`debug` / `info` / `warn` / `error`）、单文件上限（`1–500 MB`）、自定义目录（原生浏览）、自动清理与保留天数（`0–3650` 天；设为 `0` 时清理需二次确认且仅删除归档文件、保护活跃日志）；提供「打开日志目录」「立即清理」「恢复默认」及保存后**双端热生效**。 |
 | **3. 后台与自启** | 独立的「后台服务运行状态」实时总开关（关闭暂停切屏、全局热键与自动化），以及后台服务、桌面客户端各自独立的当前用户登录后自启开关。 |
 | **4. 配置与改动历史** | 统一配置文件卡片（原生文件对话框新建 / 打开 / 另存 / 重载，覆盖外部文件二次确认）与改动历史卡片（配置 `0–50` 步保留数、**一键撤销上一步**、历史快照列表按条原子恢复）。 |
 | **5. 高级** | 默认折叠，按当前操作系统显隐底层工具绝对路径覆盖（`tool_path`，Linux 下额外含 `busctl_path` / `udevadm_path`），附带原生文件浏览按钮。 |
 
-> **应用内快捷键**：除 `Cmd/Ctrl + 1..7`（切页）与 `Cmd/Ctrl + ,`（直达设置）外，还支持 `Cmd/Ctrl + S`（保存当前页草稿）与 `Cmd/Ctrl + R`（刷新当前页）。焦点处于输入框、输入法组合、热键录制中或模态弹窗打开时自动屏蔽，杜绝误触。
+> **应用内快捷键**：除 `Cmd/Ctrl + 1..7`（切页）与 `Cmd/Ctrl + ,`（直达设置）外，还支持 `Cmd/Ctrl + S`（保存当前页草稿）、`Cmd/Ctrl + R`（刷新当前页）、`?`（打开快捷键速查弹窗）及窄窗侧栏抽屉按 `Escape` 收起。主修饰键按平台收敛：**macOS 仅响应 `Cmd`，非 macOS 仅响应 `Ctrl`**。焦点处于输入框、输入法组合、热键录制中、模态弹窗打开或下拉列表（listbox）展开时自动屏蔽，杜绝误触。
 
 ---
 
@@ -101,12 +101,11 @@
 
 ## 下载候选
 
-**[获取最新预发布候选（v0.0.1-rc.20261109.1）→](https://github.com/orzlees/display-kvm/releases/tag/v0.0.1-rc.20261109.1)**
+**[前往 GitHub Releases 查看最新预发布候选与下载包 →](https://github.com/orzlees/display-kvm/releases)**
 
 按操作系统、CPU 架构与归档类型选择对应文件，并务必核对随附的 `SHA-256` 校验文件：
 
-- 历史 rc12 发布包含 9 份归档及校验文件（[构建与发布记录](https://github.com/orzlees/display-kvm/actions/runs/42381983666) 已通过）。
-- 新版发布流水线已扩展为 **11 份归档**（6 份核心包 + macOS arm64 桌面 + Windows amd64/arm64 桌面 + Linux amd64/arm64 GTK3 桌面）；包含本轮日志系统、配置改动回退与新版桌面 UI 的候选归档尚待在 CI 中生成并发布校验。
+- 发行流水线按 **11 份归档**组织（6 份核心包 + macOS arm64 桌面 + Windows amd64/arm64 桌面 + Linux amd64/arm64 GTK3 桌面），请以对应 Release 页面实际附带的资产与校验文件为准。
 - 所有候选包均无受信任商业签名（macOS 为 ad-hoc 签名且未经公证），仅供本地试用与人工验收。
 
 ---
@@ -226,7 +225,7 @@ displaykvmd -settings '/absolute/path/to/settings.json'
 <details>
 <summary>展开源码开发、三平台桌面构建与打包命令</summary>
 
-要求 **Go `>= 1.26.10`**（可用 `DISPLAYKVM_GO_VERSION` 锁定精确版本）。桌面端为独立 Go 模块；`-tags production` 生产构建需先使用 Node.js / npm 运行 `sh desktop/build-frontend.sh` 生成 `desktop/uiassets/dist/`（纯 Go 单测 `go -C desktop test ./...` 无需 Node.js）。macOS 桌面构建另需 Xcode/Clang 与 CGO（`GOTOOLCHAIN=local`）。
+要求 **Go `>= 1.26.10`**（可用 `DISPLAYKVM_GO_VERSION` 锁定精确版本）。桌面端为独立 Go 模块；`-tags production` 生产构建需先使用 **Node.js 22 LTS** / npm 运行 `sh desktop/build-frontend.sh`（已安装依赖时可加 `--skip-install`），该脚本除生成 `desktop/uiassets/dist/` 外，还会导出运行时许可清单 `desktop/uiassets/dist-licenses/frontend-licenses.json` 并执行 `desktop/frontend/scripts/check-frontend-guards.mjs` 守卫（纯 Go 单测 `go -C desktop test ./...` 无需 Node.js）。macOS 桌面构建另需 Xcode/Clang 与 CGO（`GOTOOLCHAIN=local`）；`build/build-core.sh` 在 macOS 宿主构建本机架构 `displaykvmd` 时会自动启用 `CGO_ENABLED=1` 与 `MACOSX_DEPLOYMENT_TARGET=13.0`。
 
 ```sh
 # 1. 源码开发：生成、校验配置并启动后台与 CLI
@@ -241,13 +240,25 @@ sh desktop/build-macos.sh
 sh packaging/package.sh desktop --app desktop/bin/DisplayKvm.app --run-id local-desktop
 
 # 3. 构建并包装核心候选（Linux 目标另需原生 --linux-tools-run-id）
+# macOS 宿主构建本机架构 displaykvmd 自动启用 CGO_ENABLED=1 与 MACOSX_DEPLOYMENT_TARGET=13.0
 sh build/build-core.sh --target darwin-arm64 --version 0.0.1-dev --run-id local-core
 sh packaging/package.sh core --run-id local-core
 
-# 4. 原生 Debian 12 (amd64/arm64) 构建并包装 Linux GTK3 桌面候选
+# 4. 交叉构建并包装 Windows 桌面候选（需先完成对应架构核心构建与前端构建）
+sh desktop/build-frontend.sh
+sh build/build-windows.sh --target windows-amd64 --version 0.0.1-dev --run-id local-win-gui
+sh packaging/package.sh windows --app build/out/local-win-gui/displaykvm.exe --core-run-id local-win-core --run-id local-win-desktop
+
+# 5. 原生 Debian 12 (amd64/arm64) 构建并包装 Linux GTK3 桌面候选
 sh desktop/build-frontend.sh
 sh build/build-linux-desktop.sh --target linux-amd64 --version 0.0.1-dev --run-id local-linux-gui
 sh packaging/package.sh linux-desktop --app build/out/local-linux-gui/stage/displaykvm --run-id local-linux-desktop
+
+# 6. CI 同源本地测试与门禁速查
+bash build/ci/unix-go-test.sh --mode macos --race --offline   # 或 --mode linux
+pwsh -NoProfile -File build/ci/windows-native.ps1 -BuildArch amd64   # 或 arm64
+(cd desktop/frontend && npm run lint && npm run typecheck && npx vitest run && npm run test:scripts)
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py
 ```
 
 详细依赖与构建参数见 [构建说明](build/README.md) 与 [包装说明](packaging/README.md)。
@@ -273,4 +284,4 @@ sh packaging/package.sh linux-desktop --app build/out/local-linux-gui/stage/disp
 
 ## 许可
 
-本项目核心源码采用 [MIT License](LICENSE)。Go、Wails、React、`m1ddc` 及随包第三方工具保留各自许可证，分发时请随附 `packaging/` 与 `third_party/` 中的许可与来源清单。
+本项目核心源码采用 [MIT License](LICENSE)。Go、Wails、React、`m1ddc` 及随包第三方工具保留各自许可证。桌面端生产构建会自动导出前端运行时依赖许可清单与原文（`frontend-licenses.json` 及 `texts/`），并由 `packaging/notices` 随包校验收集至分发归档的 `licenses/displaykvm-desktop/frontend/` 目录；分发时请完整保留 `packaging/` 与 `third_party/` 中的许可与来源清单。
