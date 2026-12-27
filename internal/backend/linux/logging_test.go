@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -60,9 +61,9 @@ func installCaptureLogger(t *testing.T) *captureLogHandler {
 func TestLoggingCommandFailureIncludesTruncatedCauseAndRedactsPaths(t *testing.T) {
 	handler := installCaptureLogger(t)
 	sentinel := errors.New("boom")
-	secretToolPath := "/home/secret-user/bin/ddcutil"
+	secretToolPath := filepath.Join(t.TempDir(), "secret-user", "bin", "ddcutil")
 	bigTail := strings.Repeat("Z", cmdrun.MaxDiagBytes*2)
-	stderr := "failed running " + secretToolPath + " on /dev/i2c-7 with /var/private/log.txt " + bigTail
+	stderr := "failed running " + secretToolPath + " in /home/secret-user on /dev/i2c-7 with /var/private/log.txt " + bigTail
 
 	runner := &fakeRunner{run: func(_ context.Context, _ string, args ...string) (CommandOutput, error) {
 		if containsArg(args, "--version") {
@@ -81,7 +82,7 @@ func TestLoggingCommandFailureIncludesTruncatedCauseAndRedactsPaths(t *testing.T
 		t.Fatalf("应返回CodeTransport并保留错误链：err=%v", err)
 	}
 	pubMsg := err.Error()
-	for _, secret := range []string{secretToolPath, "/home/secret-user", "/dev/i2c-7", "/var/private/log.txt"} {
+	for _, secret := range []string{secretToolPath, "secret-user", "/home/secret-user", "/dev/i2c-7", "/var/private/log.txt"} {
 		if strings.Contains(pubMsg, secret) {
 			t.Fatalf("公共错误消息不得泄露路径 %q：%q", secret, pubMsg)
 		}

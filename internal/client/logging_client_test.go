@@ -3,7 +3,9 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -11,17 +13,19 @@ import (
 )
 
 func TestClientLoggingState(t *testing.T) {
+	logDir := filepath.Join(t.TempDir(), "displaykvm")
+	defaultDir := filepath.Join(t.TempDir(), "displaykvm-default", "logs")
 	want := model.ManagementLoggingState{
 		Config: model.ManagementLoggingConfig{
-			Dir:           "/var/log/displaykvm",
+			Dir:           logDir,
 			Level:         "info",
 			MaxSizeMB:     20,
 			AutoClean:     true,
 			RetentionDays: 14,
 		},
-		EffectiveDir: "/var/log/displaykvm",
-		ActivePath:   "/var/log/displaykvm/displaykvmd.log",
-		DefaultDir:   "/tmp/displaykvm/logs",
+		EffectiveDir: logDir,
+		ActivePath:   filepath.Join(logDir, "displaykvmd.log"),
+		DefaultDir:   defaultDir,
 	}
 	t.Run("success", func(t *testing.T) {
 		cli := newMockManagementClient(t, func(_ context.Context, req model.ManagementRequest) model.Response {
@@ -78,8 +82,10 @@ func TestClientLoggingState(t *testing.T) {
 }
 
 func TestClientLoggingUpdate(t *testing.T) {
+	validDir := filepath.Join(t.TempDir(), "displaykvm")
+	defaultDir := filepath.Join(t.TempDir(), "displaykvm-default", "logs")
 	validCfg := model.ManagementLoggingConfig{
-		Dir:           "/var/log/displaykvm",
+		Dir:           validDir,
 		Level:         "debug",
 		MaxSizeMB:     32,
 		AutoClean:     true,
@@ -88,8 +94,8 @@ func TestClientLoggingUpdate(t *testing.T) {
 	wantState := model.ManagementLoggingState{
 		Config:       validCfg,
 		EffectiveDir: validCfg.Dir,
-		ActivePath:   "/var/log/displaykvm/displaykvmd.log",
-		DefaultDir:   "/tmp/displaykvm/logs",
+		ActivePath:   filepath.Join(validDir, "displaykvmd.log"),
+		DefaultDir:   defaultDir,
 	}
 	t.Run("success", func(t *testing.T) {
 		cli := newMockManagementClient(t, func(_ context.Context, req model.ManagementRequest) model.Response {
@@ -150,7 +156,8 @@ func TestClientLoggingUpdate(t *testing.T) {
 			name: "invalid-dto",
 			resp: model.Response{Management: &model.ManagementResponse{
 				Generation: "run-1",
-				Data:       json.RawMessage(`{"config":{"level":"info","max_size_mb":501,"retention_days":7},"effective_dir":"/tmp/logs"}`),
+				// 使用 strconv.Quote 确保 Windows 反斜杠在 JSON 中合法转义，使 max_size_mb: 501 成为唯一失败原因。
+				Data:       json.RawMessage(`{"config":{"level":"info","max_size_mb":501,"retention_days":7},"effective_dir":` + strconv.Quote(validDir) + `}`),
 			}},
 			want: model.CodeInvalidRequest,
 		},
@@ -173,7 +180,7 @@ func TestClientLoggingUpdate(t *testing.T) {
 
 func TestClientLoggingClean(t *testing.T) {
 	want := model.ManagementLoggingCleanResult{
-		Dir:          "/var/log/displaykvm",
+		Dir:          filepath.Join(t.TempDir(), "displaykvm"),
 		RemovedFiles: 3,
 		FreedBytes:   4096,
 	}

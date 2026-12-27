@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -582,10 +583,19 @@ func TestHistoryStoreCorruptIndexRebuildsAndSweepsOnlyRegularSnapshots(t *testin
 			}
 			symlinkPath := filepath.Join(bucketDir, "snap-symlink-1.json")
 			_ = os.Remove(symlinkPath)
+			hasSymlink := true
 			if err := os.Symlink(outside, symlinkPath); err != nil {
-				t.Fatal(err)
+				// 非 CI Windows 缺少创建软链权限（os.ErrPermission 或 ERROR_PRIVILEGE_NOT_HELD=1314）时仅跳过软链断言；Windows CI 与 Unix 强制实跑。
+				if runtime.GOOS == "windows" && os.Getenv("CI") == "" && os.Getenv("GITHUB_ACTIONS") != "true" &&
+					(errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(1314))) {
+					hasSymlink = false
+					t.Logf("当前非 CI Windows 环境无创建符号链接权限，跳过软链断言: %v", err)
+				} else {
+					t.Fatalf("创建符号链接失败: %v", err)
+				}
+			} else {
+				t.Cleanup(func() { _ = os.Remove(symlinkPath) })
 			}
-			t.Cleanup(func() { _ = os.Remove(symlinkPath) })
 
 			subdirPath := filepath.Join(bucketDir, "snap-subdir-1.json")
 			if err := os.MkdirAll(subdirPath, 0o700); err != nil {
@@ -609,11 +619,13 @@ func TestHistoryStoreCorruptIndexRebuildsAndSweepsOnlyRegularSnapshots(t *testin
 			if _, err := os.Lstat(orphanPath); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("合法命名的孤儿普通快照应被清扫: err=%v", err)
 			}
-			if _, err := os.Lstat(symlinkPath); err != nil {
-				t.Fatalf("清扫孤儿快照不得删除软链: %v", err)
-			}
-			if data, err := os.ReadFile(outside); err != nil || string(data) != "keep-outside" {
-				t.Fatalf("软链目标文件不得受影响: data=%q err=%v", data, err)
+			if hasSymlink {
+				if _, err := os.Lstat(symlinkPath); err != nil {
+					t.Fatalf("清扫孤儿快照不得删除软链: %v", err)
+				}
+				if data, err := os.ReadFile(outside); err != nil || string(data) != "keep-outside" {
+					t.Fatalf("软链目标文件不得受影响: data=%q err=%v", data, err)
+				}
 			}
 			if _, err := os.Lstat(subdirPath); err != nil {
 				t.Fatalf("清扫孤儿快照不得删除子目录: %v", err)

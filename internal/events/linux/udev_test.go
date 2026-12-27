@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -63,6 +64,9 @@ func TestUdevControlSocketMustHaveLiveKernelListener(t *testing.T) {
 }
 
 func TestCheckUdevInfrastructureWithoutPID1Netns(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix domain socket udev 基础设施夹具仅在 Unix 运行")
+	}
 	// unix socket 路径受 sun_path 长度限制，使用短目录避免 macOS 路径超长。
 	dir, err := os.MkdirTemp("/tmp", "dk-udev-*")
 	if err != nil {

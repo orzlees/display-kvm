@@ -724,6 +724,15 @@ func newTestServer(t *testing.T) (*api.Server, *app.Service, *fakeClient, *fakeH
 	if err := svc.Reconnect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// 排空 Reconnect 触发的遗留首帧信号，避免 NewServer 启动订阅后竞态消费。
+drain:
+	for {
+		select {
+		case <-svc.Changes():
+		default:
+			break drain
+		}
+	}
 	host := &fakeHost{}
 	hk := &fakeHotkeys{}
 	sb := newFakeSettingsBackend()

@@ -117,32 +117,180 @@ function Write-TestFailureAnnotation {
   )
 
   # 普通日志可能无法匿名读取；只从本次测试输出提取错误，不打印环境或凭据。
-  # 首个错误及随后七行保留超时后的 running tests 等上下文，末尾六行保留包结论。
-  # 每行至多 160 字符、共至多 14 行，连同转义及固定标题总计小于 8KiB，避免泛发堆栈。
+  # 在脱敏前先对超长行截断并保护代理对，避免正则处理极端输入；
+  # 保留首个错误及上下文、失败摘要（上限 256 行）与末尾六行，在转义后严格控制在 < 8192 UTF-8 字节内。
+  $resolvedLogPath = (Resolve-Path -LiteralPath $LogPath).ProviderPath
   $firstError = [Collections.Generic.List[string]]::new()
+  $failedSummary = [Collections.Generic.List[string]]::new()
+  $totalSummaryLines = 0
+  $needSummaryDetail = $false
   $tail = [Collections.Generic.Queue[string]]::new()
-  foreach ($line in [IO.File]::ReadLines($LogPath)) {
-    $excerpt = $line
-    # 脱敏本地路径、Windows SID 与常见凭据/令牌，防止失败注释泄露 runner 身份或密钥。
+  foreach ($line in [IO.File]::ReadLines($resolvedLogPath)) {
+    $rawLine = $line
+    if ($rawLine.Length -gt 16384) {
+      $cutLen = 16384
+      if ([char]::IsHighSurrogate($rawLine[$cutLen - 1])) { $cutLen = 16383 }
+      $rawLine = $rawLine.Substring(0, $cutLen)
+    }
+    $excerpt = $rawLine
+    # 脱敏本地路径（含正反斜杠盘符及 UNC，保留尾随 :line: 行号）、Windows SID 与常见凭据/令牌。
     $excerpt = [regex]::Replace($excerpt, '(?i)Bearer\s+[A-Za-z0-9._~+/=-]+', 'Bearer <redacted>')
     $excerpt = [regex]::Replace($excerpt, '(?i)\b(token|password|secret|apikey|api_key|cookie)\s*([:=])\s*([^\s,;]+)', '$1$2<redacted>')
     $excerpt = [regex]::Replace($excerpt, '(?i)\b(authorization)\s*([:=])\s*(?!Bearer\s+<redacted>)([^\r\n,;]+)', '$1$2<redacted>')
     $excerpt = [regex]::Replace($excerpt, '\bS-1-\d+-\d+(?:-\d+)*\b', '<redacted-sid>')
-    $excerpt = [regex]::Replace($excerpt, '(?i)[A-Za-z]:\\[^\s"''<>|]+', '<redacted-path>')
+    $excerpt = [regex]::Replace($excerpt, '(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"''<>|:]+', '<redacted-path>')
+    $excerpt = [regex]::Replace($excerpt, '\\\\[^\s"''<>|:\\/]+[\\/][^\s"''<>|:]*', '<redacted-path>')
     $excerpt = [regex]::Replace($excerpt, '(?<![A-Za-z0-9:/])/(?:Users|home|tmp|var|private|root|opt|etc)/[^\s"''<>|:]+', '<redacted-path>')
-    if ($excerpt.Length -gt 160) { $excerpt = $excerpt.Substring(0, 157) + '...' }
+    if ($excerpt.Length -gt 160) {
+      $cut = 157
+      if ([char]::IsHighSurrogate($excerpt[$cut - 1])) { $cut = 156 }
+      $excerpt = $excerpt.Substring(0, $cut) + '...'
+    }
     if ($tail.Count -eq 6) { $null = $tail.Dequeue() }
     $tail.Enqueue($excerpt)
     if (($firstError.Count -gt 0 -and $firstError.Count -lt 8) -or
-        ($firstError.Count -eq 0 -and $line -match '(^panic:|^fatal error:|^--- FAIL:|^FAIL(?:\s|$)|^#\s|:\d+(?::\d+)?:\s)')) {
+        ($firstError.Count -eq 0 -and $rawLine -match '(^panic:|^fatal error:|^\s*--- FAIL:|^FAIL(?:\s|$)|^#\s|:\d+(?::\d+)?:\s)')) {
       $firstError.Add($excerpt)
     }
+    # 摘要状态机基于脱敏前原始行判定，防止 <redacted-path> 或边界误采污染后续断言。
+    if ($rawLine -match '^FAIL\t') {
+      $totalSummaryLines++
+      if ($failedSummary.Count -lt 256) { $failedSummary.Add($excerpt) }
+      $needSummaryDetail = $false
+    } elseif ($rawLine -match '^(?:\s*--- FAIL:|panic:|fatal error:|#\s)') {
+      $totalSummaryLines++
+      if ($failedSummary.Count -lt 256) { $failedSummary.Add($excerpt) }
+      $needSummaryDetail = $true
+    } elseif ($rawLine -cmatch '^(?:FAIL$|\s*--- (?:PASS|SKIP):|ok\s+|\?\s+|=== )') {
+      $needSummaryDetail = $false
+    } elseif ($needSummaryDetail -and $rawLine -match '(?::\d+(?::\d+)?:\s|\.go:\d+(?:\s|$))') {
+      $totalSummaryLines++
+      if ($failedSummary.Count -lt 256) { $failedSummary.Add($excerpt) }
+      $needSummaryDetail = $false
+    }
   }
-  $summary = "$Phase go test exit code $TestExitCode"
-  if ($firstError.Count -gt 0) { $summary += "`n首个错误及上下文：`n" + ($firstError -join "`n") }
-  $summary += "`n末尾（至多六行）：`n" + ($tail -join "`n")
-  $escaped = $summary.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-  Write-Host "::error title=Windows $Phase go test::$escaped"
+  $maxBytes = 8191
+  $prefix = "::error title=Windows $Phase go test::"
+  $headerEsc = ("$Phase go test exit code $TestExitCode").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+  $firstHeaderEsc = ("`n首个错误及上下文：`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+  $summaryHeaderEsc = ("`n失败摘要：`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+  $tailHeaderEsc = ("`n末尾（至多六行）：`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+  $nlEsc = '%0A'
+  $nlEscBytes = 3
+  $prefixBytes = [Text.Encoding]::UTF8.GetByteCount($prefix)
+  $baseBytes = $prefixBytes + [Text.Encoding]::UTF8.GetByteCount($headerEsc)
+  $truncNoteWorst = "...（共 $totalSummaryLines 行失败摘要，已显示前 $totalSummaryLines 行，完整日志见当前步骤日志）"
+  $truncNoteWorstBytes = $nlEscBytes + [Text.Encoding]::UTF8.GetByteCount($truncNoteWorst.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A'))
+
+  $tailArray = $tail.ToArray()
+  $tailEscList = [Collections.Generic.List[string]]::new()
+  $tailBytes = 0
+  if ($tailArray.Count -gt 0) {
+    $tailBytes = [Text.Encoding]::UTF8.GetByteCount($tailHeaderEsc)
+    for ($i = 0; $i -lt $tailArray.Count; $i++) {
+      $lineEsc = $tailArray[$i].Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+      $sepBytes = if ($i -gt 0) { $nlEscBytes } else { 0 }
+      $tailEscList.Add($lineEsc)
+      $tailBytes += $sepBytes + [Text.Encoding]::UTF8.GetByteCount($lineEsc)
+    }
+  }
+
+  $firstEscList = [Collections.Generic.List[string]]::new()
+  $firstBytes = 0
+  if ($firstError.Count -gt 0) {
+    $firstHeaderBytes = [Text.Encoding]::UTF8.GetByteCount($firstHeaderEsc)
+    $reserveForSummary = if ($totalSummaryLines -gt 0) {
+      [Text.Encoding]::UTF8.GetByteCount($summaryHeaderEsc) + $truncNoteWorstBytes
+    } else {
+      0
+    }
+    $firstBudget = $maxBytes - $baseBytes - $tailBytes - $reserveForSummary
+    $usedFirst = 0
+    for ($i = 0; $i -lt $firstError.Count; $i++) {
+      $lineEsc = $firstError[$i].Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+      $sepBytes = if ($firstEscList.Count -gt 0) { $nlEscBytes } else { 0 }
+      $addBytes = $sepBytes + [Text.Encoding]::UTF8.GetByteCount($lineEsc)
+      if ($firstEscList.Count -eq 0 -or ($firstHeaderBytes + $usedFirst + $addBytes) -le $firstBudget) {
+        if (($baseBytes + $tailBytes + $firstHeaderBytes + $usedFirst + $addBytes) -le $maxBytes) {
+          $firstEscList.Add($lineEsc)
+          $usedFirst += $addBytes
+        } else {
+          break
+        }
+      } else {
+        break
+      }
+    }
+    if ($firstEscList.Count -gt 0) {
+      $firstBytes = $firstHeaderBytes + $usedFirst
+    }
+  }
+
+  $shown = [Collections.Generic.List[string]]::new()
+  $shownEscBytes = 0
+  if ($totalSummaryLines -gt 0) {
+    $summaryHeaderBytes = [Text.Encoding]::UTF8.GetByteCount($summaryHeaderEsc)
+    $remainingBudget = $maxBytes - $baseBytes - $firstBytes - $tailBytes - $summaryHeaderBytes
+    for ($i = 0; $i -lt $failedSummary.Count; $i++) {
+      $itemEsc = $failedSummary[$i].Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+      $sepBytes = if ($shown.Count -gt 0) { $nlEscBytes } else { 0 }
+      $itemBytes = $sepBytes + [Text.Encoding]::UTF8.GetByteCount($itemEsc)
+      $needTruncBytes = if (($shown.Count + 1) -lt $totalSummaryLines) { $truncNoteWorstBytes } else { 0 }
+      if (($shownEscBytes + $itemBytes + $needTruncBytes) -le $remainingBudget) {
+        $shown.Add($itemEsc)
+        $shownEscBytes += $itemBytes
+      } else {
+        break
+      }
+    }
+  }
+
+  $summaryParts = [Collections.Generic.List[string]]::new()
+  $summaryParts.Add($headerEsc)
+  if ($firstEscList.Count -gt 0) {
+    $summaryParts.Add($firstHeaderEsc + ($firstEscList -join $nlEsc))
+  }
+  if ($totalSummaryLines -gt 0) {
+    if ($shown.Count -gt 0) {
+      $summaryBlock = $summaryHeaderEsc + ($shown -join $nlEsc)
+      if ($shown.Count -lt $totalSummaryLines) {
+        $truncNote = "...（共 $totalSummaryLines 行失败摘要，已显示前 $($shown.Count) 行，完整日志见当前步骤日志）"
+        $summaryBlock += $nlEsc + $truncNote.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+      }
+      $summaryParts.Add($summaryBlock)
+    } else {
+      $truncNote = "...（共 $totalSummaryLines 行失败摘要，已显示前 0 行，完整日志见当前步骤日志）"
+      $truncBlock = $summaryHeaderEsc + $truncNote.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+      if (($baseBytes + $firstBytes + $tailBytes + [Text.Encoding]::UTF8.GetByteCount($truncBlock)) -le $maxBytes) {
+        $summaryParts.Add($truncBlock)
+      }
+    }
+  }
+  while ($tailEscList.Count -gt 0) {
+    $candidateTail = $tailHeaderEsc + ($tailEscList -join $nlEsc)
+    $candidateLine = $prefix + ($summaryParts -join '') + $candidateTail
+    if ([Text.Encoding]::UTF8.GetByteCount($candidateLine) -le $maxBytes) {
+      break
+    }
+    $tailEscList.RemoveAt(0)
+  }
+  if ($tailEscList.Count -gt 0) {
+    $summaryParts.Add($tailHeaderEsc + ($tailEscList -join $nlEsc))
+  }
+  $finalLine = $prefix + ($summaryParts -join '')
+  if ([Text.Encoding]::UTF8.GetByteCount($finalLine) -ge 8192) {
+    # 极端兜底：按 UTF-8 字节边界硬裁，避免劈裂多字节字符或 %XX 转义序列。
+    $utf8Bytes = [Text.Encoding]::UTF8.GetBytes($finalLine)
+    $limit = 8191
+    while ($limit -gt 0 -and ($utf8Bytes[$limit] -band 0xC0) -eq 0x80) { $limit-- }
+    $finalLine = [Text.Encoding]::UTF8.GetString($utf8Bytes, 0, $limit)
+    if ($finalLine.EndsWith('%')) {
+      $finalLine = $finalLine.Substring(0, $finalLine.Length - 1)
+    } elseif ($finalLine.Length -ge 2 -and $finalLine[$finalLine.Length - 2] -eq '%') {
+      $finalLine = $finalLine.Substring(0, $finalLine.Length - 2)
+    }
+  }
+  Write-Host $finalLine
 }
 
 $stepPhase = 'toolchain'
@@ -233,7 +381,9 @@ try {
   $testLogDirectory = Join-Path $RunnerTemp ('displaykvm-windows-tests-' + [Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory $testLogDirectory | Out-Null
   $rootTestLog = Join-Path $testLogDirectory 'root.log'
+  $rootVetLog = Join-Path $testLogDirectory 'root-vet.log'
   $desktopTestLog = Join-Path $testLogDirectory 'desktop.log'
+  $desktopVetLog = Join-Path $testLogDirectory 'desktop-vet.log'
 
   $hadTemp = Test-Path Env:TEMP
   $hadTmp = Test-Path Env:TMP
@@ -346,12 +496,12 @@ try {
 
     $stepPhase = 'root-vet'
     # Windows Win32 syscall 封装已完成 unsafe.Pointer 合规修复，执行全量 go vet（含 unsafeptr）。
-    go vet ./cmd/... ./internal/... ./packaging/... 2>&1 | Tee-Object -FilePath $rootTestLog -Append
+    go vet ./cmd/... ./internal/... ./packaging/... 2>&1 | Tee-Object -FilePath $rootVetLog
     $rootVetExitCode = $LASTEXITCODE
     if ($rootVetExitCode -ne 0) {
       $failedPhase = $stepPhase
       $failedReason = 'go-vet-failed'
-      try { Write-TestFailureAnnotation -Phase 'root-vet' -LogPath $rootTestLog -TestExitCode $rootVetExitCode }
+      try { Write-TestFailureAnnotation -Phase 'root-vet' -LogPath $rootVetLog -TestExitCode $rootVetExitCode }
       catch { Write-Host '::error::无法生成root vet摘要；完整输出见当前步骤日志。' }
       finally { exit $rootVetExitCode }
     }
@@ -368,12 +518,12 @@ try {
     }
 
     $stepPhase = 'desktop-vet'
-    go -C desktop vet ./... 2>&1 | Tee-Object -FilePath $desktopTestLog -Append
+    go -C desktop vet ./... 2>&1 | Tee-Object -FilePath $desktopVetLog
     $desktopVetExitCode = $LASTEXITCODE
     if ($desktopVetExitCode -ne 0) {
       $failedPhase = $stepPhase
       $failedReason = 'go-vet-failed'
-      try { Write-TestFailureAnnotation -Phase 'desktop-vet' -LogPath $desktopTestLog -TestExitCode $desktopVetExitCode }
+      try { Write-TestFailureAnnotation -Phase 'desktop-vet' -LogPath $desktopVetLog -TestExitCode $desktopVetExitCode }
       catch { Write-Host '::error::无法生成desktop vet摘要；完整输出见当前步骤日志。' }
       finally { exit $desktopVetExitCode }
     }

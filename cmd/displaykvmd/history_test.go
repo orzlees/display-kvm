@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -616,7 +618,12 @@ func TestPersistHistoryRollbackClassifiesLoggingError(t *testing.T) {
 		}
 		symlinkDir := filepath.Join(root, "logs-symlink")
 		if err := os.Symlink(targetDir, symlinkDir); err != nil {
-			t.Fatal(err)
+			// 非 CI Windows 缺少创建软链权限（os.ErrPermission 或 ERROR_PRIVILEGE_NOT_HELD=1314）时跳过；CI 或其他错误直接失败。
+			if runtime.GOOS == "windows" && os.Getenv("CI") == "" && os.Getenv("GITHUB_ACTIONS") != "true" &&
+				(errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(1314))) {
+				t.Skipf("当前非 CI Windows 环境无创建符号链接权限: %v", err)
+			}
+			t.Fatalf("创建符号链接失败: %v", err)
 		}
 		targetDoc := initDoc
 		targetDoc.Logging.Dir = symlinkDir

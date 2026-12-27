@@ -834,6 +834,8 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
 
         samples = [
             (r"open C:\Users\alice\secret\file.go: denied", r"C:\Users\alice"),
+            ("C:/Users/alice/repo/a.go:42: boom", "C:/Users/alice"),
+            (r"\\host\share\repo\a.go:19: denied", r"\\host\share"),
             ("open /home/bob/project/config.json: denied", "/home/bob"),
             ("owner S-1-5-21-123456789-987654321-111111-1001 mismatch", "S-1-5-21-"),
             ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret", "eyJhbGciOiJIUzI1NiJ9"),
@@ -843,6 +845,273 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
             with self.subTest(forbidden=forbidden):
                 redacted = apply_ps_redaction(raw_line)
                 self.assertNotIn(forbidden, redacted)
+        self.assertIn(":42:", apply_ps_redaction("C:/Users/alice/repo/a.go:42: boom"))
+        self.assertIn(":19:", apply_ps_redaction(r"\\host\share\repo\a.go:19: denied"))
+        self.assertEqual(apply_ps_redaction("see https://example.com/a/b"), "see https://example.com/a/b")
+
+    def test_gitattributes_lf_and_binary_rules(self):
+        gitattributes_path = REPO_ROOT / ".gitattributes"
+        self.assertTrue(gitattributes_path.is_file(), "根目录缺少 .gitattributes")
+        lines = [line.strip() for line in gitattributes_path.read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
+        self.assertIn("* text=auto eol=lf", lines)
+        for ext in ("png", "ico", "icns", "syso", "jpg", "jpeg", "gif", "webp", "woff", "woff2", "ttf", "otf", "pdf", "zip", "gz", "exe", "dll"):
+            with self.subTest(ext=ext):
+                self.assertIn(f"*.{ext} binary", lines)
+
+    def test_windows_native_vet_logs_isolated(self):
+        raw = WINDOWS_PS1_PATH.read_bytes()
+        self.assertEqual(raw[:3], b"\xef\xbb\xbf", "windows-native.ps1 必须保留 UTF-8 BOM")
+        text = raw.decode("utf-8-sig")
+        self.assertIn("$rootVetLog = Join-Path $testLogDirectory 'root-vet.log'", text)
+        self.assertIn("$desktopVetLog = Join-Path $testLogDirectory 'desktop-vet.log'", text)
+        self.assertIn("go vet ./cmd/... ./internal/... ./packaging/... 2>&1 | Tee-Object -FilePath $rootVetLog", text)
+        self.assertIn("go -C desktop vet ./... 2>&1 | Tee-Object -FilePath $desktopVetLog", text)
+        self.assertIn("Write-TestFailureAnnotation -Phase 'root-vet' -LogPath $rootVetLog", text)
+        self.assertIn("Write-TestFailureAnnotation -Phase 'desktop-vet' -LogPath $desktopVetLog", text)
+        self.assertNotIn("Tee-Object -FilePath $rootTestLog -Append", text)
+        self.assertNotIn("Tee-Object -FilePath $desktopTestLog -Append", text)
+
+    def test_write_test_failure_annotation_dual_track(self):
+        raw = WINDOWS_PS1_PATH.read_bytes()
+        self.assertEqual(raw[:3], b"\xef\xbb\xbf", "windows-native.ps1 必须保留 UTF-8 BOM")
+        text = raw.decode("utf-8-sig")
+
+        fn_start = text.index("function Write-TestFailureAnnotation {")
+        fn_end = text.index("\n$stepPhase = 'toolchain'", fn_start)
+        fn_body = text[fn_start:fn_end]
+
+        # 构造共享夹具：40 组双行失败（含 %、中文及多换行特征）+ 状态机边界样本 + 正斜杠路径。
+        log_lines = [
+            "FAIL\tgithub.com/orzlee/displayKvm/pkg1\t0.10s",
+            "ok  \tgithub.com/orzlee/displayKvm/pkg2\t0.05s",
+            "127.0.0.1:8080: ok",
+            "    --- FAIL: TestOuter/Sub (0.01s)",
+            "    sub_test.go:18: C:/Users/alice/repo/a.go:42: boom 100% 中文异常",
+            "# github.com/orzlee/displayKvm/pkg3",
+            "pkg3/a.go:10:2: undefined: missing",
+            "panic: fatal %100 中文崩塌",
+            "goroutine 1 [running]:",
+            "\ta.go:42 +0x1a",
+            "=== RUN   TestIgnored",
+            "    --- PASS: TestIgnored (0.00s)",
+            "FAIL",
+        ]
+        for i in range(40):
+            log_lines.append(f"    --- FAIL: TestOverflow{i:02d}/中文%25子用例_{i:02d} (0.01s)")
+            log_lines.append(f"    overflow_{i:02d}_test.go:{i + 1}: 失败详情%100%中文" + ("测试" * 40))
+
+        tmp = self._tmp_root()
+        log_file = tmp / "windows-test.log"
+        log_file.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+        # 双轨公共门禁：剥离注释与字面量字符串，确保有/无解释器轨道均拦截 PS7+ 专属语法。
+        def strip_ps_strings_and_comments(src):
+            out = []
+            for line in src.splitlines():
+                i = 0
+                while i < len(line):
+                    ch = line[i]
+                    if ch == "#":
+                        break
+                    if ch == "'":
+                        i += 1
+                        while i < len(line):
+                            if line[i] == "'":
+                                if i + 1 < len(line) and line[i + 1] == "'":
+                                    i += 2
+                                    continue
+                                i += 1
+                                break
+                            i += 1
+                        out.append(" '' ")
+                        continue
+                    if ch == '"':
+                        i += 1
+                        while i < len(line):
+                            if line[i] == "`":
+                                i += 2
+                                continue
+                            if line[i] == '"':
+                                i += 1
+                                break
+                            i += 1
+                        out.append(' "" ')
+                        continue
+                    out.append(ch)
+                    i += 1
+                out.append("\n")
+            return "".join(out)
+
+        code_only = strip_ps_strings_and_comments(fn_body)
+        for bad_op in ("??", "?.", "&&", "||"):
+            self.assertNotIn(bad_op, code_only, f"Write-TestFailureAnnotation 禁用 PS7+ 运算符 {bad_op}")
+        self.assertIsNone(re.search(r"(?<!\$)\?\s+[^:]+\s*:", code_only), "禁用 PS7+ 三元运算符 ?:")
+
+        ps_bin = shutil.which("pwsh") or (shutil.which("powershell") if os.name == "nt" else None)
+        if ps_bin:
+            runner_script = (
+                "Set-StrictMode -Version Latest\n"
+                "$ErrorActionPreference = 'Stop'\n"
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+                "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+                + fn_body
+                + f"\nWrite-TestFailureAnnotation -Phase 'root' -LogPath '{str(log_file).replace(chr(39), chr(39)*2)}' -TestExitCode 1\n"
+            )
+            proc = subprocess.run([ps_bin, "-NoProfile", "-Command", runner_script], text=True, encoding="utf-8", capture_output=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"ps execution failed: stderr={proc.stderr}")
+            annotation = proc.stdout.strip()
+            self.assertTrue(annotation.startswith("::error title=Windows root go test::"), annotation[:120])
+            self.assertLess(len(annotation.encode("utf-8")), 8192)
+            unescaped = annotation.split("::", 2)[2].replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%")
+            m = re.search(r"共 (\d+) 行失败摘要，已显示前 (\d+) 行", unescaped)
+            self.assertIsNotNone(m, f"超长失败日志必须含截断计数提示: {unescaped[-200:]}")
+            total, shown = int(m.group(1)), int(m.group(2))
+            self.assertLess(shown, total)
+            self.assertIn("FAIL\tgithub.com/orzlee/displayKvm/pkg1", unescaped)
+            self.assertIn("    --- FAIL: TestOuter/Sub", unescaped)
+            self.assertIn("# github.com/orzlee/displayKvm/pkg3", unescaped)
+            self.assertIn("\ta.go:42 +0x1a", unescaped)
+            self.assertNotIn("127.0.0.1:8080: ok", unescaped)
+            self.assertNotIn("C:/Users/alice", unescaped)
+            self.assertIn(":42:", unescaped)
+            return
+
+        # 无 pwsh 环境：在剥离注释后的 code_only 上核验真实常量/兜底语句 + 提取字面量正则做 Python 等价仿真对拍。
+        for marker in ("UTF8.GetByteCount", "8192", "IsHighSurrogate", "Resolve-Path", "0xC0", "EndsWith"):
+            self.assertIn(marker, code_only, f"Write-TestFailureAnnotation 代码体缺少关键实现：{marker}")
+        m_max = re.search(r"\$maxBytes\s*=\s*(\d+)", code_only)
+        self.assertIsNotNone(m_max, "缺少 $maxBytes 常量定义")
+        max_bytes = int(m_max.group(1))
+        self.assertLessEqual(max_bytes, 8191, f"$maxBytes={max_bytes} 不得超过 8191")
+        self.assertRegex(code_only, r"UTF8\.GetByteCount\(\$finalLine\)\s*-ge\s*8192")
+        self.assertRegex(code_only, r"\$limit\s*=\s*8191\b")
+
+        # 提取脱敏正则、首错正则与状态机正则。
+        redactions = re.findall(r"\[regex\]::Replace\(\$excerpt,\s*'((?:''|[^'])*)',\s*'((?:''|[^'])*)'\)", fn_body)
+        self.assertGreaterEqual(len(redactions), 7)
+
+        m_first = re.search(r"\$firstError\.Count -eq 0 -and \$rawLine -match '([^']+)'", fn_body)
+        m_fail_pkg = re.search(r"if \(\$rawLine -match '([^']+)'\)", fn_body)
+        m_fail_head = re.search(r"\} elseif \(\$rawLine -match '([^']+)'\) \{\s*\$totalSummaryLines\+\+", fn_body)
+        m_boundary = re.search(r"\} elseif \(\$rawLine -cmatch '([^']+)'\) \{\s*\$needSummaryDetail = \$false", fn_body)
+        m_detail = re.search(r"\} elseif \(\$needSummaryDetail -and \$rawLine -match '([^']+)'\)", fn_body)
+        self.assertIsNotNone(m_first)
+        self.assertIsNotNone(m_fail_pkg)
+        self.assertIsNotNone(m_fail_head)
+        self.assertIsNotNone(m_boundary)
+        self.assertIsNotNone(m_detail)
+
+        re_first = re.compile(m_first.group(1))
+        re_fail_pkg = re.compile(m_fail_pkg.group(1))
+        re_fail_head = re.compile(m_fail_head.group(1))
+        re_boundary = re.compile(m_boundary.group(1))
+        re_detail = re.compile(m_detail.group(1))
+        self.assertIsNone(re_boundary.search("OK something"))
+
+        def redact_line(raw_l):
+            if len(raw_l) > 16384:
+                raw_l = raw_l[:16384]
+            ex = raw_l
+            for pat, rep in redactions:
+                ex = re.sub(pat.replace("''", "'"), re.sub(r"\$(\d+)", r"\\\1", rep.replace("''", "'")), ex)
+            if len(ex) > 160:
+                ex = ex[:157] + "..."
+            return ex
+
+        def esc(s):
+            return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+        def utf8_len(s):
+            return len(s.encode("utf-8"))
+
+        first_error = []
+        failed_summary = []
+        total_summary = 0
+        need_detail = False
+        tail = []
+        for line in log_lines:
+            ex = redact_line(line)
+            if len(tail) == 6:
+                tail.pop(0)
+            tail.append(ex)
+            if (0 < len(first_error) < 8) or (len(first_error) == 0 and re_first.search(line)):
+                first_error.append(ex)
+            if re_fail_pkg.search(line):
+                total_summary += 1
+                if len(failed_summary) < 256:
+                    failed_summary.append(ex)
+                need_detail = False
+            elif re_fail_head.search(line):
+                total_summary += 1
+                if len(failed_summary) < 256:
+                    failed_summary.append(ex)
+                need_detail = True
+            elif re_boundary.search(line):
+                need_detail = False
+            elif need_detail and re_detail.search(line):
+                total_summary += 1
+                if len(failed_summary) < 256:
+                    failed_summary.append(ex)
+                need_detail = False
+
+        # 验证状态机精确捕获与排除规则。
+        self.assertIn("FAIL\tgithub.com/orzlee/displayKvm/pkg1\t0.10s", failed_summary)
+        self.assertIn("    --- FAIL: TestOuter/Sub (0.01s)", failed_summary)
+        self.assertIn("# github.com/orzlee/displayKvm/pkg3", failed_summary)
+        self.assertIn("\ta.go:42 +0x1a", failed_summary)
+        self.assertFalse(any("127.0.0.1:8080: ok" in item for item in failed_summary))
+        self.assertFalse(any("C:/Users/alice" in item for item in failed_summary))
+        self.assertTrue(any(":42:" in item and "<redacted-path>" in item for item in failed_summary))
+        self.assertEqual(total_summary, 7 + 80)
+
+        # 使用从代码体提取的真实 max_bytes 验证 UTF-8 字节预算与截断计数一致（严格 < 8192 字节）。
+        prefix = "::error title=Windows root go test::"
+        header_esc = esc("root go test exit code 1")
+        first_header_esc = esc("\n首个错误及上下文：\n")
+        summary_header_esc = esc("\n失败摘要：\n")
+        tail_header_esc = esc("\n末尾（至多六行）：\n")
+        nl_esc = "%0A"
+        trunc_worst_bytes = 3 + utf8_len(esc(f"...（共 {total_summary} 行失败摘要，已显示前 {total_summary} 行，完整日志见当前步骤日志）"))
+        base_bytes = utf8_len(prefix) + utf8_len(header_esc)
+        tail_esc = [esc(x) for x in tail]
+        tail_bytes = utf8_len(tail_header_esc) + utf8_len(nl_esc.join(tail_esc)) if tail_esc else 0
+        first_header_bytes = utf8_len(first_header_esc)
+        reserve_summary = utf8_len(summary_header_esc) + trunc_worst_bytes
+        first_budget = max_bytes - base_bytes - tail_bytes - reserve_summary
+        first_esc = []
+        used_first = 0
+        for item in first_error:
+            ie = esc(item)
+            add = (3 if first_esc else 0) + utf8_len(ie)
+            if (not first_esc or first_header_bytes + used_first + add <= first_budget) and base_bytes + tail_bytes + first_header_bytes + used_first + add <= max_bytes:
+                first_esc.append(ie)
+                used_first += add
+            else:
+                break
+        first_bytes = first_header_bytes + used_first if first_esc else 0
+        remaining = max_bytes - base_bytes - first_bytes - tail_bytes - utf8_len(summary_header_esc)
+        shown = []
+        shown_bytes = 0
+        for item in failed_summary:
+            ie = esc(item)
+            add = (3 if shown else 0) + utf8_len(ie)
+            need_trunc = trunc_worst_bytes if (len(shown) + 1) < total_summary else 0
+            if shown_bytes + add + need_trunc <= remaining:
+                shown.append(ie)
+                shown_bytes += add
+            else:
+                break
+        self.assertLess(len(shown), total_summary)
+        parts = [header_esc]
+        if first_esc:
+            parts.append(first_header_esc + nl_esc.join(first_esc))
+        trunc_note = f"...（共 {total_summary} 行失败摘要，已显示前 {len(shown)} 行，完整日志见当前步骤日志）"
+        parts.append(summary_header_esc + nl_esc.join(shown) + nl_esc + esc(trunc_note))
+        if tail_esc:
+            parts.append(tail_header_esc + nl_esc.join(tail_esc))
+        final_line = prefix + "".join(parts)
+        self.assertLess(utf8_len(final_line), 8192)
+        self.assertIn(f"共 {total_summary} 行失败摘要，已显示前 {len(shown)} 行", final_line)
 
     @unittest.skipIf(os.name == "nt", "unix-go-test.sh 仅在 Unix 运行")
     def test_unix_go_test_rejects_mismatched_displaykvm_go_version(self):

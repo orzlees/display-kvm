@@ -7,7 +7,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/orzlee/displayKvm/internal/logging"
@@ -162,12 +164,23 @@ func TestCLILogDirPreInitPreventsOfflineSideEffectsAndClassifiesErrors(t *testin
 	if err := os.MkdirAll(realDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	unsafeLink := filepath.Join(isolatedTmp, "symlink-log-dir")
-	if err := os.Symlink(realDir, unsafeLink); err != nil {
-		t.Fatal(err)
+	createUnsafeLink := func(t *testing.T, leaf string) string {
+		t.Helper()
+		linkPath := filepath.Join(isolatedTmp, leaf)
+		_ = os.Remove(linkPath)
+		if err := os.Symlink(realDir, linkPath); err != nil {
+			// 非 CI Windows 缺少创建软链权限（os.ErrPermission 或 ERROR_PRIVILEGE_NOT_HELD=1314）时跳过；CI 或其他错误直接失败。
+			if runtime.GOOS == "windows" && os.Getenv("CI") == "" && os.Getenv("GITHUB_ACTIONS") != "true" &&
+				(errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(1314))) {
+				t.Skipf("当前非 CI Windows 环境无创建符号链接权限: %v", err)
+			}
+			t.Fatalf("创建符号链接失败: %v", err)
+		}
+		return linkPath
 	}
 
 	t.Run("config_new_postfix_unsafe_log_dir", func(t *testing.T) {
+		unsafeLink := createUnsafeLink(t, "symlink-log-dir-config-new")
 		target := filepath.Join(isolatedTmp, "should-not-exist-1.json")
 		var out, errBuf bytes.Buffer
 		code := Run(context.Background(), []string{"--json", "config", "new", "--file", target, "--log-dir", unsafeLink}, Options{Stdout: &out, Stderr: &errBuf})
@@ -184,6 +197,7 @@ func TestCLILogDirPreInitPreventsOfflineSideEffectsAndClassifiesErrors(t *testin
 	})
 
 	t.Run("startup_configure_postfix_unsafe_log_dir", func(t *testing.T) {
+		unsafeLink := createUnsafeLink(t, "symlink-log-dir-startup-configure")
 		cfgFile := filepath.Join(isolatedTmp, "existing.json")
 		var out, errBuf bytes.Buffer
 		code := Run(context.Background(), []string{"--json", "startup", "configure", "--config", cfgFile, "--log-dir", unsafeLink}, Options{
@@ -204,6 +218,7 @@ func TestCLILogDirPreInitPreventsOfflineSideEffectsAndClassifiesErrors(t *testin
 	})
 
 	t.Run("prefix_valid_level_and_postfix_unsafe_log_dir_reconfigure", func(t *testing.T) {
+		unsafeLink := createUnsafeLink(t, "symlink-log-dir-reconfigure")
 		target := filepath.Join(isolatedTmp, "should-not-exist-2.json")
 		var out, errBuf bytes.Buffer
 		code := Run(context.Background(), []string{"--json", "--log-level", "info", "config", "new", "--file", target, "--log-dir", unsafeLink}, Options{Stdout: &out, Stderr: &errBuf})
