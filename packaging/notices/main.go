@@ -490,7 +490,6 @@ func isAllowedGoVersion(ver string) bool {
 func validateToolchain(runtimeVer, goEnvVer, override string) (string, error) {
 	runtimeVer = strings.TrimSpace(runtimeVer)
 	goEnvVer = strings.TrimSpace(goEnvVer)
-	override = strings.TrimSpace(override)
 	if !isAllowedGoVersion(runtimeVer) {
 		return "", fmt.Errorf("辅助程序必须由 Go >= %s 构建且符合冻结版本语法（当前：%s）", minToolchain, runtimeVer)
 	}

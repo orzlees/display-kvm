@@ -181,8 +181,8 @@ try {
       throw "预发布 Go 工具链须 >= go1.27（当前：$actualGo）"
     }
   }
-  if ($ExpectedGoVersion) {
-    $expectedGo = $ExpectedGoVersion.Trim()
+  if (-not [string]::IsNullOrEmpty($ExpectedGoVersion)) {
+    $expectedGo = $ExpectedGoVersion
     if (-not $expectedGo.StartsWith('go', [System.StringComparison]::Ordinal)) { $expectedGo = 'go' + $expectedGo }
     if ($expectedGo -cnotmatch $relRe -and $expectedGo -cnotmatch $preRe) {
       $stepReason = 'toolchain-version-mismatch'

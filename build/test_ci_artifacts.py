@@ -422,6 +422,46 @@ class UnpackFrontendTests(_TmpMixin, unittest.TestCase):
         self.assertEqual(ci_artifacts.UNPACK_MAX_BYTES, 128 * 1024 * 1024)
         self.assertEqual(ci_artifacts.UNPACK_MAX_ENTRIES, 10000)
 
+    def test_unpack_rolls_back_dist_out_when_licenses_install_fails(self):
+        real_install = ci_artifacts._install_staged_dir
+        for existed in (False, True):
+            with self.subTest(dist_existed=existed):
+                tmp = self._tmp_root()
+                out_dir = tmp / "out"
+                d_out = out_dir / "dist"
+                l_out = out_dir / "dist-licenses"
+                if existed:
+                    d_out.mkdir(parents=True)
+                    l_out.mkdir(parents=True)
+                archive = tmp / "frontend-dist.tar.gz"
+                _build_tar_gz(archive, self._valid_entries())
+                sidecar = _write_sha256_sidecar(archive)
+                args = type("A", (), {
+                    "archive": str(archive),
+                    "sha256": str(sidecar),
+                    "dist_out": str(d_out),
+                    "licenses_out": str(l_out),
+                })()
+
+                calls = []
+
+                def flaky_install(stage_dir, target_dir, existed_empty):
+                    calls.append(target_dir)
+                    if len(calls) == 2:
+                        raise OSError("模拟 licenses_out 安装失败")
+                    return real_install(stage_dir, target_dir, existed_empty)
+
+                with mock.patch.object(ci_artifacts, "_install_staged_dir", side_effect=flaky_install):
+                    with self.assertRaisesRegex(OSError, "模拟 licenses_out 安装失败"):
+                        ci_artifacts.unpack_frontend(args)
+
+                if existed:
+                    self.assertTrue(d_out.is_dir())
+                    self.assertEqual(list(d_out.iterdir()), [])
+                else:
+                    self.assertFalse(d_out.exists())
+                self.assertEqual([p.name for p in out_dir.iterdir() if p.name.startswith(".displaykvm-")], [])
+
 
 class CollectReleaseTests(_TmpMixin, unittest.TestCase):
     def _populate_candidates(self, root, *, version="1.2.3", go_version=TOOLCHAIN, overrides=None):
@@ -714,10 +754,12 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
         self.assertIn("-cnotmatch $relRe -and $actualGo -cnotmatch $preRe", text)
         self.assertIn("-cne $expectedGo", text)
         self.assertIn("StartsWith('go', [System.StringComparison]::Ordinal)", text)
+        self.assertIn("-not [string]::IsNullOrEmpty($ExpectedGoVersion)", text)
+        self.assertNotIn("$ExpectedGoVersion.Trim()", text)
 
     def test_windows_native_go_version_vectors(self):
         vectors = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))["cases"]
-        self.assertEqual(len(vectors), 53)
+        self.assertEqual(len(vectors), 55)
         text = WINDOWS_PS1_PATH.read_bytes().decode("utf-8-sig")
 
         pwsh = shutil.which("pwsh")
@@ -767,7 +809,7 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
                 override = case["override"]
                 ok = check_single(actual)
                 if ok and override:
-                    exp = override.strip()
+                    exp = override
                     if not exp.startswith("go"):
                         exp = "go" + exp
                     ok = check_single(exp) and (actual == exp)
@@ -799,6 +841,7 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
                 redacted = apply_ps_redaction(raw_line)
                 self.assertNotIn(forbidden, redacted)
 
+    @unittest.skipIf(os.name == "nt", "unix-go-test.sh 仅在 Unix 运行")
     def test_unix_go_test_rejects_mismatched_displaykvm_go_version(self):
         tmp = self._tmp_root()
         bin_dir = tmp / "bin"
@@ -807,7 +850,7 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
         fake_go.write_text("#!/bin/sh\nif [ \"$1\" = env ] && [ \"$2\" = GOVERSION ]; then echo go1.26.10; exit 0; fi\nexit 99\n", encoding="utf-8")
         os.chmod(fake_go, 0o755)
         env = os.environ.copy()
-        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
         env["DISPLAYKVM_GO_VERSION"] = "go1.27.0"
         proc = subprocess.run(
             ["bash", str(UNIX_GO_TEST_PATH), "--mode", "macos", "--offline"],

@@ -225,6 +225,14 @@ def unpack_frontend(args):
         dist_installed = True
         _install_staged_dir(licenses_stage, licenses_out, licenses_existed)
         licenses_installed = True
+    except Exception:
+        if dist_installed and not licenses_installed:
+            # 第二阶段安装失败时回滚已落位的 dist_out，避免留下半成品目录。
+            if dist_out.exists() and not dist_out.is_symlink():
+                shutil.rmtree(dist_out, ignore_errors=True)
+            if dist_existed and not dist_out.exists():
+                os.mkdir(dist_out, 0o755)
+        raise
     finally:
         if not dist_installed and dist_stage.exists():
             shutil.rmtree(dist_stage, ignore_errors=True)

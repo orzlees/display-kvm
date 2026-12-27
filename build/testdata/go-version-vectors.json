@@ -54,6 +54,8 @@
     {"name": "override_below_min", "actual": "go1.26.9", "override": "go1.26.9", "expect_ok": false},
     {"name": "override_invalid_prerelease_patch", "actual": "go1.26.10", "override": "go1.26.10rc1", "expect_ok": false},
     {"name": "override_invalid_leading_zero", "actual": "go1.26.10", "override": "1.26.010", "expect_ok": false},
-    {"name": "override_invalid_meta", "actual": "go1.26.10", "override": "go1.26.10+meta", "expect_ok": false}
+    {"name": "override_invalid_meta", "actual": "go1.26.10", "override": "go1.26.10+meta", "expect_ok": false},
+    {"name": "override_surrounding_whitespace", "actual": "go1.26.10", "override": " go1.26.10 ", "expect_ok": false},
+    {"name": "override_whitespace_only", "actual": "go1.26.10", "override": "   ", "expect_ok": false}
   ]
 }
