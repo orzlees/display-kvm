@@ -135,7 +135,7 @@ func isNilWindow(w application.Window) bool {
 	}
 	v := reflect.ValueOf(w)
 	switch v.Kind() {
-	case reflect.Ptr, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
 		return v.IsNil()
 	default:
 		return false

@@ -481,7 +481,7 @@ func TestNavigateWindowEmitsEventAndRespectsCancel(t *testing.T) {
 		nilEmit("/startup/")
 
 		nilCtxCalls := 0
-		nilCtx := buildNavigateWindowFunc(nil, func(name string, payload any) {
+		nilCtx := buildNavigateWindowFunc(nil, func(name string, payload any) { //nolint:staticcheck // SA1012: 刻意验证 nil context 防御分支
 			nilCtxCalls++
 			if name != EventDesktopNavigate || payload != (NavigateEventPayload{Route: "/startup/"}) {
 				t.Fatalf("nil context 发射内容错误：name=%q payload=%#v", name, payload)
