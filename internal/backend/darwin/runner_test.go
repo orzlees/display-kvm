@@ -7,13 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/backend/cmdrun"
+	"github.com/orzlee/displayKvm/internal/backend/cmdrun/cmdruntest"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -42,11 +42,11 @@ func TestCommandFixture(t *testing.T) {
 		fmt.Fprint(os.Stderr, "fixture exit failure\n")
 		os.Exit(7)
 	case "wait":
-		if len(args) != 2 || os.WriteFile(args[1]+".pending", []byte(strconv.Itoa(os.Getpid())), 0600) != nil {
+		if len(args) != 2 {
 			os.Exit(9)
 		}
-		// 原子发布就绪标记，避免父测试碰巧读到已创建但尚未写完的PID文件。
-		if os.Rename(args[1]+".pending", args[1]) != nil {
+		if err := cmdruntest.WriteReadyPID(args[1], os.Getpid()); err != nil {
+			fmt.Fprintf(os.Stderr, "write ready pid: %v\n", err)
 			os.Exit(9)
 		}
 		for {
@@ -123,27 +123,20 @@ func TestExecRunnerCancellationAndDeadlineReapProcess(t *testing.T) {
 			readyPath := filepath.Join(t.TempDir(), "ready")
 			path, args := fixtureCommand(t, "wait", readyPath)
 			done := make(chan error, 1)
+			processDone := make(chan struct{})
 			go func() {
 				_, err := (ExecRunner{}).Run(ctx, path, args...)
 				done <- err
+				close(processDone)
 			}()
-			var pid int
-			readyDeadline := time.Now().Add(time.Second)
-			for pid == 0 {
-				data, err := os.ReadFile(readyPath)
-				if err == nil {
-					pid, err = strconv.Atoi(string(data))
-					if err != nil {
-						t.Fatal(err)
-					}
-				} else if !errors.Is(err, os.ErrNotExist) {
-					t.Fatal(err)
-				}
-				if time.Now().After(readyDeadline) {
-					t.Fatal("测试子进程未报告启动")
-				}
-				if pid == 0 {
-					time.Sleep(5 * time.Millisecond)
+			pid, err := cmdruntest.WaitReadyPID(readyPath, time.Second, processDone)
+			if err != nil {
+				cancel()
+				select {
+				case runErr := <-done:
+					t.Fatalf("测试子进程未报告启动：wait=%v run=%v", err, runErr)
+				case <-time.After(4 * time.Second):
+					t.Fatalf("测试子进程未报告启动且取消后未回收：wait=%v", err)
 				}
 			}
 			wantErr := context.DeadlineExceeded
