@@ -33,7 +33,7 @@ _SPEC.loader.exec_module(ci_artifacts)
 
 VALID_COMMIT = "a" * 40
 OTHER_COMMIT = "b" * 40
-TOOLCHAIN = "go1.26.10"
+TOOLCHAIN = "go1.27.5"
 
 
 def _write_sha256_sidecar(archive_path, digest=None, filename=None, trailing="\n"):
@@ -520,8 +520,8 @@ class CollectReleaseTests(_TmpMixin, unittest.TestCase):
         bad_zip = "displaykvm-1.2.3-windows-amd64.zip"
         bad_tar = "displaykvm-desktop-1.2.3-linux-arm64.tar.gz"
         self._populate_candidates(cands, overrides={
-            bad_zip: [{"file": "displaykvmd.exe", "go_version": "go1.26.9"}],
-            bad_tar: [{"file": "displaykvm", "go_version": "go1.27.0"}],
+            bad_zip: [{"file": "displaykvmd.exe", "go_version": "go1.27.4"}],
+            bad_tar: [{"file": "displaykvm", "go_version": "go1.28.0"}],
         })
         args = type("A", (), {
             "version": "1.2.3",
@@ -533,8 +533,8 @@ class CollectReleaseTests(_TmpMixin, unittest.TestCase):
             ci_artifacts.collect_release(args)
         msg = str(ctx.exception)
         self.assertIn("归档名 | 二进制名 | 实际版本 | 期望版本", msg)
-        self.assertIn(f"{bad_zip} | displaykvmd.exe | go1.26.9 | {TOOLCHAIN}", msg)
-        self.assertIn(f"{bad_tar} | displaykvm | go1.27.0 | {TOOLCHAIN}", msg)
+        self.assertIn(f"{bad_zip} | displaykvmd.exe | go1.27.4 | {TOOLCHAIN}", msg)
+        self.assertIn(f"{bad_tar} | displaykvm | go1.28.0 | {TOOLCHAIN}", msg)
 
     def test_collect_release_rejects_missing_archive_and_bad_digest(self):
         tmp = self._tmp_root()
@@ -799,11 +799,11 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
             m = rel_re.match(ver)
             if m:
                 maj, min_, pat = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
-                return not (maj < 1 or (maj == 1 and min_ < 26) or (maj == 1 and min_ == 26 and pat < 10))
+                return not (maj < 1 or (maj == 1 and min_ < 27) or (maj == 1 and min_ == 27 and pat < 5))
             m = pre_re.match(ver)
             if m:
                 maj, min_ = int(m.group(1)), int(m.group(2))
-                return not (maj < 1 or (maj == 1 and min_ < 27))
+                return not (maj < 1 or (maj == 1 and min_ < 28))
             return False
 
         for case in vectors:
@@ -1128,11 +1128,11 @@ class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         fake_go = bin_dir / "go"
-        fake_go.write_text("#!/bin/sh\nif [ \"$1\" = env ] && [ \"$2\" = GOVERSION ]; then echo go1.26.10; exit 0; fi\nexit 99\n", encoding="utf-8")
+        fake_go.write_text("#!/bin/sh\nif [ \"$1\" = env ] && [ \"$2\" = GOVERSION ]; then echo go1.27.5; exit 0; fi\nexit 99\n", encoding="utf-8")
         os.chmod(fake_go, 0o755)
         env = os.environ.copy()
         env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
-        env["DISPLAYKVM_GO_VERSION"] = "go1.27.0"
+        env["DISPLAYKVM_GO_VERSION"] = "go1.28.0"
         proc = subprocess.run(
             ["bash", str(UNIX_GO_TEST_PATH), "--mode", "macos", "--offline"],
             env=env,

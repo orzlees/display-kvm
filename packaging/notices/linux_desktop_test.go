@@ -85,7 +85,7 @@ func TestBuildTagsMatchOrderIndependentAndStrict(t *testing.T) {
 
 func TestValidateBinaryBuildInfoAllowsLinuxDesktopCGOAndRejectsOthers(t *testing.T) {
 	t.Parallel()
-	const testToolchain = "go1.27.4"
+	const testToolchain = "go1.27.5"
 
 	makeInfo := func(goVer, entry, mainPath, goos, goarch, cgo, tags string) *debug.BuildInfo {
 		settings := []debug.BuildSetting{
@@ -111,7 +111,7 @@ func TestValidateBinaryBuildInfoAllowsLinuxDesktopCGOAndRejectsOthers(t *testing
 		for _, tags := range []string{"production,gtk3", "gtk3,production"} {
 			t.Run("valid-"+arch+"-"+tags, func(t *testing.T) {
 				t.Parallel()
-				info := makeInfo("go1.27.4", projectModule+"/desktop", projectModule+"/desktop", "linux", arch, "1", tags)
+				info := makeInfo("go1.27.5", projectModule+"/desktop", projectModule+"/desktop", "linux", arch, "1", tags)
 				cgo, _, err := validateBinaryBuildInfo(info, testToolchain, projectModule+"/desktop", "linux", arch, []string{"1"}, linuxDesktopTags)
 				if err != nil || cgo != "1" {
 					t.Fatalf("合法 Linux 桌面构建信息应通过：cgo=%q err=%v", cgo, err)
@@ -125,14 +125,14 @@ func TestValidateBinaryBuildInfoAllowsLinuxDesktopCGOAndRejectsOthers(t *testing
 		info *debug.BuildInfo
 		arch string
 	}{
-		{"cgo-disabled", makeInfo("go1.27.4", projectModule+"/desktop", projectModule+"/desktop", "linux", "amd64", "0", "production,gtk3"), "amd64"},
-		{"missing-gtk3-tag", makeInfo("go1.27.4", projectModule+"/desktop", projectModule+"/desktop", "linux", "amd64", "1", "production"), "amd64"},
-		{"missing-production-tag", makeInfo("go1.27.4", projectModule+"/desktop", projectModule+"/desktop", "linux", "amd64", "1", "gtk3"), "amd64"},
-		{"extra-purego-tag", makeInfo("go1.27.4", projectModule+"/desktop", projectModule+"/desktop", "linux", "amd64", "1", "production,gtk3,purego"), "amd64"},
-		{"wrong-arch", makeInfo("go1.27.4", projectModule+"/desktop", projectModule+"/desktop", "linux", "arm64", "1", "production,gtk3"), "amd64"},
-		{"wrong-os", makeInfo("go1.27.4", projectModule+"/desktop", projectModule+"/desktop", "darwin", "arm64", "1", "production,gtk3"), "arm64"},
-		{"toolchain-below-min", makeInfo("go1.26.9", projectModule+"/desktop", projectModule+"/desktop", "linux", "amd64", "1", "production,gtk3"), "amd64"},
-		{"linux-core-cgo-rejected", makeInfo("go1.27.4", projectModule+"/cmd/displaykvmd", projectModule, "linux", "amd64", "1", "production,gtk3"), "amd64"},
+		{"cgo-disabled", makeInfo("go1.27.5", projectModule+"/desktop", projectModule+"/desktop", "linux", "amd64", "0", "production,gtk3"), "amd64"},
+		{"missing-gtk3-tag", makeInfo("go1.27.5", projectModule+"/desktop", projectModule+"/desktop", "linux", "amd64", "1", "production"), "amd64"},
+		{"missing-production-tag", makeInfo("go1.27.5", projectModule+"/desktop", projectModule+"/desktop", "linux", "amd64", "1", "gtk3"), "amd64"},
+		{"extra-purego-tag", makeInfo("go1.27.5", projectModule+"/desktop", projectModule+"/desktop", "linux", "amd64", "1", "production,gtk3,purego"), "amd64"},
+		{"wrong-arch", makeInfo("go1.27.5", projectModule+"/desktop", projectModule+"/desktop", "linux", "arm64", "1", "production,gtk3"), "amd64"},
+		{"wrong-os", makeInfo("go1.27.5", projectModule+"/desktop", projectModule+"/desktop", "darwin", "arm64", "1", "production,gtk3"), "arm64"},
+		{"toolchain-below-min", makeInfo("go1.27.4", projectModule+"/desktop", projectModule+"/desktop", "linux", "amd64", "1", "production,gtk3"), "amd64"},
+		{"linux-core-cgo-rejected", makeInfo("go1.27.5", projectModule+"/cmd/displaykvmd", projectModule, "linux", "amd64", "1", "production,gtk3"), "amd64"},
 	}
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {

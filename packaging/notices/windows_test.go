@@ -141,7 +141,7 @@ func TestBuildSourceExcludesNodeModulesAndFrontendDist(t *testing.T) {
 	runGitFixture(t, repo, "config", "user.email", "test@displaykvm.local")
 
 	files := map[string]string{
-		"go.mod":                         "module " + projectModule + "\n\ngo 1.26.10\n",
+		"go.mod":                         "module " + projectModule + "\n\ngo 1.27.5\n",
 		"cmd/displaykvm/main.go":         "package main\nfunc main() {}\n",
 		"internal/core/core.go":          "package core\n",
 		"desktop/main.go":                "package main\nfunc main() {}\n",
@@ -331,7 +331,7 @@ func TestBuildSourcePassesSafeDirectoryAndSurfacesStderr(t *testing.T) {
 	runGitFixture(t, repo, "config", "user.email", "test@displaykvm.local")
 
 	files := map[string]string{
-		"go.mod":                 "module " + projectModule + "\n\ngo 1.26.10\n",
+		"go.mod":                 "module " + projectModule + "\n\ngo 1.27.5\n",
 		"cmd/displaykvm/main.go": "package main\nfunc main() {}\n",
 		"internal/core/core.go":  "package core\n",
 		"desktop/main.go":        "package main\nfunc main() {}\n",
@@ -473,13 +473,13 @@ func setupEndToEndTempRepo(t *testing.T) string {
 	runGitFixture(t, repo, "config", "user.email", "e2e@displaykvm.local")
 
 	files := map[string]string{
-		"go.mod":                  "module " + projectModule + "\n\ngo 1.26.10\n",
+		"go.mod":                  "module " + projectModule + "\n\ngo 1.27.5\n",
 		"LICENSE":                 "MIT License DisplayKVM\n",
 		"packaging/NOTICE":        "DisplayKVM NOTICE\n",
 		"internal/core/core.go":   "package core\n",
 		"cmd/displaykvm/main.go":  "package main\nfunc main() {}\n",
 		"cmd/displaykvmd/main.go": "package main\nfunc main() {}\n",
-		"desktop/go.mod":          "module " + projectModule + "/desktop\n\ngo 1.26.10\n",
+		"desktop/go.mod":          "module " + projectModule + "/desktop\n\ngo 1.27.5\n",
 		"desktop/main.go":         "package main\nfunc main() {}\n",
 	}
 	for rel, content := range files {

@@ -3,10 +3,10 @@
 原生 Windows 无屏产品测试与完整静态检查（go test + go vet），供 build.yml 与 ci-test.yml 共用。
 
 .DESCRIPTION
-1. 校验原生 Windows Go 工具链（GOHOSTOS/GOHOSTARCH 与 Go >= go1.26.10，以及可选 DISPLAYKVM_GO_VERSION）；
+1. 校验原生 Windows Go 工具链（GOHOSTOS/GOHOSTARCH 与 Go >= go1.27.5，以及可选 DISPLAYKVM_GO_VERSION）；
 2. 动态解析 desktop/go.mod 锁定外部模块并预取至 desktop/.cache/gomod，随后关闭 GOPROXY/GOSUMDB 离线测试；
 3. 在当前账户 LocalAppData 下独占创建 GUID 临时根目录并核验路径与所有者安全边界，避免 runner 默认 TEMP 祖先权限干扰 settingslock 测试；
-4. 执行根模块与 desktop 模块的 go test 与完整 go vet（启用完整 unsafeptr 校验），失败时输出脱敏截断的 GitHub Actions 注释并在 finally 中安全还原环境变量与清理空目录。
+4. 执行根模块与 desktop 模块的 go test 与完整 go vet（启用完整 unsafeptr 校验），失败时输出脱敏截断的 GitHub Actions 注释并将存在的日志流式脱敏落盘至 RunnerTemp，在 finally 中安全还原环境变量与清理空目录。
 #>
 [CmdletBinding()]
 param(
@@ -36,8 +36,6 @@ if (-not $Workspace) {
 if (-not $RunnerTemp) {
   $RunnerTemp = [IO.Path]::GetTempPath()
 }
-
-$env:CGO_ENABLED = '0'
 
 function Resolve-DesktopModules {
   param(
@@ -125,6 +123,10 @@ function Write-TestFailureAnnotation {
   $totalSummaryLines = 0
   $needSummaryDetail = $false
   $tail = [Collections.Generic.Queue[string]]::new()
+  $pemBeginRegex = '(?i)-----\s*BEGIN [A-Z0-9 ]*PRIVATE KEY\s*-----'
+  $pemEndRegex = '(?i)-----\s*END [A-Z0-9 ]*PRIVATE KEY\s*-----'
+  $pemSingleLineRegex = '(?i)-----\s*BEGIN [A-Z0-9 ]*PRIVATE KEY\s*-----.*-----\s*END [A-Z0-9 ]*PRIVATE KEY\s*-----'
+  $inPemPrivateKey = $false
   foreach ($line in [IO.File]::ReadLines($resolvedLogPath)) {
     $rawLine = $line
     if ($rawLine.Length -gt 16384) {
@@ -132,15 +134,26 @@ function Write-TestFailureAnnotation {
       if ([char]::IsHighSurrogate($rawLine[$cutLen - 1])) { $cutLen = 16383 }
       $rawLine = $rawLine.Substring(0, $cutLen)
     }
-    $excerpt = $rawLine
-    # 脱敏本地路径（含正反斜杠盘符及 UNC，保留尾随 :line: 行号）、Windows SID 与常见凭据/令牌。
-    $excerpt = [regex]::Replace($excerpt, '(?i)Bearer\s+[A-Za-z0-9._~+/=-]+', 'Bearer <redacted>')
-    $excerpt = [regex]::Replace($excerpt, '(?i)\b(token|password|secret|apikey|api_key|cookie)\s*([:=])\s*([^\s,;]+)', '$1$2<redacted>')
-    $excerpt = [regex]::Replace($excerpt, '(?i)\b(authorization)\s*([:=])\s*(?!Bearer\s+<redacted>)([^\r\n,;]+)', '$1$2<redacted>')
-    $excerpt = [regex]::Replace($excerpt, '\bS-1-\d+-\d+(?:-\d+)*\b', '<redacted-sid>')
-    $excerpt = [regex]::Replace($excerpt, '(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"''<>|:]+', '<redacted-path>')
-    $excerpt = [regex]::Replace($excerpt, '\\\\[^\s"''<>|:\\/]+[\\/][^\s"''<>|:]*', '<redacted-path>')
-    $excerpt = [regex]::Replace($excerpt, '(?<![A-Za-z0-9:/])/(?:Users|home|tmp|var|private|root|opt|etc)/[^\s"''<>|:]+', '<redacted-path>')
+    # 跨行 PEM 私钥块 Fail-Closed：命中 BEGIN 仅输出占位符，未同行闭合则吞掉后续行直至 END 或 EOF。
+    if ($inPemPrivateKey) {
+      if ([regex]::IsMatch($rawLine, $pemEndRegex)) {
+        $inPemPrivateKey = $false
+      }
+      continue
+    }
+    if ([regex]::IsMatch($rawLine, $pemBeginRegex)) {
+      if (-not [regex]::IsMatch($rawLine, $pemSingleLineRegex)) {
+        $inPemPrivateKey = $true
+      }
+      $excerpt = '<redacted-private-key>'
+      if ($tail.Count -eq 6) { $null = $tail.Dequeue() }
+      $tail.Enqueue($excerpt)
+      if ($firstError.Count -gt 0 -and $firstError.Count -lt 8) {
+        $firstError.Add($excerpt)
+      }
+      continue
+    }
+    $excerpt = ConvertTo-RedactedDiagnosticLine -Line $rawLine
     if ($excerpt.Length -gt 160) {
       $cut = 157
       if ([char]::IsHighSurrogate($excerpt[$cut - 1])) { $cut = 156 }
@@ -293,6 +306,117 @@ function Write-TestFailureAnnotation {
   Write-Host $finalLine
 }
 
+function ConvertTo-RedactedDiagnosticLine {
+  param(
+    [Parameter()]
+    [AllowEmptyString()]
+    [string] $Line = ''
+  )
+
+  if ($null -eq $Line) {
+    return ''
+  }
+  $excerpt = $Line
+  if ($excerpt.Length -gt 16384) {
+    $cutLen = 16384
+    if ([char]::IsHighSurrogate($excerpt[$cutLen - 1])) { $cutLen = 16383 }
+    $excerpt = $excerpt.Substring(0, $cutLen)
+  }
+  # 脱敏 URI 凭据、Bearer/Authorization、复合键名与 JSON 凭据、独立 GitHub Token、Windows SID 及本地路径（盘符/UNC 优先保留 *.go 文件名与尾随 :line: 行号，其余兜底）。
+  $excerpt = [regex]::Replace($excerpt, '(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@:"''<>]+:[^\s/@"''<>]+)@', '$1<redacted>@')
+  $excerpt = [regex]::Replace($excerpt, '(?i)Bearer\s+[A-Za-z0-9._~+/=-]+', 'Bearer <redacted>')
+  $excerpt = [regex]::Replace($excerpt, '(?i)(?<![A-Za-z0-9_.-])(["'']?[A-Za-z0-9_.-]*(?:token|password|passwd|secret|apikey|api_key|cookie|private_key)["'']?)\s*([:=])\s*(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;}\]]+)', '$1$2<redacted>')
+  $excerpt = [regex]::Replace($excerpt, '(?i)(?<![A-Za-z0-9_.-])(["'']?authorization["'']?)\s*([:=])(?!\s*["'']?Bearer\s+<redacted>)\s*(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\r\n,;}\]]+)', '$1$2 <redacted>')
+  $excerpt = [regex]::Replace($excerpt, '(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b', '<redacted-token>')
+  $excerpt = [regex]::Replace($excerpt, '\bS-1-(?:0x[0-9a-fA-F]{1,12}|\d+)(?:-\d+)*\b', '<redacted-sid>')
+  $excerpt = [regex]::Replace($excerpt, '(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/]+(?:[^\s"''<>|:\\/]+[\\/]+)*([^\s"''<>|:\\/]+\.go)(?=$|[\s"''<>|:])', '<redacted-path>/$1')
+  $excerpt = [regex]::Replace($excerpt, '(?i)\\\\[^\s"''<>|:\\/]+[\\/]+[^\s"''<>|:\\/]+[\\/]+(?:[^\s"''<>|:\\/]+[\\/]+)*([^\s"''<>|:\\/]+\.go)(?=$|[\s"''<>|:])', '<redacted-path>/$1')
+  $excerpt = [regex]::Replace($excerpt, '(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"''<>|:]+', '<redacted-path>')
+  $excerpt = [regex]::Replace($excerpt, '\\\\[^\s"''<>|:\\/]+[\\/][^\s"''<>|:]*', '<redacted-path>')
+  $excerpt = [regex]::Replace($excerpt, '(?<![A-Za-z0-9:/])/(?:Users|home|tmp|var|private|root|opt|etc)/[^\s"''<>|:]+', '<redacted-path>')
+  return $excerpt
+}
+
+function Write-RedactedLogFile {
+  param(
+    [Parameter(Mandatory)] [string] $SourcePath,
+    [Parameter(Mandatory)] [string] $DestinationPath,
+    [Parameter(Mandatory)] [string] $Step,
+    [Parameter(Mandatory)] [string] $Arch,
+    [Parameter(Mandatory)] [int] $ExitCode
+  )
+
+  # 打开前拦截源文件、目标目录、目标文件及临时文件的 ReparsePoint，禁止跟随符号链接读写。
+  $sourceItem = Assert-NoReparsePoint -Path $SourcePath -ErrorMessage '拒绝从重解析点或符号链接读取日志'
+  if ($null -eq $sourceItem -or $sourceItem.PSIsContainer) { return }
+  $resolvedSource = $sourceItem.FullName
+  $destDir = [IO.Path]::GetDirectoryName($DestinationPath)
+  if ($destDir) {
+    $destDirItem = Assert-NoReparsePoint -Path $destDir -ErrorMessage '拒绝向重解析点或非目录路径写入脱敏日志' -RequireDirectory
+    if ($null -eq $destDirItem) {
+      New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+      $null = Assert-NoReparsePoint -Path $destDir -ErrorMessage '拒绝向重解析点或非目录路径写入脱敏日志' -RequireDirectory
+    }
+  }
+  $null = Assert-NoReparsePoint -Path $DestinationPath -ErrorMessage '拒绝覆盖重解析点或符号链接目标'
+  $tmpPath = "$DestinationPath.tmp.$PID"
+  $null = Assert-NoReparsePoint -Path $tmpPath -ErrorMessage '拒绝写入重解析点临时文件'
+
+  $utf8NoBom = [Text.UTF8Encoding]::new($false)
+  $writer = $null
+  $moved = $false
+  $pemBeginRegex = '(?i)-----\s*BEGIN [A-Z0-9 ]*PRIVATE KEY\s*-----'
+  $pemEndRegex = '(?i)-----\s*END [A-Z0-9 ]*PRIVATE KEY\s*-----'
+  $pemSingleLineRegex = '(?i)-----\s*BEGIN [A-Z0-9 ]*PRIVATE KEY\s*-----.*-----\s*END [A-Z0-9 ]*PRIVATE KEY\s*-----'
+  $inPemPrivateKey = $false
+  try {
+    $writer = [IO.StreamWriter]::new($tmpPath, $false, $utf8NoBom)
+    $writer.NewLine = "`n"
+    $writer.WriteLine("# step=$Step arch=$Arch exit_code=$ExitCode")
+    foreach ($line in [IO.File]::ReadLines($resolvedSource)) {
+      $rawLine = $line
+      if ($rawLine.Length -gt 16384) {
+        $cutLen = 16384
+        if ([char]::IsHighSurrogate($rawLine[$cutLen - 1])) { $cutLen = 16383 }
+        $rawLine = $rawLine.Substring(0, $cutLen)
+      }
+      if ($inPemPrivateKey) {
+        if ([regex]::IsMatch($rawLine, $pemEndRegex)) { $inPemPrivateKey = $false }
+        continue
+      }
+      if ([regex]::IsMatch($rawLine, $pemBeginRegex)) {
+        $writer.WriteLine('<redacted-private-key>')
+        if (-not [regex]::IsMatch($rawLine, $pemSingleLineRegex)) { $inPemPrivateKey = $true }
+        continue
+      }
+      $writer.WriteLine((ConvertTo-RedactedDiagnosticLine -Line $rawLine))
+    }
+    $writer.Dispose()
+    $writer = $null
+    Move-Item -LiteralPath $tmpPath -Destination $DestinationPath -Force
+    $moved = $true
+  } finally {
+    if ($null -ne $writer) { $writer.Dispose() }
+    if (-not $moved -and (Test-Path -LiteralPath $tmpPath -PathType Leaf)) {
+      Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Assert-NoReparsePoint {
+  param(
+    [Parameter(Mandatory)] [string] $Path,
+    [Parameter(Mandatory)] [string] $ErrorMessage,
+    [switch] $RequireDirectory
+  )
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if ($null -eq $item) { return $null }
+  if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or ($RequireDirectory -and -not $item.PSIsContainer)) {
+    throw "${ErrorMessage}：$Path"
+  }
+  return $item
+}
+
 $stepPhase = 'toolchain'
 $stepReason = 'unknown'
 $failedPhase = $null
@@ -301,6 +425,8 @@ $ownerMatchesUser = 'unknown'
 $ownerMatchesDefaultOwner = 'unknown'
 $ownerCategory = 'other'
 
+if ($MyInvocation.InvocationName -ne '.') {
+$env:CGO_ENABLED = '0'
 try {
   if ((go env GOHOSTOS) -ne 'windows' -or (go env GOHOSTARCH) -ne $BuildArch) {
     $stepReason = 'toolchain-host-mismatch'
@@ -317,16 +443,16 @@ try {
     $goMajor = [int]$Matches[1]
     $goMinor = [int]$Matches[2]
     $goPatch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
-    if ($goMajor -lt 1 -or ($goMajor -eq 1 -and $goMinor -lt 26) -or ($goMajor -eq 1 -and $goMinor -eq 26 -and $goPatch -lt 10)) {
+    if ($goMajor -lt 1 -or ($goMajor -eq 1 -and $goMinor -lt 27) -or ($goMajor -eq 1 -and $goMinor -eq 27 -and $goPatch -lt 5)) {
       $stepReason = 'toolchain-version-mismatch'
-      throw "必须使用 Go >= go1.26.10 工具链（当前：$actualGo）"
+      throw "必须使用 Go >= go1.27.5 工具链（当前：$actualGo）"
     }
   } elseif ($actualGo -cmatch $preRe) {
     $goMajor = [int]$Matches[1]
     $goMinor = [int]$Matches[2]
-    if ($goMajor -lt 1 -or ($goMajor -eq 1 -and $goMinor -lt 27)) {
+    if ($goMajor -lt 1 -or ($goMajor -eq 1 -and $goMinor -lt 28)) {
       $stepReason = 'toolchain-version-mismatch'
-      throw "预发布 Go 工具链须 >= go1.27（当前：$actualGo）"
+      throw "预发布 Go 工具链须 >= go1.28（当前：$actualGo）"
     }
   }
   if (-not [string]::IsNullOrEmpty($ExpectedGoVersion)) {
@@ -340,16 +466,16 @@ try {
       $expMajor = [int]$Matches[1]
       $expMinor = [int]$Matches[2]
       $expPatch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
-      if ($expMajor -lt 1 -or ($expMajor -eq 1 -and $expMinor -lt 26) -or ($expMajor -eq 1 -and $expMinor -eq 26 -and $expPatch -lt 10)) {
+      if ($expMajor -lt 1 -or ($expMajor -eq 1 -and $expMinor -lt 27) -or ($expMajor -eq 1 -and $expMinor -eq 27 -and $expPatch -lt 5)) {
         $stepReason = 'toolchain-version-mismatch'
-        throw "DISPLAYKVM_GO_VERSION 必须 >= go1.26.10（当前：$expectedGo）"
+        throw "DISPLAYKVM_GO_VERSION 必须 >= go1.27.5（当前：$expectedGo）"
       }
     } elseif ($expectedGo -cmatch $preRe) {
       $expMajor = [int]$Matches[1]
       $expMinor = [int]$Matches[2]
-      if ($expMajor -lt 1 -or ($expMajor -eq 1 -and $expMinor -lt 27)) {
+      if ($expMajor -lt 1 -or ($expMajor -eq 1 -and $expMinor -lt 28)) {
         $stepReason = 'toolchain-version-mismatch'
-        throw "DISPLAYKVM_GO_VERSION 预发布版本须 >= go1.27（当前：$expectedGo）"
+        throw "DISPLAYKVM_GO_VERSION 预发布版本须 >= go1.28（当前：$expectedGo）"
       }
     }
     if ($actualGo -cne $expectedGo) {
@@ -380,10 +506,16 @@ try {
   $stepPhase = 'test-logging'
   $testLogDirectory = Join-Path $RunnerTemp ('displaykvm-windows-tests-' + [Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory $testLogDirectory | Out-Null
+  # 脱敏日志目录取改写 TEMP 之前的 $RunnerTemp，供工作流 upload-artifact 收集。
+  $redactedRoot = Join-Path $RunnerTemp ('displaykvm-windows-logs-redacted-' + [Guid]::NewGuid().ToString('N'))
   $rootTestLog = Join-Path $testLogDirectory 'root.log'
   $rootVetLog = Join-Path $testLogDirectory 'root-vet.log'
   $desktopTestLog = Join-Path $testLogDirectory 'desktop.log'
   $desktopVetLog = Join-Path $testLogDirectory 'desktop-vet.log'
+  $rootTestExitCode = -1
+  $rootVetExitCode = -1
+  $desktopTestExitCode = -1
+  $desktopVetExitCode = -1
 
   $hadTemp = Test-Path Env:TEMP
   $hadTmp = Test-Path Env:TMP
@@ -564,6 +696,36 @@ try {
       $restoreFailed = $true
       Write-Host '::warning::无法恢复本步骤GOTMPDIR进程变量。'
     }
+    if (-not $testsSucceeded) {
+      $logEntries = @(
+        @{ Step = 'root'; LogPath = $rootTestLog; ExitCode = $rootTestExitCode },
+        @{ Step = 'root-vet'; LogPath = $rootVetLog; ExitCode = $rootVetExitCode },
+        @{ Step = 'desktop'; LogPath = $desktopTestLog; ExitCode = $desktopTestExitCode },
+        @{ Step = 'desktop-vet'; LogPath = $desktopVetLog; ExitCode = $desktopVetExitCode }
+      )
+      foreach ($entry in $logEntries) {
+        if (Test-Path -LiteralPath $entry.LogPath -PathType Leaf) {
+          try {
+            if (-not (Test-Path -LiteralPath $redactedRoot)) {
+              New-Item -ItemType Directory -Path $redactedRoot | Out-Null
+            }
+            $destPath = Join-Path $redactedRoot ($entry.Step + '.redacted.log')
+            Write-RedactedLogFile -SourcePath $entry.LogPath -DestinationPath $destPath -Step $entry.Step -Arch $BuildArch -ExitCode $entry.ExitCode
+          } catch {
+            Write-Host "::warning::无法写入脱敏失败日志：$($entry.Step)"
+          }
+        }
+      }
+    } elseif ($redactedRoot -and (Test-Path -LiteralPath $redactedRoot)) {
+      try {
+        $redactedDir = Get-Item -LiteralPath $redactedRoot -Force
+        if ($redactedDir.PSIsContainer -and ($redactedDir.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+          Remove-Item -LiteralPath $redactedRoot -Recurse -Force
+        }
+      } catch {
+        Write-Host '::warning::无法清理脱敏日志目录，已忽略。'
+      }
+    }
     if ($testsSucceeded -and $testTempCreated -and -not $restoreFailed) {
       try {
         $testTempDirectory = Get-Item -LiteralPath $testTempRoot -Force
@@ -611,4 +773,5 @@ try {
   $escaped = $diagnostic.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
   Write-Host "::error title=Windows test step::$escaped"
   throw
+}
 }

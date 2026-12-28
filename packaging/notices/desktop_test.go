@@ -716,7 +716,7 @@ func TestCollectLicensesReadOnlyGomodCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 构建最小真实项目二进制以提供 genuine debug/buildinfo，避免伪造二进制格式。
-	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module "+projectModule+"\n\ngo 1.26.10\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module "+projectModule+"\n\ngo 1.27.5\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	cmdDir := filepath.Join(repo, "cmd", "displaykvm")

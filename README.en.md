@@ -7,7 +7,7 @@
 [简体中文](README.md) · English
 
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-2563eb?style=flat-square)](#platform-status)
-[![Go](https://img.shields.io/badge/Go-%3E%3D%201.26.10-00add8?style=flat-square&logo=go&logoColor=white)](#build-and-package)
+[![Go](https://img.shields.io/badge/Go-%3E%3D%201.27.5-00add8?style=flat-square&logo=go&logoColor=white)](#build-and-package)
 [![Desktop](https://img.shields.io/badge/Desktop-Wails%20v3.1.0%20%2B%20React%2019-0f172a?style=flat-square)](#desktop-console-and-five-settings-sections)
 [![License](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
 [![Status](https://img.shields.io/badge/Release-Prerelease%20Candidate-d97706?style=flat-square)](#download-a-candidate)
@@ -225,7 +225,7 @@ Saved targets can be tested safely from **Targets & Groups** or via `displaykvm 
 <details>
 <summary>Source development, desktop builds, and candidate packaging commands</summary>
 
-Requires **Go `>= 1.26.10`** (optionally pinned via `DISPLAYKVM_GO_VERSION`). The desktop app is a separate Go module; `-tags production` builds require running `sh desktop/build-frontend.sh` with **Node.js 22 LTS** / npm first (pass `--skip-install` when dependencies are already installed). In addition to generating `desktop/uiassets/dist/`, the script exports runtime licenses to `desktop/uiassets/dist-licenses/frontend-licenses.json` and runs `desktop/frontend/scripts/check-frontend-guards.mjs` (pure Go tests `go -C desktop test ./...` need no Node.js). macOS desktop builds also require Xcode/Clang and CGO (`GOTOOLCHAIN=local`); `build/build-core.sh` automatically enables `CGO_ENABLED=1` and `MACOSX_DEPLOYMENT_TARGET=13.0` when building native-arch `displaykvmd` on a macOS host.
+Requires **Go `>= 1.27.5`** (optionally pinned via `DISPLAYKVM_GO_VERSION`). The desktop app is a separate Go module; `-tags production` builds require running `sh desktop/build-frontend.sh` with **Node.js 22 LTS** / npm first (pass `--skip-install` when dependencies are already installed). In addition to generating `desktop/uiassets/dist/`, the script exports runtime licenses to `desktop/uiassets/dist-licenses/frontend-licenses.json` and runs `desktop/frontend/scripts/check-frontend-guards.mjs` (pure Go tests `go -C desktop test ./...` need no Node.js). macOS desktop builds also require Xcode/Clang and CGO (`GOTOOLCHAIN=local`); `build/build-core.sh` automatically enables `CGO_ENABLED=1` and `MACOSX_DEPLOYMENT_TARGET=13.0` when building native-arch `displaykvmd` on a macOS host.
 
 ```sh
 # 1. Source development: create/check settings, launch daemon, and run CLI

@@ -5,9 +5,11 @@ package winsec
 import (
 	"errors"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
+	"unsafe"
 )
 
 func TestWindowsSystemDirectoryAndCurrentSID(t *testing.T) {
@@ -55,8 +57,18 @@ func TestWindowsCheckSecurityDescriptorAndPrivateDirectory(t *testing.T) {
 		AllowAddSubdirectory:  true,
 		RejectUnknownMaskBits: true,
 	}
+	if err := CheckSecurityDescriptor(0, policy); !errors.Is(err, ErrSecurityViolation) {
+		t.Fatalf("零安全描述符地址未被拒绝: %v", err)
+	}
 	if err := CheckSecurityDescriptor(desc, policy); err != nil {
 		t.Fatalf("合法私有安全描述符未通过: %v", err)
+	}
+	// 验证 release 幂等且双重释放不报错。
+	if err := release(); err != nil {
+		t.Fatalf("首次释放安全描述符失败: %v", err)
+	}
+	if err := release(); err != nil {
+		t.Fatalf("重复释放安全描述符应幂等无错: %v", err)
 	}
 
 	openDesc, releaseOpen, err := SecurityDescriptorFromSDDL("O:" + sid + "D:NO_ACCESS_CONTROL")
@@ -158,5 +170,105 @@ func TestWindowsSystemDirectoryCachesSuccessAndRetriesAfterFailure(t *testing.T)
 	}
 	if calls != 2 {
 		t.Fatalf("成功后必须复用缓存，不得重复解析: got=%d want=2", calls)
+	}
+}
+
+// windowsConvertSIDToStringForTest 使用 Win32 ConvertSidToStringSidW + lstrlenW + RtlMoveMemory 作为差分参考实现，
+// 全程仅用 uintptr 接收非托管内存并拷贝至 Go 切片，零 *syscall.SID / .String() / *uint16 / unsafe.Slice。
+func windowsConvertSIDToStringForTest(t *testing.T, raw []byte) string {
+	t.Helper()
+	if len(raw) < 8 {
+		t.Fatalf("测试 SID 字节过短: %d", len(raw))
+	}
+	advapi, err := LoadSystemDLL("advapi32.dll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if relErr := advapi.Release(); relErr != nil {
+			t.Errorf("释放 advapi32.dll 失败: %v", relErr)
+		}
+	}()
+	kernel, err := LoadSystemDLL("kernel32.dll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if relErr := kernel.Release(); relErr != nil {
+			t.Errorf("释放 kernel32.dll 失败: %v", relErr)
+		}
+	}()
+	convertProc, err := advapi.FindProc("ConvertSidToStringSidW")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lstrlenProc, err := kernel.FindProc("lstrlenW")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moveProc, err := kernel.FindProc("RtlMoveMemory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawPtr uintptr
+	ok, _, callErr := convertProc.Call(uintptr(unsafe.Pointer(&raw[0])), uintptr(unsafe.Pointer(&rawPtr)))
+	runtime.KeepAlive(raw)
+	runtime.KeepAlive(&rawPtr)
+	if rawPtr != 0 {
+		defer func() {
+			if rawPtr != 0 {
+				if _, freeErr := syscall.LocalFree(syscall.Handle(rawPtr)); freeErr != nil {
+					t.Errorf("LocalFree ConvertSidToStringSidW 缓冲失败: %v", freeErr)
+				}
+				rawPtr = 0
+			}
+		}()
+	}
+	if ok == 0 || rawPtr == 0 {
+		t.Fatalf("ConvertSidToStringSidW 失败: %v", normalizeCallErr(callErr))
+	}
+	n, _, _ := lstrlenProc.Call(rawPtr)
+	if n == 0 || n > 1024 {
+		t.Fatalf("ConvertSidToStringSidW 返回长度越界: %d", n)
+	}
+	buf := make([]uint16, int(n)+1)
+	_, _, _ = moveProc.Call(uintptr(unsafe.Pointer(&buf[0])), rawPtr, uintptr(len(buf)*2))
+	runtime.KeepAlive(buf)
+	text, err := DecodeUTF16(buf)
+	if err != nil {
+		t.Fatalf("解码 ConvertSidToStringSidW 输出失败: %v", err)
+	}
+	return text
+}
+
+func TestWindowsFormatSIDBytesMatchesWin32API(t *testing.T) {
+	maxSubs := make([]uint32, 15)
+	for i := range maxSubs {
+		maxSubs[i] = uint32(1000 + i)
+	}
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"local-system", buildTestSIDBytes(1, 5, 18)},
+		{"administrators", buildTestSIDBytes(1, 5, 32, 544)},
+		{"domain-user", buildTestSIDBytes(1, 5, 21, 3623811015, 3361044348, 30300820, 1013)},
+		{"hex-authority-0x000102030405", buildTestSIDBytes(1, 0x000102030405, 42)},
+		{"max-decimal-0xffffffff", buildTestSIDBytes(1, 0xffffffff, 7)},
+		{"min-hex-0x100000000", buildTestSIDBytes(1, 0x100000000)},
+		{"subcount-0", buildTestSIDBytes(1, 0)},
+		{"subcount-15", buildTestSIDBytes(1, 5, maxSubs...)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := formatSIDBytes(tc.raw)
+			if err != nil {
+				t.Fatalf("formatSIDBytes 失败: %v", err)
+			}
+			want := windowsConvertSIDToStringForTest(t, tc.raw)
+			if got != want {
+				t.Fatalf("formatSIDBytes 与 Win32 ConvertSidToStringSidW 不一致: got=%q want=%q", got, want)
+			}
+		})
 	}
 }

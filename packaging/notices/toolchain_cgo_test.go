@@ -22,25 +22,25 @@ func TestValidateToolchainAllowsMinimumAndOptionalOverride(t *testing.T) {
 		want       string
 		wantErr    bool
 	}{
-		{name: "exact-minimum", runtimeVer: "go1.26.10", goEnvVer: "go1.26.10", want: "go1.26.10"},
-		{name: "newer-patch", runtimeVer: "go1.27.4", goEnvVer: "go1.27.4", want: "go1.27.4"},
+		{name: "exact-minimum", runtimeVer: "go1.27.5", goEnvVer: "go1.27.5", want: "go1.27.5"},
+		{name: "newer-patch", runtimeVer: "go1.27.6", goEnvVer: "go1.27.6", want: "go1.27.6"},
 		{name: "newer-minor", runtimeVer: "go1.28.0", goEnvVer: "go1.28.0", want: "go1.28.0"},
-		{name: "prerelease-1.27rc1", runtimeVer: "go1.27rc1", goEnvVer: "go1.27rc1", want: "go1.27rc1"},
-		{name: "prerelease-1.27beta1", runtimeVer: "go1.27beta1", goEnvVer: "go1.27beta1", want: "go1.27beta1"},
-		{name: "override-with-prefix", runtimeVer: "go1.27.4", goEnvVer: "go1.27.4", override: "go1.27.4", want: "go1.27.4"},
-		{name: "override-without-prefix", runtimeVer: "go1.27.4", goEnvVer: "go1.27.4", override: "1.27.4", want: "go1.27.4"},
-		{name: "below-minimum", runtimeVer: "go1.26.9", goEnvVer: "go1.26.9", wantErr: true},
-		{name: "older-minor", runtimeVer: "go1.25.5", goEnvVer: "go1.25.5", wantErr: true},
-		{name: "prerelease-zero-seq", runtimeVer: "go1.27rc0", goEnvVer: "go1.27rc0", wantErr: true},
-		{name: "prerelease-beta-zero", runtimeVer: "go1.27beta0", goEnvVer: "go1.27beta0", wantErr: true},
-		{name: "prerelease-alpha", runtimeVer: "go1.27alpha1", goEnvVer: "go1.27alpha1", wantErr: true},
-		{name: "prerelease-no-seq", runtimeVer: "go1.27rc", goEnvVer: "go1.27rc", wantErr: true},
-		{name: "hyphen-devel", runtimeVer: "go1.26.10-devel", goEnvVer: "go1.26.10-devel", wantErr: true},
+		{name: "prerelease-1.28rc1", runtimeVer: "go1.28rc1", goEnvVer: "go1.28rc1", want: "go1.28rc1"},
+		{name: "prerelease-1.28beta1", runtimeVer: "go1.28beta1", goEnvVer: "go1.28beta1", want: "go1.28beta1"},
+		{name: "override-with-prefix", runtimeVer: "go1.27.5", goEnvVer: "go1.27.5", override: "go1.27.5", want: "go1.27.5"},
+		{name: "override-without-prefix", runtimeVer: "go1.27.5", goEnvVer: "go1.27.5", override: "1.27.5", want: "go1.27.5"},
+		{name: "below-minimum", runtimeVer: "go1.27.4", goEnvVer: "go1.27.4", wantErr: true},
+		{name: "older-minor", runtimeVer: "go1.26.10", goEnvVer: "go1.26.10", wantErr: true},
+		{name: "prerelease-zero-seq", runtimeVer: "go1.28rc0", goEnvVer: "go1.28rc0", wantErr: true},
+		{name: "prerelease-beta-zero", runtimeVer: "go1.28beta0", goEnvVer: "go1.28beta0", wantErr: true},
+		{name: "prerelease-alpha", runtimeVer: "go1.28alpha1", goEnvVer: "go1.28alpha1", wantErr: true},
+		{name: "prerelease-no-seq", runtimeVer: "go1.28rc", goEnvVer: "go1.28rc", wantErr: true},
+		{name: "hyphen-devel", runtimeVer: "go1.27.5-devel", goEnvVer: "go1.27.5-devel", wantErr: true},
 		{name: "invalid-version", runtimeVer: "devel", goEnvVer: "devel", wantErr: true},
-		{name: "runtime-env-mismatch", runtimeVer: "go1.27.3", goEnvVer: "go1.27.4", wantErr: true},
-		{name: "override-mismatch", runtimeVer: "go1.27.4", goEnvVer: "go1.27.4", override: "go1.27.3", wantErr: true},
-		{name: "override-below-minimum", runtimeVer: "go1.27.4", goEnvVer: "go1.27.4", override: "1.26.9", wantErr: true},
-		{name: "override-invalid", runtimeVer: "go1.27.4", goEnvVer: "go1.27.4", override: "not-a-version", wantErr: true},
+		{name: "runtime-env-mismatch", runtimeVer: "go1.27.5", goEnvVer: "go1.28.0", wantErr: true},
+		{name: "override-mismatch", runtimeVer: "go1.27.5", goEnvVer: "go1.27.5", override: "go1.28.0", wantErr: true},
+		{name: "override-below-minimum", runtimeVer: "go1.27.5", goEnvVer: "go1.27.5", override: "1.27.4", wantErr: true},
+		{name: "override-invalid", runtimeVer: "go1.27.5", goEnvVer: "go1.27.5", override: "not-a-version", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -157,7 +157,7 @@ func TestAllowedCoreCGOOnlyPermitsDarwinDaemon(t *testing.T) {
 
 func TestValidateBinaryBuildInfoDarwinDaemonCGOAndStrictOthers(t *testing.T) {
 	t.Parallel()
-	const testToolchain = "go1.27.4"
+	const testToolchain = "go1.27.5"
 
 	makeInfo := func(goVer, entry, goos, goarch, cgo string, extra ...debug.BuildSetting) *debug.BuildInfo {
 		settings := []debug.BuildSetting{
@@ -177,7 +177,7 @@ func TestValidateBinaryBuildInfoDarwinDaemonCGOAndStrictOthers(t *testing.T) {
 
 	t.Run("darwin-daemon-cgo-1-valid", func(t *testing.T) {
 		t.Parallel()
-		info := makeInfo("go1.27.4", projectModule+"/cmd/displaykvmd", "darwin", "arm64", "1",
+		info := makeInfo("go1.27.5", projectModule+"/cmd/displaykvmd", "darwin", "arm64", "1",
 			debug.BuildSetting{Key: "CGO_CFLAGS", Value: "-mmacosx-version-min=13.0"},
 			debug.BuildSetting{Key: "CGO_LDFLAGS", Value: "-mmacosx-version-min=13.0"},
 		)
@@ -189,7 +189,7 @@ func TestValidateBinaryBuildInfoDarwinDaemonCGOAndStrictOthers(t *testing.T) {
 
 	t.Run("darwin-daemon-cgo-0-cross-valid", func(t *testing.T) {
 		t.Parallel()
-		info := makeInfo("go1.27.4", projectModule+"/cmd/displaykvmd", "darwin", "amd64", "0")
+		info := makeInfo("go1.27.5", projectModule+"/cmd/displaykvmd", "darwin", "amd64", "0")
 		cgo, _, err := validateBinaryBuildInfo(info, testToolchain, projectModule+"/cmd/displaykvmd", "darwin", "amd64", allowedCoreCGO("darwin", "displaykvmd"), "")
 		if err != nil || cgo != "0" {
 			t.Fatalf("darwin displaykvmd 交叉编译 CGO=0 应通过：cgo=%q err=%v", cgo, err)
@@ -198,7 +198,7 @@ func TestValidateBinaryBuildInfoDarwinDaemonCGOAndStrictOthers(t *testing.T) {
 
 	t.Run("darwin-daemon-cgo-1-wrong-deployment-target-rejected", func(t *testing.T) {
 		t.Parallel()
-		info := makeInfo("go1.27.4", projectModule+"/cmd/displaykvmd", "darwin", "arm64", "1",
+		info := makeInfo("go1.27.5", projectModule+"/cmd/displaykvmd", "darwin", "arm64", "1",
 			debug.BuildSetting{Key: "CGO_CFLAGS", Value: "-mmacosx-version-min=12.0"},
 			debug.BuildSetting{Key: "CGO_LDFLAGS", Value: "-mmacosx-version-min=13.0"},
 		)
@@ -209,7 +209,7 @@ func TestValidateBinaryBuildInfoDarwinDaemonCGOAndStrictOthers(t *testing.T) {
 
 	t.Run("darwin-cli-cgo-1-rejected", func(t *testing.T) {
 		t.Parallel()
-		info := makeInfo("go1.27.4", projectModule+"/cmd/displaykvm", "darwin", "arm64", "1")
+		info := makeInfo("go1.27.5", projectModule+"/cmd/displaykvm", "darwin", "arm64", "1")
 		if _, _, err := validateBinaryBuildInfo(info, testToolchain, projectModule+"/cmd/displaykvm", "darwin", "arm64", allowedCoreCGO("darwin", "displaykvm"), ""); err == nil {
 			t.Fatal("darwin displaykvm CLI 启用 CGO 被接受")
 		}
@@ -217,7 +217,7 @@ func TestValidateBinaryBuildInfoDarwinDaemonCGOAndStrictOthers(t *testing.T) {
 
 	t.Run("linux-daemon-cgo-1-rejected", func(t *testing.T) {
 		t.Parallel()
-		info := makeInfo("go1.27.4", projectModule+"/cmd/displaykvmd", "linux", "amd64", "1")
+		info := makeInfo("go1.27.5", projectModule+"/cmd/displaykvmd", "linux", "amd64", "1")
 		if _, _, err := validateBinaryBuildInfo(info, testToolchain, projectModule+"/cmd/displaykvmd", "linux", "amd64", allowedCoreCGO("linux", "displaykvmd"), ""); err == nil {
 			t.Fatal("linux displaykvmd 启用 CGO 被接受")
 		}
@@ -225,7 +225,7 @@ func TestValidateBinaryBuildInfoDarwinDaemonCGOAndStrictOthers(t *testing.T) {
 
 	t.Run("windows-daemon-cgo-1-rejected", func(t *testing.T) {
 		t.Parallel()
-		info := makeInfo("go1.27.4", projectModule+"/cmd/displaykvmd", "windows", "amd64", "1")
+		info := makeInfo("go1.27.5", projectModule+"/cmd/displaykvmd", "windows", "amd64", "1")
 		if _, _, err := validateBinaryBuildInfo(info, testToolchain, projectModule+"/cmd/displaykvmd", "windows", "amd64", allowedCoreCGO("windows", "displaykvmd"), ""); err == nil {
 			t.Fatal("windows displaykvmd 启用 CGO 被接受")
 		}
@@ -233,7 +233,7 @@ func TestValidateBinaryBuildInfoDarwinDaemonCGOAndStrictOthers(t *testing.T) {
 
 	t.Run("toolchain-mismatch-rejected", func(t *testing.T) {
 		t.Parallel()
-		info := makeInfo("go1.27.3", projectModule+"/cmd/displaykvmd", "darwin", "arm64", "0")
+		info := makeInfo("go1.27.4", projectModule+"/cmd/displaykvmd", "darwin", "arm64", "0")
 		if _, _, err := validateBinaryBuildInfo(info, testToolchain, projectModule+"/cmd/displaykvmd", "darwin", "arm64", allowedCoreCGO("darwin", "displaykvmd"), ""); err == nil {
 			t.Fatal("与当前工具链不一致的二进制被接受")
 		}

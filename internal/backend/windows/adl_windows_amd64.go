@@ -14,9 +14,9 @@ import (
 )
 
 type adlHeap struct {
-	heap        uintptr
-	alloc, free *syscall.LazyProc
-	callback    uintptr
+	heap                    uintptr
+	alloc, free, moveMemory *syscall.LazyProc
+	callback                uintptr
 }
 
 var (
@@ -50,8 +50,8 @@ func windowsADLHeap() (*adlHeap, error) {
 	if err != nil {
 		return nil, redactNativeStageError("定位系统目录加载kernel32.dll", "定位系统目录加载kernel32.dll失败", err)
 	}
-	getHeap, alloc, free := kernel.NewProc("GetProcessHeap"), kernel.NewProc("HeapAlloc"), kernel.NewProc("HeapFree")
-	for _, proc := range []*syscall.LazyProc{getHeap, alloc, free} {
+	getHeap, alloc, free, moveMemory := kernel.NewProc("GetProcessHeap"), kernel.NewProc("HeapAlloc"), kernel.NewProc("HeapFree"), kernel.NewProc("RtlMoveMemory")
+	for _, proc := range []*syscall.LazyProc{getHeap, alloc, free, moveMemory} {
 		if err := proc.Find(); err != nil {
 			// 保留系统基础 DLL 的 nativeError 错误码与 Retryable 分类，仅剥离公共 Message 中的系统绝对路径。
 			return nil, redactNativeStageError("查找ADL原生堆入口", "查找ADL原生堆入口失败："+proc.Name+"不可用", err)
@@ -64,7 +64,7 @@ func windowsADLHeap() (*adlHeap, error) {
 	adlCallbackOnce.Do(func() {
 		adlCallback = syscall.NewCallback(adlAllocate)
 	})
-	adlNativeHeap = &adlHeap{heap: heap, alloc: alloc, free: free, callback: adlCallback}
+	adlNativeHeap = &adlHeap{heap: heap, alloc: alloc, free: free, moveMemory: moveMemory, callback: adlCallback}
 	return adlNativeHeap, nil
 }
 
@@ -123,6 +123,7 @@ func openPlatformADL() (result adlSession, err error) {
 func (s *windowsADLSession) adapters() ([]adlAdapterInfo, error) {
 	var count int32
 	status, _, _ := s.count.Call(uintptr(unsafe.Pointer(&count)))
+	runtime.KeepAlive(&count)
 	if err := adlStatus("ADL_Adapter_NumberOfAdapters_Get", status); err != nil {
 		return nil, err
 	}
@@ -141,22 +142,31 @@ func (s *windowsADLSession) adapters() ([]adlAdapterInfo, error) {
 	return buffer, adlStatus("ADL_Adapter_AdapterInfo_Get", status)
 }
 
-func (s *windowsADLSession) free(pointer unsafe.Pointer) error {
-	if pointer == nil {
+func (s *windowsADLSession) free(pointer uintptr) error {
+	if pointer == 0 {
 		return nil
 	}
-	ok, _, callErr := s.heap.free.Call(s.heap.heap, 0, uintptr(pointer))
+	ok, _, callErr := s.heap.free.Call(s.heap.heap, 0, pointer)
 	return nativeBOOLResult("HeapFree(ADL输出数组)", ok, callErr)
 }
 
 func (s *windowsADLSession) displays(adapter int32) (result []adlDisplayInfo, err error) {
 	var count int32
-	// 传入的输出指针必须先清零，且以 unsafe.Pointer 直接承接驱动在进程原生堆分配的地址，
-	// 避免 uintptr 回转 unsafe.Pointer 触发 go vet unsafeptr 违规。
-	// 即使 ADL 返回错误，也先登记非空分配并确保所有路径按 数组free→Control_Destroy→FreeLibrary 顺序释放。
-	var pointer unsafe.Pointer
+	// 传入的输出地址必须先清零，以 uintptr 承接驱动在进程原生堆分配的非托管地址，
+	// 再经 RtlMoveMemory 拷贝到 Go 切片；绝不将非托管堆地址放入 unsafe.Pointer 或 unsafe.Slice。
+	// 即使 ADL 返回错误，也先登记非零分配并确保所有路径按 数组free→Control_Destroy→FreeLibrary 顺序释放。
+	var pointer uintptr
 	status, _, _ := s.displayInfo.Call(uintptr(adapter), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&pointer)), 0)
-	return copyADLDisplays(count, pointer, adlStatus("ADL_Display_DisplayInfo_Get", status), s.free)
+	runtime.KeepAlive(&count)
+	runtime.KeepAlive(&pointer)
+	return copyADLDisplays(count, pointer, adlStatus("ADL_Display_DisplayInfo_Get", status), func(dst []adlDisplayInfo, src uintptr) error {
+		if len(dst) == 0 {
+			return nil
+		}
+		_, _, _ = s.heap.moveMemory.Call(uintptr(unsafe.Pointer(&dst[0])), src, uintptr(len(dst))*unsafe.Sizeof(adlDisplayInfo{}))
+		runtime.KeepAlive(dst)
+		return nil
+	}, s.free)
 }
 
 func (s *windowsADLSession) edid(adapter, display int32) ([]byte, error) {
@@ -165,6 +175,7 @@ func (s *windowsADLSession) edid(adapter, display int32) ([]byte, error) {
 		data.Size = int32(unsafe.Sizeof(data))
 		data.Block = block
 		status, _, _ := s.edidData.Call(uintptr(adapter), uintptr(display), uintptr(unsafe.Pointer(&data)))
+		runtime.KeepAlive(&data)
 		if err := adlStatus("ADL_Display_EdidData_Get", status); err != nil {
 			return adlEDIDData{}, err
 		}
@@ -181,7 +192,8 @@ func (s *windowsADLSession) writeLG(adapter, display int32, packet [8]byte) erro
 	var receiveLength int32
 	status, _, _ := s.ddc.Call(uintptr(adapter), uintptr(display), 0, 0, uintptr(len(packet)),
 		uintptr(unsafe.Pointer(&packet[0])), uintptr(unsafe.Pointer(&receiveLength)), 0)
-	runtime.KeepAlive(packet)
+	runtime.KeepAlive(&packet)
+	runtime.KeepAlive(&receiveLength)
 	return adlStatus("ADL_Display_DDCBlockAccess_Get(LG输入提交)", status)
 }
 

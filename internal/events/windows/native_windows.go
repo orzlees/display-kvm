@@ -302,7 +302,9 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 			windowStates.Delete(hwnd)
 		}
 		if classRegistered {
-			if ok, _, err := pUnregisterClass.Call(uintptr(unsafe.Pointer(className)), instance); ok == 0 {
+			ok, _, err := pUnregisterClass.Call(uintptr(unsafe.Pointer(className)), instance)
+			runtime.KeepAlive(className)
+			if ok == 0 {
 				s.record(winError("UnregisterClassW", err))
 			}
 		}
@@ -354,14 +356,18 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 	callbackOnce.Do(func() { windowCallback = syscall.NewCallback(windowProcedure) })
 	class := windowClass{Procedure: windowCallback, Instance: instance, ClassName: className}
 	class.Size = uint32(unsafe.Sizeof(class))
-	if atom, _, err := pRegisterClass.Call(uintptr(unsafe.Pointer(&class))); atom == 0 {
-		s.record(winError("RegisterClassExW", err))
+	atom, _, callErr := pRegisterClass.Call(uintptr(unsafe.Pointer(&class)))
+	runtime.KeepAlive(&class)
+	runtime.KeepAlive(className)
+	if atom == 0 {
+		s.record(winError("RegisterClassExW", callErr))
 		return
 	}
 	classRegistered = true
 	// 隐藏顶层窗口没有 WS_VISIBLE，不使用 HWND_MESSAGE；消息专用窗口收不到
 	// 系统广播的 WM_POWERBROADCAST，替换窗口类型会丢失恢复事件。
 	hwnd, _, callErr = pCreateWindow.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(className)), 0, 0, 0, 0, 0, 0, 0, instance, 0)
+	runtime.KeepAlive(className)
 	if hwnd == 0 {
 		s.record(winError("CreateWindowExW", callErr))
 		return
@@ -373,6 +379,7 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 	filter := deviceBroadcastInterface{Header: deviceBroadcastHeader{DeviceType: dbtDeviceInterface}, Class: usbInterfaceGUID}
 	filter.Header.Size = uint32(unsafe.Sizeof(filter))
 	deviceNotify, _, callErr = pRegisterDevice.Call(hwnd, uintptr(unsafe.Pointer(&filter)), 0)
+	runtime.KeepAlive(&filter)
 	if deviceNotify == 0 {
 		s.record(winError("RegisterDeviceNotificationW", callErr))
 		return
@@ -392,7 +399,8 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 		var message windowMessage
 		for !s.stopping.Load() {
 			ok, _, _ := pPeekMessage.Call(uintptr(unsafe.Pointer(&message)), 0, 0, 0, 1) // PM_REMOVE
-			if ok == 0 {                                                                 // PeekMessage 的 0 表示队列为空，不是 GetMessage 的错误语义。
+			runtime.KeepAlive(&message)
+			if ok == 0 { // PeekMessage 的 0 表示队列为空，不是 GetMessage 的错误语义。
 				break
 			}
 			if message.Message == wmQuit {
@@ -400,7 +408,9 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 				return
 			}
 			pTranslate.Call(uintptr(unsafe.Pointer(&message)))
+			runtime.KeepAlive(&message)
 			pDispatch.Call(uintptr(unsafe.Pointer(&message)))
+			runtime.KeepAlive(&message)
 		}
 		if s.stopping.Load() {
 			return
@@ -414,6 +424,7 @@ func (s *nativeSubscription) loop(ctx context.Context) {
 		// 独立内核事件可在消费者阻塞或 PostMessage 失败时唤醒线程；1000ms
 		// 超时仅作 SetEvent 失败后的停止标记兜底，保留错误而非永久等待。
 		result, _, err := pWaitMessages.Call(1, uintptr(unsafe.Pointer(&stopEvent)), 1000, 0x04ff, 0x0004) // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+		runtime.KeepAlive(&stopEvent)
 		switch uint32(result) {
 		case 0:
 			return

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"runtime"
 	"strings"
 	"syscall"
 	"unicode/utf16"
@@ -44,6 +45,7 @@ func enumerateUSB(ctx context.Context) (devices []model.USBDevice, retErr error)
 		return nil, model.NewError(model.CodeCanceled, "Windows USB初扫已取消", err)
 	}
 	list, _, err := pGetClassDevices.Call(uintptr(unsafe.Pointer(&usbInterfaceGUID)), 0, 0, 0x12) // DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+	runtime.KeepAlive(&usbInterfaceGUID)
 	if list == ^uintptr(0) {
 		return nil, winError("SetupDiGetClassDevsW", err)
 	}
@@ -63,6 +65,8 @@ func enumerateUSB(ctx context.Context) (devices []model.USBDevice, retErr error)
 		data := deviceInterfaceData{}
 		data.Size = uint32(unsafe.Sizeof(data))
 		ok, _, err := pEnumInterfaces.Call(list, 0, uintptr(unsafe.Pointer(&usbInterfaceGUID)), uintptr(index), uintptr(unsafe.Pointer(&data)))
+		runtime.KeepAlive(&usbInterfaceGUID)
+		runtime.KeepAlive(&data)
 		if ok == 0 {
 			if errors.Is(err, syscall.Errno(259)) { // ERROR_NO_MORE_ITEMS，仅此状态表示枚举正常结束。
 				return devices, nil
@@ -88,6 +92,8 @@ func enumerateUSB(ctx context.Context) (devices []model.USBDevice, retErr error)
 func readUSBDevice(list uintptr, data *deviceInterfaceData) (model.USBDevice, error) {
 	var required uint32
 	ok, _, err := pInterfaceDetail.Call(list, uintptr(unsafe.Pointer(data)), 0, 0, uintptr(unsafe.Pointer(&required)), 0)
+	runtime.KeepAlive(data)
+	runtime.KeepAlive(&required)
 	if ok != 0 || !errors.Is(err, syscall.Errno(122)) {
 		return model.USBDevice{}, winError("SetupDiGetDeviceInterfaceDetailW查询长度", err)
 	}
@@ -105,6 +111,10 @@ func readUSBDevice(list uintptr, data *deviceInterfaceData) (model.USBDevice, er
 	info := deviceInfoData{}
 	info.Size = uint32(unsafe.Sizeof(info))
 	ok, _, err = pInterfaceDetail.Call(list, uintptr(unsafe.Pointer(data)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)), uintptr(unsafe.Pointer(&required)), uintptr(unsafe.Pointer(&info)))
+	runtime.KeepAlive(data)
+	runtime.KeepAlive(buffer)
+	runtime.KeepAlive(&required)
+	runtime.KeepAlive(&info)
 	if ok == 0 {
 		return model.USBDevice{}, winError("SetupDiGetDeviceInterfaceDetailW读取详情", err)
 	}
@@ -132,6 +142,9 @@ func readUSBDevice(list uintptr, data *deviceInterfaceData) (model.USBDevice, er
 func readHardwareIDs(list uintptr, info *deviceInfoData) ([]string, error) {
 	var size, registryType uint32
 	ok, _, err := pDeviceProperty.Call(list, uintptr(unsafe.Pointer(info)), 1, uintptr(unsafe.Pointer(&registryType)), 0, 0, uintptr(unsafe.Pointer(&size))) // SPDRP_HARDWAREID
+	runtime.KeepAlive(info)
+	runtime.KeepAlive(&registryType)
+	runtime.KeepAlive(&size)
 	if ok != 0 || !errors.Is(err, syscall.Errno(122)) {
 		if ok == 0 && (errors.Is(err, syscall.Errno(13)) || errors.Is(err, syscall.Errno(1168))) { // ERROR_INVALID_DATA / ERROR_NOT_FOUND
 			return nil, errSkipUSBDevice
@@ -143,6 +156,10 @@ func readHardwareIDs(list uintptr, info *deviceInfoData) ([]string, error) {
 	}
 	buffer := make([]byte, int(size))
 	ok, _, err = pDeviceProperty.Call(list, uintptr(unsafe.Pointer(info)), 1, uintptr(unsafe.Pointer(&registryType)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)), uintptr(unsafe.Pointer(&size)))
+	runtime.KeepAlive(info)
+	runtime.KeepAlive(&registryType)
+	runtime.KeepAlive(buffer)
+	runtime.KeepAlive(&size)
 	if ok == 0 {
 		if errors.Is(err, syscall.Errno(13)) || errors.Is(err, syscall.Errno(1168)) { // ERROR_INVALID_DATA / ERROR_NOT_FOUND
 			return nil, errSkipUSBDevice

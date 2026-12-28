@@ -95,19 +95,31 @@ func requireADLArchitecture(architecture string) error {
 }
 
 // 该边界集中处理SDK分配的数组：失败也可能返回非空指针，必须在所有路径释放。
-// 在返回Go切片前复制原生内存，使后续Control_Destroy或卸载DLL不影响已取得的快照。
-func copyADLDisplays(count int32, pointer unsafe.Pointer, callErr error, release func(unsafe.Pointer) error) (result []adlDisplayInfo, err error) {
-	if pointer != nil {
-		defer func() { err = errors.Join(err, release(pointer)) }()
+// 通过非托管地址（uintptr）+ copyOut（Windows 上为 RtlMoveMemory）将原生内存拷贝到 Go 切片，
+// 避免对驱动分配的非托管堆地址使用 unsafe.Pointer 或 unsafe.Slice。
+func copyADLDisplays(count int32, pointer uintptr, callErr error, copyOut func([]adlDisplayInfo, uintptr) error, release func(uintptr) error) (result []adlDisplayInfo, err error) {
+	if pointer != 0 {
+		defer func() {
+			p := pointer
+			pointer = 0
+			err = errors.Join(err, release(p))
+		}()
 	}
 	if callErr != nil {
 		return nil, callErr
 	}
-	if count < 0 || count > maxNativeDisplayItems || (count > 0 && pointer == nil) || (count == 0 && pointer != nil) {
+	if count < 0 || count > maxNativeDisplayItems || (count > 0 && pointer == 0) || (count == 0 && pointer != 0) {
 		return nil, nativeInvalid("ADL输出数组数量或指针无效")
 	}
 	if count == 0 {
 		return nil, nil
 	}
-	return append([]adlDisplayInfo(nil), unsafe.Slice((*adlDisplayInfo)(pointer), int(count))...), nil
+	if copyOut == nil {
+		return nil, nativeInvalid("ADL输出数组拷贝回调缺失")
+	}
+	copied := make([]adlDisplayInfo, int(count))
+	if copyErr := copyOut(copied, pointer); copyErr != nil {
+		return nil, copyErr
+	}
+	return copied, nil
 }

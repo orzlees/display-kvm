@@ -4,7 +4,6 @@ package ipc
 
 import (
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -101,7 +100,7 @@ func windowsCheckSecurity(handle syscall.Handle, sid string, private bool) error
 	return nil
 }
 
-func windowsCheckDescriptor(descriptor unsafe.Pointer, sid string, private bool) error {
+func windowsCheckDescriptor(descriptor uintptr, sid string, private bool) error {
 	if err := winsec.CheckSecurityDescriptor(descriptor, windowsIPCDACLPolicy(sid, private)); err != nil {
 		if errors.Is(err, winsec.ErrSecurityViolation) {
 			return model.NewError(model.CodePermissionDenied, err.Error(), err)
@@ -339,21 +338,9 @@ func replacePrivate(source, target string, expected os.FileInfo) (result error) 
 	if err != nil {
 		return windowsError("编码原子发布目标失败", err)
 	}
-	// FILE_RENAME_INFO的开头是DWORD union、按指针宽度对齐的HANDLE、
-	// DWORD字节长度与变长WCHAR数组；用Offsetof兼容Win64及32位布局。
-	type renameInfo struct {
-		Flags  uint32
-		Root   syscall.Handle
-		Length uint32
-		Name   [1]uint16
-	}
-	nameOffset := int(unsafe.Offsetof(renameInfo{}.Name))
-	buffer := make([]byte, nameOffset+2*len(name))
-	information := (*renameInfo)(unsafe.Pointer(&buffer[0]))
-	information.Flags = 3 // REPLACE_IF_EXISTS(1) | POSIX_SEMANTICS(2)
-	information.Length = uint32(2 * (len(name) - 1))
-	for index, value := range name {
-		binary.LittleEndian.PutUint16(buffer[nameOffset+2*index:], value)
+	buffer, err := encodeWindowsRenameInfo(name, int(unsafe.Sizeof(uintptr(0))))
+	if err != nil {
+		return err
 	}
 	api, err := windowsAPI()
 	if err != nil {
@@ -365,6 +352,8 @@ func replacePrivate(source, target string, expected os.FileInfo) (result error) 
 	// 依赖Windows 10 1709及以后和卷的FILE_SUPPORTS_POSIX_UNLINK_RENAME能力；
 	// 不支持时保留原生错误及原端点，禁止回退普通rename而伪装成支持读者换轮。
 	ok, _, callErr := api.setFileInfo.Call(file.Fd(), 22, uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)))
+	runtime.KeepAlive(buffer)
+	runtime.KeepAlive(file)
 	if ok == 0 {
 		return windowsError("句柄原子替换私有文件失败", callErr)
 	}
@@ -399,6 +388,8 @@ func removeOwned(path string, published os.FileInfo) (result error) {
 	// 不做Lstat后按文件名删除，避免旧实例误删后来替换的端点或快照。
 	deleteFile := byte(1)
 	ok, _, callErr := api.setFileInfo.Call(file.Fd(), 4, uintptr(unsafe.Pointer(&deleteFile)), 1)
+	runtime.KeepAlive(&deleteFile)
+	runtime.KeepAlive(file)
 	if ok == 0 {
 		return windowsError("句柄清理私有文件失败", callErr)
 	}

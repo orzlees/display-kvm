@@ -48,8 +48,8 @@ env:
   GOWORK: 'off'
   GOTOOLCHAIN: local
   GOFLAGS: '-mod=readonly'
-  GO_VERSION: '1.26.10'
-  DISPLAYKVM_GO_VERSION: 'go1.26.10'
+  GO_VERSION: '1.27.5'
+  DISPLAYKVM_GO_VERSION: 'go1.27.5'
 
 jobs:
   go-test:
@@ -85,9 +85,9 @@ jobs:
           path: |
             desktop/.cache/gomod
             desktop/.cache/build
-          key: go-desktop-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('desktop/go.sum') }}
+          key: go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('desktop/go.sum') }}
           restore-keys: |
-            go-desktop-${{ runner.os }}-${{ matrix.arch }}-
+            go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ matrix.arch }}-
       - name: Linux 测试（含 -race）与静态检查
         if: matrix.platform == 'linux'
         shell: bash
@@ -103,6 +103,14 @@ jobs:
           BUILD_ARCH: ${{ matrix.arch }}
           CGO_ENABLED: '0'
         run: pwsh -NoProfile -File build/ci/windows-native.ps1 -BuildArch "${{ matrix.arch }}"
+      - name: 上传 Windows 测试失败日志
+        if: ${{ failure() && matrix.platform == 'windows' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-test-logs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/displaykvm-windows-logs-redacted-*/*.redacted.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   go-lint:
     name: Go lint (golangci-lint & Windows vet)
@@ -223,4 +231,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py build/test_windows_ci_guards.py

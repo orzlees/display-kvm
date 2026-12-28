@@ -2,6 +2,7 @@ package host
 
 import (
 	"fmt"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -15,6 +16,8 @@ func platformLanguages() ([]string, error) {
 	const languageNames = 0x8 // MUI_LANGUAGE_NAME，返回语言名而非数值语言ID。
 	var count, size uint32
 	result, _, callErr := procedure.Call(languageNames, uintptr(unsafe.Pointer(&count)), 0, uintptr(unsafe.Pointer(&size)))
+	runtime.KeepAlive(&count)
+	runtime.KeepAlive(&size)
 	if result == 0 {
 		return nil, fmt.Errorf("读取Windows首选语言缓冲大小失败：%v", callErr)
 	}
@@ -23,6 +26,9 @@ func platformLanguages() ([]string, error) {
 	}
 	buffer := make([]uint16, int(size))
 	result, _, callErr = procedure.Call(languageNames, uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(unsafe.Pointer(&size)))
+	runtime.KeepAlive(&count)
+	runtime.KeepAlive(buffer)
+	runtime.KeepAlive(&size)
 	if result == 0 {
 		return nil, fmt.Errorf("读取Windows首选语言失败：%v", callErr)
 	}

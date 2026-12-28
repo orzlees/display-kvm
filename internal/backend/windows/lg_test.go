@@ -465,10 +465,13 @@ func TestADLEDIDMultiBlockAssemblyAndLGSubmit(t *testing.T) {
 
 func TestADLDisplayAllocationAlwaysFreedAndCopied(t *testing.T) {
 	buffer := []adlDisplayInfo{{Controller: 17}}
-	cause, cleanup := errors.New("DisplayInfo failed after allocation"), errors.New("HeapFree failed")
-	for _, kind := range []string{"success", "call-failure", "bad-count", "zero-count-with-pointer", "cleanup-failure", "both-failures"} {
+	const fakeAddress uintptr = 0x1000
+	cause := errors.New("DisplayInfo failed after allocation")
+	copyCause := errors.New("RtlMoveMemory copy failed")
+	cleanup := errors.New("HeapFree failed")
+	for _, kind := range []string{"success", "call-failure", "bad-count", "zero-count-with-pointer", "copy-failure", "copy-and-cleanup-failure", "cleanup-failure", "both-failures"} {
 		t.Run(kind, func(t *testing.T) {
-			count, callErr, freeErr := int32(1), error(nil), error(nil)
+			count, callErr, copyErr, freeErr := int32(1), error(nil), error(nil), error(nil)
 			switch kind {
 			case "call-failure":
 				callErr = cause
@@ -476,14 +479,28 @@ func TestADLDisplayAllocationAlwaysFreedAndCopied(t *testing.T) {
 				count = maxNativeDisplayItems + 1
 			case "zero-count-with-pointer":
 				count = 0
+			case "copy-failure":
+				copyErr = copyCause
+			case "copy-and-cleanup-failure":
+				copyErr, freeErr = copyCause, cleanup
 			case "cleanup-failure":
 				freeErr = cleanup
 			case "both-failures":
 				callErr, freeErr = cause, cleanup
 			}
 			frees := 0
-			got, err := copyADLDisplays(count, unsafe.Pointer(&buffer[0]), callErr, func(address unsafe.Pointer) error {
-				if address != unsafe.Pointer(&buffer[0]) {
+			// 闭包直接捕获测试切片验证复制行为，禁止将 uintptr 转回 unsafe.Pointer。
+			got, err := copyADLDisplays(count, fakeAddress, callErr, func(dst []adlDisplayInfo, src uintptr) error {
+				if src != fakeAddress {
+					t.Fatalf("拷贝源地址不符: got=0x%x want=0x%x", src, fakeAddress)
+				}
+				if copyErr != nil {
+					return copyErr
+				}
+				copy(dst, buffer)
+				return nil
+			}, func(address uintptr) error {
+				if address != fakeAddress {
 					t.Fatal("释放了不同分配")
 				}
 				frees++
@@ -494,6 +511,9 @@ func TestADLDisplayAllocationAlwaysFreedAndCopied(t *testing.T) {
 			}
 			if callErr != nil && !errors.Is(err, cause) {
 				t.Fatalf("原调用错误被覆盖：%v", err)
+			}
+			if copyErr != nil && !errors.Is(err, copyCause) {
+				t.Fatalf("拷贝错误被覆盖：%v", err)
 			}
 			if freeErr != nil && !errors.Is(err, cleanup) {
 				t.Fatalf("释放错误被覆盖：%v", err)
@@ -506,7 +526,24 @@ func TestADLDisplayAllocationAlwaysFreedAndCopied(t *testing.T) {
 			}
 		})
 	}
-	if _, err := copyADLDisplays(1, nil, nil, func(unsafe.Pointer) error { t.Fatal("释放空指针"); return nil }); err == nil {
+	t.Run("nil-copy-callback", func(t *testing.T) {
+		const addr uintptr = 0x1234
+		frees := 0
+		got, err := copyADLDisplays(1, addr, nil, nil, func(address uintptr) error {
+			if address != addr {
+				t.Fatalf("释放地址不符: got=0x%x want=0x%x", address, addr)
+			}
+			frees++
+			return nil
+		})
+		if err == nil || got != nil || frees != 1 {
+			t.Fatalf("空拷贝回调未拒绝或未释放原生内存：got=%v err=%v frees=%d", got, err, frees)
+		}
+	})
+	if _, err := copyADLDisplays(1, 0, nil, func([]adlDisplayInfo, uintptr) error {
+		t.Fatal("空指针不应调用拷贝")
+		return nil
+	}, func(uintptr) error { t.Fatal("释放空指针"); return nil }); err == nil {
 		t.Fatal("正数量空指针未拒绝")
 	}
 }

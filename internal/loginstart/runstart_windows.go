@@ -166,6 +166,7 @@ func openWindowsRun(write bool) (runKey, error) {
 		// 也不强制另一注册表架构视图而产生两份互不一致的登录项。
 		status, _, _ := proc.Call(uintptr(syscall.HKEY_CURRENT_USER), uintptr(unsafe.Pointer(path)), 0, 0, 0, syscall.KEY_QUERY_VALUE|syscall.KEY_SET_VALUE, 0, uintptr(unsafe.Pointer(&handle)), 0)
 		runtime.KeepAlive(path)
+		runtime.KeepAlive(&handle)
 		if status != 0 {
 			return nil, loginWindowsFailure("打开当前用户Run写入键失败", syscall.Errno(status))
 		}

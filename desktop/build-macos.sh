@@ -101,7 +101,7 @@ case "$native_sdk" in /*) ;; *) die 'macOS SDK必须是已准备的绝对路径'
 [ -x "$native_clang" ] && [ -d "$native_sdk" ] || die '已选择的clang或macOS SDK不可用'
 # Go 1.27+ 官方最低支持为 macOS 13，Wails 模板的 12.0 目标不能降低 Go 对象的实际要求。
 # C、链接和 Info.plist 必须同为 13，避免对象按 13 编译却按 12 链接的警告，以及错误声明可在 macOS 12 运行。
-# 此限制针对当前应用包，不改变 go.mod 的最低 Go 版本（go1.26.10）或承诺其他系统兼容。
+# 此限制针对当前应用包，不改变 go.mod 的最低 Go 版本（go1.27.5）或承诺其他系统兼容。
 export CGO_CFLAGS='-mmacosx-version-min=13.0'
 export CGO_LDFLAGS='-mmacosx-version-min=13.0'
 export MACOSX_DEPLOYMENT_TARGET=13.0

@@ -102,6 +102,7 @@ func singleLink(info os.FileInfo) bool {
 }
 
 func windowsSettingsHandleInfo(file *os.File, directory bool) (syscall.ByHandleFileInformation, error) {
+	defer runtime.KeepAlive(file)
 	var information syscall.ByHandleFileInformation
 	info, err := file.Stat()
 	if err != nil {
@@ -327,6 +328,9 @@ func windowsSettingsFold(path string) (string, error) {
 	locale := []uint16{0} // LOCALE_NAME_INVARIANT，不随登录用户语言变动。
 	buffer := make([]uint16, 32768)
 	n, _, callErr := proc.Call(uintptr(unsafe.Pointer(&locale[0])), 0x200, uintptr(unsafe.Pointer(&source[0])), uintptr(len(source)-1), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)), 0, 0, 0)
+	runtime.KeepAlive(locale)
+	runtime.KeepAlive(source)
+	runtime.KeepAlive(buffer)
 	if n == 0 || n > uintptr(len(buffer)) {
 		return "", windowsSettingsFailure("LCMapStringEx", callErr)
 	}
@@ -395,9 +399,12 @@ func windowsSettingsTargetKey(target string) (key string, result error) {
 		var caseFlags uint32
 		// FileCaseSensitiveInfo=23，结构为四字节ULONG Flags。查询不支持或失败
 		// 时保留阶段及系统码并拒绝，不能把未知目录规则假定为大小写不敏感。
-		if err := windowsSettingsBool("GetFileInformationByHandleEx", file.Fd(), 23, uintptr(unsafe.Pointer(&caseFlags)), unsafe.Sizeof(caseFlags)); err != nil {
+		caseErr := windowsSettingsBool("GetFileInformationByHandleEx", file.Fd(), 23, uintptr(unsafe.Pointer(&caseFlags)), unsafe.Sizeof(caseFlags))
+		runtime.KeepAlive(&caseFlags)
+		runtime.KeepAlive(file)
+		if caseErr != nil {
 			// 本地目录路径仅保留在进程内 cause，避免用户可见 Message 泄漏宿主机目录结构。
-			return "", model.NewError(model.CodeUnsupportedOperation, "无法核验配置目标祖先目录的Windows大小写规则", fmt.Errorf("dir=%q: %w", directory, err))
+			return "", model.NewError(model.CodeUnsupportedOperation, "无法核验配置目标祖先目录的Windows大小写规则", fmt.Errorf("dir=%q: %w", directory, caseErr))
 		}
 		if caseFlags&1 != 0 {
 			return "", model.NewError(model.CodeUnsupportedOperation, "配置写锁不支持启用大小写敏感的目标祖先目录", fmt.Errorf("dir=%q caseFlags=0x%x", directory, caseFlags))
@@ -422,6 +429,8 @@ func windowsSettingsTargetKey(target string) (key string, result error) {
 	}
 	buffer := make([]uint16, 32768)
 	n, _, callErr := proc.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)))
+	runtime.KeepAlive(name)
+	runtime.KeepAlive(buffer)
 	if n == 0 {
 		if !errors.Is(callErr, syscall.ERROR_FILE_NOT_FOUND) {
 			return "", windowsSettingsFailure("GetLongPathNameW", callErr)

@@ -28,7 +28,7 @@ import (
 	"time"
 )
 
-const minToolchain = "go1.26.10"
+const minToolchain = "go1.27.5"
 const projectModule = "github.com/orzlee/displayKvm"
 
 var (
@@ -454,9 +454,9 @@ func compareUintStrings(a, b string) int {
 }
 
 // isAllowedGoVersion 严格对齐 K02 冻结语法（与 build/lib/common.sh 及 windows-native.ps1 一致）：
-// - 正式版：go<major>.<minor>[.<patch>]，无前导零，且 >= (1, 26, 10)
-// - 预发布：仅无 patch 段的 go<major>.<minor>(beta|rc)<n>（n >= 1 无前导零），且 major > 1 || (major == 1 && minor >= 27)
-// - 拒绝 go1.27rc0 / go1.27beta0 / go1.27alpha1 / go1.27rc / go1.26.10-devel / +meta 等。
+// - 正式版：go<major>.<minor>[.<patch>]，无前导零，且 >= (1, 27, 5)
+// - 预发布：仅无 patch 段的 go<major>.<minor>(beta|rc)<n>（n >= 1 无前导零），且 major > 1 || (major == 1 && minor >= 28)
+// - 拒绝 go1.28rc0 / go1.28beta0 / go1.28alpha1 / go1.28rc / go1.27.5-devel / +meta 等。
 func isAllowedGoVersion(ver string) bool {
 	if m := goReleaseVersionRe.FindStringSubmatch(ver); m != nil {
 		major, minor, patch := m[1], m[2], m[3]
@@ -467,10 +467,10 @@ func isAllowedGoVersion(ver string) bool {
 			return false
 		}
 		if major == "1" {
-			if minor == "26" {
-				return compareUintStrings(patch, "10") >= 0
+			if minor == "27" {
+				return compareUintStrings(patch, "5") >= 0
 			}
-			return compareUintStrings(minor, "27") >= 0
+			return compareUintStrings(minor, "28") >= 0
 		}
 		return true
 	}
@@ -480,7 +480,7 @@ func isAllowedGoVersion(ver string) bool {
 			return false
 		}
 		if major == "1" {
-			return compareUintStrings(minor, "27") >= 0
+			return compareUintStrings(minor, "28") >= 0
 		}
 		return true
 	}

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "minimum_go": "1.26.10",
-  "build_go": ">=1.26.10",
+  "minimum_go": "1.27.5",
+  "build_go": ">=1.27.5",
   "go_version_override_env": "DISPLAYKVM_GO_VERSION",
   "wails": "3.1.0",
   "core": {
@@ -33,7 +33,7 @@
   },
   "desktop": {
     "targets": [
-      {"id": "darwin-arm64", "goos": "darwin", "goarch": "arm64", "cgo_enabled": "1", "tags": ["production"], "entry": "sh desktop/build-macos.sh", "app": "desktop/bin/DisplayKvm.app", "status": "native-build-entry", "minimum_macos_declaration": "13.0.0", "signing": "local-ad-hoc", "limitations": "脚本与包装均校验Go>=1.26.10（支持DISPLAYKVM_GO_VERSION显式覆盖）并动态记录实际工具链版本及Info.plist；发布签名、公证与硬件未验证"},
+      {"id": "darwin-arm64", "goos": "darwin", "goarch": "arm64", "cgo_enabled": "1", "tags": ["production"], "entry": "sh desktop/build-macos.sh", "app": "desktop/bin/DisplayKvm.app", "status": "native-build-entry", "minimum_macos_declaration": "13.0.0", "signing": "local-ad-hoc", "limitations": "脚本与包装均校验Go>=1.27.5（支持DISPLAYKVM_GO_VERSION显式覆盖）并动态记录实际工具链版本及Info.plist；发布签名、公证与硬件未验证"},
       {"id": "windows-amd64", "goos": "windows", "goarch": "amd64", "cgo_enabled": "0", "tags": ["production"], "entry": "sh build/build-windows.sh --target windows-amd64 --version <label> --run-id <gui-id>", "app": "build/out/<gui-id>/displaykvm.exe", "package_entry": "sh packaging/package.sh windows --run-id <package-id> --app build/out/<gui-id>/displaykvm.exe --core-run-id <core-id>", "archive": "zip", "status": "candidate-build-entry", "signing": "unsigned", "limitations": "编译入口与原生无屏测试工作流已提供但未执行；Windows10/11及相应架构WebView2 Runtime为运行前提；运行、登录启动与硬件待验收"},
       {"id": "windows-arm64", "goos": "windows", "goarch": "arm64", "cgo_enabled": "0", "tags": ["production"], "entry": "sh build/build-windows.sh --target windows-arm64 --version <label> --run-id <gui-id>", "app": "build/out/<gui-id>/displaykvm.exe", "package_entry": "sh packaging/package.sh windows --run-id <package-id> --app build/out/<gui-id>/displaykvm.exe --core-run-id <core-id>", "archive": "zip", "status": "candidate-build-entry", "signing": "unsigned", "limitations": "保留arm64 GUI构建与原生Windows测试入口；未生成或验证真实WindowsZIP，运行、登录启动与硬件待验收"},
       {"id": "linux-amd64", "goos": "linux", "goarch": "amd64", "cgo_enabled": "1", "tags": ["production", "gtk3"], "baseline": "debian-12-glibc-2.36", "entry": "sh build/build-linux-desktop.sh --target linux-amd64 --version <label> --run-id <gui-id>", "app": "build/out/<gui-id>/stage/displaykvm", "package_entry": "sh packaging/package.sh linux-desktop --run-id <package-id> --app build/out/<gui-id>/stage/displaykvm", "archive": "tar.gz", "status": "candidate-build-entry", "signing": "unsigned", "limitations": "需原生Debian12 amd64宿主与GTK3/WebKit2GTK 4.1/X11开发包构建，并先执行desktop/build-frontend.sh；配套Linux核心包的displaykvmd独立分发；真实Linux桌面运行、托盘、热键、登录启动与硬件待验收"},

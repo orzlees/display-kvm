@@ -93,7 +93,7 @@ func (windowsNativeAPI) displayVendor(gdi string) (uint32, error) {
 		var device nvapiDisplayDevice
 		device.Size = uint32(unsafe.Sizeof(device))
 		result, _, _ := proc.Call(0, uintptr(index), uintptr(unsafe.Pointer(&device)), 0)
-		runtime.KeepAlive(device)
+		runtime.KeepAlive(&device)
 		// Win32规定连续枚举直到FALSE；不把最后一次的遗留GetLastError当错误。
 		if result == 0 {
 			break
@@ -197,6 +197,7 @@ func (s *windowsNVAPISession) displays() ([]uintptr, error) {
 	for index := uint32(0); ; index++ {
 		var handle uintptr
 		status, _, _ := syscall.SyscallN(s.enumDisplay, uintptr(index), uintptr(unsafe.Pointer(&handle)))
+		runtime.KeepAlive(&handle)
 		if int32(uint32(status)) == -7 { // NVAPI_END_ENUMERATION是唯一正常结束状态。
 			return result, nil
 		}
@@ -213,7 +214,7 @@ func (s *windowsNVAPISession) displays() ([]uintptr, error) {
 func (s *windowsNVAPISession) displayName(display uintptr) (string, error) {
 	var name [64]byte // NvAPI_ShortString固定64字节，包含NUL终止符。
 	status, _, _ := syscall.SyscallN(s.displayNameProc, display, uintptr(unsafe.Pointer(&name[0])))
-	runtime.KeepAlive(name)
+	runtime.KeepAlive(&name)
 	if err := nvapiStatus("NvAPI_GetAssociatedNvidiaDisplayName", status); err != nil {
 		return "", err
 	}
@@ -233,7 +234,8 @@ func (s *windowsNVAPISession) physicalGPUs(display uintptr) ([]uintptr, error) {
 	var handles [64]uintptr // NVAPI_MAX_PHYSICAL_GPUS，不能按预期单GPU缩小驱动输出缓冲区。
 	var count uint32
 	status, _, _ := syscall.SyscallN(s.physicalGPUsProc, display, uintptr(unsafe.Pointer(&handles[0])), uintptr(unsafe.Pointer(&count)))
-	runtime.KeepAlive(handles)
+	runtime.KeepAlive(&handles)
+	runtime.KeepAlive(&count)
 	if err := nvapiStatus("NvAPI_GetPhysicalGPUsFromDisplay", status); err != nil {
 		return nil, err
 	}
@@ -246,6 +248,7 @@ func (s *windowsNVAPISession) physicalGPUs(display uintptr) ([]uintptr, error) {
 func (s *windowsNVAPISession) outputID(display uintptr) (uint32, error) {
 	var output uint32
 	status, _, _ := syscall.SyscallN(s.outputIDProc, display, uintptr(unsafe.Pointer(&output)))
+	runtime.KeepAlive(&output)
 	return output, nvapiStatus("NvAPI_GetAssociatedDisplayOutputId", status)
 }
 
@@ -253,7 +256,7 @@ func (s *windowsNVAPISession) edid(gpu uintptr, output uint32) ([]byte, error) {
 	return readNVAPIEDIDPages(func(offset uint32) (nvapiEDID, error) {
 		page := nvapiEDID{Version: uint32(unsafe.Sizeof(nvapiEDID{})) | 3<<16, Offset: offset}
 		status, _, _ := syscall.SyscallN(s.edidProc, gpu, uintptr(output), uintptr(unsafe.Pointer(&page)))
-		runtime.KeepAlive(page)
+		runtime.KeepAlive(&page)
 		if err := nvapiStatus("NvAPI_GPU_GetEDID", status); err != nil {
 			return nvapiEDID{}, err
 		}
@@ -279,7 +282,7 @@ func (s *windowsNVAPISession) writeI2C(gpu uintptr, output uint32, address byte,
 	// portId未设置，IsPortIDSet保持0；显示目标只由已核验的单bit mask指定。
 	// 指针仅在同步调用内有效，必须等驱动返回后才释放会话或允许GC回收报文。
 	status, _, _ := syscall.SyscallN(s.writeProc, gpu, uintptr(unsafe.Pointer(&info)))
-	runtime.KeepAlive(info)
+	runtime.KeepAlive(&info)
 	runtime.KeepAlive(register)
 	runtime.KeepAlive(data)
 	return nvapiStatus("NvAPI_I2CWrite(LG输入提交)", status)

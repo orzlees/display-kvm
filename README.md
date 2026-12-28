@@ -7,7 +7,7 @@
 简体中文 · [English](README.en.md)
 
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-2563eb?style=flat-square)](#平台状态)
-[![Go](https://img.shields.io/badge/Go-%3E%3D%201.26.10-00add8?style=flat-square&logo=go&logoColor=white)](#构建与包装)
+[![Go](https://img.shields.io/badge/Go-%3E%3D%201.27.5-00add8?style=flat-square&logo=go&logoColor=white)](#构建与包装)
 [![Desktop](https://img.shields.io/badge/Desktop-Wails%20v3.1.0%20%2B%20React%2019-0f172a?style=flat-square)](#桌面控制台与设置五分区)
 [![License](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
 [![Status](https://img.shields.io/badge/Release-Prerelease%20Candidate-d97706?style=flat-square)](#下载候选)
@@ -225,7 +225,7 @@ displaykvmd -settings '/absolute/path/to/settings.json'
 <details>
 <summary>展开源码开发、三平台桌面构建与打包命令</summary>
 
-要求 **Go `>= 1.26.10`**（可用 `DISPLAYKVM_GO_VERSION` 锁定精确版本）。桌面端为独立 Go 模块；`-tags production` 生产构建需先使用 **Node.js 22 LTS** / npm 运行 `sh desktop/build-frontend.sh`（已安装依赖时可加 `--skip-install`），该脚本除生成 `desktop/uiassets/dist/` 外，还会导出运行时许可清单 `desktop/uiassets/dist-licenses/frontend-licenses.json` 并执行 `desktop/frontend/scripts/check-frontend-guards.mjs` 守卫（纯 Go 单测 `go -C desktop test ./...` 无需 Node.js）。macOS 桌面构建另需 Xcode/Clang 与 CGO（`GOTOOLCHAIN=local`）；`build/build-core.sh` 在 macOS 宿主构建本机架构 `displaykvmd` 时会自动启用 `CGO_ENABLED=1` 与 `MACOSX_DEPLOYMENT_TARGET=13.0`。
+要求 **Go `>= 1.27.5`**（可用 `DISPLAYKVM_GO_VERSION` 锁定精确版本）。桌面端为独立 Go 模块；`-tags production` 生产构建需先使用 **Node.js 22 LTS** / npm 运行 `sh desktop/build-frontend.sh`（已安装依赖时可加 `--skip-install`），该脚本除生成 `desktop/uiassets/dist/` 外，还会导出运行时许可清单 `desktop/uiassets/dist-licenses/frontend-licenses.json` 并执行 `desktop/frontend/scripts/check-frontend-guards.mjs` 守卫（纯 Go 单测 `go -C desktop test ./...` 无需 Node.js）。macOS 桌面构建另需 Xcode/Clang 与 CGO（`GOTOOLCHAIN=local`）；`build/build-core.sh` 在 macOS 宿主构建本机架构 `displaykvmd` 时会自动启用 `CGO_ENABLED=1` 与 `MACOSX_DEPLOYMENT_TARGET=13.0`。
 
 ```sh
 # 1. 源码开发：生成、校验配置并启动后台与 CLI

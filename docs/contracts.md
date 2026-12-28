@@ -2,7 +2,7 @@
 
 本文件是 DisplayKVM 现行有效的核心领域、配置、IPC 与平台边界契约参考。代码真源位于 `internal/model`、`internal/config`、`internal/settings`、`internal/backend/types.go`、`internal/backend/windows/`、`internal/events/types.go`、`internal/logging/config.go` 及 `desktop/api/settings_profile.go`、`desktop/app/host/`。变更公共签名、版本、错误、IPC 操作或字段时必须同步代码、本文与 `packaging/notices/contracts_doc_test.go`。
 
-模块为 `github.com/orzlee/displayKvm`，根模块最低 Go 版本声明为 `go 1.26.10`（核心仅使用 Go 标准库），桌面端为独立模块 `desktop/go.mod`（Wails v3.1.0 + React 19），核心许可为 MIT。平台实机验证边界见 [兼容与实测证据](compatibility.md)。
+模块为 `github.com/orzlee/displayKvm`，根模块最低 Go 版本声明为 `go 1.27.5`（核心仅使用 Go 标准库），桌面端为独立模块 `desktop/go.mod`（Wails v3.1.0 + React 19），核心许可为 MIT。平台实机验证边界见 [兼容与实测证据](compatibility.md)。
 
 ## 1. 身份、目标、分组与输入方案
 

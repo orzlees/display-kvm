@@ -416,7 +416,7 @@ step_cross_vet_desktop() {
 
 step_python_ci_tests() {
   cd "$repo_root"
-  PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py
+  PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py build/test_windows_ci_guards.py
 }
 
 step_unix_go_test() {

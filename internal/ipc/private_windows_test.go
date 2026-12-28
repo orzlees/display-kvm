@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -506,7 +507,8 @@ func windowsTestSetDACL(t *testing.T, path, sddl string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, _, callErr := setSecurity.Call(uintptr(unsafe.Pointer(name)), 0x80000004, uintptr(descriptor))
+	ok, _, callErr := setSecurity.Call(uintptr(unsafe.Pointer(name)), 0x80000004, descriptor)
+	runtime.KeepAlive(name)
 	if ok == 0 {
 		t.Fatal(callErr)
 	}

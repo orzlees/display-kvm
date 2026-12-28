@@ -79,10 +79,10 @@ _uint_ge() {
     awk -v a="$1" -v b="$2" 'BEGIN { exit (a >= b ? 0 : 1) }'
 }
 
-# 解析并校验单个 Go 版本号是否严格符合 Go go/version 且 >= go1.26.10：
+# 解析并校验单个 Go 版本号是否严格符合 Go go/version 且 >= go1.27.5：
 # - 必须带小写 "go" 前缀，禁前导零、禁 "+meta"、禁空白/控制字符
-# - 正式版：go<major>.<minor>[.<patch>]，且 >= (1, 26, 10)
-# - 预发布：仅允许无 patch 段的 go<major>.<minor>(beta|rc)<n>（n 为 [1-9][0-9]*），且 major > 1 || (major == 1 && minor >= 27)
+# - 正式版：go<major>.<minor>[.<patch>]，且 >= (1, 27, 5)
+# - 预发布：仅允许无 patch 段的 go<major>.<minor>(beta|rc)<n>（n 为 [1-9][0-9]*），且 major > 1 || (major == 1 && minor >= 28)
 _validate_go_version_string() {
     _vg_ver=$1
     _vg_desc=$2
@@ -156,18 +156,18 @@ _validate_go_version_string() {
 
     if [ "$_vg_is_pre" -eq 1 ]; then
         if [ "$_vg_major" = 1 ]; then
-            _uint_ge "$_vg_minor" 27 || die "预发布 Go 工具链须 >= go1.27（当前：${_vg_ver}）"
+            _uint_ge "$_vg_minor" 28 || die "预发布 Go 工具链须 >= go1.28（当前：${_vg_ver}）"
         elif [ "$_vg_major" = 0 ]; then
-            die "必须使用 Go >= go1.26.10 工具链（当前：${_vg_ver}）"
+            die "必须使用 Go >= go1.27.5 工具链（当前：${_vg_ver}）"
         fi
     else
         if [ "$_vg_major" = 0 ]; then
-            die "必须使用 Go >= go1.26.10 工具链（当前：${_vg_ver}）"
+            die "必须使用 Go >= go1.27.5 工具链（当前：${_vg_ver}）"
         elif [ "$_vg_major" = 1 ]; then
-            if [ "$_vg_minor" = 26 ]; then
-                _uint_ge "$_vg_patch" 10 || die "必须使用 Go >= go1.26.10 工具链（当前：${_vg_ver}）"
+            if [ "$_vg_minor" = 27 ]; then
+                _uint_ge "$_vg_patch" 5 || die "必须使用 Go >= go1.27.5 工具链（当前：${_vg_ver}）"
             else
-                _uint_ge "$_vg_minor" 27 || die "必须使用 Go >= go1.26.10 工具链（当前：${_vg_ver}）"
+                _uint_ge "$_vg_minor" 28 || die "必须使用 Go >= go1.27.5 工具链（当前：${_vg_ver}）"
             fi
         fi
     fi

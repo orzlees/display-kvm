@@ -126,7 +126,7 @@ class _GateFixtureMixin:
             stub_bin / "go",
             f"""#!/usr/bin/env bash
 if [ "$1" = "env" ] && [ "$2" = "GOVERSION" ]; then
-  echo "${{STUB_GO_VERSION:-go1.26.10}}"
+  echo "${{STUB_GO_VERSION:-go1.27.5}}"
   exit 0
 fi
 if [ "$1" = "env" ] && [ "$2" = "GOBIN" ]; then
@@ -221,7 +221,7 @@ class CiWorkflowAndHygieneTests(unittest.TestCase):
         self.assertIn("steps.cross-vet.outcome", text)
         self.assertNotIn(".conclusion", text)
         self.assertIn(
-            "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py",
+            "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py build/test_windows_ci_guards.py",
             text,
         )
 
@@ -336,7 +336,7 @@ class LocalCheckTests(_GateFixtureMixin, unittest.TestCase):
             ["--full", "--lint"],
             {
                 "STUB_UNAME": "Darwin",
-                "STUB_GO_VERSION": "go1.27.5",
+                "STUB_GO_VERSION": "go1.27.6",
                 "STUB_GL_VERSION": "2.14.0",
                 "STUB_NODE_VERSION": "v24.16.0",
                 "STUB_FAIL_GL_HOST_ROOT": "1",
@@ -442,7 +442,7 @@ class LocalCheckTests(_GateFixtureMixin, unittest.TestCase):
 
         (root / ".github/workflows/ci-test.yml").write_text(orig_wf, encoding="utf-8", newline="\n")
         mismatch_disp = self._run_local_check(
-            root, stub_bin, ["--lint"], {**base_env, "STUB_GO_VERSION": "go1.27.5", "DISPLAYKVM_GO_VERSION": "go1.26.10"}
+            root, stub_bin, ["--lint"], {**base_env, "STUB_GO_VERSION": "go1.27.6", "DISPLAYKVM_GO_VERSION": "go1.27.5"}
         )
         self.assertNotEqual(mismatch_disp.returncode, 0)
         self.assertIn("DISPLAYKVM_GO_VERSION", mismatch_disp.stderr)

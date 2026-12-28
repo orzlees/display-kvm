@@ -107,21 +107,31 @@ func copyNotificationPath(pointer uintptr) (string, bool, error) {
 }
 
 func queryWTS(session, field uint32) ([]byte, error) {
-	// 以 unsafe.Pointer 直接承接 WTSQuerySessionInformationW 分配的原生缓冲区地址，
-	// 避免 uintptr 回转 unsafe.Pointer，并在 defer 中由 WTSFreeMemory 释放。
-	var buffer unsafe.Pointer
+	// 以 uintptr 承接 WTSQuerySessionInformationW 分配的非托管堆地址，
+	// 再通过 RtlMoveMemory 拷贝至 Go 切片，避免将原生堆地址放入 unsafe.Pointer 或 unsafe.Slice。
+	var buffer uintptr
 	var size uint32
 	ok, _, err := pWTSQuery.Call(0, uintptr(session), uintptr(field), uintptr(unsafe.Pointer(&buffer)), uintptr(unsafe.Pointer(&size)))
-	if buffer != nil {
-		defer pWTSFree.Call(uintptr(buffer))
+	runtime.KeepAlive(&buffer)
+	runtime.KeepAlive(&size)
+	if buffer != 0 {
+		defer func() {
+			if buffer != 0 {
+				_, _, _ = pWTSFree.Call(buffer)
+				buffer = 0
+			}
+		}()
 	}
 	if ok == 0 {
 		return nil, winError("WTSQuerySessionInformationW", err)
 	}
-	if buffer == nil || size == 0 || size > maxNativeBuffer {
+	if buffer == 0 || size == 0 || size > maxNativeBuffer {
 		return nil, model.NewError(model.CodeIO, "Windows会话查询返回无效缓冲区", nil)
 	}
-	return append([]byte(nil), unsafe.Slice((*byte)(buffer), int(size))...), nil
+	out := make([]byte, int(size))
+	_, _, _ = pRtlMoveMemory.Call(uintptr(unsafe.Pointer(&out[0])), buffer, uintptr(size))
+	runtime.KeepAlive(out)
+	return out, nil
 }
 
 func currentSessionID() (uint32, error) {

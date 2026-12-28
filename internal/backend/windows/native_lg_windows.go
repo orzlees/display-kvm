@@ -3,6 +3,7 @@
 package windows
 
 import (
+	"encoding/binary"
 	"errors"
 	"runtime"
 	"sync"
@@ -98,6 +99,7 @@ func (windowsNativeAPI) monitorEDID(path string) (data []byte, err error) {
 		return nil, err
 	}
 	set, _, callErr := p.getClass.Call(uintptr(unsafe.Pointer(&winMonitorInterfaceGUID)), 0, 0, 0x12) // PRESENT | DEVICEINTERFACE
+	runtime.KeepAlive(&winMonitorInterfaceGUID)
 	if set == ^uintptr(0) {
 		return nil, nativeBOOLResult("SetupDiGetClassDevsW(MONITOR)", 0, callErr)
 	}
@@ -111,6 +113,8 @@ func (windowsNativeAPI) monitorEDID(path string) (data []byte, err error) {
 		var iface winDeviceInterfaceData
 		iface.Size = uint32(unsafe.Sizeof(iface))
 		ok, _, cause := p.enumInterface.Call(set, 0, uintptr(unsafe.Pointer(&winMonitorInterfaceGUID)), uintptr(index), uintptr(unsafe.Pointer(&iface)))
+		runtime.KeepAlive(&winMonitorInterfaceGUID)
+		runtime.KeepAlive(&iface)
 		if ok == 0 {
 			if errors.Is(cause, syscall.Errno(259)) {
 				break
@@ -136,6 +140,7 @@ func (windowsNativeAPI) monitorEDID(path string) (data []byte, err error) {
 		return nil, nativeAmbiguous("monitorDevicePath对应多个Windows显示实例")
 	}
 	key, _, callErr := p.openKey.Call(set, uintptr(unsafe.Pointer(&matched)), 1, 0, 1, 1) // GLOBAL, DIREG_DEV, KEY_QUERY_VALUE
+	runtime.KeepAlive(&matched)
 	if key == ^uintptr(0) {
 		// ERROR_KEY_DOES_NOT_EXIST(0xE0000204)/ERROR_FILE_NOT_FOUND(2)/ERROR_PATH_NOT_FOUND(3)
 		// 视为显示实例缺少可读 EDID 键；保留 Errno(5) 等真实权限/传输故障。
@@ -156,6 +161,8 @@ func (windowsNativeAPI) monitorEDID(path string) (data []byte, err error) {
 func (p *winEDIDProcedures) monitorInterfaceDetail(set uintptr, iface *winDeviceInterfaceData) (string, winDeviceInstanceData, error) {
 	var required uint32
 	ok, _, cause := p.interfaceDetail.Call(set, uintptr(unsafe.Pointer(iface)), 0, 0, uintptr(unsafe.Pointer(&required)), 0)
+	runtime.KeepAlive(iface)
+	runtime.KeepAlive(&required)
 	if ok != 0 || !errors.Is(cause, syscall.Errno(122)) {
 		return "", winDeviceInstanceData{}, nativeInvalid("SetupAPI接口长度查询未返回预期缓冲区状态")
 	}
@@ -169,19 +176,26 @@ func (p *winEDIDProcedures) monitorInterfaceDetail(set uintptr, iface *winDevice
 	if unsafe.Sizeof(uintptr(0)) == 8 {
 		detailSize = 8
 	}
-	*(*uint32)(unsafe.Pointer(&buffer[0])) = detailSize
+	binary.LittleEndian.PutUint32(buffer[:4], detailSize)
 	var instance winDeviceInstanceData
 	instance.Size = uint32(unsafe.Sizeof(instance))
 	capacity := required
 	ok, _, cause = p.interfaceDetail.Call(set, uintptr(unsafe.Pointer(iface)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(capacity), uintptr(unsafe.Pointer(&required)), uintptr(unsafe.Pointer(&instance)))
+	runtime.KeepAlive(iface)
 	runtime.KeepAlive(buffer)
+	runtime.KeepAlive(&required)
+	runtime.KeepAlive(&instance)
 	if err := nativeBOOLResult("SetupDiGetDeviceInterfaceDetailW", ok, cause); err != nil {
 		return "", instance, err
 	}
 	if required > capacity || required < 8 || required%2 != 0 {
 		return "", instance, nativeInvalid("SetupAPI显示接口长度在读取期间改变")
 	}
-	name, err := winUTF16String(unsafe.Slice((*uint16)(unsafe.Pointer(&buffer[4])), int(required-4)/2))
+	rawUTF16 := make([]uint16, int(required-4)/2)
+	for i := range rawUTF16 {
+		rawUTF16[i] = binary.LittleEndian.Uint16(buffer[4+2*i : 6+2*i])
+	}
+	name, err := winUTF16String(rawUTF16)
 	return name, instance, err
 }
 
@@ -189,6 +203,9 @@ func (p *winEDIDProcedures) readMonitorEDID(key uintptr) ([]byte, error) {
 	name := []uint16{'E', 'D', 'I', 'D', 0}
 	var kind, length uint32
 	status, _, _ := p.queryValue.Call(key, uintptr(unsafe.Pointer(&name[0])), 0, uintptr(unsafe.Pointer(&kind)), 0, uintptr(unsafe.Pointer(&length)))
+	runtime.KeepAlive(name)
+	runtime.KeepAlive(&kind)
+	runtime.KeepAlive(&length)
 	if errno := uint32(status); errno != 0 {
 		if errno == 2 || errno == 3 {
 			return nil, lgUnsupported("Windows显示实例缺少EDID值")
@@ -201,7 +218,10 @@ func (p *winEDIDProcedures) readMonitorEDID(key uintptr) ([]byte, error) {
 	buffer := make([]byte, int(length))
 	capacity := length
 	status, _, _ = p.queryValue.Call(key, uintptr(unsafe.Pointer(&name[0])), 0, uintptr(unsafe.Pointer(&kind)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(unsafe.Pointer(&length)))
+	runtime.KeepAlive(name)
+	runtime.KeepAlive(&kind)
 	runtime.KeepAlive(buffer)
+	runtime.KeepAlive(&length)
 	if errno := uint32(status); errno != 0 {
 		if errno == 2 || errno == 3 {
 			return nil, lgUnsupported("Windows显示实例缺少EDID值")

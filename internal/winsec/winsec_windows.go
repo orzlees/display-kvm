@@ -24,6 +24,8 @@ type winSecurityProcs struct {
 	validDescriptor   *syscall.Proc
 	validACL          *syscall.Proc
 	validSID          *syscall.Proc
+	getLengthSID      *syscall.Proc
+	rtlMoveMemory     *syscall.Proc
 	getDriveType      *syscall.Proc
 	getFinalPath      *syscall.Proc
 	lockFile          *syscall.Proc
@@ -137,6 +139,8 @@ func securityProcs() (*winSecurityProcs, error) {
 			{advapi, "IsValidSecurityDescriptor", &procs.validDescriptor},
 			{advapi, "IsValidAcl", &procs.validACL},
 			{advapi, "IsValidSid", &procs.validSID},
+			{advapi, "GetLengthSid", &procs.getLengthSID},
+			{kernel, "RtlMoveMemory", &procs.rtlMoveMemory},
 			{kernel, "GetDriveTypeW", &procs.getDriveType},
 			{kernel, "GetFinalPathNameByHandleW", &procs.getFinalPath},
 			{kernel, "LockFileEx", &procs.lockFile},
@@ -153,7 +157,28 @@ func securityProcs() (*winSecurityProcs, error) {
 	return securityProcsState.procs, securityProcsState.err
 }
 
-// CurrentUserSID 读取当前进程访问令牌中的真实用户 SID 并经 IsValidSid 校验，
+// copyUnmanagedSIDToString 将 Win32 非托管堆（如 GetSecurityInfo/GetSecurityDescriptorOwner 返回的原生内存）
+// 上的二进制 SID 拷贝至 Go 栈缓冲并格式化。
+// 约束：仅允许传入 Win32 非托管堆地址；严禁传入 Go 堆指针转换得到的 uintptr，避免违反 Go GC 指针活跃性规则。
+func copyUnmanagedSIDToString(procs *winSecurityProcs, unmanagedSID uintptr) (string, error) {
+	if unmanagedSID == 0 {
+		return "", &ViolationError{Reason: "SID指针为空"}
+	}
+	valid, _, _ := procs.validSID.Call(unmanagedSID)
+	if valid == 0 {
+		return "", &ViolationError{Reason: "SID结构无效"}
+	}
+	sidLen, _, _ := procs.getLengthSID.Call(unmanagedSID)
+	if sidLen < 8 || sidLen > 68 {
+		return "", &ViolationError{Reason: "SID长度无效"}
+	}
+	var buf [68]byte
+	_, _, _ = procs.rtlMoveMemory.Call(uintptr(unsafe.Pointer(&buf[0])), unmanagedSID, sidLen)
+	runtime.KeepAlive(&buf)
+	return formatSIDBytes(buf[:sidLen])
+}
+
+// CurrentUserSID 读取当前进程访问令牌中的真实用户 SID 并经 IsValidSid/GetLengthSid 校验后格式化，
 // 不依赖用户名、环境变量或 Windows 下无授权意义的 Unix UID。
 func CurrentUserSID() (sid string, result error) {
 	procs, err := securityProcs()
@@ -169,69 +194,85 @@ func CurrentUserSID() (sid string, result error) {
 	if err != nil {
 		return "", fmt.Errorf("读取当前进程用户SID失败: %w", err)
 	}
-	valid, _, _ := procs.validSID.Call(uintptr(unsafe.Pointer(user.User.Sid)))
-	if valid == 0 {
-		runtime.KeepAlive(user)
+	defer runtime.KeepAlive(user)
+	if user == nil || user.User.Sid == nil {
 		return "", &ViolationError{Reason: "当前进程用户SID无效"}
 	}
-	// 先独立复制 SID 再释放 TokenUser 与令牌，避免引用已失效缓冲区。
-	copySID, err := user.User.Sid.Copy()
-	runtime.KeepAlive(user)
-	if err != nil {
-		return "", fmt.Errorf("复制当前用户SID失败: %w", err)
+	// user.User.Sid 指向 Go 堆内 TokenUser 缓冲区，必须单表达式内联转换且严禁经 uintptr 跨函数传递。
+	valid, _, _ := procs.validSID.Call(uintptr(unsafe.Pointer(user.User.Sid)))
+	if valid == 0 {
+		return "", &ViolationError{Reason: "当前进程用户SID无效"}
 	}
-	sid, err = copySID.String()
+	sidLen, _, _ := procs.getLengthSID.Call(uintptr(unsafe.Pointer(user.User.Sid)))
+	if sidLen < 8 || sidLen > 68 {
+		return "", &ViolationError{Reason: "当前进程用户SID长度无效"}
+	}
+	var buf [68]byte
+	_, _, _ = procs.rtlMoveMemory.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(user.User.Sid)), sidLen)
+	runtime.KeepAlive(&buf)
+	sid, err = formatSIDBytes(buf[:sidLen])
 	if err != nil {
 		return "", fmt.Errorf("编码当前用户SID失败: %w", err)
 	}
 	return sid, nil
 }
 
-// SecurityDescriptorFromSDDL 将 SDDL 字符串转换为系统堆分配的安全描述符指针。
+// SecurityDescriptorFromSDDL 将 SDDL 字符串转换为系统堆分配的安全描述符句柄（非托管地址）。
 // 调用方必须调用返回的 release 函数（LocalFree）释放系统内存。
-func SecurityDescriptorFromSDDL(sddl string) (unsafe.Pointer, func() error, error) {
+func SecurityDescriptorFromSDDL(sddl string) (uintptr, func() error, error) {
 	procs, err := securityProcs()
 	if err != nil {
-		return nil, nil, err
+		return 0, nil, err
 	}
 	text, err := syscall.UTF16PtrFromString(sddl)
 	if err != nil {
-		return nil, nil, fmt.Errorf("编码安全描述符失败: %w", err)
+		return 0, nil, fmt.Errorf("编码安全描述符失败: %w", err)
 	}
-	// descriptor 使用 unsafe.Pointer 接收 LocalAlloc 原生指针，满足 Go unsafe.Pointer 规则且避免 uintptr 回转。
-	var descriptor unsafe.Pointer
+	// 使用 uintptr 承接 LocalAlloc 非托管地址，避免让 Go GC 误将原生堆地址视为托管指针。
+	var descriptor uintptr
 	ok, _, callErr := procs.convertDescriptor.Call(uintptr(unsafe.Pointer(text)), 1, uintptr(unsafe.Pointer(&descriptor)), 0)
 	runtime.KeepAlive(text)
+	runtime.KeepAlive(&descriptor)
 	if ok == 0 {
 		var freeErr error
-		if descriptor != nil {
-			_, freeErr = syscall.LocalFree(syscall.Handle(uintptr(descriptor)))
+		if descriptor != 0 {
+			_, freeErr = syscall.LocalFree(syscall.Handle(descriptor))
+			descriptor = 0
 		}
-		return nil, nil, errors.Join(fmt.Errorf("转换安全描述符失败: %w", normalizeCallErr(callErr)), freeErr)
+		return 0, nil, errors.Join(fmt.Errorf("转换安全描述符失败: %w", normalizeCallErr(callErr)), freeErr)
 	}
-	if descriptor == nil {
-		return nil, nil, &ViolationError{Reason: "系统未返回有效安全描述符"}
+	if descriptor == 0 {
+		return 0, nil, &ViolationError{Reason: "系统未返回有效安全描述符"}
 	}
+	desc := descriptor
 	var releaseOnce sync.Once
 	var releaseErr error
 	release := func() error {
 		releaseOnce.Do(func() {
-			_, releaseErr = syscall.LocalFree(syscall.Handle(uintptr(descriptor)))
+			if descriptor != 0 {
+				_, releaseErr = syscall.LocalFree(syscall.Handle(descriptor))
+				descriptor = 0
+			}
 		})
 		return releaseErr
 	}
-	return descriptor, release, nil
+	return desc, release, nil
 }
 
 // SecurityAttributesFromSDDL 按给定 SDDL 构造 syscall.SecurityAttributes，供 CreateDirectory/CreateFile 创建时原子生效。
 func SecurityAttributesFromSDDL(sddl string) (*syscall.SecurityAttributes, func() error, error) {
-	descriptor, release, err := SecurityDescriptorFromSDDL(sddl)
+	descriptor, rawRelease, err := SecurityDescriptorFromSDDL(sddl)
 	if err != nil {
 		return nil, nil, err
 	}
 	attributes := &syscall.SecurityAttributes{
 		Length:             uint32(unsafe.Sizeof(syscall.SecurityAttributes{})),
-		SecurityDescriptor: uintptr(descriptor),
+		SecurityDescriptor: descriptor,
+	}
+	release := func() error {
+		err := rawRelease()
+		attributes.SecurityDescriptor = 0
+		return err
 	}
 	return attributes, release, nil
 }
@@ -268,14 +309,18 @@ func CheckHandleSecurity(handle syscall.Handle, policy DACLPolicy) (result error
 	if err != nil {
 		return err
 	}
-	var descriptor unsafe.Pointer
+	var descriptor uintptr
 	// GetSecurityInfo 返回 DWORD 错误码而非 BOOL，不得依赖线程 LastError；
 	// 返回的系统描述符必须在所有派生 SID/ACL 指针使用结束后才通过 LocalFree 释放。
 	status, _, _ := procs.getSecurityInfo.Call(uintptr(handle), 1, 0x5, 0, 0, 0, 0, uintptr(unsafe.Pointer(&descriptor)))
-	if descriptor != nil {
+	runtime.KeepAlive(&descriptor)
+	if descriptor != 0 {
 		defer func() {
-			_, freeErr := syscall.LocalFree(syscall.Handle(uintptr(descriptor)))
-			result = errors.Join(result, freeErr)
+			if descriptor != 0 {
+				_, freeErr := syscall.LocalFree(syscall.Handle(descriptor))
+				descriptor = 0
+				result = errors.Join(result, freeErr)
+			}
 		}()
 	}
 	if status != 0 {
@@ -284,98 +329,115 @@ func CheckHandleSecurity(handle syscall.Handle, policy DACLPolicy) (result error
 	return CheckSecurityDescriptor(descriptor, policy)
 }
 
-// HandleOwnerSID 读取已打开文件或目录句柄经过 IsValidSid 核验的所有者 SID 字符串。
+// HandleOwnerSID 读取已打开文件或目录句柄经过 IsValidSid/GetLengthSid 核验的所有者 SID 字符串。
 func HandleOwnerSID(handle syscall.Handle) (ownerSID string, result error) {
 	procs, err := securityProcs()
 	if err != nil {
 		return "", err
 	}
-	var owner *syscall.SID
-	var descriptor unsafe.Pointer
+	var owner, descriptor uintptr
 	status, _, _ := procs.getSecurityInfo.Call(uintptr(handle), 1, 0x1, uintptr(unsafe.Pointer(&owner)), 0, 0, 0, uintptr(unsafe.Pointer(&descriptor)))
-	if descriptor != nil {
+	runtime.KeepAlive(&owner)
+	runtime.KeepAlive(&descriptor)
+	if descriptor != 0 {
 		defer func() {
-			_, freeErr := syscall.LocalFree(syscall.Handle(uintptr(descriptor)))
-			result = errors.Join(result, freeErr)
+			if descriptor != 0 {
+				_, freeErr := syscall.LocalFree(syscall.Handle(descriptor))
+				owner = 0
+				descriptor = 0
+				result = errors.Join(result, freeErr)
+			}
 		}()
 	}
 	if status != 0 {
 		return "", fmt.Errorf("读取句柄所有者失败: %w", syscall.Errno(status))
 	}
-	if owner == nil || descriptor == nil {
+	if owner == 0 || descriptor == 0 {
 		return "", &ViolationError{Reason: "句柄缺少可核验的所有者SID"}
 	}
-	valid, _, _ := procs.validSID.Call(uintptr(unsafe.Pointer(owner)))
-	if valid == 0 {
-		return "", &ViolationError{Reason: "句柄所有者SID无效"}
-	}
-	ownerSID, err = owner.String()
+	ownerSID, err = copyUnmanagedSIDToString(procs, owner)
 	if err != nil {
+		if errors.Is(err, ErrSecurityViolation) {
+			return "", &ViolationError{Reason: "句柄所有者SID无效"}
+		}
 		return "", fmt.Errorf("编码句柄所有者SID失败: %w", err)
 	}
 	return ownerSID, nil
 }
 
-// CheckSecurityDescriptor 核验由系统分配的安全描述符指针是否满足 policy。
-func CheckSecurityDescriptor(descriptor unsafe.Pointer, policy DACLPolicy) error {
+// CheckSecurityDescriptor 核验由系统分配的安全描述符非托管地址是否满足 policy。
+func CheckSecurityDescriptor(descriptor uintptr, policy DACLPolicy) error {
 	procs, err := securityProcs()
 	if err != nil {
 		return err
 	}
-	if descriptor == nil {
+	if descriptor == 0 {
 		return &ViolationError{Reason: "对象安全描述符不可核验"}
 	}
-	valid, _, _ := procs.validDescriptor.Call(uintptr(descriptor))
+	valid, _, _ := procs.validDescriptor.Call(descriptor)
 	if valid == 0 {
 		return &ViolationError{Reason: "对象安全描述符不可核验"}
 	}
-	var owner *syscall.SID
+	var owner, dacl uintptr
 	var defaulted, present uint32
-	ok, _, callErr := procs.getOwner.Call(uintptr(descriptor), uintptr(unsafe.Pointer(&owner)), uintptr(unsafe.Pointer(&defaulted)))
+	ok, _, callErr := procs.getOwner.Call(descriptor, uintptr(unsafe.Pointer(&owner)), uintptr(unsafe.Pointer(&defaulted)))
+	runtime.KeepAlive(&owner)
+	runtime.KeepAlive(&defaulted)
 	if ok == 0 {
 		return fmt.Errorf("读取对象所有者失败: %w", normalizeCallErr(callErr))
 	}
-	if owner == nil {
+	if owner == 0 {
 		return &ViolationError{Reason: "对象所有者SID无效"}
 	}
-	valid, _, _ = procs.validSID.Call(uintptr(unsafe.Pointer(owner)))
-	if valid == 0 {
-		return &ViolationError{Reason: "对象所有者SID无效"}
-	}
-	ownerSID, err := owner.String()
+	ownerSID, err := copyUnmanagedSIDToString(procs, owner)
 	if err != nil {
+		if errors.Is(err, ErrSecurityViolation) {
+			return &ViolationError{Reason: "对象所有者SID无效"}
+		}
 		return fmt.Errorf("编码对象所有者SID失败: %w", err)
 	}
-	var dacl unsafe.Pointer
-	ok, _, callErr = procs.getDACL.Call(uintptr(descriptor), uintptr(unsafe.Pointer(&present)), uintptr(unsafe.Pointer(&dacl)), uintptr(unsafe.Pointer(&defaulted)))
+	ok, _, callErr = procs.getDACL.Call(descriptor, uintptr(unsafe.Pointer(&present)), uintptr(unsafe.Pointer(&dacl)), uintptr(unsafe.Pointer(&defaulted)))
+	runtime.KeepAlive(&present)
+	runtime.KeepAlive(&dacl)
+	runtime.KeepAlive(&defaulted)
 	if ok == 0 {
 		return fmt.Errorf("读取对象DACL失败: %w", normalizeCallErr(callErr))
 	}
 	// 缺失 DACL 与 null DACL 均代表允许任意主体访问，绝不能误判为“无其他授权”。
-	if present == 0 || dacl == nil {
+	if present == 0 || dacl == 0 {
 		return &ViolationError{Reason: "对象缺少受限DACL"}
 	}
-	valid, _, _ = procs.validACL.Call(uintptr(dacl))
+	valid, _, _ = procs.validACL.Call(dacl)
 	if valid == 0 {
 		return &ViolationError{Reason: "对象DACL结构无效"}
 	}
-	// IsValidAcl 已验证原生分配有效，dacl 为 unsafe.Pointer，按 ACL 头中 AclSize 构造受边界约束的视图。
-	header := unsafe.Slice((*byte)(dacl), 8)
+	// 通过 RtlMoveMemory 先拷贝 8 字节 ACL 头并校验 AclSize，再拷贝完整 ACL 到 Go 切片，
+	// 避免对 Win32 原生堆地址构造 unsafe.Slice。
+	var header [8]byte
+	_, _, _ = procs.rtlMoveMemory.Call(uintptr(unsafe.Pointer(&header[0])), dacl, 8)
+	runtime.KeepAlive(&header)
 	size := int(binary.LittleEndian.Uint16(header[2:4]))
 	if size < 8 {
 		return &ViolationError{Reason: "对象DACL结构长度无效"}
 	}
-	aclBytes := unsafe.Slice((*byte)(dacl), size)
+	aclBytes := make([]byte, size)
+	_, _, _ = procs.rtlMoveMemory.Call(uintptr(unsafe.Pointer(&aclBytes[0])), dacl, uintptr(size))
+	runtime.KeepAlive(aclBytes)
 	return validateSecurityBytes(ownerSID, aclBytes, func(raw []byte) (string, error) {
-		entrySID := (*syscall.SID)(unsafe.Pointer(&raw[0]))
-		valid, _, _ := procs.validSID.Call(uintptr(unsafe.Pointer(entrySID)))
+		if len(raw) < 8 {
+			return "", &ViolationError{Reason: "DACL条目SID长度无效"}
+		}
+		valid, _, _ := procs.validSID.Call(uintptr(unsafe.Pointer(&raw[0])))
+		runtime.KeepAlive(raw)
 		if valid == 0 {
 			return "", &ViolationError{Reason: "DACL条目SID无效"}
 		}
-		if entrySID.Len() > len(raw) {
+		sidLen, _, _ := procs.getLengthSID.Call(uintptr(unsafe.Pointer(&raw[0])))
+		runtime.KeepAlive(raw)
+		if sidLen < 8 || sidLen > uintptr(len(raw)) {
 			return "", &ViolationError{Reason: "DACL条目SID长度越界"}
 		}
-		text, err := entrySID.String()
+		text, err := formatSIDBytes(raw[:sidLen])
 		if err != nil {
 			return "", fmt.Errorf("读取DACL条目SID失败: %w", err)
 		}

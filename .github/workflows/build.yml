@@ -31,8 +31,8 @@ env:
   GOWORK: 'off'
   GOTOOLCHAIN: local
   GOFLAGS: '-mod=readonly'
-  GO_VERSION: '1.26.10'
-  DISPLAYKVM_GO_VERSION: 'go1.26.10'
+  GO_VERSION: '1.27.5'
+  DISPLAYKVM_GO_VERSION: 'go1.27.5'
 
 jobs:
   prepare:
@@ -227,9 +227,9 @@ jobs:
           path: |
             desktop/.cache/gomod
             desktop/.cache/build
-          key: go-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
+          key: go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
           restore-keys: |
-            go-desktop-${{ runner.os }}-${{ runner.arch }}-
+            go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
       - name: Linux核心与桌面无屏单测及静态检查
         shell: bash
         run: bash build/ci/unix-go-test.sh --mode linux
@@ -253,9 +253,9 @@ jobs:
           path: |
             desktop/.cache/gomod
             desktop/.cache/build
-          key: go-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
+          key: go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
           restore-keys: |
-            go-desktop-${{ runner.os }}-${{ runner.arch }}-
+            go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
       - name: macOS核心（含CGO）与桌面单测及静态检查
         shell: bash
         run: bash build/ci/unix-go-test.sh --mode macos
@@ -288,15 +288,23 @@ jobs:
           path: |
             desktop/.cache/gomod
             desktop/.cache/build
-          key: go-desktop-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('desktop/go.sum') }}
+          key: go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('desktop/go.sum') }}
           restore-keys: |
-            go-desktop-${{ runner.os }}-${{ matrix.arch }}-
+            go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ matrix.arch }}-
       - name: 原生Windows无屏产品测试与完整静态检查
         shell: pwsh
         env:
           BUILD_ARCH: ${{ matrix.arch }}
           CGO_ENABLED: '0'
         run: pwsh -NoProfile -File build/ci/windows-native.ps1 -BuildArch "${{ matrix.arch }}"
+      - name: 保留 Windows 原生测试失败日志
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-native-failure-${{ matrix.arch }}
+          path: ${{ runner.temp }}/displaykvm-windows-logs-redacted-*/*.redacted.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   core:
     # 缺前端构建、任一Linux原生物料或任一平台测试失败，完整六平台核心候选不能开始。
@@ -389,9 +397,9 @@ jobs:
           path: |
             desktop/.cache/gomod
             desktop/.cache/build
-          key: go-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
+          key: go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
           restore-keys: |
-            go-desktop-${{ runner.os }}-${{ runner.arch }}-
+            go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: frontend-dist
@@ -462,9 +470,9 @@ jobs:
           path: |
             desktop/.cache/gomod
             desktop/.cache/build
-          key: go-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
+          key: go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/go.sum') }}
           restore-keys: |
-            go-desktop-${{ runner.os }}-${{ runner.arch }}-
+            go-desktop-go${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: frontend-dist
@@ -575,9 +583,9 @@ jobs:
           path: |
             desktop/.cache/gomod
             desktop/.cache/build
-          key: go-desktop-debian12-${{ matrix.arch }}-${{ hashFiles('desktop/go.sum') }}
+          key: go-desktop-debian12-go${{ env.GO_VERSION }}-${{ matrix.arch }}-${{ hashFiles('desktop/go.sum') }}
           restore-keys: |
-            go-desktop-debian12-${{ matrix.arch }}-
+            go-desktop-debian12-go${{ env.GO_VERSION }}-${{ matrix.arch }}-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: frontend-dist

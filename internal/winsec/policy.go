@@ -189,7 +189,7 @@ func ExpandFileGenericMask(mask uint32) (expanded uint32, hasUnknown bool) {
 }
 
 // validateSecurityBytes 按 policy 校验对象所有者 SID 与原始二进制 DACL 缓冲区。
-// decodeSID 负责验证二进制 SID 合法性并转换为字符串（Windows 上走 IsValidSid + syscall.SID.String）。
+// decodeSID 负责验证二进制 SID 合法性并转换为字符串（Windows 上走 IsValidSid + GetLengthSid + formatSIDBytes）。
 func validateSecurityBytes(ownerSID string, aclBytes []byte, decodeSID func(raw []byte) (string, error), policy DACLPolicy) error {
 	if !OwnerAllowed(ownerSID, policy.CurrentSID, policy.Owner) {
 		return &ViolationError{

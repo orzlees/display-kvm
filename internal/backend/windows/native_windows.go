@@ -180,6 +180,8 @@ func (windowsNativeAPI) displayConfigBufferSizes() (uint32, uint32, error) {
 	}
 	var paths, modes uint32
 	status, _, _ := p.bufferSizes.Call(qdcOnlyActivePaths, uintptr(unsafe.Pointer(&paths)), uintptr(unsafe.Pointer(&modes)))
+	runtime.KeepAlive(&paths)
+	runtime.KeepAlive(&modes)
 	// DisplayConfig系列返回LONG错误码本身，不能用BOOL语义解读遗留GetLastError。
 	if uint32(status) != 0 {
 		return 0, 0, syscall.Errno(uint32(status))
@@ -196,16 +198,24 @@ func (windowsNativeAPI) queryDisplayConfig(pathCount, modeCount uint32) ([]nativ
 		return nil, nativeInvalid("QueryDisplayConfig分配数量超过安全上限")
 	}
 	paths, modes := make([]winPathInfo, int(pathCount)), make([]winModeInfo, int(modeCount))
-	var pathPointer, modePointer uintptr
-	if len(paths) != 0 {
-		pathPointer = uintptr(unsafe.Pointer(&paths[0]))
-	}
-	if len(modes) != 0 {
-		modePointer = uintptr(unsafe.Pointer(&modes[0]))
-	}
 	actualPaths, actualModes := pathCount, modeCount
-	status, _, _ := p.queryConfig.Call(qdcOnlyActivePaths, uintptr(unsafe.Pointer(&actualPaths)), pathPointer,
-		uintptr(unsafe.Pointer(&actualModes)), modePointer, 0)
+	var status uintptr
+	switch {
+	case len(paths) != 0 && len(modes) != 0:
+		status, _, _ = p.queryConfig.Call(qdcOnlyActivePaths, uintptr(unsafe.Pointer(&actualPaths)), uintptr(unsafe.Pointer(&paths[0])),
+			uintptr(unsafe.Pointer(&actualModes)), uintptr(unsafe.Pointer(&modes[0])), 0)
+	case len(paths) != 0:
+		status, _, _ = p.queryConfig.Call(qdcOnlyActivePaths, uintptr(unsafe.Pointer(&actualPaths)), uintptr(unsafe.Pointer(&paths[0])),
+			uintptr(unsafe.Pointer(&actualModes)), 0, 0)
+	case len(modes) != 0:
+		status, _, _ = p.queryConfig.Call(qdcOnlyActivePaths, uintptr(unsafe.Pointer(&actualPaths)), 0,
+			uintptr(unsafe.Pointer(&actualModes)), uintptr(unsafe.Pointer(&modes[0])), 0)
+	default:
+		status, _, _ = p.queryConfig.Call(qdcOnlyActivePaths, uintptr(unsafe.Pointer(&actualPaths)), 0,
+			uintptr(unsafe.Pointer(&actualModes)), 0, 0)
+	}
+	runtime.KeepAlive(&actualPaths)
+	runtime.KeepAlive(&actualModes)
 	runtime.KeepAlive(paths)
 	runtime.KeepAlive(modes)
 	if uint32(status) != 0 {
@@ -235,6 +245,7 @@ func (windowsNativeAPI) sourceName(id nativeDisplayID) (string, error) {
 	var info winSourceDeviceName
 	info.Header = winDeviceInfoHeader{Type: 1, Size: uint32(unsafe.Sizeof(info)), Adapter: id.Adapter, ID: id.ID}
 	status, _, _ := p.deviceInfo.Call(uintptr(unsafe.Pointer(&info)))
+	runtime.KeepAlive(&info)
 	if uint32(status) != 0 {
 		return "", syscall.Errno(uint32(status))
 	}
@@ -249,6 +260,7 @@ func (windowsNativeAPI) targetName(id nativeDisplayID) (nativeTargetName, error)
 	var info winTargetDeviceName
 	info.Header = winDeviceInfoHeader{Type: 2, Size: uint32(unsafe.Sizeof(info)), Adapter: id.Adapter, ID: id.ID}
 	status, _, _ := p.deviceInfo.Call(uintptr(unsafe.Pointer(&info)))
+	runtime.KeepAlive(&info)
 	if uint32(status) != 0 {
 		return nativeTargetName{}, syscall.Errno(uint32(status))
 	}
@@ -323,6 +335,7 @@ func (windowsNativeAPI) monitorName(handle uintptr) (string, error) {
 	var info winMonitorInfo
 	info.Size = uint32(unsafe.Sizeof(info))
 	ok, _, callErr := p.monitorInfo.Call(handle, uintptr(unsafe.Pointer(&info)))
+	runtime.KeepAlive(&info)
 	if err := nativeBOOLResult("GetMonitorInfoW", ok, callErr); err != nil {
 		return "", err
 	}
@@ -336,6 +349,7 @@ func (windowsNativeAPI) physicalMonitorCount(handle uintptr) (uint32, error) {
 	}
 	var count uint32
 	ok, _, callErr := p.physicalNum.Call(handle, uintptr(unsafe.Pointer(&count)))
+	runtime.KeepAlive(&count)
 	return count, nativeBOOLResult("GetNumberOfPhysicalMonitorsFromHMONITOR", ok, callErr)
 }
 
@@ -373,6 +387,7 @@ func (windowsNativeAPI) capabilitiesLength(handle uintptr) (uint32, error) {
 	}
 	var length uint32
 	ok, _, callErr := p.capLength.Call(handle, uintptr(unsafe.Pointer(&length)))
+	runtime.KeepAlive(&length)
 	return length, nativeBOOLResult("GetCapabilitiesStringLength", ok, callErr)
 }
 
@@ -399,6 +414,8 @@ func (windowsNativeAPI) getVCP(handle uintptr, code uint8) (uint32, uint32, erro
 	// 传入&maximum以保留连续VCP特性（亮度/对比度/音量）的上限值；
 	// 0x60等非连续输入源在调用侧不以maximum作为端口范围约束，vcpType输出参数仍保持可选。
 	ok, _, callErr := p.getVCP.Call(handle, uintptr(code), 0, uintptr(unsafe.Pointer(&value)), uintptr(unsafe.Pointer(&maximum)))
+	runtime.KeepAlive(&value)
+	runtime.KeepAlive(&maximum)
 	return value, maximum, nativeBOOLResult("GetVCPFeatureAndVCPFeatureReply", ok, callErr)
 }
 
