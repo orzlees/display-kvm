@@ -49,7 +49,12 @@ func TestFormatSIDBytesValidCases(t *testing.T) {
 		{
 			name: "hex-authority-0x000102030405",
 			raw:  buildTestSIDBytes(1, 0x000102030405, 42),
-			want: "S-1-0x000102030405-42",
+			want: "S-1-0x102030405-42",
+		},
+		{
+			name: "wdk-example-hex-authority-0x28651FE848",
+			raw:  buildTestSIDBytes(1, 0x28651FE848, 12, 72, 9, 110),
+			want: "S-1-0x28651FE848-12-72-9-110",
 		},
 		{
 			name: "max-decimal-authority-0xffffffff",
@@ -59,12 +64,12 @@ func TestFormatSIDBytesValidCases(t *testing.T) {
 		{
 			name: "min-hex-authority-0x100000000",
 			raw:  buildTestSIDBytes(1, 0x100000000),
-			want: "S-1-0x000100000000",
+			want: "S-1-0x100000000",
 		},
 		{
 			name: "max-48bit-authority",
 			raw:  buildTestSIDBytes(1, 0xffffffffffff, 0xffffffff),
-			want: "S-1-0xffffffffffff-4294967295",
+			want: "S-1-0xFFFFFFFFFFFF-4294967295",
 		},
 		{
 			name: "subcount-0",

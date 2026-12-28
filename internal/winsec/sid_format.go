@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// formatSIDBytes 严格按 [MS-DTYP] §2.4.2.1 将二进制 SID 编码为文本形式（S-1-<auth>-<sub0>-...）。
+// formatSIDBytes 按 Windows 原生 SID 文本格式将二进制 SID 编码为字符串（S-1-<auth>-<sub0>-...）。
 // 仅接受 Revision=1、SubAuthorityCount<=15 且总长度严格等于 8+4*SubAuthorityCount 的完整缓冲区。
 func formatSIDBytes(raw []byte) (string, error) {
 	if len(raw) < 8 || len(raw) > 68 {
@@ -30,12 +30,14 @@ func formatSIDBytes(raw []byte) (string, error) {
 	var b strings.Builder
 	b.Grow(16 + subCount*11)
 	b.WriteString("S-1-")
-	// [MS-DTYP] §2.4.2.1：IdentifierAuthority 小于 2^32 时输出十进制；
-	// 达到或超过 2^32（高 16 位非零）时严格输出固定 12 位小写十六进制 0x%012x。
+	// IdentifierAuthority 小于 2^32 时输出十进制；达到或超过 2^32（高 16 位非零）时，
+	// Windows 原生 RtlConvertSidToUnicodeString / ConvertSidToStringSidW 实际输出无前导零的
+	// 大写十六进制（如 S-1-0x28651FE848-12-72-9-110），与 [MS-DTYP] §2.4.2.1 ABNF 的
+	// 12HEXDIG 存在差异，此处以真实 Win32 API 行为为准。
 	if authority < 0x100000000 {
 		b.WriteString(strconv.FormatUint(authority, 10))
 	} else {
-		fmt.Fprintf(&b, "0x%012x", authority)
+		fmt.Fprintf(&b, "0x%X", authority)
 	}
 	for i := 0; i < subCount; i++ {
 		sub := binary.LittleEndian.Uint32(raw[8+4*i : 12+4*i])
