@@ -148,12 +148,25 @@ func validateContractsDoc(doc string) []string {
 		if !strings.Contains(curConfigSec, wantHistoryRange) {
 			errs = append(errs, fmt.Sprintf("第 2.2 节缺少 history_max_steps 范围 %s", wantHistoryRange))
 		}
-		for _, field := range []string{"rules", "schedules", "hotkeys", "logging", "history_max_steps", "displaykvmd.log", "desktop.log"} {
+		for _, field := range []string{"rules", "schedules", "hotkeys", "logging", "history_max_steps", "displaykvmd.log", "desktop.log", "update", "auto_check", "auto_install", "include_prerelease", "check_interval_days"} {
 			if !strings.Contains(curConfigSec, field) {
 				errs = append(errs, fmt.Sprintf("第 2.2 节缺少统一设置字段或日志说明 %q", field))
 			}
 		}
-		for _, dir := range []string{"~/.config/displaykvm/settings.json", "os.UserConfigDir()/DisplayKVM", "endpoint.json", "settings-locks", "history"} {
+		wantUpdateIntervals := fmt.Sprintf("`%d` / `%d` / `%d`",
+			settings.AllowedUpdateCheckIntervalDays[0],
+			settings.AllowedUpdateCheckIntervalDays[1],
+			settings.AllowedUpdateCheckIntervalDays[2],
+		)
+		if !strings.Contains(curConfigSec, wantUpdateIntervals) {
+			errs = append(errs, fmt.Sprintf("第 2.2 节缺少 update.check_interval_days 白名单 %s", wantUpdateIntervals))
+		}
+		defUpdate := settings.DefaultUpdateSettings()
+		wantDefaultInterval := fmt.Sprintf("默认 `%d`", defUpdate.CheckIntervalDays)
+		if !strings.Contains(curConfigSec, wantDefaultInterval) || !strings.Contains(curConfigSec, "向后降级友好") {
+			errs = append(errs, "第 2.2 节缺少 update 分区默认周期或向后降级省略说明")
+		}
+		for _, dir := range []string{"~/.config/displaykvm/settings.json", "os.UserConfigDir()/DisplayKVM", "endpoint.json", "settings-locks", "history", "DisplayKVM/update", "update-state.json"} {
 			if !strings.Contains(curConfigSec, dir) {
 				errs = append(errs, fmt.Sprintf("第 2.2 节缺少目录说明 %q", dir))
 			}
@@ -355,6 +368,20 @@ func runContractsDocDriftSuite(t *testing.T, base string) {
 				return strings.Replace(s, fmt.Sprintf("%d–%d", settings.MinHistoryMaxSteps, settings.MaxHistoryMaxSteps), "0–20", 1)
 			},
 			wantError: "history_max_steps 范围",
+		},
+		{
+			name: "update检查周期白名单漂移",
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "`1` / `7` / `15`", "`1` / `3` / `30`")
+			},
+			wantError: "update.check_interval_days 白名单",
+		},
+		{
+			name: "update分区字段缺失",
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "include_prerelease", "beta_channel")
+			},
+			wantError: `第 2.2 节缺少统一设置字段或日志说明 "include_prerelease"`,
 		},
 		{
 			name: "IPC操作表缺失management_capabilities",

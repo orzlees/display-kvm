@@ -170,6 +170,10 @@ func TestRateLimitParsingAndClamping(t *testing.T) {
 			w.Header().Set("X-RateLimit-Remaining", "0")
 			w.Header().Set("X-RateLimit-Reset", "99999999999999999999999")
 			w.WriteHeader(http.StatusForbidden)
+		case "x_ratelimit_past":
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(fixedNow.Add(-5*time.Minute).Unix(), 10))
+			w.WriteHeader(http.StatusForbidden)
 		}
 	}))
 	defer srv.Close()
@@ -188,6 +192,7 @@ func TestRateLimitParsingAndClamping(t *testing.T) {
 		{"x_ratelimit", MaxRateLimitWait},
 		{"x_ratelimit_max_int64", MaxRateLimitWait},
 		{"x_ratelimit_overflow_int64", MaxRateLimitWait},
+		{"x_ratelimit_past", 0},
 	} {
 		mode = tc.m
 		_, err := client.CheckLatestRelease(context.Background(), CheckRequest{})

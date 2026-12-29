@@ -62,7 +62,7 @@ func Encode(writer io.Writer, cfg Config) error
 
 ### 2.2 统一设置文档（`displaykvm-settings` v1）
 
-后台与桌面客户端共用的持久化设置文档类型为 `settings.Document`（`internal/settings/document.go`），外层标识为 `kind = "displaykvm-settings"`、`version = 1`、`MaxBytes = 1048576`（1 MiB）。顶层固定 9 个字段：
+后台与桌面客户端共用的持久化设置文档类型为 `settings.Document`（`internal/settings/document.go`），外层标识为 `kind = "displaykvm-settings"`、`version = 1`、`MaxBytes = 1048576`（1 MiB）。顶层共 10 个字段：
 
 | 字段 | 必填 | 语义与边界 |
 | --- | --- | --- |
@@ -75,8 +75,9 @@ func Encode(writer io.Writer, cfg Config) error
 | `desktop` | 可选 | `DesktopSettings`：`language`（`system` / `zh-CN` / `en`）、可选 `theme`（`system` / `light` / `dark`）、可选 `hotkeys`（`[]HotkeyBinding`，上限 256 条，ID 与规范化快捷键唯一，动作引用须有效且不得预置 `action.id`） |
 | `logging` | 可选 | `LoggingSettings`：5 个字段完整且非 null——`dir`（空串代表运行时解析为 `<os.TempDir()>/displaykvm/logs`，非空须为绝对路径）、`level`（`debug`/`info`/`warn`/`error`，默认 `warn`）、`max_size_mb`（`1–500`，默认 `10`）、`auto_clean`（默认 `true`）、`retention_days`（后端校验 `>= 0`，桌面 UI 范围 `0–3650`，默认 `7`）；后台与桌面分别写 `displaykvmd.log` / `desktop.log`，CLI 默认不写日志文件 |
 | `history_max_steps` | 可选 | 配置改动历史快照保留步数，范围 `0–50`（默认 `10`，`0` 表示禁用快照） |
+| `update` | 可选 | `UpdateSettings`（`internal/settings/update.go`）：4 个字段完整且非 null——`auto_check`（`bool`，默认 `true`）、`auto_install`（`bool`，默认 `true`）、`include_prerelease`（`bool`，默认 `false`）、`check_interval_days`（`int`，严格白名单 `1` / `7` / `15`，默认 `1`）；旧文档缺失时按默认生效且未定制时 `Encode` 省略顶层 `update` 键以保持向后降级友好 |
 
-兼容与校验边界：缺少可选的 `desktop`、`logging` 或 `history_max_steps` 分区时，仅在内存补齐默认值而不改写磁盘原件；但一旦显式出现，即严格拒绝 `null`、未知字段、缺失必填子字段、空 `desktop.language` 或越界数值。`Encode` 统一输出校验后的 `displaykvm-settings` v1（含 `configuration.version = 3`）。
+兼容与校验边界：缺少可选的 `desktop`、`logging`、`history_max_steps` 或 `update` 分区时，旧文档无需迁移即可加载且不改写磁盘原件（`desktop`/`logging`/`history_max_steps` 在内存补齐默认，`update` 保持 `nil` 并经 `EffectiveUpdateSettings()` 返回默认，未定制时 `Encode` 省略顶层 `update` 键以兼容旧版本降级）；一旦显式出现任意可选分区，即严格拒绝 `null`、未知字段、缺失必填子字段、空 `desktop.language` 或越界/非白名单数值（如 `update.check_interval_days` 不在 `1` / `7` / `15` 内）。`Encode` 统一输出校验后的 `displaykvm-settings` v1（含 `configuration.version = 3`）。
 
 默认路径与内部目录布局：
 
@@ -86,6 +87,7 @@ func Encode(writer io.Writer, cfg Config) error
 | 内部运行端点、锁与历史根目录 | `os.UserConfigDir()/DisplayKVM`（Linux 通常为 `~/.config/DisplayKVM`，macOS 为 `~/Library/Application Support/DisplayKVM`，Windows 为 `%AppData%\DisplayKVM`） |
 | 私有 IPC 端点 | `<os.UserConfigDir()>/DisplayKVM/runtime/endpoint.json` |
 | 配置改动历史快照 | `<os.UserConfigDir()>/DisplayKVM/history/<bucketHash>`（按规范化配置路径分桶，私有目录 `0700` / 文件 `0600`） |
+| 跨进程更新私有状态与锁 | `<os.UserConfigDir()>/DisplayKVM/update`（含 `update-state.json`、`update.lock`、`staged-ready.json`，私有目录 `0700` / 文件 `0600`） |
 | 配置写锁 | Linux/Windows：`<os.UserConfigDir()>/DisplayKVM/settings-locks/<sha256>.lock`；macOS：`<settings-parent>/.displaykvm-settings-locks/<basename>`（同卷对齐大小写/Unicode 规则） |
 | 纯文件滚动日志 | 默认 `<os.TempDir()>/displaykvm/logs`（`displaykvmd.log` / `desktop.log`；可通过 `logging.dir` 自定义绝对路径） |
 

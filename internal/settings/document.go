@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	Kind    = "displaykvm-settings"
-	Version = 1
+	Kind     = "displaykvm-settings"
+	Version  = 1
 	MaxBytes = config.MaxConfigBytes
 	// 复用 internal/model 中的唯一真源常量，保留包内导出名以兼容既有调用方。
 	DefaultHistoryMaxSteps = model.HistoryDefaultMaxSteps
@@ -135,9 +135,10 @@ type Document struct {
 	Desktop         DesktopSettings      `json:"desktop"`
 	Logging         LoggingSettings      `json:"logging"`
 	HistoryMaxSteps *int                 `json:"history_max_steps,omitempty"`
+	Update          *UpdateSettings      `json:"update,omitempty"`
 }
 
-// documentEnvelope 与 Document 的全部 9 个顶层字段完全一致，仅将 Configuration 延后为
+// documentEnvelope 与 Document 的全部 10 个顶层字段完全一致，仅将 Configuration 延后为
 // json.RawMessage，使阶段 1 能先严格校验其余分区与重复键，又避免 DisallowUnknownFields
 // 在识别 configuration.version != 3 前就把废弃或未来字段掩盖为 CodeInvalidConfig。
 type documentEnvelope struct {
@@ -150,6 +151,7 @@ type documentEnvelope struct {
 	Desktop         DesktopSettings      `json:"desktop"`
 	Logging         LoggingSettings      `json:"logging"`
 	HistoryMaxSteps *int                 `json:"history_max_steps,omitempty"`
+	Update          *UpdateSettings      `json:"update,omitempty"`
 }
 
 // EffectiveHistoryMaxSteps 返回生效的配置历史保存步数；缺省或旧文档未填写时默认 10 步。
@@ -197,7 +199,7 @@ func Load(reader io.Reader) (Document, error) {
 	}
 	// Go结构体解码会接受大小写别名，并将缺失/null标量化为零值。完整文档的
 	// 原有分区和tool_path必须显式出现，不能把拼写错误或丢失字段解释为空设置。
-	root, err := documentFields(data, []string{"kind", "version", "configuration", "rules", "schedules", "runtime"}, []string{"desktop", "logging", "history_max_steps"})
+	root, err := documentFields(data, []string{"kind", "version", "configuration", "rules", "schedules", "runtime"}, []string{"desktop", "logging", "history_max_steps", "update"})
 	if err != nil {
 		return Document{}, err
 	}
@@ -233,6 +235,7 @@ func Load(reader io.Reader) (Document, error) {
 		Desktop:         env.Desktop,
 		Logging:         env.Logging,
 		HistoryMaxSteps: env.HistoryMaxSteps,
+		Update:          env.Update,
 	}
 	// 新增桌面偏好前的完整文档没有desktop分区，只在内存补默认，不自动改写原件。
 	// 一旦显式提供分区，就必须给出有效语言；不能把{}或空字符串当作旧格式缺省，
@@ -271,6 +274,13 @@ func Load(reader io.Reader) (Document, error) {
 		}
 	} else {
 		doc.HistoryMaxSteps = intPtr(DefaultHistoryMaxSteps)
+	}
+	// 旧版不含 update 分区的文档保持 doc.Update == nil（向后降级友好，Encode 省略顶层 update 键）；
+	// 显式出现时严格要求全部 4 个子字段齐备、非 null 且无未知键。
+	if updateRaw, present := root["update"]; present {
+		if err := validateUpdateSection(updateRaw, doc.Update); err != nil {
+			return Document{}, err
+		}
 	}
 	if err := doc.Validate(); err != nil {
 		return Document{}, err
@@ -397,6 +407,11 @@ func (d Document) Validate() error {
 	}
 	if d.HistoryMaxSteps != nil {
 		if err := ValidateHistoryMaxSteps(*d.HistoryMaxSteps); err != nil {
+			return err
+		}
+	}
+	if d.Update != nil {
+		if err := ValidateUpdateSettings(*d.Update); err != nil {
 			return err
 		}
 	}

@@ -22,6 +22,7 @@ import (
 	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
+	"github.com/orzlee/displayKvm/internal/update"
 )
 
 const (
@@ -44,14 +45,17 @@ type Client interface {
 }
 
 type Options struct {
-	Stdout        io.Writer
-	Stderr        io.Writer
-	Connect       func(string) (Client, error)
-	NewID         func() (string, error)
-	NewCommitID   func(model.RuntimeGeneration) (model.RequestID, error)
-	Now           func() time.Time
-	NewLoginStart func() (*loginstart.Manager, error)
-	NewSettings   func() (*settings.Store, error)
+	Stdout          io.Writer
+	Stderr          io.Writer
+	Connect         func(string) (Client, error)
+	NewID           func() (string, error)
+	NewCommitID     func(model.RuntimeGeneration) (model.RequestID, error)
+	Now             func() time.Time
+	NewLoginStart   func() (*loginstart.Manager, error)
+	NewSettings     func() (*settings.Store, error)
+	UpdateStateDir  func() (string, error)
+	NewUpdateClient func() (update.ReleaseFetcher, error)
+	SettingsPath    func() string
 }
 
 // Envelope版本只描述CLI输出格式，不与后台协议或配置版本混用。五个字段始终输出，
@@ -67,6 +71,7 @@ type Envelope struct {
 type runner struct {
 	opts        Options
 	json        bool
+	helpShown   bool
 	directory   string
 	logLevel    string
 	logDir      string
@@ -169,6 +174,10 @@ const usage = `DisplayKVM 命令行
                         [--timeout-ms N]  仅规划显式目标，不发送切换
   calibrate trial step --generation ID --session ID --confirm
   calibrate trial stop --generation ID --session ID  停止后续步骤，不自动回切
+  version                      查看版本、构建信息、安装拓扑与信任公钥ID
+  update status [--file PATH]  查看当前更新配置、状态快照与安装拓扑
+  update config [--auto-check BOOL] [--auto-install BOOL] [--include-prerelease BOOL] [--interval-days 1|7|15] [--file PATH]
+  update check [--file PATH] [--force]  检查远端更新（只查不装）
   help                         显示帮助
 通用参数也可放在具体命令后。切换发送或读回一致均不证明主机画面已出现。
 startup使用当前用户固定设置目录，不接受作为IPC目录参数的--config-dir。
@@ -265,6 +274,10 @@ func Run(ctx context.Context, args []string, opts Options) int {
 		command, result = r.calibrate(ctx, remaining[1:])
 	case "diagnose":
 		result = r.diagnose(ctx, remaining[1:])
+	case "version":
+		result = r.version(remaining[1:])
+	case "update":
+		command, result = r.updateCmd(ctx, remaining[1:])
 	default:
 		result = failure(usageError("command", "未知命令；使用help查看用法"))
 	}
@@ -354,6 +367,7 @@ func parse(fs *flag.FlagSet, args []string) error {
 
 func (r *runner) parseFailure(err error) outcome {
 	if errors.Is(err, flag.ErrHelp) {
+		r.helpShown = true
 		return outcome{data: usage}
 	}
 	if r.logFlagErr != nil {
@@ -488,5 +502,6 @@ func (r *runner) finish(command string, result outcome) int {
 	} else if result.code != ExitOK {
 		fmt.Fprintln(r.opts.Stderr, "操作未全部完成，请查看逐屏证据；不会自动重发")
 	}
+	r.maybePrintUpdateNotice(command)
 	return result.code
 }
