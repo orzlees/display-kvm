@@ -59,7 +59,7 @@ Manage monitor input sources and standard DDC/CI controls through a refined nati
 | `Cmd/Ctrl + 2` | **Displays** | Automatic non-forced probe on open with in-memory cache (plus manual Re-probe) and one-click monitor binding. Split into **Input Ports & Test** (`VCP 0x60` / `lg_input_alt` presets & direct single-display testing) and **Picture & Volume** (strictly serial on-demand brightness/contrast/volume/mute controls), with unsaved-draft leave guard. |
 | `Cmd/Ctrl + 3` | **Targets & Groups** | Multi-select display groups and target-by-display mapping matrix with quick port presets (auto-creating matching input schemes on save), 5-second safe preview for saved targets, one-click Save & Apply via hot reload, and unsaved-draft guard. |
 | `Cmd/Ctrl + 4` | **Automation** | Four unified tabs: **Event Rules** (instant events & `usb_present`/`usb_absent`), **Schedules** (direct `action` or `timer` mode with IANA timezone), **Execution Records** timeline, and read-only **Event Simulator**. Standby when empty, auto-started on first saved rule/schedule, with unsaved-draft guard. |
-| `Cmd/Ctrl + 5` | **Hotkeys** | Focus-based global shortcut recorder (temporarily pauses active hotkeys while recording), target/scope binding, live OS registration badges (`active` / `conflict` / `unsupported` / `disabled`), and unsaved-draft guard. |
+| `Cmd/Ctrl + 5` | **Hotkeys** | Focus-based global shortcut recorder (temporarily pauses active hotkeys while recording, with 120-second timeout auto-resume), target/scope binding, live OS registration badges (`active` / `conflict` / `unsupported` / `disabled`), and unsaved-draft guard. |
 | `Cmd/Ctrl + 6` | **Diagnostics** | Displays daemon health and OS capability stack, runs backend or per-display diagnostics with collapsible raw fields, and exports redacted JSON reports via the native OS Save As dialog. |
 | `Cmd/Ctrl + 7` / `,` | **Settings** | Organized into five clear sections (see below), available even while the daemon is offline, with unsaved-draft guards for logging, history steps, and advanced tool paths. |
 
@@ -225,7 +225,7 @@ Saved targets can be tested safely from **Targets & Groups** or via `displaykvm 
 <details>
 <summary>Source development, desktop builds, and candidate packaging commands</summary>
 
-Requires **Go `>= 1.27.5`** (optionally pinned via `DISPLAYKVM_GO_VERSION`). The desktop app is a separate Go module; `-tags production` builds require running `sh desktop/build-frontend.sh` with **Node.js 22 LTS** / npm first (pass `--skip-install` when dependencies are already installed). In addition to generating `desktop/uiassets/dist/`, the script exports runtime licenses to `desktop/uiassets/dist-licenses/frontend-licenses.json` and runs `desktop/frontend/scripts/check-frontend-guards.mjs` (pure Go tests `go -C desktop test ./...` need no Node.js). macOS desktop builds also require Xcode/Clang and CGO (`GOTOOLCHAIN=local`); `build/build-core.sh` automatically enables `CGO_ENABLED=1` and `MACOSX_DEPLOYMENT_TARGET=13.0` when building native-arch `displaykvmd` on a macOS host.
+Requires **Go `>= 1.27.5`** (optionally pinned via `DISPLAYKVM_GO_VERSION`; version pins are maintained in `build/version-pins.env` and `desktop/frontend/.nvmrc`). The desktop app is a separate Go module; `-tags production` builds require running `sh desktop/build-frontend.sh` with **Node.js 22 LTS** / npm first (pass `--skip-install` when dependencies are already installed). In addition to generating `desktop/uiassets/dist/`, the script exports runtime licenses to `desktop/uiassets/dist-licenses/frontend-licenses.json` and runs `desktop/frontend/scripts/check-frontend-guards.mjs` (pass `--check-unused` to check unused entries; pure Go tests `go -C desktop test ./...` need no Node.js). macOS desktop builds also require Xcode/Clang and CGO (`GOTOOLCHAIN=local`); `build/build-core.sh` automatically enables `CGO_ENABLED=1` and `MACOSX_DEPLOYMENT_TARGET=13.0` when building native-arch `displaykvmd` on a macOS host.
 
 ```sh
 # 1. Source development: create/check settings, launch daemon, and run CLI
@@ -234,9 +234,9 @@ go run ./cmd/displaykvm config check --file '/absolute/settings.json'
 go run ./cmd/displaykvmd -settings '/absolute/settings.json'
 go run ./cmd/displaykvm status --probe
 
-# 2. Build and package the macOS Apple Silicon desktop candidate
+# 2. Build and package the macOS Apple Silicon desktop candidate (pass --version to inject a temporary Info.plist version)
 sh desktop/build-frontend.sh
-sh desktop/build-macos.sh
+sh desktop/build-macos.sh --version 0.0.1-dev
 sh packaging/package.sh desktop --app desktop/bin/DisplayKvm.app --run-id local-desktop
 
 # 3. Build and package a core candidate (pass native --linux-tools-run-id for Linux targets)
@@ -245,6 +245,7 @@ sh build/build-core.sh --target darwin-arm64 --version 0.0.1-dev --run-id local-
 sh packaging/package.sh core --run-id local-core
 
 # 4. Cross-build and package the Windows desktop candidate (requires matching core & frontend builds)
+sh build/build-core.sh --target windows-amd64 --version 0.0.1-dev --run-id local-win-core
 sh desktop/build-frontend.sh
 sh build/build-windows.sh --target windows-amd64 --version 0.0.1-dev --run-id local-win-gui
 sh packaging/package.sh windows --app build/out/local-win-gui/displaykvm.exe --core-run-id local-win-core --run-id local-win-desktop
@@ -255,10 +256,11 @@ sh build/build-linux-desktop.sh --target linux-amd64 --version 0.0.1-dev --run-i
 sh packaging/package.sh linux-desktop --app build/out/local-linux-gui/stage/displaykvm --run-id local-linux-desktop
 
 # 6. Local CI-equivalent tests and verification gates
+bash build/ci/local-check.sh --full   # or --lint (static checks, cross go vet, and Python gate tests only)
 bash build/ci/unix-go-test.sh --mode macos --race --offline   # or --mode linux
 pwsh -NoProfile -File build/ci/windows-native.ps1 -BuildArch amd64   # or arm64
 (cd desktop/frontend && npm run lint && npm run typecheck && npx vitest run && npm run test:scripts)
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py build/test_windows_ci_guards.py
 ```
 
 See the [Build Guide](build/README.md) and [Packaging Guide](packaging/README.md) (both Chinese) for prerequisites and flags.
@@ -280,7 +282,7 @@ See the [Build Guide](build/README.md) and [Packaging Guide](packaging/README.md
 | **Guides & Safety** | [Windows Candidate Guide](docs/usage/windows-candidate.md) (Chinese) | Windows portable layout, DXVA2/ADL/NVAPI, Mica & verification scope |
 | **Support** | [Troubleshooting](docs/troubleshooting.md) (Chinese) | Log-driven debugging, Undo recovery, native diagnostic export & quick fixes |
 | **Support** | [Compatibility & Evidence](docs/compatibility.md) (Chinese) | Platform matrix, evidence levels & honest hardware verification boundaries |
-| **Development** | [Contracts](docs/contracts.md) · [Build](build/README.md) · [Packaging](packaging/README.md) · [Contributing](CONTRIBUTING.md) (Chinese) | Schemas, source builds, candidate packaging & contribution rules |
+| **Development** | [Contracts](docs/contracts.md) · [Build](build/README.md) · [Packaging](packaging/README.md) · [Releases](docs/releases.md) · [Development](docs/development/README.md) · [Contributing](CONTRIBUTING.md) (Chinese) | Schemas, source builds, candidate packaging, release readiness & contribution rules |
 
 ## Licenses
 

@@ -15,10 +15,10 @@ export const MAX_PATH_LENGTH = 4096;
 
 export const DEFAULT_LOGGING_DRAFT: LoggingDraft = {
   dir: '',
-  level: 'info',
-  maxSizeMB: '20',
+  level: 'warn',
+  maxSizeMB: '10',
   autoClean: true,
-  retentionDays: '14',
+  retentionDays: '7',
 };
 
 export type NormalizedPlatform = 'windows' | 'darwin' | 'linux' | 'unknown';
@@ -139,10 +139,10 @@ export function parseStrictNonNegativeInt(raw: string): number | null {
 export function loggingResponseToDraft(resp: LoggingResponse): LoggingDraft {
   return {
     dir: resp.config?.dir ?? '',
-    level: (resp.config?.level || 'info') as LogLevel,
-    maxSizeMB: String(resp.config?.max_size_mb ?? 20),
+    level: (resp.config?.level || 'warn') as LogLevel,
+    maxSizeMB: String(resp.config?.max_size_mb ?? 10),
     autoClean: Boolean(resp.config?.auto_clean ?? true),
-    retentionDays: String(resp.config?.retention_days ?? 14),
+    retentionDays: String(resp.config?.retention_days ?? 7),
   };
 }
 

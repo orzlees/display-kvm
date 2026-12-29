@@ -59,7 +59,7 @@
 | `Cmd/Ctrl + 2` | **显示器** | 打开自动非强制探测并内存缓存（支持手动重新探测），一键纳管物理显示器；二级 Tab 拆分为 **「输入端口与测试」**（`VCP 0x60` / `lg_input_alt` 预设与免绑目标直测）与 **「画质与音量」**（按屏严格串行读写亮度/对比度/音量/静音）；支持未保存草稿离开防误丢保护。 |
 | `Cmd/Ctrl + 3` | **目标与分组** | 屏组成员多选与目标×显示器映射矩阵（内置常用端口快选，保存时原子创建对应输入方案），支持已保存目标 5 秒安全预览、一键保存热重载与未保存草稿防误丢保护。 |
 | `Cmd/Ctrl + 4` | **自动化** | 四标签统一管理：**事件规则**（瞬时事件与 `usb_present`/`usb_absent`）、**定时任务**（直连 `action` 或 `timer` 事件 + IANA 时区）、**执行记录**时间线与只读**事件模拟器**；空配置待机，保存首条后自动拉起；支持草稿防误丢保护。 |
-| `Cmd/Ctrl + 5` | **快捷键** | 聚焦录制跨平台全局快捷键（录制期间自动暂挂已注册热键防误触），绑定目标主机与范围，实时展示系统状态（生效 / 冲突 / 平台受限 / 已停用）；支持草稿防误丢保护。 |
+| `Cmd/Ctrl + 5` | **快捷键** | 聚焦录制跨平台全局快捷键（录制期间自动暂挂已注册热键防误触，120 秒超时自动恢复），绑定目标主机与范围，实时展示系统状态（生效 / 冲突 / 平台受限 / 已停用）；支持草稿防误丢保护。 |
 | `Cmd/Ctrl + 6` | **诊断中心** | 展示后台健康度与三平台能力栈，按需执行后台或逐屏诊断、折叠查看原始字段，并通过操作系统原生「另存为」对话框一键导出脱敏 JSON 报告。 |
 | `Cmd/Ctrl + 7` / `,` | **设置** | 精炼为五大清晰分区（见下表），后台离线时同样可打开管理配置、日志、历史与自启；内置草稿防误丢保护。 |
 
@@ -225,7 +225,7 @@ displaykvmd -settings '/absolute/path/to/settings.json'
 <details>
 <summary>展开源码开发、三平台桌面构建与打包命令</summary>
 
-要求 **Go `>= 1.27.5`**（可用 `DISPLAYKVM_GO_VERSION` 锁定精确版本）。桌面端为独立 Go 模块；`-tags production` 生产构建需先使用 **Node.js 22 LTS** / npm 运行 `sh desktop/build-frontend.sh`（已安装依赖时可加 `--skip-install`），该脚本除生成 `desktop/uiassets/dist/` 外，还会导出运行时许可清单 `desktop/uiassets/dist-licenses/frontend-licenses.json` 并执行 `desktop/frontend/scripts/check-frontend-guards.mjs` 守卫（纯 Go 单测 `go -C desktop test ./...` 无需 Node.js）。macOS 桌面构建另需 Xcode/Clang 与 CGO（`GOTOOLCHAIN=local`）；`build/build-core.sh` 在 macOS 宿主构建本机架构 `displaykvmd` 时会自动启用 `CGO_ENABLED=1` 与 `MACOSX_DEPLOYMENT_TARGET=13.0`。
+要求 **Go `>= 1.27.5`**（可用 `DISPLAYKVM_GO_VERSION` 锁定精确版本；版本单源维护于 `build/version-pins.env` 与 `desktop/frontend/.nvmrc`）。桌面端为独立 Go 模块；`-tags production` 生产构建需先使用 **Node.js 22 LTS** / npm 运行 `sh desktop/build-frontend.sh`（已安装依赖时可加 `--skip-install`），该脚本除生成 `desktop/uiassets/dist/` 外，还会导出运行时许可清单 `desktop/uiassets/dist-licenses/frontend-licenses.json` 并执行 `desktop/frontend/scripts/check-frontend-guards.mjs` 守卫（可按需加 `--check-unused` 检查未用项；纯 Go 单测 `go -C desktop test ./...` 无需 Node.js）。macOS 桌面构建另需 Xcode/Clang 与 CGO（`GOTOOLCHAIN=local`）；`build/build-core.sh` 在 macOS 宿主构建本机架构 `displaykvmd` 时会自动启用 `CGO_ENABLED=1` 与 `MACOSX_DEPLOYMENT_TARGET=13.0`。
 
 ```sh
 # 1. 源码开发：生成、校验配置并启动后台与 CLI
@@ -234,9 +234,9 @@ go run ./cmd/displaykvm config check --file '/absolute/settings.json'
 go run ./cmd/displaykvmd -settings '/absolute/settings.json'
 go run ./cmd/displaykvm status --probe
 
-# 2. 构建并包装 macOS Apple Silicon 桌面候选
+# 2. 构建并包装 macOS Apple Silicon 桌面候选（可传 --version 注入临时 Info.plist 版本）
 sh desktop/build-frontend.sh
-sh desktop/build-macos.sh
+sh desktop/build-macos.sh --version 0.0.1-dev
 sh packaging/package.sh desktop --app desktop/bin/DisplayKvm.app --run-id local-desktop
 
 # 3. 构建并包装核心候选（Linux 目标另需原生 --linux-tools-run-id）
@@ -245,6 +245,7 @@ sh build/build-core.sh --target darwin-arm64 --version 0.0.1-dev --run-id local-
 sh packaging/package.sh core --run-id local-core
 
 # 4. 交叉构建并包装 Windows 桌面候选（需先完成对应架构核心构建与前端构建）
+sh build/build-core.sh --target windows-amd64 --version 0.0.1-dev --run-id local-win-core
 sh desktop/build-frontend.sh
 sh build/build-windows.sh --target windows-amd64 --version 0.0.1-dev --run-id local-win-gui
 sh packaging/package.sh windows --app build/out/local-win-gui/displaykvm.exe --core-run-id local-win-core --run-id local-win-desktop
@@ -255,10 +256,11 @@ sh build/build-linux-desktop.sh --target linux-amd64 --version 0.0.1-dev --run-i
 sh packaging/package.sh linux-desktop --app build/out/local-linux-gui/stage/displaykvm --run-id local-linux-desktop
 
 # 6. CI 同源本地测试与门禁速查
+bash build/ci/local-check.sh --full   # 或 --lint（仅静态检查、交叉 go vet 与 Python 门禁单测）
 bash build/ci/unix-go-test.sh --mode macos --race --offline   # 或 --mode linux
 pwsh -NoProfile -File build/ci/windows-native.ps1 -BuildArch amd64   # 或 arm64
 (cd desktop/frontend && npm run lint && npm run typecheck && npx vitest run && npm run test:scripts)
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py build/test_windows_ci_guards.py
 ```
 
 详细依赖与构建参数见 [构建说明](build/README.md) 与 [包装说明](packaging/README.md)。
@@ -280,7 +282,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/t
 | **专题与安全** | [Windows 候选程序说明](docs/usage/windows-candidate.md) | Windows 便携包布局、DXVA2/ADL/NVAPI、Mica 与验证边界 |
 | **排障与兼容** | [故障排查手册](docs/troubleshooting.md) | 日志定位、一键撤销恢复、原生诊断导出与常见错误速查 |
 | **排障与兼容** | [兼容与实测证据](docs/compatibility.md) | 平台能力矩阵、证据等级与诚实的未实机验收边界 |
-| **开发与工程** | [配置契约](docs/contracts.md) · [构建说明](build/README.md) · [包装说明](packaging/README.md) · [贡献指南](CONTRIBUTING.md) | 协议/字段契约、源码构建、候选打包与贡献规范 |
+| **开发与工程** | [配置契约](docs/contracts.md) · [构建说明](build/README.md) · [包装说明](packaging/README.md) · [发布准备](docs/releases.md) · [开发说明](docs/development/README.md) · [贡献指南](CONTRIBUTING.md) | 协议/字段契约、源码构建、候选打包、发布准备与贡献规范 |
 
 ## 许可
 
