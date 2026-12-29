@@ -1,8 +1,8 @@
 import { Clock, RefreshCw, ShieldAlert } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import type { BadgeTone } from '../../components/ui';
 import { Badge, Button, Card, CardHeader } from '../../components/ui';
-import { useApp } from '../../context/AppContext';
+import { useI18n } from '../../context/AppContext';
 import type { DisplayID, TargetID, TargetPreviewView } from '../../types/api';
 
 const PREVIEW_HOLD_SECONDS = 5;
@@ -64,6 +64,103 @@ function restoreStatusTone(status: string): BadgeTone {
   }
 }
 
+interface PreviewCountdownBarProps {
+  active: boolean;
+  phase?: string;
+  holdUntil?: string;
+  startedAt?: string;
+  phaseLabel: string;
+}
+
+// 独立倒计时进度条叶组件：独享 200ms 定时器状态，隔离 5Hz 刷新避免驱动整张预览卡重绘。
+const PreviewCountdownBar = memo(function PreviewCountdownBar({
+  active,
+  phase,
+  holdUntil,
+  startedAt,
+  phaseLabel,
+}: PreviewCountdownBarProps) {
+  const { t } = useI18n();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!active) return;
+    const now = Date.now();
+    setNowMs(now);
+    const deadlineMs = resolvePreviewDeadlineMs(holdUntil, startedAt);
+    // 无有效截止时间或已到期时直接跳过/停止 200ms 定时器，避免无效 5Hz 重绘
+    if (deadlineMs === null || now >= deadlineMs) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const tick = Date.now();
+      setNowMs(tick);
+      if (tick >= deadlineMs) {
+        window.clearInterval(timer);
+      }
+    }, 200);
+    return () => window.clearInterval(timer);
+  }, [active, holdUntil, startedAt]);
+
+  let remainingSec = 0;
+  let progressPct = 0;
+
+  if (active) {
+    if (holdUntil) {
+      const holdUntilMs = new Date(holdUntil).getTime();
+      if (!Number.isNaN(holdUntilMs)) {
+        const remMs = Math.max(0, holdUntilMs - nowMs);
+        remainingSec = Math.ceil(remMs / 1000);
+        progressPct = Math.min(
+          100,
+          Math.max(
+            0,
+            ((PREVIEW_HOLD_SECONDS * 1000 - remMs) / (PREVIEW_HOLD_SECONDS * 1000)) * 100,
+          ),
+        );
+      }
+    } else if (startedAt) {
+      const startMs = new Date(startedAt).getTime();
+      if (!Number.isNaN(startMs)) {
+        const elapsed = Math.max(0, nowMs - startMs);
+        const remMs = Math.max(0, PREVIEW_HOLD_SECONDS * 1000 - elapsed);
+        remainingSec = Math.ceil(remMs / 1000);
+        progressPct = Math.min(100, (elapsed / (PREVIEW_HOLD_SECONDS * 1000)) * 100);
+      }
+    }
+  } else if (phase === 'finished') {
+    progressPct = 100;
+  }
+
+  return (
+    <div className="space-y-1.5" data-testid="preview-countdown" role="status" aria-live="polite">
+      <div className="flex items-center justify-between text-[12px]">
+        <span className="text-[var(--text-secondary)]">
+          {phaseLabel || t('targets.ui.preview_running', 'Preview in progress…')}
+        </span>
+        <span
+          className="font-mono font-medium text-[var(--accent)] tabular-nums"
+          aria-hidden="true"
+        >
+          {remainingSec > 0
+            ? t(
+                'targets.ui.preview_remaining',
+                { seconds: remainingSec },
+                `About ${remainingSec}s remaining`,
+              )
+            : t('targets.preview.waiting_restore', 'Awaiting restore confirmation…')}
+        </span>
+      </div>
+      <div className="h-2 w-full rounded-full bg-[var(--bg-control)] overflow-hidden">
+        <div
+          className="h-full bg-[var(--accent)] transition-all duration-200"
+          style={{ width: `${progressPct}%` }}
+        />
+      </div>
+    </div>
+  );
+});
+
 export interface TargetsPreviewCardProps {
   preview: TargetPreviewView;
   displayNames: Map<DisplayID, string>;
@@ -79,61 +176,11 @@ export function TargetsPreviewCard({
   querying,
   onQuery,
 }: TargetsPreviewCardProps) {
-  const { t } = useApp();
+  const { t } = useI18n();
   const status = preview.status;
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!preview.active) return;
-    const now = Date.now();
-    setNowMs(now);
-    const deadlineMs = resolvePreviewDeadlineMs(status?.hold_until, status?.started_at);
-    // 无有效截止时间或已到期时直接跳过/停止 200ms 定时器，避免无效 5Hz 重绘
-    if (deadlineMs === null || now >= deadlineMs) {
-      return;
-    }
-    const timer = window.setInterval(() => {
-      const tick = Date.now();
-      setNowMs(tick);
-      if (tick >= deadlineMs) {
-        window.clearInterval(timer);
-      }
-    }, 200);
-    return () => window.clearInterval(timer);
-  }, [preview.active, status?.hold_until, status?.started_at]);
 
   if (!preview.active && !status && !preview.unknown && !preview.error) {
     return null;
-  }
-
-  let remainingSec = 0;
-  let progressPct = 0;
-
-  if (preview.active && status) {
-    if (status.hold_until) {
-      const holdUntilMs = new Date(status.hold_until).getTime();
-      if (!Number.isNaN(holdUntilMs)) {
-        const remMs = Math.max(0, holdUntilMs - nowMs);
-        remainingSec = Math.ceil(remMs / 1000);
-        progressPct = Math.min(
-          100,
-          Math.max(
-            0,
-            ((PREVIEW_HOLD_SECONDS * 1000 - remMs) / (PREVIEW_HOLD_SECONDS * 1000)) * 100,
-          ),
-        );
-      }
-    } else if (status.started_at) {
-      const startMs = new Date(status.started_at).getTime();
-      if (!Number.isNaN(startMs)) {
-        const elapsed = Math.max(0, nowMs - startMs);
-        const remMs = Math.max(0, PREVIEW_HOLD_SECONDS * 1000 - elapsed);
-        remainingSec = Math.ceil(remMs / 1000);
-        progressPct = Math.min(100, (elapsed / (PREVIEW_HOLD_SECONDS * 1000)) * 100);
-      }
-    }
-  } else if (status?.phase === 'finished') {
-    progressPct = 100;
   }
 
   const stateLabel = preview.unknown
@@ -190,36 +237,13 @@ export function TargetsPreviewCard({
 
       {/* 可视化倒计时进度条 */}
       {(preview.active || status?.phase === 'holding' || status?.phase === 'restoring') && (
-        <div
-          className="space-y-1.5"
-          data-testid="preview-countdown"
-          role="status"
-          aria-live="polite"
-        >
-          <div className="flex items-center justify-between text-[12px]">
-            <span className="text-[var(--text-secondary)]">
-              {phaseLabel || t('targets.ui.preview_running', 'Preview in progress…')}
-            </span>
-            <span
-              className="font-mono font-medium text-[var(--accent)] tabular-nums"
-              aria-hidden="true"
-            >
-              {remainingSec > 0
-                ? t(
-                    'targets.ui.preview_remaining',
-                    { seconds: remainingSec },
-                    `About ${remainingSec}s remaining`,
-                  )
-                : t('targets.preview.waiting_restore', 'Awaiting restore confirmation…')}
-            </span>
-          </div>
-          <div className="h-2 w-full rounded-full bg-[var(--bg-control)] overflow-hidden">
-            <div
-              className="h-full bg-[var(--accent)] transition-all duration-200"
-              style={{ width: `${progressPct}%` }}
-            />
-          </div>
-        </div>
+        <PreviewCountdownBar
+          active={preview.active}
+          phase={status?.phase}
+          holdUntil={status?.hold_until}
+          startedAt={status?.started_at}
+          phaseLabel={phaseLabel}
+        />
       )}
 
       {preview.unknown && (

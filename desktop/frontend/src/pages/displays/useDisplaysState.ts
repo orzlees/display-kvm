@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useApp, useUnsavedDraftGuard } from '../../context/AppContext';
+import {
+  useDaemon,
+  useI18n,
+  useToastActions,
+  useUnsavedDraftGuard,
+} from '../../context/AppContext';
+import { useDaemonReconnect } from '../../hooks/useDaemonReconnect';
 import { useSyncedBaseline } from '../../hooks/useSyncedBaseline';
 import { api } from '../../lib/api';
 import type {
@@ -60,15 +66,15 @@ export function useDisplaysState() {
     daemon,
     loading: appLoading,
     platform,
-    t,
-    toast,
     reconnect,
     startDaemon,
     startingDaemon,
     workbench,
     setWorkbench,
     subscribeResync,
-  } = useApp();
+  } = useDaemon();
+  const { t } = useI18n();
+  const { toast } = useToastActions();
 
   // liveState 始终保存最新服务端快照，作为 useSyncedBaseline 的 remote 输入与实时运行态叠加源；
   // activeConfigBase 同步跟踪当前生效配置骨架，用于在不触发 TDZ 的前提下按未纳管候选集合判脏。
@@ -107,7 +113,6 @@ export function useDisplaysState() {
   const reqSeqRef = useRef(0);
   const mutationEpochRef = useRef(0);
   const offlineEpochRef = useRef(0);
-  const prevConnectedRef = useRef(daemon.connected);
   const prevWbVersionRef = useRef<string | null>(null);
   const initialLoadDoneRef = useRef(false);
 
@@ -119,15 +124,14 @@ export function useDisplaysState() {
   }, []);
 
   // 监听连接态切换：掉线递增 offlineEpochRef 拦截在途在线快照回写；重连时失效 VCP 缓存
-  useEffect(() => {
-    if (prevConnectedRef.current && !daemon.connected) {
+  useDaemonReconnect(daemon.connected, {
+    onDisconnect: () => {
       offlineEpochRef.current += 1;
-    }
-    if (!prevConnectedRef.current && daemon.connected) {
+    },
+    onReconnect: () => {
       clearDisplayVcpCache();
-    }
-    prevConnectedRef.current = daemon.connected;
-  }, [daemon.connected]);
+    },
+  });
 
   const clearBindDrafts = useCallback(() => {
     setCandidateNameDrafts({});
@@ -499,7 +503,7 @@ export function useDisplaysState() {
         syncSelection(next);
       }
       toast({
-        title: t('displays.notice.probed', '已完成全部显示器 DDC 状态探测'),
+        title: t('displays.notice.probed', 'Finished probing DDC status for all displays'),
         tone: 'success',
         duration: 2400,
       });
@@ -525,7 +529,7 @@ export function useDisplaysState() {
         title: t(
           'devices.notice.scanned',
           { count: next.candidates.length },
-          `扫描到 ${next.candidates.length} 台物理显示器`,
+          `This scan read ${next.candidates.length} candidates. No switch was sent and no device was bound automatically.`,
         ),
         tone: 'info',
         duration: 2400,
@@ -597,7 +601,7 @@ export function useDisplaysState() {
             title: t(
               'displays.notice.quick_bound',
               { name: customName },
-              `已纳管显示器「${customName}」`,
+              `Display "${customName}" bound`,
             ),
             tone: 'success',
             duration: 2600,
@@ -651,7 +655,7 @@ export function useDisplaysState() {
           title: t(
             'displays.notice.quick_bound',
             { name: finalName },
-            `已纳管显示器「${finalName}」`,
+            `Display "${finalName}" bound`,
           ),
           tone: 'success',
           duration: 2600,
@@ -814,7 +818,7 @@ export function useDisplaysState() {
       applyLocalMutationState(next);
       markFormSaved();
       toast({
-        title: t('displays.notice.scheme_saved', '输入端口已保存并生效'),
+        title: t('displays.notice.scheme_saved', 'Input port saved and active'),
         tone: 'success',
         duration: 2400,
       });
@@ -877,7 +881,7 @@ export function useDisplaysState() {
         const resp = await api.testDisplayInput(displayId, payload);
         const feedback = normalizeTestInputFeedback(
           { ...resp, display_id: resp.display_id || displayId },
-          t('displays.test_done', '输入测试已完成'),
+          t('displays.test_done', 'Input test completed'),
         );
         if (feedback.state === 'confirmed') {
           syncWorkbenchSilently();
@@ -937,7 +941,7 @@ export function useDisplaysState() {
       applyLocalMutationState(next);
       setDeletingScheme(null);
       toast({
-        title: t('displays.notice.scheme_deleted', '输入端口方案已删除'),
+        title: t('displays.notice.scheme_deleted', 'Input port scheme deleted'),
         tone: 'success',
         duration: 2400,
       });

@@ -10,7 +10,7 @@ import {
   RemoteUpdateBanner,
   SegmentedControl,
 } from '../components/ui';
-import { useApp } from '../context/AppContext';
+import { useDaemon, useI18n, useNavigation } from '../context/AppContext';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { ApiError, api } from '../lib/api';
 import type { AutomationRecord, RulesStateResponse, SchedulesStateResponse } from '../types/api';
@@ -46,11 +46,10 @@ export function AutomationPage() {
     startDaemon,
     startingDaemon,
     reconnect,
-    requestGuardedAction,
     subscribeResync,
-    navigate,
-    t,
-  } = useApp();
+  } = useDaemon();
+  const { requestGuardedAction, navigate } = useNavigation();
+  const { t } = useI18n();
 
   const [activeTab, setActiveTab] = useState<AutomationTabId>('rules');
   const [initialLoading, setInitialLoading] = useState(true);

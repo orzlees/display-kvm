@@ -277,19 +277,4 @@ export function normalizeRuntimeResponse(resp: unknown, t: TranslateFn): Runtime
   return obj as RuntimeSettingsResponse;
 }
 
-export function isImeComposingKeyEvent(ev: {
-  nativeEvent?: { isComposing?: boolean };
-  keyCode?: number;
-}): boolean {
-  return Boolean(ev.nativeEvent?.isComposing) || ev.keyCode === 229;
-}
-
-export function stopImeComposingKeyEvent(ev: {
-  stopPropagation: () => void;
-  nativeEvent?: { isComposing?: boolean; stopPropagation?: () => void };
-  keyCode?: number;
-}): void {
-  if (!isImeComposingKeyEvent(ev)) return;
-  ev.stopPropagation();
-  ev.nativeEvent?.stopPropagation?.();
-}
+export { isImeComposingKeyEvent, stopImeComposingKeyEvent } from '../../lib/keyboard';

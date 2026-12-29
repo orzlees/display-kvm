@@ -249,7 +249,7 @@ describe('DisplaysPage', () => {
     // 挂载自动触发非强制探测，显示 DDC 正常 + 当前输入口
     await waitFor(() => {
       expect(probeBodies).toEqual([{ force: false }]);
-      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC 正常');
+      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC Ready');
       expect(screen.getByTestId('display-current-input').textContent).toContain(
         'DisplayPort 1 (15)',
       );
@@ -258,18 +258,18 @@ describe('DisplaysPage', () => {
     // 切换至 DDC 读回不可用的歧义显示器，验证显式状态、原因与歧义告警
     fireEvent.click(screen.getByText('Dual Identical Monitor'));
     await waitFor(() => {
-      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC 读回不可用');
+      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC Readback Unavailable');
       expect(screen.getByTestId('display-ddc-message').textContent).toContain(
         'HDMI hub does not support DDC/CI readback',
       );
       expect(screen.getByTestId('display-current-input').textContent).toContain(
-        '无法读回（仍可尝试切换）',
+        'Current Input: Unreadable (switching may still work)',
       );
       expect(screen.getByText(/Multiple identical monitors matched/)).toBeTruthy();
     });
 
     // 点击「重新探测」强制探测（force: true）
-    const reprobeBtns = screen.getAllByRole('button', { name: '重新探测' });
+    const reprobeBtns = screen.getAllByRole('button', { name: 'Re-probe' });
     fireEvent.click(reprobeBtns[0]);
     await waitFor(() => {
       expect(probeBodies).toEqual([{ force: false }, { force: true }]);
@@ -357,9 +357,9 @@ describe('DisplaysPage', () => {
     const bindPanel = screen.getByTestId('candidate-bind-panel');
     expect(within(bindPanel).queryAllByRole('checkbox')).toHaveLength(0);
 
-    const nameInput = within(bindPanel).getByLabelText('显示器名称') as HTMLInputElement;
+    const nameInput = within(bindPanel).getByLabelText('Display name') as HTMLInputElement;
     fireEvent.change(nameInput, { target: { value: 'Side LG 5K' } });
-    fireEvent.click(within(bindPanel).getByRole('button', { name: '一键纳管' }));
+    fireEvent.click(within(bindPanel).getByRole('button', { name: 'One-Click Bind' }));
 
     await waitFor(() => {
       expect(quickBindBodies).toEqual([
@@ -445,11 +445,15 @@ describe('DisplaysPage', () => {
     // 确认页内零勾选框、无必被后端拒绝的自定义 VCP 特性码输入框，且存在温和单行切回提示
     expect(screen.queryAllByRole('checkbox')).toHaveLength(0);
     expect(screen.queryByLabelText('VCP 特性码')).toBeNull();
-    expect(screen.getByText('切走画面后请使用显示器实体按键切回')).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Use your monitor's physical buttons to switch back if the screen switches away.",
+      ),
+    ).toBeTruthy();
 
     // 1. 已保存端口一键「测试切换」
     const savedRow = document.querySelector('[data-scheme-row="in-1"]') as HTMLElement;
-    fireEvent.click(within(savedRow).getByRole('button', { name: '测试切换' }));
+    fireEvent.click(within(savedRow).getByRole('button', { name: 'Test Switch' }));
     await waitFor(() => {
       expect(testBodies[0]).toEqual({ scheme_id: 'in-1' });
       const resultEl = screen.getByTestId('test-input-result');
@@ -460,15 +464,13 @@ describe('DisplaysPage', () => {
 
     // 2. 标准 DDC/CI 模式下默认占位符 15，选 HDMI 2 (18) 后提交固定 vcp_code: 96 (0x60)
     const addForm = screen.getByTestId('add-port-form');
-    const valueInput = within(addForm).getByLabelText(
-      '输入值（十进制或 0x 十六进制）',
-    ) as HTMLInputElement;
+    const valueInput = within(addForm).getByLabelText('Input Value') as HTMLInputElement;
     expect(valueInput.placeholder).toBe('15');
     expect(valueInput.value).toBe('15');
     expect(within(addForm).getByTestId('protocol-guidance').textContent).toContain('VCP 0x60');
 
     // 3. 切换至 LG 专用协议：自动换算 15 -> 208、占位符变为 208、展示 LG 预设（144/145/208/209/210）与平台/能力温和提示
-    fireEvent.click(within(addForm).getByRole('radio', { name: 'LG 专用协议' }));
+    fireEvent.click(within(addForm).getByRole('radio', { name: 'LG alternative input protocol' }));
     expect(valueInput.value).toBe('208');
     expect(valueInput.placeholder).toBe('208');
     expect(within(addForm).queryByLabelText('VCP 特性码')).toBeNull();
@@ -485,7 +487,7 @@ describe('DisplaysPage', () => {
     expect(within(presetsList).getByRole('button', { name: 'USB-C / DP 3 (210)' })).toBeTruthy();
 
     // 4. 在 LG 协议下直接点「测试此输入」与「添加并保存」，均发送 protocol: 'lg_input_alt', vcp_code: 0, value: 208
-    fireEvent.click(within(addForm).getByRole('button', { name: '测试此输入' }));
+    fireEvent.click(within(addForm).getByRole('button', { name: 'Test Input' }));
     await waitFor(() => {
       expect(testBodies[1]).toEqual({
         protocol: 'lg_input_alt',
@@ -494,7 +496,7 @@ describe('DisplaysPage', () => {
       });
     });
 
-    fireEvent.click(within(addForm).getByRole('button', { name: '添加并保存' }));
+    fireEvent.click(within(addForm).getByRole('button', { name: 'Add & Save' }));
     await waitFor(() => {
       expect(upsertBodies[0]).toEqual({
         protocol: 'lg_input_alt',
@@ -506,7 +508,7 @@ describe('DisplaysPage', () => {
 
     // 5. 再选 LG HDMI 1 (144) 保存并校验已保存列表可读化展示（LG 专用 · HDMI 1 (144)）
     fireEvent.click(within(presetsList).getByRole('button', { name: 'HDMI 1 (144)' }));
-    fireEvent.click(within(addForm).getByRole('button', { name: '添加并保存' }));
+    fireEvent.click(within(addForm).getByRole('button', { name: 'Add & Save' }));
     await waitFor(() => {
       expect(upsertBodies[1]).toEqual({
         name: 'HDMI 1',
@@ -519,10 +521,10 @@ describe('DisplaysPage', () => {
     });
 
     // 6. 切回标准 DDC/CI：144 自动换算为 17，占位符恢复 15，提交固定 vcp_code: 96
-    fireEvent.click(within(addForm).getByRole('radio', { name: '标准 DDC/CI' }));
+    fireEvent.click(within(addForm).getByRole('radio', { name: 'Standard DDC/CI' }));
     expect(valueInput.value).toBe('17');
     expect(valueInput.placeholder).toBe('15');
-    fireEvent.click(within(addForm).getByRole('button', { name: '添加并保存' }));
+    fireEvent.click(within(addForm).getByRole('button', { name: 'Add & Save' }));
     await waitFor(() => {
       expect(upsertBodies[2]).toEqual({
         protocol: 'vcp',
@@ -586,7 +588,7 @@ describe('DisplaysPage', () => {
 
     const addForm = screen.getByTestId('add-port-form');
     fireEvent.click(within(addForm).getByRole('button', { name: 'HDMI 1 (17)' }));
-    fireEvent.click(within(addForm).getByRole('button', { name: '测试此输入' }));
+    fireEvent.click(within(addForm).getByRole('button', { name: 'Test Input' }));
 
     await waitFor(() => {
       const feedback = screen.getByTestId('test-input-result');
@@ -597,7 +599,7 @@ describe('DisplaysPage', () => {
     });
 
     // 第二次测试返回 DDC failure 详情
-    fireEvent.click(within(addForm).getByRole('button', { name: '测试此输入' }));
+    fireEvent.click(within(addForm).getByRole('button', { name: 'Test Input' }));
     await waitFor(() => {
       const feedback = screen.getByTestId('test-input-result');
       expect(feedback.textContent).toContain('输入切换测试失败');
@@ -696,7 +698,7 @@ describe('DisplaysPage', () => {
     expect(vcpGetCodes).toHaveLength(0);
 
     // 切换至 Tab 2「画质与音量」，触发严格串行逐项读取（0x10 -> 0x12 -> 0x62 -> 0x8D）
-    fireEvent.click(screen.getByRole('radio', { name: '画质与音量' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Picture & Volume' }));
     await waitFor(() => {
       expect(screen.getByLabelText('Brightness')).toBeTruthy();
     });
@@ -732,18 +734,18 @@ describe('DisplaysPage', () => {
     });
 
     // 切回 Tab 1 再切回 Tab 2：命中客户端缓存，不重复发起 GET /vcp
-    fireEvent.click(screen.getByRole('radio', { name: '输入端口与测试' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Input Ports & Test' }));
     await waitFor(() => {
       expect(screen.getByTestId('display-ports-tab')).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole('radio', { name: '画质与音量' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Picture & Volume' }));
     await waitFor(() => {
       expect(screen.getByLabelText('Brightness')).toBeTruthy();
     });
     expect(vcpGetCodes).toHaveLength(4);
 
     // 点击「重新读取」强制重新串行读取
-    fireEvent.click(screen.getByRole('button', { name: '重新读取' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Re-read' }));
     await waitFor(() => {
       expect(vcpGetCodes).toHaveLength(8);
     });
@@ -800,7 +802,7 @@ describe('DisplaysPage', () => {
       expect(displaysGetCount).toBe(1);
       expect(probeBodies).toEqual([{ force: false }]);
       const reprobeBtn = screen.getAllByRole('button', {
-        name: '重新探测',
+        name: 'Re-probe',
       })[0] as HTMLButtonElement;
       expect(reprobeBtn.getAttribute('aria-busy')).toBe('true');
       expect(reprobeBtn.disabled).toBe(true);
@@ -812,9 +814,9 @@ describe('DisplaysPage', () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC 正常');
+      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC Ready');
       const reprobeBtn = screen.getAllByRole('button', {
-        name: '重新探测',
+        name: 'Re-probe',
       })[0] as HTMLButtonElement;
       expect(reprobeBtn.getAttribute('aria-busy')).toBeNull();
       expect(reprobeBtn.disabled).toBe(false);
@@ -969,7 +971,7 @@ describe('DisplaysPage', () => {
     fireEvent.click(within(screen.getByTestId('unbound-candidates-card')).getByText('New Monitor'));
     const bindPanel = screen.getByTestId('candidate-bind-panel');
     const idInput = within(bindPanel).getByLabelText('Display ID (optional)') as HTMLInputElement;
-    const nameInput = within(bindPanel).getByLabelText('显示器名称') as HTMLInputElement;
+    const nameInput = within(bindPanel).getByLabelText('Display name') as HTMLInputElement;
     fireEvent.change(idInput, { target: { value: 'disp-a' } });
     fireEvent.submit(bindPanel.querySelector('form') as HTMLFormElement);
     await waitFor(() => {
@@ -1053,7 +1055,7 @@ describe('DisplaysPage', () => {
       expect(scanBtn.disabled).toBe(true);
     });
     const quickBindBtns = screen.getAllByRole('button', {
-      name: '一键纳管',
+      name: 'One-Click Bind',
     }) as HTMLButtonElement[];
     for (const btn of quickBindBtns) {
       expect(btn.disabled).toBe(true);
@@ -1114,11 +1116,11 @@ describe('DisplaysPage', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC 正常');
+      expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC Ready');
     });
 
     // 进入脏态（输入港口备注名）
-    const portNameInput = screen.getByLabelText('端口备注名称（可选）') as HTMLInputElement;
+    const portNameInput = screen.getByLabelText('Port / Input Label') as HTMLInputElement;
     fireEvent.change(portNameInput, { target: { value: 'My Draft Port' } });
 
     // 1. 远端仅更新运行态易变字段（ddc_status: 'error'）-> 不弹 RemoteUpdateBanner 且即时刷新 DDC 徽标为 danger
@@ -1165,7 +1167,7 @@ describe('DisplaysPage', () => {
     fireEvent.click(screen.getByTestId('draft-guard-cancel'));
 
     // 触发 resync：在页面中通过点击重新探测更新 liveState（只变运行态）
-    fireEvent.click(screen.getAllByRole('button', { name: '重新探测' })[0]);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Re-probe' })[0]);
     await waitFor(() => {
       expect(screen.getByTestId('display-ddc-badge').textContent).toBe('DDC Error');
     });
@@ -1181,7 +1183,7 @@ describe('DisplaysPage', () => {
         { id: 'in-remote', protocol: 'vcp', vcp_code: 0x60, value: 18 },
       ],
     };
-    fireEvent.click(screen.getAllByRole('button', { name: '重新探测' })[0]);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Re-probe' })[0]);
     await waitFor(() => {
       expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
     });
@@ -1293,7 +1295,7 @@ describe('DisplaysPage', () => {
 
     // 3. 在途 test-input 切屏隔离：在 disp-main 发起测试后切到 disp-ambig，响应不串屏
     const savedRow = document.querySelector('[data-scheme-row="in-1"]') as HTMLElement;
-    fireEvent.click(within(savedRow).getByRole('button', { name: '测试切换' }));
+    fireEvent.click(within(savedRow).getByRole('button', { name: 'Test Switch' }));
     await waitFor(() => {
       expect(resolveSlowTest).not.toBeNull();
     });
@@ -1313,7 +1315,7 @@ describe('DisplaysPage', () => {
     const prevGets = getDisplaysCount;
     const addForm = screen.getByTestId('add-port-form');
     const saveBtn = within(addForm).getByRole('button', {
-      name: '添加并保存',
+      name: 'Add & Save',
     }) as HTMLButtonElement;
     await waitFor(() => {
       expect(saveBtn.disabled).toBe(false);
@@ -1372,23 +1374,23 @@ describe('DisplaysPage', () => {
     });
 
     // 先读一次 VCP 建立缓存
-    fireEvent.click(screen.getByRole('radio', { name: '画质与音量' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Picture & Volume' }));
     await waitFor(() => {
       expect(vcpGetCalls).toBe(4);
     });
 
     // 重新探测应触发 clearDisplayVcpCache() 与 workbench 刷新
-    fireEvent.click(screen.getAllByRole('button', { name: '重新探测' })[0]);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Re-probe' })[0]);
     await waitFor(() => {
       expect(resolveWb).not.toBeNull();
     });
 
     // 重新探测清空 VCP 缓存后，在线状态下切回 Tab 1 再切回 Tab 2 会重新串行读取
-    fireEvent.click(screen.getByRole('radio', { name: '输入端口与测试' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Input Ports & Test' }));
     await waitFor(() => {
       expect(screen.getByTestId('display-ports-tab')).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole('radio', { name: '画质与音量' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Picture & Volume' }));
     await waitFor(() => {
       expect(vcpGetCalls).toBe(8);
     });
@@ -1482,7 +1484,7 @@ describe('DisplaysPage', () => {
     fireEvent.click(screen.getByTestId('toggle-batch-onboard'));
     const batchPanel = screen.getByTestId('batch-onboard-panel');
     const batchNameInput = within(batchPanel).getByLabelText(
-      '显示器名称 b-new',
+      'Display name b-new',
     ) as HTMLInputElement;
     const batchIdInput = within(batchPanel).getByLabelText('Display ID b-new') as HTMLInputElement;
     expect(batchNameInput.value).toBe('New Monitor');
@@ -1515,7 +1517,7 @@ describe('DisplaysPage', () => {
     const emptyCandCard = document.querySelector(
       '[data-candidate-item="b-empty-name"]',
     ) as HTMLElement;
-    fireEvent.click(within(emptyCandCard).getByRole('button', { name: '一键纳管' }));
+    fireEvent.click(within(emptyCandCard).getByRole('button', { name: 'One-Click Bind' }));
     await waitFor(() => {
       expect(quickBindBodies).toEqual([
         { backend_id: 'b-empty-name', name: 'b-empty-name', generation: 'gen-11' },
@@ -1633,7 +1635,7 @@ describe('DisplaysPage', () => {
     // ② 候选草稿脏态遇后台升代弹出横幅，点 Keep draft 后携带新 generation 一次成功且自定义名称/ID 未丢
     fireEvent.click(screen.getByText('Fresh Monitor'));
     const bindPanel = screen.getByTestId('candidate-bind-panel');
-    const nameInput = within(bindPanel).getByLabelText('显示器名称') as HTMLInputElement;
+    const nameInput = within(bindPanel).getByLabelText('Display name') as HTMLInputElement;
     const idInput = within(bindPanel).getByLabelText('Display ID (optional)') as HTMLInputElement;
     fireEvent.change(nameInput, { target: { value: 'Custom Desk Screen' } });
     fireEvent.change(idInput, { target: { value: 'disp-custom' } });
@@ -1665,7 +1667,7 @@ describe('DisplaysPage', () => {
     expect(nameInput.value).toBe('Custom Desk Screen');
     expect(idInput.value).toBe('disp-custom');
 
-    fireEvent.click(within(bindPanel).getByRole('button', { name: '一键纳管' }));
+    fireEvent.click(within(bindPanel).getByRole('button', { name: 'One-Click Bind' }));
     await waitFor(() => {
       expect(bindBatchBodies).toEqual([
         {
@@ -1797,7 +1799,7 @@ describe('DisplaysPage', () => {
 
       fireEvent.click(screen.getByText('Pending LG'));
       const bindPanel = await screen.findByTestId('candidate-bind-panel');
-      fireEvent.change(within(bindPanel).getByLabelText('显示器名称'), {
+      fireEvent.change(within(bindPanel).getByLabelText('Display name'), {
         target: { value: 'Renamed Pending LG' },
       });
 
@@ -1844,7 +1846,7 @@ describe('DisplaysPage', () => {
         expect(screen.getByTestId('display-detail-header')).toBeTruthy();
         expect(screen.getByRole('heading', { level: 2, name: 'Dell U2723QE' })).toBeTruthy();
       });
-      expect(screen.queryByText('尚未配置显示器')).toBeNull();
+      expect(screen.queryByText('No displays configured')).toBeNull();
 
       // 切页无幽灵脏态
       fireEvent.click(screen.getByTestId('probe-nav-workbench'));
@@ -1935,7 +1937,7 @@ describe('DisplaysPage', () => {
     // 选中未纳管候选并修改名称使页面进入脏态
     fireEvent.click(screen.getByText('Pending LG'));
     const bindPanel = await screen.findByTestId('candidate-bind-panel');
-    const nameInput = within(bindPanel).getByLabelText('显示器名称') as HTMLInputElement;
+    const nameInput = within(bindPanel).getByLabelText('Display name') as HTMLInputElement;
     fireEvent.change(nameInput, { target: { value: 'Draft LG' } });
 
     // 断线再重连（initialLoadDoneRef 被置为 false），重连首拉返回 503 -> 真实呈现 displays-stale-banner
@@ -1953,7 +1955,7 @@ describe('DisplaysPage', () => {
       expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
     });
     const persistedPanel = screen.getByTestId('candidate-bind-panel');
-    expect((within(persistedPanel).getByLabelText('显示器名称') as HTMLInputElement).value).toBe(
+    expect((within(persistedPanel).getByLabelText('Display name') as HTMLInputElement).value).toBe(
       'Draft LG',
     );
   });
@@ -1990,5 +1992,39 @@ describe('DisplaysPage', () => {
     expect(getDisplayCandidatePlans(state.displays[0], state, ctx)).toEqual(
       getDisplayCandidatePlans(state.displays[0], state),
     );
+  });
+
+  it('binds aria-invalid and aria-describedby on #port-value-input when port validation fails', async () => {
+    const serverState = makeDisplaysState();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/displays') return jsonResponse(serverState);
+      if (url === '/api/v1/displays/probe-all') return jsonResponse(serverState);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="displays">
+        <DisplaysPage />
+      </AppProvider>,
+    );
+
+    const addForm = await screen.findByTestId('add-port-form');
+    const valueInput = within(addForm).getByLabelText('Input Value') as HTMLInputElement;
+    expect(valueInput.getAttribute('aria-invalid')).toBe('false');
+    expect(valueInput.getAttribute('aria-describedby')).toBeNull();
+
+    fireEvent.change(valueInput, { target: { value: '999999' } });
+    fireEvent.click(within(addForm).getByRole('button', { name: 'Add & Save' }));
+
+    await waitFor(() => {
+      expect(valueInput.getAttribute('aria-invalid')).toBe('true');
+      expect(valueInput.getAttribute('aria-describedby')).toBe('port-value-error');
+    });
+    const errorEl = document.getElementById('port-value-error');
+    expect(errorEl).toBeTruthy();
+    expect(errorEl?.getAttribute('role')).toBe('alert');
+    expect(errorEl?.textContent).toContain('65535');
   });
 });

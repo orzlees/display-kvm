@@ -244,10 +244,10 @@ describe('WorkbenchPage', () => {
       expect(screen.getByTestId('workbench-onboarding')).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: '前往绑定显示器' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Go to Displays' }));
     expect(screen.getByTestId('active-page').textContent).toBe('displays');
 
-    fireEvent.click(screen.getByRole('button', { name: '前往配置电脑目标' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Go to Targets' }));
     expect(screen.getByTestId('active-page').textContent).toBe('targets');
 
     expect(vcpUrls).toHaveLength(0);
@@ -720,7 +720,7 @@ describe('WorkbenchPage', () => {
 
     fireEvent.change(briSlider, { target: { value: '80' } });
     getPhase = 'hang';
-    fireEvent.click(screen.getByRole('button', { name: '重新读取' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Re-read' }));
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 220));
     });
@@ -741,7 +741,7 @@ describe('WorkbenchPage', () => {
       expect(document.querySelectorAll('input[type="range"]').length).toBe(3);
     });
     expect(document.querySelectorAll<HTMLInputElement>('input[type="range"]')[0].value).toBe('50');
-    expect((screen.getByRole('button', { name: '重新读取' }) as HTMLButtonElement).disabled).toBe(
+    expect((screen.getByRole('button', { name: 'Re-read' }) as HTMLButtonElement).disabled).toBe(
       false,
     );
 

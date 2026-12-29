@@ -56,7 +56,7 @@ export function DaemonOfflineCard({
             {daemon.message ||
               t(
                 'workbench.offline_desc',
-                '点击下方按钮直接启动 displaykvmd 后台服务，即可读取显示器状态并一键切屏。',
+                'Start displaykvmd in one click to read display status and switch inputs.',
               )}
           </p>
           {daemon.diagnostic?.detail && (
@@ -99,7 +99,7 @@ export function DaemonOfflineCard({
           icon={<Play className="h-3.5 w-3.5" />}
           onClick={onStartDaemon}
         >
-          {t('workbench.start_daemon', '一键启动后台服务')}
+          {t('workbench.start_daemon', 'Start Background Service')}
         </Button>
         <Button
           variant="secondary"
@@ -124,7 +124,7 @@ export function DaemonOfflineCard({
       >
         <summary className="cursor-pointer select-none text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5">
           <Terminal className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
-          <span>{t('workbench.manual_start_advanced', '手动命令行启动（高级）')}</span>
+          <span>{t('workbench.manual_start_advanced', 'Manual terminal command (Advanced)')}</span>
         </summary>
         <div className="mt-3 space-y-2">
           <div className="flex items-center justify-between gap-2">

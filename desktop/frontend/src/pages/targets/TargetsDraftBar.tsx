@@ -22,7 +22,10 @@ export function TargetsDraftBar({ saveError, saving, onDiscard, onSave, t }: Tar
         />
         <div className="min-w-0">
           <div className="text-[13px] font-medium text-[var(--text-primary)]">
-            {t('targets.ui.unsaved_bar', '有未保存的更改，点击「保存生效」即可立即更新工作台。')}
+            {t(
+              'targets.ui.unsaved_bar',
+              'You have unsaved changes. Click Save & Apply to update Workbench.',
+            )}
           </div>
           {saveError && (
             <div
@@ -44,7 +47,7 @@ export function TargetsDraftBar({ saveError, saving, onDiscard, onSave, t }: Tar
           icon={<RotateCcw className="h-3.5 w-3.5" />}
           onClick={onDiscard}
         >
-          {t('targets.ui.discard', '放弃更改')}
+          {t('targets.ui.discard', 'Discard')}
         </Button>
         <Button
           variant="primary"
@@ -53,7 +56,7 @@ export function TargetsDraftBar({ saveError, saving, onDiscard, onSave, t }: Tar
           icon={<Save className="h-3.5 w-3.5" />}
           onClick={onSave}
         >
-          {t('targets.ui.save_apply', '保存生效')}
+          {t('targets.ui.save_apply', 'Save & Apply')}
         </Button>
       </div>
     </div>

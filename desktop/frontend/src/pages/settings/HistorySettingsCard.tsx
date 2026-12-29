@@ -257,7 +257,7 @@ export const HistorySettingsCard = memo(function HistorySettingsCard({
                     </div>
                     <p
                       title={item.summary || formatHistorySource(item.source, t)}
-                      className="text-[12.5px] text-[var(--text-primary)] truncate"
+                      className="text-[12.5px] text-[var(--text-primary)] line-clamp-2 break-words"
                     >
                       {item.summary || formatHistorySource(item.source, t)}
                     </p>

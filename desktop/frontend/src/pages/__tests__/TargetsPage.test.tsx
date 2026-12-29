@@ -9,6 +9,7 @@ import type {
   TargetsStateResponse,
   WorkbenchResponse,
 } from '../../types/api';
+import { TargetsPreviewCard } from '../core/TargetsPreviewCard';
 import { TargetsPage } from '../TargetsPage';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -165,6 +166,14 @@ function TargetsTestHarness() {
   );
 }
 
+function TargetsPreviewParentProbe({
+  onRender,
+  ...props
+}: Parameters<typeof TargetsPreviewCard>[0] & { onRender: () => void }) {
+  onRender();
+  return <TargetsPreviewCard {...props} />;
+}
+
 describe('TargetsPage', () => {
   const originalFetch = globalThis.fetch;
 
@@ -232,10 +241,10 @@ describe('TargetsPage', () => {
     expect(screen.queryAllByRole('checkbox')).toHaveLength(0);
 
     const quickAdd = screen.getByTestId('quick-add-target');
-    fireEvent.change(within(quickAdd).getByLabelText('新电脑名称'), {
+    fireEvent.change(within(quickAdd).getByLabelText('New computer name'), {
       target: { value: 'Windows PC' },
     });
-    fireEvent.click(within(quickAdd).getByRole('button', { name: '添加电脑目标' }));
+    fireEvent.click(within(quickAdd).getByRole('button', { name: 'Add Target' }));
 
     await waitFor(() => {
       expect(screen.getByTestId('draft-save-bar')).toBeTruthy();
@@ -255,7 +264,7 @@ describe('TargetsPage', () => {
     expect(rightPill.getAttribute('aria-pressed')).toBe('true');
 
     const draftBar = screen.getByTestId('draft-save-bar');
-    fireEvent.click(within(draftBar).getByRole('button', { name: '保存生效' }));
+    fireEvent.click(within(draftBar).getByRole('button', { name: 'Save & Apply' }));
 
     await waitFor(() => {
       expect(savePayloads).toHaveLength(1);
@@ -326,7 +335,7 @@ describe('TargetsPage', () => {
     });
 
     fireEvent.click(
-      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '放弃更改' }),
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: 'Discard' }),
     );
     await waitFor(() => {
       expect(screen.queryByTestId('draft-save-bar')).toBeNull();
@@ -472,10 +481,10 @@ describe('TargetsPage', () => {
     expect(targetsGetCount).toBe(1);
 
     const quickAdd = screen.getByTestId('quick-add-target');
-    fireEvent.change(within(quickAdd).getByLabelText('新电脑名称'), {
+    fireEvent.change(within(quickAdd).getByLabelText('New computer name'), {
       target: { value: 'Linux Workstation' },
     });
-    fireEvent.click(within(quickAdd).getByRole('button', { name: '添加电脑目标' }));
+    fireEvent.click(within(quickAdd).getByRole('button', { name: 'Add Target' }));
 
     await waitFor(() => {
       expect(screen.getByTestId('draft-save-bar')).toBeTruthy();
@@ -793,7 +802,7 @@ describe('TargetsPage', () => {
     const grpCard = document.querySelector('[data-group-card="grp-1"]') as HTMLElement;
     fireEvent.click(within(grpCard).getByRole('button', { name: 'Left Monitor' }));
     fireEvent.click(
-      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: 'Save & Apply' }),
     );
 
     await waitFor(() => {
@@ -806,7 +815,7 @@ describe('TargetsPage', () => {
     // 3. 重新加回 Left Monitor 并通过保存：提交体不得包含悬空 disp-ghost 或 scheme-ghost
     fireEvent.click(within(grpCard).getByRole('button', { name: /Left Monitor/ }));
     fireEvent.click(
-      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: 'Save & Apply' }),
     );
 
     await waitFor(() => {
@@ -996,7 +1005,7 @@ describe('TargetsPage', () => {
       target: { value: 'MacBook Saved' },
     });
     fireEvent.click(
-      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: 'Save & Apply' }),
     );
 
     await waitFor(() => {
@@ -1086,7 +1095,7 @@ describe('TargetsPage', () => {
     const nameInput = screen.getByLabelText('Target Name tgt-1') as HTMLInputElement;
     fireEvent.change(nameInput, { target: { value: 'My Conflict Draft' } });
     fireEvent.click(
-      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: 'Save & Apply' }),
     );
 
     await waitFor(() => {
@@ -1232,7 +1241,7 @@ describe('TargetsPage', () => {
 
     // ① 未点 Keep draft 直接保存：必须携带原基线 gen-20 被 409 拦截
     fireEvent.click(
-      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: 'Save & Apply' }),
     );
     await waitFor(() => {
       expect(saveGenerations).toEqual(['gen-20']);
@@ -1246,7 +1255,7 @@ describe('TargetsPage', () => {
       }),
     );
     fireEvent.click(
-      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: 'Save & Apply' }),
     );
     await waitFor(() => {
       expect(saveGenerations).toEqual(['gen-20', 'gen-21']);
@@ -1444,7 +1453,7 @@ describe('TargetsPage', () => {
     serverState = makeTargetsState({ generation: 'gen-21' });
 
     fireEvent.click(
-      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: 'Save & Apply' }),
     );
 
     await waitFor(() => {
@@ -1464,11 +1473,182 @@ describe('TargetsPage', () => {
     expect(nameInput.value).toBe('MacBook Gen Recovery');
 
     fireEvent.click(
-      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: '保存生效' }),
+      within(screen.getByTestId('draft-save-bar')).getByRole('button', { name: 'Save & Apply' }),
     );
     await waitFor(() => {
       expect(saveGenerations).toEqual(['gen-20', 'gen-21']);
       expect(screen.queryByTestId('draft-save-bar')).toBeNull();
     });
+  });
+
+  it('blocks IME composing Enter in TargetsMatrixCard and GroupsCard while allowing normal Enter', async () => {
+    const serverState = makeTargetsState({
+      targets: [],
+      groups: [],
+    });
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/targets') return jsonResponse(serverState);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="targets">
+        <TargetsPage />
+      </AppProvider>,
+    );
+
+    const targetInput = (await screen.findByLabelText('New computer name')) as HTMLInputElement;
+    const groupInput = screen.getByLabelText('New group name') as HTMLInputElement;
+
+    // 1. IME 组合态（isComposing: true 或 keyCode: 229）按 Enter 严禁误提交
+    fireEvent.change(targetInput, { target: { value: '中文电脑' } });
+    const composingTargetEv = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    fireEvent(targetInput, composingTargetEv);
+    fireEvent.keyDown(targetInput, { key: 'Enter', keyCode: 229 });
+    expect(targetInput.value).toBe('中文电脑');
+    expect(screen.queryByTestId('targets-matrix')).toBeNull();
+
+    // 非组合态 Enter 正常添加电脑目标
+    fireEvent.keyDown(targetInput, { key: 'Enter' });
+    await waitFor(() => {
+      expect(screen.getByTestId('targets-matrix')).toBeTruthy();
+    });
+    expect(targetInput.value).toBe('');
+
+    // 2. GroupsCard 同样守卫 IME 组合态 Enter
+    fireEvent.change(groupInput, { target: { value: '双屏组' } });
+    const composingGroupEv = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    fireEvent(groupInput, composingGroupEv);
+    fireEvent.keyDown(groupInput, { key: 'Enter', keyCode: 229 });
+    expect(groupInput.value).toBe('双屏组');
+
+    fireEvent.keyDown(groupInput, { key: 'Enter' });
+    await waitFor(() => {
+      expect(groupInput.value).toBe('');
+      expect(screen.getByDisplayValue('双屏组')).toBeTruthy();
+    });
+  });
+
+  it('uses targets.unready_hint when !state.ready and renders role=alert break-words stale banner', async () => {
+    const wails = installFakeWailsEvents();
+    let failSilentGet = false;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/targets/reload' && init?.method === 'POST') {
+        return jsonResponse(makeTargetsState({ ready: true }));
+      }
+      if (url === '/api/v1/targets') {
+        if (failSilentGet) {
+          return jsonResponse(
+            { error: 'very_long_unbroken_error_token_without_spaces_1234567890' },
+            503,
+          );
+        }
+        return jsonResponse(makeTargetsState({ ready: false }));
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    try {
+      render(
+        <AppProvider initialPage="targets">
+          <TargetsPage />
+        </AppProvider>,
+      );
+
+      // !state.ready 展示 targets.unready_hint 英文回退而非 targets.connection_hint
+      await waitFor(() => {
+        expect(screen.getByText('Reload the backend configuration to start editing.')).toBeTruthy();
+      });
+
+      // Reload 成功后再次触发静默刷新失败，核验 RefreshErrorBanner 的 role="alert" 与 break-words
+      fireEvent.click(screen.getAllByRole('button', { name: 'Reload' })[0]);
+      await waitFor(() => {
+        expect(screen.getByTestId('targets-matrix')).toBeTruthy();
+      });
+
+      failSilentGet = true;
+      await act(async () => {
+        wails.emit('settings:history', { action: 'resync', revision: 120 });
+        await Promise.resolve();
+      });
+      const staleBanner = await screen.findByTestId('targets-stale-banner');
+      expect(staleBanner.getAttribute('role')).toBe('alert');
+      expect(staleBanner.innerHTML).toContain('break-words');
+      expect(staleBanner.innerHTML).not.toContain('truncate');
+      expect(within(staleBanner).getByRole('button', { name: 'Copy details' })).toBeTruthy();
+    } finally {
+      wails.uninstall();
+    }
+  });
+
+  it('isolates 5Hz countdown ticks inside PreviewCountdownBar without re-rendering TargetsPreviewCard parent', () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = new Date('2026-01-01T00:00:00.000Z').getTime();
+      vi.setSystemTime(baseNow);
+
+      const preview = {
+        active: true,
+        pending: false,
+        unknown: false,
+        session_id: 'pv-1',
+        status: {
+          session_id: 'pv-1',
+          target_id: 'tgt-1',
+          state: 'running' as const,
+          phase: 'holding' as const,
+          started_at: new Date(baseNow).toISOString(),
+          hold_until: new Date(baseNow + 5000).toISOString(),
+          displays: [],
+        },
+      };
+      const displayNames = new Map<string, string>();
+      const targetNames = new Map<string, string>([['tgt-1', 'MacBook']]);
+      const onQuery = vi.fn();
+
+      let parentRenders = 0;
+
+      render(
+        <AppProvider initialPage="targets">
+          <TargetsPreviewParentProbe
+            onRender={() => {
+              parentRenders += 1;
+            }}
+            preview={preview}
+            displayNames={displayNames}
+            targetNames={targetNames}
+            querying={false}
+            onQuery={onQuery}
+          />
+        </AppProvider>,
+      );
+
+      const beforeTicks = parentRenders;
+      const countdown = screen.getByTestId('preview-countdown');
+      expect(countdown.textContent).toContain('5s');
+
+      // 推进 10 次 200ms（2 秒）：倒计时叶组件更新，父卡绝不随之 5Hz 重绘
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(countdown.textContent).toContain('3s');
+      expect(parentRenders).toBe(beforeTicks);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

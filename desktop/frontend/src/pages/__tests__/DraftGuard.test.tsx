@@ -142,6 +142,7 @@ function makeTargetsState(overrides?: Partial<TargetsStateResponse>): TargetsSta
 
 function makeHotkeysResponse(): HotkeysResponse {
   return {
+    revision: 1,
     bindings: [
       {
         id: 'hk-work',
@@ -415,7 +416,7 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
     // 新增一条未保存热键，使草稿变脏
     fireEvent.click(screen.getByRole('button', { name: 'Add Hotkey' }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Discard' })).toBeTruthy();
+      expect(screen.getAllByRole('button', { name: 'Discard' }).length).toBeGreaterThan(0);
     });
 
     // 1. 快捷键 Cmd+1 拦截 -> 取消留在 Hotkeys
@@ -425,7 +426,7 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
     });
     fireEvent.click(screen.getByTestId('draft-guard-cancel'));
     expect(container.querySelector('[data-page="hotkeys"]')).not.toBeNull();
-    expect(screen.getByRole('button', { name: 'Discard' })).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: 'Discard' }).length).toBeGreaterThan(0);
 
     // 2. 侧边栏点击切换 -> 放弃修改并离开
     fireEvent.click(navButton('workbench'));
@@ -448,7 +449,7 @@ describe('Unsaved Draft Navigation Guard across all four draft pages', () => {
     const switches = screen.getAllByRole('switch');
     fireEvent.click(switches[0]);
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Discard' })).toBeTruthy();
+      expect(screen.getAllByRole('button', { name: 'Discard' }).length).toBeGreaterThan(0);
     });
 
     fireEvent.click(navButton('workbench'));

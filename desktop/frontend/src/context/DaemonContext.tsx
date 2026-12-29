@@ -16,6 +16,7 @@ import type {
   DaemonStatus,
   ErrorCode,
   HotkeyStatus,
+  HotkeysPausedEventPayload,
   WorkbenchResponse,
 } from '../types/api';
 import { useI18nSync } from './I18nContext';
@@ -39,6 +40,7 @@ const FALLBACK_MESSAGES = {
 } as const;
 
 export type ResyncListener = (reason: ResyncReason, revision?: number) => void;
+export type HotkeysPausedListener = (payload: HotkeysPausedEventPayload) => void;
 
 function isWorkbenchResponse(payload: WorkbenchResponse | AppView): payload is WorkbenchResponse {
   return typeof payload === 'object' && payload !== null && 'view' in payload;
@@ -85,6 +87,7 @@ export interface DaemonActionsContextValue {
   setWorkbench: React.Dispatch<React.SetStateAction<WorkbenchResponse | null>>;
   setHotkeys: React.Dispatch<React.SetStateAction<HotkeyStatus[]>>;
   subscribeResync: (listener: ResyncListener) => () => void;
+  subscribeHotkeysPaused: (listener: HotkeysPausedListener) => () => void;
 }
 
 export interface DaemonContextValue extends DaemonActionsContextValue {
@@ -135,6 +138,7 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
   const bootstrapAbortRef = useRef<AbortController | null>(null);
   const initialLoadDoneRef = useRef(false);
   const resyncListenersRef = useRef<Set<ResyncListener>>(new Set());
+  const hotkeysPausedListenersRef = useRef<Set<HotkeysPausedListener>>(new Set());
 
   const applyServerPlatform = useCallback(
     (nextPlatform: string | undefined) => {
@@ -239,6 +243,13 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
     resyncListenersRef.current.add(listener);
     return () => {
       resyncListenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const subscribeHotkeysPaused = useCallback((listener: HotkeysPausedListener) => {
+    hotkeysPausedListenersRef.current.add(listener);
+    return () => {
+      hotkeysPausedListenersRef.current.delete(listener);
     };
   }, []);
 
@@ -385,6 +396,11 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       },
       onHotkeys: (statuses) => {
         setHotkeys(statuses);
+      },
+      onHotkeysPaused: (payload) => {
+        for (const listener of hotkeysPausedListenersRef.current) {
+          listener(payload);
+        }
       },
       onResync: (reason, revision) => {
         for (const listener of resyncListenersRef.current) {
@@ -689,8 +705,18 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       setWorkbench,
       setHotkeys,
       subscribeResync,
+      subscribeHotkeysPaused,
     }),
-    [refresh, reconnect, startDaemon, stopDaemon, reloadBootstrap, setWorkbench, subscribeResync],
+    [
+      refresh,
+      reconnect,
+      startDaemon,
+      stopDaemon,
+      reloadBootstrap,
+      setWorkbench,
+      subscribeResync,
+      subscribeHotkeysPaused,
+    ],
   );
 
   const value = useMemo<DaemonContextValue>(
@@ -713,6 +739,7 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       setWorkbench,
       setHotkeys,
       subscribeResync,
+      subscribeHotkeysPaused,
     }),
     [
       loading,
@@ -732,6 +759,7 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       reloadBootstrap,
       setWorkbench,
       subscribeResync,
+      subscribeHotkeysPaused,
     ],
   );
 

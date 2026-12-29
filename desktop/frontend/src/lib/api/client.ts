@@ -118,6 +118,51 @@ export function isRetryableBusyError(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 409 || err.status === 504) && err.retryable;
 }
 
+export function isConflictError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409;
+}
+
+export async function fetchWithApiError(path: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(path, init);
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw new ApiError(
+        0,
+        {
+          code: 'canceled',
+          retryable: false,
+          error: err instanceof Error ? err.message : 'Request canceled',
+        },
+        'Request canceled',
+      );
+    }
+    throw new ApiError(
+      0,
+      {
+        code: 'transport',
+        retryable: true,
+        error: err instanceof Error ? err.message : 'Network request failed',
+      },
+      'Network request failed',
+    );
+  }
+}
+
+export async function readApiErrorPayload(response: Response): Promise<Partial<ApiErrorPayload>> {
+  const contentType = response.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    try {
+      const parsed = (await response.json()) as unknown;
+      return parsed && typeof parsed === 'object' ? (parsed as Partial<ApiErrorPayload>) : {};
+    } catch {
+      return {};
+    }
+  }
+  const text = await response.text().catch(() => '');
+  return text ? { error: text } : {};
+}
+
 export function toApiError(err: unknown, fallbackCode: ErrorCode = 'internal'): ApiError {
   if (err instanceof ApiError) {
     return err;
@@ -249,37 +294,13 @@ async function requestJSONInternal<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method,
-      headers,
-      cache: 'no-store',
-      signal: opts.signal,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    });
-  } catch (err) {
-    if (isAbortError(err)) {
-      throw new ApiError(
-        0,
-        {
-          code: 'canceled',
-          retryable: false,
-          error: err instanceof Error ? err.message : 'Request canceled',
-        },
-        'Request canceled',
-      );
-    }
-    throw new ApiError(
-      0,
-      {
-        code: 'transport',
-        retryable: true,
-        error: err instanceof Error ? err.message : 'Network request failed',
-      },
-      'Network request failed',
-    );
-  }
+  const response = await fetchWithApiError(path, {
+    method,
+    headers,
+    cache: 'no-store',
+    signal: opts.signal,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
 
   const contentType = response.headers.get('content-type') || '';
   const isJSON = contentType.includes('application/json');

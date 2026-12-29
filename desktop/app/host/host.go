@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	EventDesktopState    = "desktop:state"
-	EventDesktopLanguage = "desktop:language"
-	EventDesktopTheme    = "desktop:theme"
-	EventDesktopHotkeys  = "desktop:hotkeys"
-	EventDesktopNavigate = "desktop:navigate"
+	EventDesktopState         = "desktop:state"
+	EventDesktopLanguage      = "desktop:language"
+	EventDesktopTheme         = "desktop:theme"
+	EventDesktopHotkeys       = "desktop:hotkeys"
+	EventDesktopHotkeysPaused = "desktop:hotkeys:paused"
+	EventDesktopNavigate      = "desktop:navigate"
 )
 
 // NavigateEventPayload 描述宿主向前端派发的站内路由导航事件负载。
@@ -82,6 +83,7 @@ type RuntimeOptions struct {
 	OnStateSync          func()
 	OnThemeChange        func(ThemeState)
 	OnHotkeyStatusChange func([]HotkeyStatus)
+	OnHotkeyAutoResume   func([]HotkeyStatus)
 	OnShutdown           func()
 	DaemonLauncher       *DaemonLauncher
 	Pages                []Page
@@ -205,6 +207,21 @@ func RunWithOptions(opts RuntimeOptions) error {
 			return
 		}
 		native.Event.Emit(EventDesktopHotkeys, statuses)
+	})
+	hotkeys.SetOnAutoResume(func() {
+		if ctx.Err() != nil {
+			return
+		}
+		statuses := hotkeys.Statuses()
+		if opts.OnHotkeyAutoResume != nil {
+			opts.OnHotkeyAutoResume(statuses)
+			return
+		}
+		native.Event.Emit(EventDesktopHotkeys, statuses)
+		native.Event.Emit(EventDesktopHotkeysPaused, map[string]any{
+			"paused": false,
+			"reason": "ttl_expired",
+		})
 	})
 
 	native.OnShutdown(func() {

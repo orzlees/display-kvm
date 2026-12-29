@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastViewport } from '../../components/ui';
 import { AppProvider, useNavigation, useToast } from '../../context/AppContext';
@@ -84,6 +84,7 @@ function makeBootstrap(overrides?: Partial<BootstrapResponse>): BootstrapRespons
 
 function makeHotkeysResponse(overrides?: Partial<HotkeysResponse>): HotkeysResponse {
   return {
+    revision: 1,
     bindings: [
       {
         id: 'hk-work',
@@ -229,7 +230,7 @@ describe('HotkeysPage', () => {
 
     // 保存更新，且保存成功写入 setHotkeys 不引发冗余 GET
     const getCallsBeforeSave = getCalls;
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save Changes' })[0]);
     await waitFor(() => {
       expect(savedPayload).toMatchObject({
         hotkeys: expect.arrayContaining([
@@ -329,7 +330,7 @@ describe('HotkeysPage', () => {
     });
 
     // 点击保存被前置校验拦截
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save Changes' })[0]);
     await waitFor(() => {
       expect(screen.getByText('Select at least one display for hk-conflict.')).toBeTruthy();
     });
@@ -348,7 +349,7 @@ describe('HotkeysPage', () => {
     expect(screen.getByTestId('current-page').textContent).toBe('hotkeys');
 
     // 重新勾选显示器，再把 hk-conflict 录制成与 hk-work 相同的 Cmd+Shift+1 -> 拦截重复启用快捷键
-    fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Discard' })[0]);
     await waitFor(() => {
       expect(
         screen.getByRole('button', { name: 'Left Monitor' }).getAttribute('aria-pressed'),
@@ -364,11 +365,11 @@ describe('HotkeysPage', () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Save Changes' }).hasAttribute('disabled')).toBe(
-        false,
-      );
+      expect(
+        screen.getAllByRole('button', { name: 'Save Changes' })[0].hasAttribute('disabled'),
+      ).toBe(false);
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save Changes' })[0]);
     await waitFor(() => {
       expect(
         screen.getByText('Duplicate shortcut Cmd+Shift+1 used by hk-work and hk-conflict.'),
@@ -464,7 +465,7 @@ describe('HotkeysPage', () => {
     expect(pauseCalls).toBe(1);
   });
 
-  it('coalesces same-turn A onBlur + B onClick with zero redundant resume/pause round-trips', async () => {
+  it('coalesces same-turn A onBlur + B onClick with zero resume and renews 120s pause TTL', async () => {
     let pauseCalls = 0;
     let resumeCalls = 0;
 
@@ -499,17 +500,14 @@ describe('HotkeysPage', () => {
     fireEvent.click(recA);
     await waitFor(() => expect(pauseCalls).toBe(1));
 
-    // 同事件轮次 A onBlur + B onClick -> 微任务合并为零往返
+    // 同事件轮次 A onBlur + B onClick -> 微任务合并跳过 resume，同时向后端重入 pause 续期 120s TTL
     act(() => {
       fireEvent.blur(recA);
       fireEvent.click(recB);
     });
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await waitFor(() => expect(pauseCalls).toBe(2));
 
     expect(resumeCalls).toBe(0);
-    expect(pauseCalls).toBe(1);
     expect(recB.getAttribute('data-hotkey-recording')).toBe('true');
   });
 
@@ -917,5 +915,383 @@ describe('HotkeysPage', () => {
       expect(screen.getByTestId('remote-update-banner')).toBeTruthy();
     });
     expect(enabledSwitch.getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('suppresses self-triggered settings:history SSE during and after saveHotkeys, and renders sticky unsaved bar', async () => {
+    let getCount = 0;
+    let resolveSave!: (resp: Response) => void;
+    const base = makeHotkeysResponse({ revision: 4 });
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return Promise.resolve(jsonResponse(makeBootstrap()));
+      if (url === '/api/v1/hotkeys' && (!init?.method || init.method === 'GET')) {
+        getCount += 1;
+        return Promise.resolve(jsonResponse(base));
+      }
+      if (url === '/api/v1/hotkeys' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { hotkeys: HotkeysResponse['bindings'] };
+        return new Promise<Response>((resolve) => {
+          resolveSave = () =>
+            resolve(
+              jsonResponse(
+                makeHotkeysResponse({
+                  revision: 5,
+                  bindings: body.hotkeys,
+                }),
+              ),
+            );
+        });
+      }
+      return Promise.resolve(jsonResponse({}));
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="hotkeys">
+        <HotkeysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('hk-work')).toBeTruthy();
+      expect(getCount).toBe(1);
+    });
+
+    // 修改草稿触发吸底未保存操作条
+    fireEvent.click(screen.getByRole('switch', { name: 'Enabled hk-work' }));
+    const unsavedBar = await screen.findByTestId('hotkeys-unsaved-bar');
+    fireEvent.click(within(unsavedBar).getByRole('button', { name: 'Save Changes' }));
+
+    // 模拟微秒级 SSE 抢跑：HTTP PUT 尚未 resolve 时 settings:history(rev=5) 先到达 -> 被 isSavingRef 拦截
+    await waitFor(() => {
+      expect(typeof resolveSave).toBe('function');
+    });
+    act(() => {
+      capturedEventHandlers?.onResync?.('history', 5);
+    });
+    expect(getCount).toBe(1);
+
+    // PUT 返回 rev=5 -> 记录自保存 revision，随后迟到的同 revision SSE 也被去重
+    await act(async () => {
+      resolveSave(jsonResponse({}));
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('hotkeys-unsaved-bar')).toBeNull();
+    });
+    act(() => {
+      capturedEventHandlers?.onResync?.('history', 5);
+    });
+    expect(getCount).toBe(1);
+    expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+
+    // 外部真正变更（rev=6）正常触发静默回拉
+    act(() => {
+      capturedEventHandlers?.onResync?.('history', 6);
+    });
+    await waitFor(() => {
+      expect(getCount).toBe(2);
+    });
+  });
+
+  it('converges recording state on desktop:hotkeys:paused event and 115s local fallback timer', async () => {
+    let pauseCalls = 0;
+    let resumeCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/hotkeys') return jsonResponse(makeHotkeysResponse());
+      if (url === '/api/v1/hotkeys/pause' && init?.method === 'POST') {
+        pauseCalls += 1;
+        return jsonResponse({ paused: true, supported: true });
+      }
+      if (url === '/api/v1/hotkeys/resume' && init?.method === 'POST') {
+        resumeCalls += 1;
+        return jsonResponse({ paused: false, supported: true });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="hotkeys">
+        <HotkeysPage />
+      </AppProvider>,
+    );
+
+    const recBtn = await screen.findByRole('button', { name: 'Record shortcut hk-work' });
+
+    // 1. 收到后端 desktop:hotkeys:paused {paused:false} 广播立即退出录制，不再冗余发 resumeHotkeys
+    fireEvent.click(recBtn);
+    await waitFor(() => expect(pauseCalls).toBe(1));
+    expect(recBtn.getAttribute('data-hotkey-recording')).toBe('true');
+
+    act(() => {
+      capturedEventHandlers?.onHotkeysPaused?.({ paused: false, reason: 'ttl_expired' });
+    });
+    await waitFor(() => {
+      expect(recBtn.getAttribute('data-hotkey-recording')).toBeNull();
+    });
+    expect(resumeCalls).toBe(0);
+
+    // 2. 再次进入录制后触发本地 115s 兜底定时器 -> 自动退出录制并发出 resumeHotkeys
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(recBtn);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(pauseCalls).toBe(2);
+      expect(recBtn.getAttribute('data-hotkey-recording')).toBe('true');
+
+      await act(async () => {
+        vi.advanceTimersByTime(115_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(recBtn.getAttribute('data-hotkey-recording')).toBeNull();
+      expect(resumeCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips redundant GET hotkeys when onHotkeys pushes cloned status arrays during and after save', async () => {
+    let getCount = 0;
+    let resolveSave!: () => void;
+    const base = makeHotkeysResponse({ revision: 10 });
+    const nextStatuses = base.statuses.map((st) =>
+      st.id === 'hk-work' ? { ...st, enabled: false, state: 'disabled' as const } : { ...st },
+    );
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return Promise.resolve(jsonResponse(makeBootstrap()));
+      if (url === '/api/v1/hotkeys' && (!init?.method || init.method === 'GET')) {
+        getCount += 1;
+        return Promise.resolve(jsonResponse(base));
+      }
+      if (url === '/api/v1/hotkeys' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { hotkeys: HotkeysResponse['bindings'] };
+        return new Promise<Response>((resolve) => {
+          resolveSave = () =>
+            resolve(
+              jsonResponse(
+                makeHotkeysResponse({
+                  revision: 11,
+                  bindings: body.hotkeys,
+                  statuses: nextStatuses,
+                }),
+              ),
+            );
+        });
+      }
+      return Promise.resolve(jsonResponse({}));
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="hotkeys">
+        <HotkeysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('hk-work')).toBeTruthy();
+      expect(getCount).toBe(1);
+    });
+
+    fireEvent.click(screen.getByRole('switch', { name: 'Enabled hk-work' }));
+    const unsavedBar = await screen.findByTestId('hotkeys-unsaved-bar');
+    fireEvent.click(within(unsavedBar).getByRole('button', { name: 'Save Changes' }));
+
+    await waitFor(() => {
+      expect(typeof resolveSave).toBe('function');
+    });
+
+    // 保存尚未 resolve 时收到 desktop:hotkeys 新数组引用推送 -> 被 isSavingRef 拦截，零冗余 GET
+    act(() => {
+      capturedEventHandlers?.onHotkeys?.(nextStatuses.map((st) => ({ ...st })));
+    });
+    expect(getCount).toBe(1);
+
+    // PUT resolve 后再次收到与响应等价的全新数组引用推送 -> 被 sameHotkeyStatuses 拦截，零冗余 GET
+    await act(async () => {
+      resolveSave();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('hotkeys-unsaved-bar')).toBeNull();
+    });
+
+    act(() => {
+      capturedEventHandlers?.onHotkeys?.(nextStatuses.map((st) => ({ ...st })));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getCount).toBe(1);
+
+    // 外部真正状态变化（字段不等）仍正常触发静默回拉
+    act(() => {
+      capturedEventHandlers?.onHotkeys?.([
+        ...nextStatuses.map((st) =>
+          st.id === 'hk-work'
+            ? { ...st, state: 'conflict' as const, reason: 'External conflict' }
+            : { ...st },
+        ),
+      ]);
+    });
+    await waitFor(() => {
+      expect(getCount).toBe(2);
+    });
+  });
+
+  it('sends only one follow-up pause when switching recording cards while resumeHotkeys is in flight', async () => {
+    const resumeDef = deferred<{ paused: boolean; supported: boolean }>();
+    let pauseCalls = 0;
+    let resumeCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/hotkeys') return jsonResponse(makeHotkeysResponse());
+      if (url === '/api/v1/hotkeys/pause' && init?.method === 'POST') {
+        pauseCalls += 1;
+        return jsonResponse({ paused: true, supported: true });
+      }
+      if (url === '/api/v1/hotkeys/resume' && init?.method === 'POST') {
+        resumeCalls += 1;
+        await resumeDef.promise;
+        return jsonResponse({ paused: false, supported: true });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="hotkeys">
+        <HotkeysPage />
+      </AppProvider>,
+    );
+
+    const recA = await screen.findByRole('button', { name: 'Record shortcut hk-work' });
+    const recB = screen.getByRole('button', { name: 'Record shortcut hk-conflict' });
+
+    // 进入 A 卡录制 -> 第 1 次 pause
+    fireEvent.click(recA);
+    await waitFor(() => expect(pauseCalls).toBe(1));
+
+    // Esc 退出 A 卡录制 -> resume 进入在途态
+    fireEvent.keyDown(recA, { key: 'Escape' });
+    await waitFor(() => expect(resumeCalls).toBe(1));
+
+    // 在 resume 尚未返回期间点击 B 卡进入录制（此时 pausedRef 仍为 true 会置 needsPauseRenewRef）
+    fireEvent.click(recB);
+    expect(recB.getAttribute('data-hotkey-recording')).toBe('true');
+
+    // 放行在途 resume -> 随后仅应补发 1 次 pause（累计 2 次，严禁因残留续期标记连发 2 次变为 3 次）
+    await act(async () => {
+      resumeDef.resolve({ paused: false, supported: true });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(pauseCalls).toBe(2));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(pauseCalls).toBe(2);
+    expect(resumeCalls).toBe(1);
+    expect(recB.getAttribute('data-hotkey-recording')).toBe('true');
+  });
+
+  it('replays external history/hotkeys updates received during save once save settles', async () => {
+    let getCount = 0;
+    let rejectSave!: () => void;
+    let resolveSecondSave!: () => void;
+    let putCount = 0;
+    const base = makeHotkeysResponse({ revision: 20 });
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return Promise.resolve(jsonResponse(makeBootstrap()));
+      if (url === '/api/v1/hotkeys' && (!init?.method || init.method === 'GET')) {
+        getCount += 1;
+        return Promise.resolve(jsonResponse(base));
+      }
+      if (url === '/api/v1/hotkeys' && init?.method === 'PUT') {
+        putCount += 1;
+        if (putCount === 1) {
+          return new Promise<Response>((resolve) => {
+            rejectSave = () =>
+              resolve(jsonResponse({ error: 'save conflict', code: 'conflict' }, 409));
+          });
+        }
+        const body = JSON.parse(String(init.body)) as { hotkeys: HotkeysResponse['bindings'] };
+        return new Promise<Response>((resolve) => {
+          resolveSecondSave = () =>
+            resolve(
+              jsonResponse(
+                makeHotkeysResponse({
+                  revision: 22,
+                  bindings: body.hotkeys,
+                }),
+              ),
+            );
+        });
+      }
+      return Promise.resolve(jsonResponse({}));
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="hotkeys">
+        <HotkeysPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('hk-work')).toBeTruthy();
+      expect(getCount).toBe(1);
+    });
+
+    // 1. 首次保存失败期间收到外部 desktop:hotkeys 变化 -> 保存期间跳过，失败释放后自动补拉
+    fireEvent.click(screen.getByRole('switch', { name: 'Enabled hk-work' }));
+    const unsavedBar = await screen.findByTestId('hotkeys-unsaved-bar');
+    fireEvent.click(within(unsavedBar).getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(typeof rejectSave).toBe('function'));
+
+    act(() => {
+      capturedEventHandlers?.onHotkeys?.([
+        ...base.statuses.map((st) =>
+          st.id === 'hk-work'
+            ? { ...st, state: 'conflict' as const, reason: 'Other app' }
+            : { ...st },
+        ),
+      ]);
+    });
+    expect(getCount).toBe(1);
+
+    await act(async () => {
+      rejectSave();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(getCount).toBe(2));
+
+    // 2. 第二次保存成功期间收到外部 history(rev=21 != resp.revision 22) -> 保存完成后自动补拉一次
+    fireEvent.click(
+      within(screen.getByTestId('hotkeys-unsaved-bar')).getByRole('button', {
+        name: 'Save Changes',
+      }),
+    );
+    await waitFor(() => expect(typeof resolveSecondSave).toBe('function'));
+
+    act(() => {
+      capturedEventHandlers?.onResync?.('history', 21);
+    });
+    expect(getCount).toBe(2);
+
+    await act(async () => {
+      resolveSecondSave();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(getCount).toBe(3));
   });
 });

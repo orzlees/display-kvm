@@ -464,16 +464,60 @@ describe('UI Components Accessibility & Micro-interactions', () => {
     expect(alpha.getAttribute('tabindex')).toBe('-1');
   });
 
-  it('commits Slider on pointerCancel, PageUp, and PageDown', () => {
+  it('commits Slider on PageUp/PageDown and dirty blur, but skips clean Tab blur, pointercancel, and disabled transition', () => {
     const onCommit = vi.fn();
-    render(<Slider value={50} min={0} max={100} onChange={vi.fn()} onCommit={onCommit} />);
+    const { rerender } = render(
+      <Slider value={50} min={0} max={100} onChange={vi.fn()} onCommit={onCommit} />,
+    );
     const range = screen.getByRole('slider');
 
+    // Tab 空过焦点（未触发 onChange）绝不误写
+    fireEvent.focus(range);
+    fireEvent.blur(range);
+    expect(onCommit).toHaveBeenCalledTimes(0);
+
+    // 键盘翻页提交
     fireEvent.keyUp(range, { key: 'PageUp' });
     fireEvent.keyUp(range, { key: 'PageDown' });
-    fireEvent(range, new Event('pointercancel', { bubbles: true }));
+    expect(onCommit).toHaveBeenCalledTimes(2);
 
+    // onChange 后失焦提交最新输入值一次（而非旧受控 props 值），且再次失焦幂等不重复提交
+    fireEvent.change(range, { target: { value: '65' } });
+    fireEvent.blur(range);
+    fireEvent.blur(range);
     expect(onCommit).toHaveBeenCalledTimes(3);
+    expect(onCommit).toHaveBeenLastCalledWith(65);
+
+    // 连续同帧 onChange 未等父组件重渲染即失焦，仍应精确提交最后一次数值
+    fireEvent.change(range, { target: { value: '72' } });
+    fireEvent.blur(range);
+    expect(onCommit).toHaveBeenCalledTimes(4);
+    expect(onCommit).toHaveBeenLastCalledWith(72);
+
+    // onChange 后触发 pointercancel：仅清脏标记，不提交，后续失焦也不提交
+    fireEvent.change(range, { target: { value: '70' } });
+    fireEvent(range, new Event('pointercancel', { bubbles: true }));
+    fireEvent.blur(range);
+    expect(onCommit).toHaveBeenCalledTimes(4);
+
+    // onChange 后 disabled 变为 true：同步复位脏标记，即使随后重新启用失焦也不残余误写
+    fireEvent.change(range, { target: { value: '80' } });
+    rerender(
+      <Slider value={80} min={0} max={100} disabled onChange={vi.fn()} onCommit={onCommit} />,
+    );
+    fireEvent.blur(range);
+    rerender(
+      <Slider
+        value={80}
+        min={0}
+        max={100}
+        disabled={false}
+        onChange={vi.fn()}
+        onCommit={onCommit}
+      />,
+    );
+    fireEvent.blur(range);
+    expect(onCommit).toHaveBeenCalledTimes(4);
   });
 
   it('makes interactive Card keyboard accessible and wraps CardHeader actions', () => {

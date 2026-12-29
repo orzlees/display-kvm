@@ -385,6 +385,20 @@ func runMain() error {
 			}
 			events.EmitEvent(host.EventDesktopHotkeys, converted)
 		},
+		OnHotkeyAutoResume: func(statuses []host.HotkeyStatus) {
+			converted := convertHotkeyStatuses(statuses)
+			pausedPayload := map[string]any{
+				"paused": false,
+				"reason": "ttl_expired",
+			}
+			if srv := currentServer(); srv != nil {
+				srv.Broadcast(host.EventDesktopHotkeys, converted)
+				srv.Broadcast(host.EventDesktopHotkeysPaused, pausedPayload)
+				return
+			}
+			events.EmitEvent(host.EventDesktopHotkeys, converted)
+			events.EmitEvent(host.EventDesktopHotkeysPaused, pausedPayload)
+		},
 		OnShutdown: func() {
 			slog.Info("收到桌面关闭回调，关闭 API 服务并取消应用上下文")
 			cancelApp()

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useDaemonReconnect } from '../../hooks/useDaemonReconnect';
 import { api } from '../../lib/api';
 import type { TargetID, TargetPreviewView, TargetsStateResponse } from '../../types/api';
 import { extractErrorPresentation } from '../core/format';
@@ -53,7 +54,6 @@ export function useTargetPreviewSession({
   const [pollHalted, setPollHalted] = useState(false);
   const [pollError, setPollError] = useState('');
   const [pollErrorCopyText, setPollErrorCopyText] = useState('');
-  const [pollKick, setPollKick] = useState(0);
 
   const previewSeqRef = useRef(0);
   const manualQuerySeqRef = useRef(0);
@@ -63,6 +63,7 @@ export function useTargetPreviewSession({
   const pollInFlightRef = useRef(false);
   const manualInFlightRef = useRef(false);
   const startingRef = useRef(false);
+  const pollEpochRef = useRef(0);
 
   const daemonConnectedRef = useRef(daemonConnected);
   daemonConnectedRef.current = daemonConnected;
@@ -77,8 +78,9 @@ export function useTargetPreviewSession({
   const toastRef = useRef(toast);
   toastRef.current = toast;
 
-  const prevConnectedRef = useRef(daemonConnected);
   const previewActive = Boolean(preview?.active || preview?.pending);
+  const previewActiveRef = useRef(previewActive);
+  previewActiveRef.current = previewActive;
   const previewSessionId = preview?.session_id;
   const previewSessionIdRef = useRef(previewSessionId);
   previewSessionIdRef.current = previewSessionId;
@@ -106,26 +108,19 @@ export function useTargetPreviewSession({
   }, []);
 
   // 守护进程断连后重新恢复在线时，复位失败计数与停表状态以便继续跟踪活跃预览
-  useEffect(() => {
-    if (!prevConnectedRef.current && daemonConnected) {
-      resetPollBackoff();
-    }
-    prevConnectedRef.current = daemonConnected;
-  }, [daemonConnected, resetPollBackoff]);
+  useDaemonReconnect(daemonConnected, {
+    onReconnect: resetPollBackoff,
+  });
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pollKick 用于手动查询返回仍活跃后重武装递归轮询
-  useEffect(() => {
-    if (!daemonConnected || !previewActive || pollHalted) {
-      clearScheduledPoll();
-      abortActivePoll();
+  const armPoll = useCallback(() => {
+    if (!mountedRef.current || !daemonConnectedRef.current || pollHaltedRef.current) {
       return;
     }
-
-    let cancelled = false;
+    const epoch = ++pollEpochRef.current;
 
     const scheduleNext = () => {
       if (
-        cancelled ||
+        epoch !== pollEpochRef.current ||
         !mountedRef.current ||
         !daemonConnectedRef.current ||
         pollHaltedRef.current
@@ -141,7 +136,7 @@ export function useTargetPreviewSession({
 
     const runPoll = async () => {
       if (
-        cancelled ||
+        epoch !== pollEpochRef.current ||
         !mountedRef.current ||
         !daemonConnectedRef.current ||
         pollHaltedRef.current
@@ -160,8 +155,10 @@ export function useTargetPreviewSession({
       const seq = ++previewSeqRef.current;
 
       try {
-        const pv = await api.getTargetPreviewStatus(previewSessionId, controller.signal);
-        if (cancelled || controller.signal.aborted || !mountedRef.current) return;
+        const pv = await api.getTargetPreviewStatus(previewSessionIdRef.current, controller.signal);
+        if (epoch !== pollEpochRef.current || controller.signal.aborted || !mountedRef.current) {
+          return;
+        }
         if (seq !== previewSeqRef.current) return;
         consecutiveFailuresRef.current = 0;
         setPollError('');
@@ -171,7 +168,9 @@ export function useTargetPreviewSession({
           scheduleNext();
         }
       } catch (err) {
-        if (cancelled || controller.signal.aborted || !mountedRef.current) return;
+        if (epoch !== pollEpochRef.current || controller.signal.aborted || !mountedRef.current) {
+          return;
+        }
         if (seq !== previewSeqRef.current) return;
         consecutiveFailuresRef.current += 1;
         const pres = extractErrorPresentation(err, undefined, 'targets.preview.poll');
@@ -203,9 +202,22 @@ export function useTargetPreviewSession({
     };
 
     scheduleNext();
+  }, [mountedRef, clearScheduledPoll]);
+
+  useEffect(() => {
+    if (!daemonConnected || !previewActive || pollHalted) {
+      pollEpochRef.current += 1;
+      clearScheduledPoll();
+      abortActivePoll();
+      return;
+    }
+
+    // 预览会话 ID 变化或从停止态恢复时，通过统一 armPoll 武装单飞递归轮询
+    previewSessionIdRef.current = previewSessionId;
+    armPoll();
 
     return () => {
-      cancelled = true;
+      pollEpochRef.current += 1;
       clearScheduledPoll();
       abortActivePoll();
     };
@@ -214,8 +226,7 @@ export function useTargetPreviewSession({
     previewActive,
     previewSessionId,
     pollHalted,
-    pollKick,
-    mountedRef,
+    armPoll,
     clearScheduledPoll,
     abortActivePoll,
   ]);
@@ -267,7 +278,7 @@ export function useTargetPreviewSession({
       onPreviewUpdateRef.current(pv);
       // 仅在手动查询成功且预览仍处于活跃/待定态时重武装递归轮询
       if (pv.active || pv.pending) {
-        setPollKick((n) => n + 1);
+        armPoll();
       }
     } catch (err) {
       if (!mountedRef.current || seq !== previewSeqRef.current) return;
@@ -291,8 +302,8 @@ export function useTargetPreviewSession({
           setPollHalted(true);
           setPollError(pres.message);
           setPollErrorCopyText(pres.copyText);
-        } else {
-          setPollKick((n) => n + 1);
+        } else if (previewActiveRef.current) {
+          armPoll();
         }
       }
     } finally {
@@ -301,7 +312,7 @@ export function useTargetPreviewSession({
         if (mountedRef.current) setQueryingPreview(false);
       }
     }
-  }, [resetPollBackoff, clearScheduledPoll, abortActivePoll, mountedRef]);
+  }, [resetPollBackoff, clearScheduledPoll, abortActivePoll, armPoll, mountedRef]);
 
   return {
     startingPreviewId,

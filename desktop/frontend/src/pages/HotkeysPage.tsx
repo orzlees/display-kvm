@@ -78,7 +78,7 @@ export function HotkeysPage() {
         description={t('hotkeys.short_subtitle', 'Configure system-wide switch shortcuts')}
         tooltip={t(
           'hotkeys.subtitle',
-          '绑定系统级键盘快捷键，在任意应用前台按下组合键即可立刻切换显示器输入。',
+          'Bind system-wide shortcuts to switch display inputs instantly from any foreground app.',
         )}
         tooltipLabel={t('common.more_info', 'More information')}
         actions={
@@ -274,6 +274,34 @@ export function HotkeysPage() {
             />
           ))}
         </div>
+      )}
+
+      {/* 长列表滚动后底部吸底未保存草稿操作条 */}
+      {dirty && (
+        <section
+          aria-label={t('common.unsaved', 'Unsaved changes')}
+          data-testid="hotkeys-unsaved-bar"
+          className="sticky bottom-3 z-20 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--accent-border)] bg-[var(--bg-surface)]/95 px-4 py-3 shadow-md backdrop-blur"
+        >
+          <span className="text-[13px] font-medium text-[var(--text-primary)]">
+            {t('common.unsaved', 'Unsaved changes')}
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="ghost" onClick={handleDiscard} disabled={saving}>
+              {t('common.discard', 'Discard')}
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              loading={saving}
+              disabled={loading || !dirty}
+              icon={<Save className="h-3.5 w-3.5" />}
+              onClick={() => void handleSave()}
+            >
+              {t('common.save_changes', 'Save Changes')}
+            </Button>
+          </div>
+        </section>
       )}
 
       {/* 删除快捷键确认弹窗 */}

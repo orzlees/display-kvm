@@ -1,4 +1,4 @@
-import { AlertTriangle, Copy, Layers, Play, Power, RefreshCw, Save } from 'lucide-react';
+import { Layers, Play, Power, RefreshCw, Save } from 'lucide-react';
 import { PageHeader } from '../components/layout/AppShell';
 import {
   Button,
@@ -6,11 +6,11 @@ import {
   EmptyState,
   ErrorState,
   PageSkeleton,
+  RefreshErrorBanner,
   RemoteUpdateBanner,
 } from '../components/ui';
 import { useUnsavedDraftGuard } from '../context/AppContext';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
-import { copyToClipboard } from './core/format';
 import { TargetsPreviewCard } from './core/TargetsPreviewCard';
 import { GroupsCard } from './targets/GroupsCard';
 import { TargetsDraftBar } from './targets/TargetsDraftBar';
@@ -22,7 +22,6 @@ export function TargetsPage() {
     daemon,
     navigate,
     t,
-    toast,
     reconnect,
     startDaemon,
     startingDaemon,
@@ -93,7 +92,7 @@ export function TargetsPage() {
         description={t('targets.ui.short_subtitle', 'Map computers to display input ports')}
         tooltip={t(
           'targets.ui.subtitle',
-          '为每台电脑创建切换目标并指定各显示器对应的输入口；支持直接选用常用接口，一键保存立即生效。',
+          "Add computer targets, pick each display's input port (including built-in presets), and save in one click.",
         )}
         tooltipLabel={t('common.more_info', 'More information')}
         actions={
@@ -117,7 +116,7 @@ export function TargetsPage() {
                 icon={<Save className="h-3.5 w-3.5" />}
                 onClick={() => void handleSaveOneClick()}
               >
-                {t('targets.ui.save_apply', '保存生效')}
+                {t('targets.ui.save_apply', 'Save & Apply')}
               </Button>
             </div>
           ) : undefined
@@ -132,7 +131,7 @@ export function TargetsPage() {
           title={t('targets.wait_connection', 'Waiting for Daemon Connection')}
           description={t(
             'targets.connection_hint',
-            '启动后台服务后，即可配置电脑目标和每块显示器对应的输入口。',
+            'Connect to the backend and read its configuration to start editing.',
           )}
           action={
             <Button
@@ -141,7 +140,7 @@ export function TargetsPage() {
               icon={<Play className="h-3.5 w-3.5" />}
               onClick={() => void startDaemon().catch(() => {})}
             >
-              {t('workbench.start_daemon', '一键启动后台服务')}
+              {t('workbench.start_daemon', 'Start Background Service')}
             </Button>
           }
           secondaryAction={
@@ -165,7 +164,10 @@ export function TargetsPage() {
         <EmptyState
           icon={<Layers className="h-5 w-5" />}
           title={t('targets.error_unready', 'Configuration Not Loaded')}
-          description={t('targets.connection_hint', '重新读取后台配置后即可开始编辑。')}
+          description={t(
+            'targets.unready_hint',
+            'Reload the backend configuration to start editing.',
+          )}
           action={
             <Button variant="primary" onClick={() => void handleReload()}>
               {t('common.reload', 'Reload')}
@@ -176,54 +178,19 @@ export function TargetsPage() {
         <>
           {/* 旧数据态静默刷新失败警示条 */}
           {staleError && (
-            <div
-              role="status"
-              data-testid="targets-stale-banner"
-              className="flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--radius-md)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5"
-            >
-              <div className="flex items-center gap-2 min-w-0 flex-1 text-[12.5px] text-[var(--text-primary)]">
-                <AlertTriangle
-                  className="h-4 w-4 text-[var(--warning-dot)] shrink-0"
-                  aria-hidden="true"
-                />
-                <span className="truncate">
-                  {t(
-                    'targets.stale_refresh_warning',
-                    'Failed to refresh targets; showing cached data.',
-                  )}
-                  {` (${staleError})`}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {staleErrorCopyText && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    icon={<Copy className="h-3.5 w-3.5" />}
-                    onClick={() => {
-                      void copyToClipboard(staleErrorCopyText).then((ok) => {
-                        toast({
-                          title: ok
-                            ? t('common.copied', 'Copied')
-                            : t('common.copy_failed', 'Copy failed'),
-                          tone: ok ? 'success' : 'warning',
-                        });
-                      });
-                    }}
-                  >
-                    {t('common.copy_details', 'Copy details')}
-                  </Button>
-                )}
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<RefreshCw className="h-3.5 w-3.5" />}
-                  onClick={() => void retryLoad()}
-                >
-                  {t('common.retry', 'Retry')}
-                </Button>
-              </div>
-            </div>
+            <RefreshErrorBanner
+              testId="targets-stale-banner"
+              message={`${t(
+                'targets.stale_refresh_warning',
+                'Failed to refresh targets; showing cached data.',
+              )} (${staleError})`}
+              copyText={staleErrorCopyText}
+              copyLabel={t('common.copy_details', 'Copy details')}
+              copiedLabel={t('common.copied', 'Copied')}
+              copyFailedLabel={t('common.copy_failed', 'Copy failed')}
+              retryLabel={t('common.retry', 'Retry')}
+              onRetry={() => void retryLoad()}
+            />
           )}
 
           {/* 远端配置更新提示（脏态下不覆盖本地草稿） */}
@@ -263,55 +230,20 @@ export function TargetsPage() {
 
           {/* 预览轮询连续失败止损提示 */}
           {pollHalted && previewActive && (
-            <div
-              role="status"
-              data-testid="preview-poll-halted-banner"
-              className="flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--radius-md)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5"
-            >
-              <div className="flex items-center gap-2 min-w-0 flex-1 text-[12.5px] text-[var(--text-primary)]">
-                <AlertTriangle
-                  className="h-4 w-4 text-[var(--warning-dot)] shrink-0"
-                  aria-hidden="true"
-                />
-                <span className="truncate">
-                  {t(
-                    'targets.preview_poll_halted',
-                    'Preview status polling paused after repeated failures',
-                  )}
-                  {pollError ? ` (${pollError})` : ''}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {pollErrorCopyText && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    icon={<Copy className="h-3.5 w-3.5" />}
-                    onClick={() => {
-                      void copyToClipboard(pollErrorCopyText).then((ok) => {
-                        toast({
-                          title: ok
-                            ? t('common.copied', 'Copied')
-                            : t('common.copy_failed', 'Copy failed'),
-                          tone: ok ? 'success' : 'warning',
-                        });
-                      });
-                    }}
-                  >
-                    {t('common.copy_details', 'Copy details')}
-                  </Button>
-                )}
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  loading={queryingPreview}
-                  icon={<RefreshCw className="h-3.5 w-3.5" />}
-                  onClick={() => void handleQueryPreview()}
-                >
-                  {t('common.retry', 'Retry')}
-                </Button>
-              </div>
-            </div>
+            <RefreshErrorBanner
+              testId="preview-poll-halted-banner"
+              message={`${t(
+                'targets.preview_poll_halted',
+                'Preview status polling paused after repeated failures',
+              )}${pollError ? ` (${pollError})` : ''}`}
+              copyText={pollErrorCopyText}
+              copyLabel={t('common.copy_details', 'Copy details')}
+              copiedLabel={t('common.copied', 'Copied')}
+              copyFailedLabel={t('common.copy_failed', 'Copy failed')}
+              retryLabel={t('common.retry', 'Retry')}
+              retrying={queryingPreview}
+              onRetry={() => void handleQueryPreview()}
+            />
           )}
 
           {/* 1. 目标主机 × 显示器输入映射矩阵（核心功能置顶） */}
@@ -352,14 +284,14 @@ export function TargetsPage() {
             onConfirm={handleConfirmDelete}
             title={
               confirmAction?.kind === 'delete-group'
-                ? t('targets.remove_group', '移除屏组？')
-                : t('targets.remove_target', '移除电脑目标？')
+                ? t('targets.remove_group', 'Remove group')
+                : t('targets.remove_target', 'Remove target computer')
             }
             description={
               confirmAction
                 ? `${confirmAction.kind === 'delete-group' ? confirmAction.group.name : confirmAction.target.name} — ${t(
                     'targets.confirm_remove',
-                    '从草稿中移除此项目？点击「保存生效」后更新后台配置。',
+                    'Remove this item from the draft? The backend configuration changes only after saving.',
                   )}`
                 : undefined
             }

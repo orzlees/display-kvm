@@ -432,6 +432,25 @@ function ErrorProbe({
   );
 }
 
+function ThemeRaceProbe({
+  setThemeRef,
+}: {
+  setThemeRef: { current: ((t: 'light' | 'dark' | 'system') => Promise<void>) | null };
+}) {
+  const { theme, setTheme } = useTheme();
+  const { toasts } = useToastState();
+  setThemeRef.current = setTheme;
+  return (
+    <div>
+      <div data-testid="theme-race-val">{theme}</div>
+      <div data-testid="theme-race-toasts">{toasts.length}</div>
+      <div data-testid="theme-race-toast-tones">
+        {toasts.map((item) => `${item.tone}:${item.title}`).join('|')}
+      </div>
+    </div>
+  );
+}
+
 describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -1370,5 +1389,344 @@ describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
     });
 
     expect(screen.getByTestId('error-probe').textContent).toBe('false|none');
+  });
+
+  it('ThemeContext 并发快切主题时旧慢请求失败不得回滚覆盖最新主题', async () => {
+    vi.spyOn(api, 'bootstrap').mockResolvedValue(createMockBootstrap());
+
+    let rejectFirst!: (err: Error) => void;
+    let resolveSecond!: () => void;
+    let callCount = 0;
+    vi.spyOn(api, 'updateSettings').mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise((_, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveSecond = () =>
+          resolve({
+            revision: 2,
+            version: '1',
+            loaded: true,
+            uncertain: false,
+            file_unknown: false,
+            theme: 'light',
+            language: 'zh-CN',
+            config_path: '',
+            active_config_path: '',
+            config_known: true,
+            profile_exists: true,
+            unsaved_document: false,
+            document_available: true,
+            service: { supported: false, known: true, enabled: false },
+            desktop: { supported: false, known: true, enabled: false },
+            can_pick: false,
+            can_save_file: true,
+            can_save: true,
+          });
+      });
+    });
+
+    const setThemeRef: { current: ((t: 'light' | 'dark' | 'system') => Promise<void>) | null } = {
+      current: null,
+    };
+
+    render(
+      <AppProvider initialPage="workbench">
+        <ThemeRaceProbe setThemeRef={setThemeRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('theme-race-val').textContent).toBe('system');
+    });
+
+    // 连续快切 dark（慢失败）-> light（快成功）
+    let firstPromise!: Promise<void>;
+    let secondPromise!: Promise<void>;
+    act(() => {
+      firstPromise = setThemeRef.current?.('dark').catch(() => {}) ?? Promise.resolve();
+      secondPromise = setThemeRef.current?.('light') ?? Promise.resolve();
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('light');
+
+    await act(async () => {
+      resolveSecond();
+      await secondPromise;
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('light');
+
+    // 旧的 dark 请求晚到失败：序号过期，严禁回滚覆盖已生效的 light，且严禁弹出误导性红色 Toast
+    await act(async () => {
+      rejectFirst(new Error('stale dark save failed'));
+      await firstPromise;
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(screen.getByTestId('theme-race-toasts').textContent).toBe('0');
+  });
+
+  it('ThemeContext 快切主题伴随 desktop:theme 广播时不闪烁，且最新请求失败回滚到已提交基线并弹红色 Toast', async () => {
+    vi.spyOn(api, 'bootstrap').mockResolvedValue(createMockBootstrap({ theme: 'system' }));
+
+    const firstSave = createDeferred<Awaited<ReturnType<typeof api.updateSettings>>>();
+    const secondSave = createDeferred<Awaited<ReturnType<typeof api.updateSettings>>>();
+    let callCount = 0;
+    vi.spyOn(api, 'updateSettings').mockImplementation(() => {
+      callCount += 1;
+      return callCount === 1 ? firstSave.promise : secondSave.promise;
+    });
+
+    const setThemeRef: { current: ((t: 'light' | 'dark' | 'system') => Promise<void>) | null } = {
+      current: null,
+    };
+
+    render(
+      <AppProvider initialPage="workbench">
+        <ThemeRaceProbe setThemeRef={setThemeRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(screen.getByTestId('theme-race-val').textContent).toBe('system');
+    });
+
+    // 连续快切 #1 dark -> #2 light
+    let firstPromise!: Promise<void>;
+    let secondPromise!: Promise<void>;
+    act(() => {
+      firstPromise = setThemeRef.current?.('dark') ?? Promise.resolve();
+      secondPromise = setThemeRef.current?.('light') ?? Promise.resolve();
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('light');
+
+    // #1 落盘成功并伴随服务端广播 desktop:theme('dark')，此时 #2 仍在途：不得闪烁回 dark
+    await act(async () => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.THEME, { theme: 'dark' });
+      firstSave.resolve({
+        revision: 2,
+        version: '1',
+        loaded: true,
+        uncertain: false,
+        file_unknown: false,
+        theme: 'dark',
+        language: 'zh-CN',
+        config_path: '',
+        active_config_path: '',
+        config_known: true,
+        profile_exists: true,
+        unsaved_document: false,
+        document_available: true,
+        service: { supported: false, known: true, enabled: false },
+        desktop: { supported: false, known: true, enabled: false },
+        can_pick: false,
+        can_save_file: true,
+        can_save: true,
+      });
+      await firstPromise;
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(screen.getByTestId('theme-race-toasts').textContent).toBe('0');
+
+    // #2 失败：必须回滚到服务端已提交的 'dark'（而非初始 'system'），且弹出红色错误 Toast
+    let secondErr: unknown;
+    await act(async () => {
+      secondSave.reject(new Error('light save failed'));
+      try {
+        await secondPromise;
+      } catch (err) {
+        secondErr = err;
+      }
+    });
+    expect(secondErr).toBeInstanceOf(ApiError);
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('dark');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(screen.getByTestId('theme-race-toasts').textContent).toBe('1');
+    expect(screen.getByTestId('theme-race-toast-tones').textContent).toBe(
+      'danger:light save failed',
+    );
+
+    // 全部在途请求结算后，外部 desktop:theme 广播恢复常规同步
+    act(() => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.THEME, { theme: 'system' });
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('system');
+  });
+
+  it('ThemeContext 乱序场景 A：#1 挂起、#2 先成功后收到外部 desktop:theme，#1 晚到失败归零后收敛至外部主题且不弹 Toast', async () => {
+    const mq = {
+      matches: true,
+      media: '(prefers-color-scheme: dark)',
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(() => true),
+    };
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => mq),
+    );
+    vi.spyOn(api, 'bootstrap').mockResolvedValue(createMockBootstrap({ theme: 'light' }));
+
+    const firstSave = createDeferred<Awaited<ReturnType<typeof api.updateSettings>>>();
+    const secondSave = createDeferred<Awaited<ReturnType<typeof api.updateSettings>>>();
+    let callCount = 0;
+    vi.spyOn(api, 'updateSettings').mockImplementation(() => {
+      callCount += 1;
+      return callCount === 1 ? firstSave.promise : secondSave.promise;
+    });
+
+    const setThemeRef: { current: ((t: 'light' | 'dark' | 'system') => Promise<void>) | null } = {
+      current: null,
+    };
+
+    render(
+      <AppProvider initialPage="workbench">
+        <ThemeRaceProbe setThemeRef={setThemeRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(screen.getByTestId('theme-race-val').textContent).toBe('light');
+    });
+
+    // #1 dark（慢失败）与 #2 light（快成功）并发在途
+    let firstPromise!: Promise<void>;
+    let secondPromise!: Promise<void>;
+    act(() => {
+      firstPromise = setThemeRef.current?.('dark').catch(() => {}) ?? Promise.resolve();
+      secondPromise = setThemeRef.current?.('light') ?? Promise.resolve();
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('light');
+
+    // #2 先成功，但 #1 仍在途（inFlightCount === 1）
+    await act(async () => {
+      secondSave.resolve({
+        revision: 2,
+        version: '1',
+        loaded: true,
+        uncertain: false,
+        file_unknown: false,
+        theme: 'light',
+        language: 'zh-CN',
+        config_path: '',
+        active_config_path: '',
+        config_known: true,
+        profile_exists: true,
+        unsaved_document: false,
+        document_available: true,
+        service: { supported: false, known: true, enabled: false },
+        desktop: { supported: false, known: true, enabled: false },
+        can_pick: false,
+        can_save_file: true,
+        can_save: true,
+      });
+      await secondPromise;
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('light');
+
+    // 期间收到外部 desktop:theme('system') 广播：因 #1 仍在途仅刷新 committed 基线
+    act(() => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.THEME, { theme: 'system' });
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('light');
+
+    // #1 晚到失败，inFlightCount 归零 -> 稳态收敛到外部主题 'system'（matchMedia dark => dataset.theme='dark'），且无误导性红色 Toast
+    await act(async () => {
+      firstSave.reject(new Error('stale dark save failed'));
+      await firstPromise;
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('system');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(window.localStorage.getItem('displaykvm-theme')).toBe('system');
+    expect(screen.getByTestId('theme-race-toasts').textContent).toBe('0');
+  });
+
+  it('ThemeContext 乱序场景 B：#1 挂起、#2 先失败回滚后，#1 成功伴随 desktop:theme 广播归零后收敛至 #1 主题', async () => {
+    vi.spyOn(api, 'bootstrap').mockResolvedValue(createMockBootstrap({ theme: 'system' }));
+
+    const firstSave = createDeferred<Awaited<ReturnType<typeof api.updateSettings>>>();
+    const secondSave = createDeferred<Awaited<ReturnType<typeof api.updateSettings>>>();
+    let callCount = 0;
+    vi.spyOn(api, 'updateSettings').mockImplementation(() => {
+      callCount += 1;
+      return callCount === 1 ? firstSave.promise : secondSave.promise;
+    });
+
+    const setThemeRef: { current: ((t: 'light' | 'dark' | 'system') => Promise<void>) | null } = {
+      current: null,
+    };
+
+    render(
+      <AppProvider initialPage="workbench">
+        <ThemeRaceProbe setThemeRef={setThemeRef} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(screen.getByTestId('theme-race-val').textContent).toBe('system');
+    });
+
+    // #1 dark（慢成功）与 #2 light（快失败）并发在途
+    let firstPromise!: Promise<void>;
+    let secondPromise!: Promise<void>;
+    act(() => {
+      firstPromise = setThemeRef.current?.('dark') ?? Promise.resolve();
+      secondPromise = setThemeRef.current?.('light') ?? Promise.resolve();
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('light');
+
+    // #2 先失败：回滚至旧 committed('system') 并弹出红色 Toast（此时 #1 仍在途）
+    let secondErr: unknown;
+    await act(async () => {
+      secondSave.reject(new Error('light rejected'));
+      try {
+        await secondPromise;
+      } catch (err) {
+        secondErr = err;
+      }
+    });
+    expect(secondErr).toBeInstanceOf(ApiError);
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('system');
+    expect(screen.getByTestId('theme-race-toasts').textContent).toBe('1');
+    expect(screen.getByTestId('theme-race-toast-tones').textContent).toBe('danger:light rejected');
+
+    // 随后 #1 在服务端成功落盘并伴随 desktop:theme('dark') 广播 -> inFlightCount 归零后稳态收敛至 'dark'
+    await act(async () => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.THEME, { theme: 'dark' });
+      firstSave.resolve({
+        revision: 2,
+        version: '1',
+        loaded: true,
+        uncertain: false,
+        file_unknown: false,
+        theme: 'dark',
+        language: 'zh-CN',
+        config_path: '',
+        active_config_path: '',
+        config_known: true,
+        profile_exists: true,
+        unsaved_document: false,
+        document_available: true,
+        service: { supported: false, known: true, enabled: false },
+        desktop: { supported: false, known: true, enabled: false },
+        can_pick: false,
+        can_save_file: true,
+        can_save: true,
+      });
+      await firstPromise;
+    });
+    expect(screen.getByTestId('theme-race-val').textContent).toBe('dark');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(window.localStorage.getItem('displaykvm-theme')).toBe('dark');
   });
 });

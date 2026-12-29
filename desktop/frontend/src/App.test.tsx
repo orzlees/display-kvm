@@ -547,7 +547,7 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
     });
 
     // 输入框聚焦时严格屏蔽所有应用内快捷键（不切页、不误触）
-    const newTargetInput = screen.getByLabelText('新电脑名称');
+    const newTargetInput = screen.getByLabelText('New computer name');
     newTargetInput.focus();
     fireEvent.keyDown(newTargetInput, { key: '1', metaKey: true });
     fireEvent.keyDown(newTargetInput, { key: ',', metaKey: true });
@@ -555,7 +555,7 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
 
     // 添加草稿并失焦后，Cmd+S 触发目标页保存
     fireEvent.change(newTargetInput, { target: { value: 'PC' } });
-    fireEvent.click(screen.getByRole('button', { name: '添加电脑目标' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Target' }));
     (document.activeElement as HTMLElement | null)?.blur?.();
     fireEvent.keyDown(window, { key: 's', metaKey: true });
     await waitFor(() => {

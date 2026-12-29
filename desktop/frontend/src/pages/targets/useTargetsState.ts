@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SelectOption } from '../../components/ui';
-import { useApp } from '../../context/AppContext';
+import { useDaemon, useI18n, useNavigation, useToastActions } from '../../context/AppContext';
+import { useDaemonReconnect } from '../../hooks/useDaemonReconnect';
 import { useSyncedBaseline } from '../../hooks/useSyncedBaseline';
 import { api } from '../../lib/api';
 import type {
@@ -229,16 +230,16 @@ export function useTargetsState() {
   const {
     daemon,
     loading: appLoading,
-    navigate,
-    t,
-    toast,
     reconnect,
     startDaemon,
     startingDaemon,
     workbench,
     setWorkbench,
     subscribeResync,
-  } = useApp();
+  } = useDaemon();
+  const { navigate } = useNavigation();
+  const { t } = useI18n();
+  const { toast } = useToastActions();
 
   const [state, setState] = useState<TargetsStateResponse | null>(null);
   const [editBase, setEditBase] = useState<TargetsConfigSnapshot>(EMPTY_CONFIG);
@@ -259,7 +260,6 @@ export function useTargetsState() {
   const reqSeqRef = useRef(0);
   const mutationEpochRef = useRef(0);
   const offlineEpochRef = useRef(0);
-  const prevDaemonConnectedRef = useRef(daemon.connected);
   const daemonConnectedRef = useRef(daemon.connected);
   daemonConnectedRef.current = daemon.connected;
   const lastWbKeyRef = useRef<string | null>(null);
@@ -272,12 +272,11 @@ export function useTargetsState() {
   }, []);
 
   // 监听守护进程由在线转离线，递增世代号用于丢弃保存后仍未落地的旧在线工作台快照
-  useEffect(() => {
-    if (prevDaemonConnectedRef.current && !daemon.connected) {
+  useDaemonReconnect(daemon.connected, {
+    onDisconnect: () => {
       offlineEpochRef.current += 1;
-    }
-    prevDaemonConnectedRef.current = daemon.connected;
-  }, [daemon.connected]);
+    },
+  });
 
   const remoteCfg = useMemo<TargetsConfigSnapshot>(
     () => (state ? extractConfig(state) : EMPTY_CONFIG),
@@ -572,7 +571,7 @@ export function useTargetsState() {
     const opts: SelectOption[] = [
       {
         value: '',
-        label: t('targets.ui.unmapped_full', '未映射（不切换）'),
+        label: t('targets.ui.unmapped_full', 'Unmapped (Skip)'),
       },
     ];
     const existingIds = new Set<string>();
@@ -590,7 +589,7 @@ export function useTargetsState() {
         label: t(
           'targets.quick_preset_option',
           { label: preset.label },
-          `快速选用：${preset.label}`,
+          `Quick Pick: ${preset.label}`,
         ),
       });
     }
@@ -605,7 +604,10 @@ export function useTargetsState() {
       if (!mountedRef.current || epoch !== mutationEpochRef.current) return;
       syncAllFromServer(next, { clearLoading: true });
       toast({
-        title: t('targets.notice.reloaded', '已从后台重新读取配置'),
+        title: t(
+          'targets.notice.reloaded',
+          'Backend configuration reloaded. Unsaved draft changes were discarded.',
+        ),
         tone: 'info',
         duration: 2400,
       });
@@ -628,7 +630,8 @@ export function useTargetsState() {
     (rawName: string) => {
       setLocalDraft((prev) => {
         const name =
-          rawName.trim() || `${t('targets.new_target_prefix', '电脑')} ${prev.targets.length + 1}`;
+          rawName.trim() ||
+          `${t('targets.new_target_prefix', 'Computer')} ${prev.targets.length + 1}`;
         const localKey = `local-target-${localSeqRef.current++}`;
         return {
           ...prev,
@@ -682,7 +685,8 @@ export function useTargetsState() {
     (rawName: string) => {
       setLocalDraft((prev) => {
         const name =
-          rawName.trim() || `${t('targets.new_group', '新屏组')} ${prev.groups.length + 1}`;
+          rawName.trim() ||
+          `${t('targets.new_group', 'New display group')} ${prev.groups.length + 1}`;
         const localKey = `local-group-${localSeqRef.current++}`;
         return {
           ...prev,
@@ -882,7 +886,7 @@ export function useTargetsState() {
       if (mountedRef.current && epoch === mutationEpochRef.current) {
         syncAllFromServer(next);
         toast({
-          title: t('targets.notice.saved_applied', '目标主机与端口映射已保存并生效'),
+          title: t('targets.notice.saved_applied', 'Targets and port mappings saved and applied'),
           tone: 'success',
           duration: 2800,
         });

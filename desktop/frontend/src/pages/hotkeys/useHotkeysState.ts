@@ -2,6 +2,7 @@ import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BadgeTone, SelectOption } from '../../components/ui';
 import { useDaemon, useI18n, useToastActions } from '../../context/AppContext';
+import { useDaemonReconnect } from '../../hooks/useDaemonReconnect';
 import { useSyncedBaseline } from '../../hooks/useSyncedBaseline';
 import { ApiError, api } from '../../lib/api';
 import type {
@@ -18,6 +19,8 @@ export type ScopeMode = 'all' | 'group' | 'displays';
 
 // 常量化空数组引用，避免 useSyncedBaseline 在无数据时因新数组引用重复触发比较
 const EMPTY_BINDINGS: HotkeyBinding[] = [];
+// 前端录制态本地兜底超时（略早于后端 120s Pause TTL），确保前端与宿主暂挂态双保险收敛
+const RECORDING_FALLBACK_TIMEOUT_MS = 115_000;
 
 export function getScopeMode(action: SwitchRequest): ScopeMode {
   if (action.group_id) return 'group';
@@ -67,6 +70,25 @@ function isBindingsEqual(a: HotkeyBinding[], b: HotkeyBinding[]): boolean {
   return true;
 }
 
+function sameHotkeyStatuses(a: HotkeyStatus[] | null, b: HotkeyStatus[] | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.accelerator !== y.accelerator ||
+      x.enabled !== y.enabled ||
+      x.state !== y.state ||
+      (x.reason ?? '') !== (y.reason ?? '')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function statusBadgeTone(state: HotkeyStatusState): BadgeTone {
   switch (state) {
     case 'active':
@@ -98,6 +120,7 @@ export function useHotkeysState() {
     hotkeys: liveStatuses,
     setHotkeys,
     subscribeResync,
+    subscribeHotkeysPaused,
   } = useDaemon();
   const { t } = useI18n();
   const { toast } = useToastActions();
@@ -153,8 +176,15 @@ export function useHotkeysState() {
   // pause/resume 微任务合并与脱离挂载排空状态机
   const desiredPausedRef = useRef(false);
   const pausedRef = useRef(false);
+  const needsPauseRenewRef = useRef(false);
   const drainingRef = useRef(false);
   const convergeQueuedRef = useRef(false);
+  const recordingTimeoutRef = useRef<number | null>(null);
+
+  // 保存并发防 SSE 微秒级抢跑门禁与自保存 revision 去重集合；保存期间暂存 history 事件以免吞掉外部并发变更
+  const isSavingRef = useRef(false);
+  const selfSavedRevisionsRef = useRef<Set<number>>(new Set());
+  const pendingHistoryRevsRef = useRef<Array<number | undefined>>([]);
 
   // 请求序号与中止控制，防并发回拉乱序覆盖
   const reqSeqRef = useRef(0);
@@ -162,6 +192,31 @@ export function useHotkeysState() {
   const hasLoadedRef = useRef(false);
   // 记录本页最近写入 DaemonContext.hotkeys 的引用，避免自身操作引发冗余回拉
   const lastAppliedStatusesRef = useRef<HotkeyStatus[] | null>(null);
+
+  const recordSelfSavedRevision = useCallback((rev: number | undefined) => {
+    if (typeof rev !== 'number' || !Number.isFinite(rev)) return;
+    const set = selfSavedRevisionsRef.current;
+    set.add(rev);
+    if (set.size > 16) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+  }, []);
+
+  const isSelfSavedRevision = useCallback((rev: number | undefined): boolean => {
+    if (typeof rev !== 'number' || !Number.isFinite(rev)) return false;
+    const set = selfSavedRevisionsRef.current;
+    if (!set.has(rev)) return false;
+    set.delete(rev);
+    return true;
+  }, []);
+
+  const clearRecordingTimer = useCallback(() => {
+    if (recordingTimeoutRef.current !== null) {
+      window.clearTimeout(recordingTimeoutRef.current);
+      recordingTimeoutRef.current = null;
+    }
+  }, []);
 
   const applyBindingsSnapshot = useCallback((bindings: HotkeyBinding[]) => {
     localDraftRef.current = bindings;
@@ -194,16 +249,18 @@ export function useHotkeysState() {
     queueMicrotask(() => {
       convergeQueuedRef.current = false;
       if (drainingRef.current) return;
-      if (pausedRef.current === desiredPausedRef.current) return;
+      if (pausedRef.current === desiredPausedRef.current && !needsPauseRenewRef.current) return;
 
       drainingRef.current = true;
       void (async () => {
         try {
-          while (pausedRef.current !== desiredPausedRef.current) {
+          while (pausedRef.current !== desiredPausedRef.current || needsPauseRenewRef.current) {
             if (!daemonConnectedRef.current) {
               // 守护进程离线时直接本地复位并退出循环，避免发出必败的离线 resume 请求
               pausedRef.current = false;
               desiredPausedRef.current = false;
+              needsPauseRenewRef.current = false;
+              clearRecordingTimer();
               if (mountedRef.current) {
                 recordingIdRef.current = null;
                 setRecordingId(null);
@@ -213,6 +270,10 @@ export function useHotkeysState() {
             }
 
             const want = desiredPausedRef.current;
+            if (want) {
+              // 进入 pauseHotkeys 前无条件清零续期标记，防止 resume 在途期间切卡录制导致落地后连发 2 次 pause。
+              needsPauseRenewRef.current = false;
+            }
             try {
               if (want) {
                 const resp = await api.pauseHotkeys();
@@ -221,6 +282,7 @@ export function useHotkeysState() {
                   lastAppliedStatusesRef.current = resp.statuses;
                 }
               } else {
+                needsPauseRenewRef.current = false;
                 const resp = await api.resumeHotkeys();
                 pausedRef.current = false;
                 if (resp?.statuses) {
@@ -237,6 +299,8 @@ export function useHotkeysState() {
             } catch (err) {
               if (want) {
                 desiredPausedRef.current = false;
+                needsPauseRenewRef.current = false;
+                clearRecordingTimer();
                 if (mountedRef.current) {
                   recordingIdRef.current = null;
                   setRecordingId(null);
@@ -255,7 +319,7 @@ export function useHotkeysState() {
         }
       })();
     });
-  }, [onConvergeError]);
+  }, [clearRecordingTimer, onConvergeError]);
 
   const loadHotkeys = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -348,30 +412,24 @@ export function useHotkeysState() {
     applyBindingsSnapshot,
   ]);
 
-  // 监听 daemon.connected：断连自动退出录制并复位状态机；重连后静默回拉
-  const wasBootLoadingRef = useRef(daemonLoading);
-  const prevDaemonConnectedRef = useRef(daemon.connected);
-  useEffect(() => {
-    const wasBootLoading = wasBootLoadingRef.current;
-    wasBootLoadingRef.current = daemonLoading;
-    const prevConnected = prevDaemonConnectedRef.current;
-    prevDaemonConnectedRef.current = daemon.connected;
-    daemonConnectedRef.current = daemon.connected;
-
-    if (prevConnected && !daemon.connected) {
+  // 监听 daemon.connected：断连自动退出录制并复位状态机；重连后静默回拉（跳过首屏 bootstrap 加载态）
+  useDaemonReconnect(daemon.connected, {
+    enabled: !daemonLoading,
+    onDisconnect: () => {
+      clearRecordingTimer();
       recordingIdRef.current = null;
       setRecordingId(null);
       setRecordHint('');
       desiredPausedRef.current = false;
+      needsPauseRenewRef.current = false;
       schedulePauseConverge();
-      return;
-    }
-
-    // 跳过首屏 bootstrap 落地时的 false -> true 翻转，避免启动重复拉取
-    if (!wasBootLoading && !prevConnected && daemon.connected && hasLoadedRef.current) {
-      void loadHotkeys({ silent: dataRef.current !== null });
-    }
-  }, [daemon.connected, daemonLoading, loadHotkeys, schedulePauseConverge]);
+    },
+    onReconnect: () => {
+      if (hasLoadedRef.current) {
+        void loadHotkeys({ silent: dataRef.current !== null });
+      }
+    },
+  });
 
   // 订阅 workbench 代际/修订号变化执行静默回拉
   const wbGen = workbench?.view?.generation;
@@ -390,42 +448,87 @@ export function useHotkeysState() {
     void loadHotkeys({ silent: true });
   }, [wbGen, wbRev, loadHotkeys]);
 
-  // 订阅桌面端 resync 广播执行静默回拉
+  // 订阅桌面端 resync 广播执行静默回拉（保存期间暂存 history revision 并在保存结束后按需补拉，防吞外部变更）
   useEffect(() => {
-    return subscribeResync(() => {
+    return subscribeResync((reason, revision) => {
       if (!daemonConnectedRef.current) return;
+      if (reason === 'history') {
+        if (isSavingRef.current) {
+          pendingHistoryRevsRef.current.push(revision);
+          return;
+        }
+        if (isSelfSavedRevision(revision)) {
+          return;
+        }
+      }
       void loadHotkeys({ silent: true });
     });
-  }, [subscribeResync, loadHotkeys]);
+  }, [subscribeResync, isSelfSavedRevision, loadHotkeys]);
 
-  // 订阅外部 DaemonContext.hotkeys 引用变化，跳过自身写入及录制/排空期
+  // 订阅宿主热键暂挂 TTL 自动恢复广播，立即收敛本地录制态与 pause 状态机
+  useEffect(() => {
+    return subscribeHotkeysPaused((payload) => {
+      if (payload.paused) return;
+      clearRecordingTimer();
+      pausedRef.current = false;
+      desiredPausedRef.current = false;
+      needsPauseRenewRef.current = false;
+      recordingIdRef.current = null;
+      if (mountedRef.current) {
+        setRecordingId(null);
+        setRecordHint('');
+        setData((prev) => (prev ? { ...prev, paused: false } : prev));
+      }
+    });
+  }, [subscribeHotkeysPaused, clearRecordingTimer]);
+
+  // 订阅外部 DaemonContext.hotkeys 变化，跳过保存期间、自身写入等价快照及录制/排空期
   const prevDaemonHotkeysRef = useRef(liveStatuses);
   const prevHotkeysBootLoadingRef = useRef(daemonLoading);
   useEffect(() => {
-    const prev = prevDaemonHotkeysRef.current;
-    prevDaemonHotkeysRef.current = liveStatuses;
     const wasBootLoading = prevHotkeysBootLoadingRef.current;
     prevHotkeysBootLoadingRef.current = daemonLoading;
-    if (wasBootLoading) return;
-    if (!hasLoadedRef.current) return;
+    if (wasBootLoading) {
+      prevDaemonHotkeysRef.current = liveStatuses;
+      return;
+    }
+    if (!hasLoadedRef.current) {
+      prevDaemonHotkeysRef.current = liveStatuses;
+      return;
+    }
+    if (isSavingRef.current || saving) return;
+    const prev = prevDaemonHotkeysRef.current;
+    prevDaemonHotkeysRef.current = liveStatuses;
     if (liveStatuses === prev) return;
-    if (liveStatuses === lastAppliedStatusesRef.current) return;
+    if (sameHotkeyStatuses(liveStatuses, lastAppliedStatusesRef.current)) return;
     if (drainingRef.current || recordingIdRef.current !== null) return;
     if (!daemonConnectedRef.current) return;
     void loadHotkeys({ silent: true });
-  }, [liveStatuses, daemonLoading, loadHotkeys]);
+  }, [liveStatuses, daemonLoading, saving, loadHotkeys]);
 
   // 页面卸载兜底：无条件置 desiredPausedRef=false 并排空（在线态不看 mountedRef，确保在途 pause 落地后跟发 1 次 resume）
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      clearRecordingTimer();
       loadAbortRef.current?.abort();
       loadAbortRef.current = null;
       desiredPausedRef.current = false;
+      needsPauseRenewRef.current = false;
       schedulePauseConverge();
     };
-  }, [schedulePauseConverge]);
+  }, [clearRecordingTimer, schedulePauseConverge]);
+
+  const exitRecording = useCallback(() => {
+    clearRecordingTimer();
+    recordingIdRef.current = null;
+    setRecordingId(null);
+    setRecordHint('');
+    desiredPausedRef.current = false;
+    needsPauseRenewRef.current = false;
+    schedulePauseConverge();
+  }, [clearRecordingTimer, schedulePauseConverge]);
 
   const enterRecording = useCallback(
     (id: string) => {
@@ -433,18 +536,21 @@ export function useHotkeysState() {
       recordingIdRef.current = id;
       setRecordingId(id);
       desiredPausedRef.current = true;
+      if (pausedRef.current) {
+        // 含同帧 A.onBlur -> B.onClick 微任务合并场景：保持零 resume 往返，但主动向后端续期 120s Pause TTL
+        needsPauseRenewRef.current = true;
+      }
+      clearRecordingTimer();
+      recordingTimeoutRef.current = window.setTimeout(() => {
+        recordingTimeoutRef.current = null;
+        if (recordingIdRef.current !== null) {
+          exitRecording();
+        }
+      }, RECORDING_FALLBACK_TIMEOUT_MS);
       schedulePauseConverge();
     },
-    [schedulePauseConverge],
+    [clearRecordingTimer, exitRecording, schedulePauseConverge],
   );
-
-  const exitRecording = useCallback(() => {
-    recordingIdRef.current = null;
-    setRecordingId(null);
-    setRecordHint('');
-    desiredPausedRef.current = false;
-    schedulePauseConverge();
-  }, [schedulePauseConverge]);
 
   const statusById = useMemo(() => {
     const map = new Map<string, HotkeyStatus>();
@@ -659,9 +765,14 @@ export function useHotkeysState() {
     if (recordingIdRef.current !== null) {
       exitRecording();
     }
+    pendingHistoryRevsRef.current = [];
+    isSavingRef.current = true;
     setSaving(true);
+    let savedRevision: number | undefined;
     try {
       const resp = await api.saveHotkeys(localDraft);
+      savedRevision = resp.revision;
+      recordSelfSavedRevision(resp.revision);
       const nextBindings = resp.bindings ?? EMPTY_BINDINGS;
       const nextStatuses = resp.statuses ?? [];
       lastAppliedStatusesRef.current = nextStatuses;
@@ -687,7 +798,18 @@ export function useHotkeysState() {
       });
       return false;
     } finally {
+      isSavingRef.current = false;
       setSaving(false);
+      const pendingRevs = pendingHistoryRevsRef.current;
+      pendingHistoryRevsRef.current = [];
+      if (pendingRevs.length > 0 && mountedRef.current && daemonConnectedRef.current) {
+        const hasExternalHistory = pendingRevs.some(
+          (rev) => savedRevision === undefined || rev === undefined || rev !== savedRevision,
+        );
+        if (hasExternalHistory) {
+          void loadHotkeys({ silent: true });
+        }
+      }
     }
   }, [
     validateBindings,
@@ -695,8 +817,10 @@ export function useHotkeysState() {
     scopeById,
     toast,
     exitRecording,
+    recordSelfSavedRevision,
     applyBindingsSnapshot,
     synced,
+    loadHotkeys,
     t,
   ]);
 

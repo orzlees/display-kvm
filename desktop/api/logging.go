@@ -377,6 +377,10 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 		s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
 			candidate, rev, latestPath, true, fileUnknown, true, &daemonState, true, desktopSynced,
 		))
+		s.Broadcast("settings:history", map[string]any{
+			"action":   "save",
+			"revision": rev,
+		})
 		return
 	}
 
@@ -477,6 +481,10 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 		s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
 			candidate, rev, latestPath, persisted, fileUnknown, false, nil, false, desktopSynced,
 		))
+		s.Broadcast("settings:history", map[string]any{
+			"action":   "save",
+			"revision": rev,
+		})
 		return
 	}
 
@@ -488,6 +496,10 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 	s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
 		candidate, rev, latestPath, persisted, fileUnknown, false, nil, false, desktopSynced,
 	))
+	s.Broadcast("settings:history", map[string]any{
+		"action":   "save",
+		"revision": rev,
+	})
 }
 
 func (s *Server) handleLoggingPickDir(w http.ResponseWriter, r *http.Request) {

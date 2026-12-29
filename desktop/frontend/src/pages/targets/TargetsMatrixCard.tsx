@@ -2,6 +2,7 @@ import { Layers, Monitor, Play, Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import type { SelectOption } from '../../components/ui';
 import { Badge, Button, Card, CardHeader, EmptyState, Select } from '../../components/ui';
+import { isImeComposingKeyEvent } from '../../lib/keyboard';
 import type { DisplayID, TargetID, TargetsStateResponse } from '../../types/api';
 import {
   type DraftTarget,
@@ -58,7 +59,7 @@ export function TargetsMatrixCard({
         title={
           <span className="inline-flex items-center gap-2">
             <Monitor className="h-4 w-4 text-[var(--text-tertiary)]" aria-hidden="true" />
-            <span>{t('targets.ui.matrix_title', '电脑目标与输入口映射')}</span>
+            <span>{t('targets.ui.matrix_title', 'Target & Display Input Matrix')}</span>
             <Badge tone="neutral" size="sm">
               {draftTargets.length}
             </Badge>
@@ -66,7 +67,7 @@ export function TargetsMatrixCard({
         }
         tooltip={t(
           'targets.matrix_guide',
-          '每一行代表一台电脑，选择切换到该电脑时每块显示器要切换到的输入口；留空表示不改动该屏',
+          "Each row represents a computer; choose each monitor's target input port or leave blank to skip it.",
         )}
         tooltipLabel={t('common.more_info', 'More information')}
       />
@@ -76,15 +77,13 @@ export function TargetsMatrixCard({
         <input
           type="text"
           maxLength={MAX_TARGET_NAME_LENGTH}
-          aria-label={t('targets.new_target_input', '新电脑名称')}
+          aria-label={t('targets.new_target_input', 'New computer name')}
           className="dk-input w-full sm:w-auto sm:max-w-[280px]"
-          placeholder={t(
-            'targets.new_target_placeholder',
-            '输入电脑名称，如：MacBook / Windows PC',
-          )}
+          placeholder={t('targets.new_target_placeholder', 'e.g. MacBook / Windows PC')}
           value={newTargetName}
           onChange={(ev) => setNewTargetName(ev.target.value)}
           onKeyDown={(ev) => {
+            if (isImeComposingKeyEvent(ev)) return;
             if (ev.key === 'Enter') {
               ev.preventDefault();
               submitAddTarget();
@@ -98,7 +97,7 @@ export function TargetsMatrixCard({
           icon={<Plus className="h-3.5 w-3.5" />}
           onClick={submitAddTarget}
         >
-          {t('targets.ui.add_target', '添加电脑目标')}
+          {t('targets.ui.add_target', 'Add Target')}
         </Button>
       </div>
 
@@ -106,14 +105,14 @@ export function TargetsMatrixCard({
         <EmptyState
           compact
           icon={<Monitor className="h-5 w-5" />}
-          title={t('targets.displays_empty', '尚未绑定任何显示器')}
+          title={t('targets.displays_empty', 'No configured displays')}
           description={t(
             'targets.displays_empty_hint',
-            '请先前往「显示器」页一键纳管物理显示器，再回到这里设置每台电脑对应的输入口。',
+            'Register displays on the Devices page before configuring groups and input mappings.',
           )}
           action={
             <Button variant="primary" size="sm" onClick={onNavigateDisplays}>
-              {t('workbench.go_displays', '前往绑定显示器')}
+              {t('workbench.go_displays', 'Configure Displays')}
             </Button>
           }
         />
@@ -121,10 +120,10 @@ export function TargetsMatrixCard({
         <EmptyState
           compact
           icon={<Layers className="h-5 w-5" />}
-          title={t('targets.targets_empty', '尚未添加电脑目标')}
+          title={t('targets.targets_empty', 'No target computers yet')}
           description={t(
             'targets.target_description',
-            '在上方输入电脑名称（如 MacBook 或台式机）并点击「添加电脑目标」，然后为每块显示器选择输入口。',
+            'Choose an existing input scheme for each display. Unmapped entries are never filled automatically.',
           )}
         />
       ) : (
@@ -151,7 +150,11 @@ export function TargetsMatrixCard({
                       onChange={(ev) => onUpdateTargetName(targetIdx, ev.target.value)}
                     />
                     <Badge tone={mappedCount > 0 ? 'accent' : 'neutral'} size="sm">
-                      {t('targets.mapped_count', { count: mappedCount }, `${mappedCount} 台已映射`)}
+                      {t(
+                        'targets.mapped_count',
+                        { count: mappedCount },
+                        `${mappedCount} mapped displays`,
+                      )}
                     </Badge>
                   </div>
 
@@ -228,7 +231,7 @@ export function TargetsMatrixCard({
                           id={selectId}
                           value={currentSchemeId}
                           disabled={saving}
-                          placeholder={t('targets.ui.unmapped_full', '未映射（不切换）')}
+                          placeholder={t('targets.ui.unmapped_full', 'Unmapped (Skip)')}
                           options={schemeOptions}
                           onChange={(val) => onTargetInputChange(targetIdx, disp.id, val)}
                         />

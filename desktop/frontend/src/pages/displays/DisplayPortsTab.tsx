@@ -78,10 +78,10 @@ export function DisplayPortsTab({
       <Card padding="md" className="space-y-3">
         <CardHeader
           className="mb-0"
-          title={t('displays.saved_schemes_title', '已配置的输入端口')}
+          title={t('displays.saved_schemes_title', 'Configured Input Ports')}
           tooltip={t(
             'displays.saved_schemes_desc',
-            '点击「测试切换」可直接验证该输入口是否有效；随后到「目标与分组」中关联电脑即可一键切屏。',
+            'Test any port directly, then assign it to computer targets on the Targets page.',
           )}
           tooltipLabel={t('common.more_info', 'More information')}
         />
@@ -90,7 +90,7 @@ export function DisplayPortsTab({
           <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] bg-[var(--bg-surface-subtle)] px-4 py-4 text-[12.5px] text-[var(--text-secondary)]">
             {t(
               'displays.schemes_empty',
-              '尚未添加任何输入端口方案，请在下方点击常用端口预设并一键保存。',
+              'No input ports configured yet. Pick a preset below to add and save.',
             )}
           </div>
         ) : (
@@ -134,7 +134,7 @@ export function DisplayPortsTab({
                       icon={<Play className="h-3.5 w-3.5" />}
                       onClick={() => onTestSavedScheme(scheme)}
                     >
-                      {t('displays.test_switch', '测试切换')}
+                      {t('displays.test_switch', 'Test Switch')}
                     </Button>
                     <Button
                       variant="ghost"
@@ -206,10 +206,10 @@ export function DisplayPortsTab({
         >
           <CardHeader
             className="mb-0"
-            title={t('displays.add_port_title', '添加输入端口')}
+            title={t('displays.add_port_title', 'Add Input Port')}
             tooltip={t(
               'displays.add_port_desc',
-              '点击下方常用接口一键填充参数，可先测试或直接保存生效。',
+              'Pick a common port preset to fill parameters, then test or save immediately.',
             )}
             tooltipLabel={t('common.more_info', 'More information')}
           />
@@ -218,17 +218,17 @@ export function DisplayPortsTab({
           <div className="space-y-2.5 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-[12px] font-medium text-[var(--text-secondary)]">
-                {t('displays.protocol', '输入协议')}
+                {t('displays.protocol', 'Protocol')}
               </div>
               <SegmentedControl<InputProtocol>
-                ariaLabel={t('displays.protocol', '输入协议')}
+                ariaLabel={t('displays.protocol', 'Protocol')}
                 value={portProtocol}
                 onChange={onProtocolChange}
                 options={[
-                  { value: 'vcp', label: t('devices.protocol_vcp', '标准 DDC/CI') },
+                  { value: 'vcp', label: t('devices.protocol_vcp', 'Standard DDC/CI') },
                   {
                     value: 'lg_input_alt',
-                    label: t('devices.protocol_lg', 'LG 专用协议'),
+                    label: t('devices.protocol_lg', 'LG alternative input protocol'),
                   },
                 ]}
               />
@@ -245,7 +245,7 @@ export function DisplayPortsTab({
                     label={t('common.more_info', 'More information')}
                     content={t(
                       'displays.protocol_vcp_readonly',
-                      '标准 DDC/CI 固定使用 VCP 0x60 切换输入源；若 LG 显示器切不动，可改试「LG 专用协议」。',
+                      'Standard DDC/CI always uses VCP 0x60. If an LG monitor does not switch, try LG Native Protocol instead.',
                     )}
                   />
                 </div>
@@ -260,13 +260,13 @@ export function DisplayPortsTab({
                           <p>
                             {t(
                               'displays.protocol_lg_readonly',
-                              'LG 专用协议自动使用 0x50 / 0xF4（无需手动填写 VCP 码），仅在标准 VCP 0x60 切不动 LG 显示器时选用。',
+                              'LG Native Protocol automatically uses 0x50 / 0xF4 (no custom VCP code needed). Use only when standard VCP 0x60 cannot switch an LG display.',
                             )}
                           </p>
                           <p className="opacity-85">
                             {t(
                               'displays.lg_platform_support',
-                              '平台支持：Apple Silicon macOS 与 Windows（AMD / NVIDIA）支持；Linux 与 Intel Mac 不支持。',
+                              'Platform support: Supported on Apple Silicon macOS and Windows (AMD / NVIDIA); not supported on Linux or Intel Mac.',
                             )}
                           </p>
                         </div>
@@ -282,7 +282,7 @@ export function DisplayPortsTab({
                       <span>
                         {t(
                           'displays.lg_platform_linux_warn',
-                          '当前运行环境为 Linux，通常不支持 LG 专用协议（lg_input_alt）。',
+                          'Current platform is Linux, which does not support LG Native Protocol (lg_input_alt).',
                         )}
                       </span>
                     </p>
@@ -297,7 +297,7 @@ export function DisplayPortsTab({
                         {t(
                           'displays.lg_display_unsupported_hint',
                           { protocols: diag.protocols.join(', ') },
-                          `当前显示器探测到的协议列表未包含 lg_input_alt（已知协议：${diag.protocols.join(', ')}），当前环境或硬件可能不支持该协议，仍可保存或尝试测试。`,
+                          `Detected protocols for this display do not include lg_input_alt (${diag.protocols.join(', ')}). This environment or monitor may not support it, though you can still save or test.`,
                         )}
                       </span>
                     </p>
@@ -311,8 +311,8 @@ export function DisplayPortsTab({
           <div className="space-y-1.5">
             <div className="text-[12px] font-medium text-[var(--text-secondary)]">
               {portProtocol === 'lg_input_alt'
-                ? t('displays.presets_lg', 'LG 专用输入口预设（0x50 / 0xF4）')
-                : t('displays.presets', '常用输入口预设')}
+                ? t('displays.presets_lg', 'LG Native Input Presets (0x50 / 0xF4)')
+                : t('displays.presets', 'Quick Input Presets')}
             </div>
             <div className="flex flex-wrap gap-2" data-testid="port-presets-list">
               {(portProtocol === 'lg_input_alt' ? LG_INPUT_PRESETS : BUILT_IN_PORT_PRESETS).map(
@@ -346,7 +346,7 @@ export function DisplayPortsTab({
                 htmlFor="port-name-input"
                 className="block mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]"
               >
-                {t('displays.port_name', '端口备注名称（可选）')}
+                {t('displays.port_name', 'Port / Input Label')}
               </label>
               <input
                 id="port-name-input"
@@ -354,7 +354,7 @@ export function DisplayPortsTab({
                 className="dk-input"
                 placeholder={t(
                   'devices.port_name_placeholder',
-                  '例如：DisplayPort 1 或 MacBook USB-C',
+                  'For example: Work computer · USB-C',
                 )}
                 value={portName}
                 onChange={(ev) => onPortNameChange(ev.target.value)}
@@ -365,12 +365,14 @@ export function DisplayPortsTab({
                 htmlFor="port-value-input"
                 className="block mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]"
               >
-                {t('displays.input_value', '输入值（十进制或 0x 十六进制）')}
+                {t('displays.input_value', 'Input Value')}
               </label>
               <input
                 id="port-value-input"
                 type="text"
                 className="dk-input font-mono"
+                aria-invalid={Boolean(portFormError)}
+                aria-describedby={portFormError ? 'port-value-error' : undefined}
                 placeholder={portProtocol === 'lg_input_alt' ? '208' : '15'}
                 value={portValue}
                 onChange={(ev) => onPortValueChange(ev.target.value)}
@@ -380,6 +382,7 @@ export function DisplayPortsTab({
 
           {portFormError && (
             <div
+              id="port-value-error"
               role="alert"
               className="rounded-[var(--radius-sm)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[12px] text-[var(--danger)]"
             >
@@ -397,7 +400,7 @@ export function DisplayPortsTab({
                 disabled={testingKey !== null}
                 icon={<Plus className="h-3.5 w-3.5" />}
               >
-                {t('displays.add_and_save', '添加并保存')}
+                {t('displays.add_and_save', 'Add & Save')}
               </Button>
               <Button
                 type="button"
@@ -408,11 +411,14 @@ export function DisplayPortsTab({
                 icon={<Play className="h-3.5 w-3.5" />}
                 onClick={onTestFormInput}
               >
-                {t('displays.test_this_input', '测试此输入')}
+                {t('displays.test_this_input', 'Test Input')}
               </Button>
             </div>
             <span className="text-[12px] text-[var(--text-tertiary)]">
-              {t('displays.switch_back_hint', '切走画面后请使用显示器实体按键切回')}
+              {t(
+                'displays.switch_back_hint',
+                "Use your monitor's physical buttons to switch back if the screen switches away.",
+              )}
             </span>
           </div>
         </form>
@@ -420,7 +426,7 @@ export function DisplayPortsTab({
 
       {selectedDisplay.mapped_targets.length > 0 && (
         <div className="text-[12px] text-[var(--text-tertiary)] px-1">
-          {t('displays.mapped_targets_label', '已关联电脑目标：')}
+          {t('displays.mapped_targets_label', 'Mapped computer targets: ')}
           {selectedDisplay.mapped_targets
             .map((tid) => targetNameMap.get(tid) || tid)
             .join(listSeparator)}

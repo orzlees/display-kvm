@@ -55,7 +55,7 @@ export function WorkbenchPage() {
         description={t('workbench.short_subtitle', 'Switch display or group inputs in one click')}
         tooltip={t(
           'workbench.subtitle',
-          '一键将显示器或屏组切换到指定电脑；亮度、对比度与音量调节请前往「显示器」页。',
+          'Switch monitors or groups to a computer in one click; adjust brightness, contrast, and volume in Displays.',
         )}
         tooltipLabel={t('common.more_info', 'More information')}
         actions={
@@ -77,7 +77,7 @@ export function WorkbenchPage() {
               icon={<Play className="h-3.5 w-3.5" />}
               onClick={() => void handleStartDaemon()}
             >
-              {t('workbench.start_daemon', '一键启动后台服务')}
+              {t('workbench.start_daemon', 'Start Background Service')}
             </Button>
           )
         }
@@ -296,15 +296,20 @@ export function WorkbenchPage() {
                           </div>
 
                           {display.targets.length === 0 ? (
-                            <div className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-secondary)]">
-                              <span>
+                            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-secondary)]">
+                              <span className="min-w-0 break-words">
                                 {t(
                                   'app.display.mapping',
                                   { name: display.name },
                                   `${display.name} has no confirmed input mapping yet.`,
                                 )}
                               </span>
-                              <Button variant="ghost" size="sm" onClick={() => navigate('targets')}>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="shrink-0"
+                                onClick={() => navigate('targets')}
+                              >
                                 {t('workbench.go_targets', 'Configure Targets')}
                               </Button>
                             </div>

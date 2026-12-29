@@ -10,6 +10,8 @@ export type { ErrorStateProps } from './ErrorState';
 export { ErrorState } from './ErrorState';
 export type { ConfirmModalProps, ModalProps } from './Modal';
 export { ConfirmModal, Modal } from './Modal';
+export type { RefreshErrorBannerProps } from './RefreshErrorBanner';
+export { RefreshErrorBanner } from './RefreshErrorBanner';
 export type { RemoteUpdateBannerProps } from './RemoteUpdateBanner';
 export { RemoteUpdateBanner } from './RemoteUpdateBanner';
 export type { SegmentedControlProps, SegmentedOption } from './SegmentedControl';

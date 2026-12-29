@@ -11,7 +11,7 @@ import {
   EmptyState,
   Select,
 } from '../../components/ui';
-import { useApp } from '../../context/AppContext';
+import { useI18n, useToastActions } from '../../context/AppContext';
 import { ApiError, api } from '../../lib/api';
 import type { EventKind, HardwareEvent, RuleDecision, RulesStateResponse } from '../../types/api';
 import { parseUint16Input } from './formatters';
@@ -80,7 +80,8 @@ export interface SimulatorTabProps {
 }
 
 export function SimulatorTab({ state, isActive = true }: SimulatorTabProps) {
-  const { t, toast } = useApp();
+  const { t } = useI18n();
+  const { toast } = useToastActions();
 
   const initialKind: EventKind = state.capabilities.find((c) => c.available)?.kind ?? 'usb_added';
 

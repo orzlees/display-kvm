@@ -47,7 +47,7 @@ export function CandidateBindPanel({
           title={defaultCandidateName(candidate)}
           description={t(
             'displays.quick_bind_desc',
-            '确认显示名称后点击「一键纳管」，即可立即加入管理并自动探测 DDC 状态。',
+            'Confirm the display name and bind it immediately with automatic DDC probing.',
           )}
         />
 
@@ -68,7 +68,7 @@ export function CandidateBindPanel({
               htmlFor="candidate-display-name"
               className="block mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]"
             >
-              {t('devices.display_name', '显示器名称')}
+              {t('devices.display_name', 'Display name')}
             </label>
             <input
               id="candidate-display-name"
@@ -117,7 +117,7 @@ export function CandidateBindPanel({
             disabled={!canBind || bindingBackendId !== null}
             icon={<Link2 className="h-3.5 w-3.5" />}
           >
-            {t('displays.quick_bind', '一键纳管')}
+            {t('displays.quick_bind', 'One-Click Bind')}
           </Button>
         </div>
       </form>

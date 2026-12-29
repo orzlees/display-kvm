@@ -15,7 +15,10 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
-const defaultHotkeyDispatchTimeout = 10 * time.Second
+const (
+	defaultHotkeyDispatchTimeout = 10 * time.Second
+	defaultHotkeyPauseTTL        = 120 * time.Second
+)
 
 // HotkeyState 表示单条全局快捷键的实时注册状态。
 type HotkeyState string
@@ -68,11 +71,16 @@ type HotkeyManager struct {
 	dispatch        HotkeyDispatcher
 	dispatchSem     chan struct{} // 容量为 1 的非阻塞单飞信号量，防止高频热键堆积无界 goroutine
 	dispatchTimeout time.Duration
+	pauseTTL        time.Duration
+	afterFunc       func(time.Duration, func()) *time.Timer
 	onStatusChange  func([]HotkeyStatus)
+	onAutoResume    func()
 
 	closed                 bool
 	unregisteredAfterClose bool
 	paused                 bool
+	pauseGen               uint64
+	pauseTimer             *time.Timer
 	desired                []settings.HotkeyBinding
 	registered             map[string]registeredHotkey // key: normalized accelerator
 	statuses               []HotkeyStatus
@@ -96,6 +104,8 @@ func newHotkeyManager(goos string, ctx context.Context, registrar globalShortcut
 		dispatch:        dispatch,
 		dispatchSem:     make(chan struct{}, 1),
 		dispatchTimeout: defaultHotkeyDispatchTimeout,
+		pauseTTL:        defaultHotkeyPauseTTL,
+		afterFunc:       time.AfterFunc,
 		registered:      make(map[string]registeredHotkey),
 		statuses:        []HotkeyStatus{},
 	}
@@ -151,6 +161,13 @@ func (m *HotkeyManager) SetDispatcher(dispatch HotkeyDispatcher) {
 func (m *HotkeyManager) SetOnStatusChange(fn func([]HotkeyStatus)) {
 	m.stateMu.Lock()
 	m.onStatusChange = fn
+	m.stateMu.Unlock()
+}
+
+// SetOnAutoResume 注册暂挂 TTL 到期自动恢复完成后的锁外回调，用于宿主层广播 desktop:hotkeys 与 desktop:hotkeys:paused。
+func (m *HotkeyManager) SetOnAutoResume(fn func()) {
+	m.stateMu.Lock()
+	m.onAutoResume = fn
 	m.stateMu.Unlock()
 }
 
@@ -210,13 +227,30 @@ func (m *HotkeyManager) Sync(bindings []settings.HotkeyBinding) []HotkeyStatus {
 }
 
 // Pause 在前端录制快捷键前暂挂全局监听，主动释放 OS 注册以防录制组合键被系统截获误切。
+// 重入调用时递增 pauseGen 并重置 120s TTL 定时器（跳过重复 OS Unregister），避免连续录制多条热键时被提前自动恢复。
 func (m *HotkeyManager) Pause() {
 	m.opMu.Lock()
 	defer m.unlockOp()
 
 	m.stateMu.Lock()
-	if m.closed || m.paused {
+	if m.closed {
 		m.stateMu.Unlock()
+		return
+	}
+	m.pauseGen++
+	gen := m.pauseGen
+	if m.pauseTimer != nil {
+		m.pauseTimer.Stop()
+		m.pauseTimer = nil
+	}
+	if m.pauseTTL > 0 && m.afterFunc != nil {
+		m.pauseTimer = m.afterFunc(m.pauseTTL, func() {
+			m.handlePauseTimeout(gen)
+		})
+	}
+	if m.paused {
+		m.stateMu.Unlock()
+		slog.Debug("续期全局快捷键录制暂挂 TTL", "pause_gen", gen, "ttl", m.pauseTTL)
 		return
 	}
 	m.paused = true
@@ -228,7 +262,7 @@ func (m *HotkeyManager) Pause() {
 	m.registered = make(map[string]registeredHotkey)
 	m.stateMu.Unlock()
 
-	slog.Debug("暂挂全局快捷键监听", "unregister_count", len(toUnregister))
+	slog.Debug("暂挂全局快捷键监听", "unregister_count", len(toUnregister), "pause_gen", gen, "ttl", m.pauseTTL)
 	if registrar != nil {
 		for _, entry := range toUnregister {
 			if m.isClosed() {
@@ -245,6 +279,36 @@ func (m *HotkeyManager) Pause() {
 	}
 }
 
+// handlePauseTimeout 在暂挂 TTL 到期时自动恢复全局快捷键监听。
+// 严格通过内层闭包收口 opMu 生命周期，待完全释放所有锁后再调用 onAutoResume，
+// 避免宿主回调反调 Statuses()/IsPaused()/Pause() 时触发 AB-BA 死锁。
+func (m *HotkeyManager) handlePauseTimeout(expectedGen uint64) {
+	var onAutoResume func()
+	resumed := func() bool {
+		m.opMu.Lock()
+		defer m.unlockOp()
+
+		m.stateMu.Lock()
+		if m.closed || !m.paused || m.pauseGen != expectedGen {
+			m.stateMu.Unlock()
+			return false
+		}
+		m.paused = false
+		m.pauseTimer = nil
+		desired := cloneHotkeyBindings(m.desired)
+		onAutoResume = m.onAutoResume
+		m.stateMu.Unlock()
+
+		slog.Warn("全局快捷键录制暂挂超时，已自动恢复系统热键监听", "pause_gen", expectedGen, "desired_count", len(desired))
+		m.syncLocked(desired)
+		return true
+	}()
+
+	if resumed && onAutoResume != nil && !m.isClosed() {
+		onAutoResume()
+	}
+}
+
 // Resume 结束前端录制并重新按期望配置注册全部有效热键。
 func (m *HotkeyManager) Resume() []HotkeyStatus {
 	m.opMu.Lock()
@@ -254,6 +318,11 @@ func (m *HotkeyManager) Resume() []HotkeyStatus {
 	if m.closed {
 		m.stateMu.Unlock()
 		return []HotkeyStatus{}
+	}
+	m.pauseGen++
+	if m.pauseTimer != nil {
+		m.pauseTimer.Stop()
+		m.pauseTimer = nil
 	}
 	m.paused = false
 	desired := cloneHotkeyBindings(m.desired)
@@ -284,6 +353,11 @@ func (m *HotkeyManager) Statuses() []HotkeyStatus {
 func (m *HotkeyManager) Close() {
 	m.stateMu.Lock()
 	m.closed = true
+	m.pauseGen++
+	if m.pauseTimer != nil {
+		m.pauseTimer.Stop()
+		m.pauseTimer = nil
+	}
 	cancel := m.cancel
 	m.cancel = nil
 	m.registered = make(map[string]registeredHotkey)

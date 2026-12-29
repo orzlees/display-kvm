@@ -8,6 +8,7 @@ export interface HotkeyBinding {
 }
 
 export interface HotkeysResponse {
+  revision: number;
   bindings: HotkeyBinding[];
   statuses: HotkeyStatus[];
   paused: boolean;
@@ -16,6 +17,11 @@ export interface HotkeysResponse {
   targets: NamedOption[];
   groups: NamedOption[];
   displays: NamedOption[];
+}
+
+export interface HotkeysPausedEventPayload {
+  paused: boolean;
+  reason?: string;
 }
 
 export interface HotkeysPauseResponse {

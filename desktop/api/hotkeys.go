@@ -16,6 +16,7 @@ func (s *Server) registerHotkeyRoutes() {
 }
 
 type hotkeysResponse struct {
+	Revision  uint64                   `json:"revision"`
 	Bindings  []settings.HotkeyBinding `json:"bindings"`
 	Statuses  []HotkeyStatus           `json:"statuses"`
 	Paused    bool                     `json:"paused"`
@@ -95,6 +96,7 @@ func (s *Server) resolveHotkeyCatalogConfig(docCfg config.Config) config.Config 
 }
 
 func buildHotkeysResponse(
+	revision uint64,
 	bindings []settings.HotkeyBinding,
 	statuses []HotkeyStatus,
 	cfg config.Config,
@@ -107,6 +109,7 @@ func buildHotkeysResponse(
 		statuses = []HotkeyStatus{}
 	}
 	resp := hotkeysResponse{
+		Revision:  revision,
 		Bindings:  bindings,
 		Statuses:  statuses,
 		Paused:    paused,
@@ -129,12 +132,13 @@ func buildHotkeysResponse(
 }
 
 func (s *Server) handleHotkeysGet(w http.ResponseWriter, r *http.Request) {
-	bindings, docCfg, persisted := s.settingsMod.hotkeysSnapshot(r.Context())
+	bindings, docCfg, persisted, rev := s.settingsMod.hotkeysSnapshot(r.Context())
 	if bindings == nil {
 		bindings = []settings.HotkeyBinding{}
 	}
 	cfg := s.resolveHotkeyCatalogConfig(docCfg)
 	s.writeJSON(w, http.StatusOK, buildHotkeysResponse(
+		rev,
 		bindings,
 		s.mergeHotkeyStatuses(bindings),
 		cfg,
@@ -160,7 +164,7 @@ func (s *Server) handleHotkeysPut(w http.ResponseWriter, r *http.Request) {
 			liveCfg = &cfg
 		}
 	}
-	saved, docCfg, persisted, err := s.settingsMod.saveHotkeys(r.Context(), req.Hotkeys, liveCfg)
+	saved, docCfg, persisted, rev, err := s.settingsMod.saveHotkeys(r.Context(), req.Hotkeys, liveCfg)
 	if err != nil {
 		s.writeError(w, 0, err)
 		return
@@ -171,10 +175,10 @@ func (s *Server) handleHotkeysPut(w http.ResponseWriter, r *http.Request) {
 	} else {
 		statuses = s.mergeHotkeyStatuses(saved)
 	}
-	s.Broadcast("desktop:hotkeys", statuses)
 
 	cfg := s.resolveHotkeyCatalogConfig(docCfg)
 	s.writeJSON(w, http.StatusOK, buildHotkeysResponse(
+		rev,
 		saved,
 		statuses,
 		cfg,
@@ -182,6 +186,12 @@ func (s *Server) handleHotkeysPut(w http.ResponseWriter, r *http.Request) {
 		s.hotkeys != nil,
 		persisted,
 	))
+	// 严格在释放业务锁且写出 HTTP 响应后广播，与响应体 revision/statuses 对齐，避免客户端 SSE 抢跑。
+	s.Broadcast("desktop:hotkeys", statuses)
+	s.Broadcast("settings:history", map[string]any{
+		"action":   "save",
+		"revision": rev,
+	})
 }
 
 func (s *Server) handleHotkeysPause(w http.ResponseWriter, r *http.Request) {

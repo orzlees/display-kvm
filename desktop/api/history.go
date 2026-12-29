@@ -50,22 +50,23 @@ type historyConfigResponse struct {
 }
 
 type historyActionResponse struct {
-	Action           model.ManagementAction  `json:"action"`
-	Changed          bool                    `json:"changed"`
-	RestoredSnapshot *historyEntryView       `json:"restored_snapshot,omitempty"`
-	BackupSnapshotID string                  `json:"backup_snapshot_id,omitempty"`
-	DaemonConnected  bool                    `json:"daemon_connected"`
-	DaemonSynced     bool                    `json:"daemon_synced,omitempty"`
-	DesktopSynced    bool                    `json:"desktop_synced"`
-	Persisted        bool                    `json:"persisted"`
-	Generation       model.RuntimeGeneration `json:"generation,omitempty"`
-	Revision         uint64                  `json:"revision"`
-	MaxSteps         int                     `json:"max_steps"`
-	MinSteps         int                     `json:"min_steps"`
-	MaxAllowedSteps  int                     `json:"max_allowed_steps"`
-	Enabled          bool                    `json:"enabled"`
-	CanUndo          bool                    `json:"can_undo"`
-	Items            []historyEntryView      `json:"items"`
+	Action                model.ManagementAction  `json:"action"`
+	Changed               bool                    `json:"changed"`
+	RestoredSnapshot      *historyEntryView       `json:"restored_snapshot,omitempty"`
+	BackupSnapshotID      string                  `json:"backup_snapshot_id,omitempty"`
+	DaemonConnected       bool                    `json:"daemon_connected"`
+	DaemonSynced          bool                    `json:"daemon_synced,omitempty"`
+	DesktopSynced         bool                    `json:"desktop_synced"`
+	Persisted             bool                    `json:"persisted"`
+	Generation            model.RuntimeGeneration `json:"generation,omitempty"`
+	Revision              uint64                  `json:"revision"`
+	MaxSteps              int                     `json:"max_steps"`
+	MinSteps              int                     `json:"min_steps"`
+	MaxAllowedSteps       int                     `json:"max_allowed_steps"`
+	Enabled               bool                    `json:"enabled"`
+	CanUndo               bool                    `json:"can_undo"`
+	Items                 []historyEntryView      `json:"items"`
+	HistoryRefreshWarning string                  `json:"history_refresh_warning,omitempty"`
 }
 
 func fromSettingsHistoryEntry(e settings.HistoryEntry) historyEntryView {
@@ -224,6 +225,29 @@ func (s *Server) queryHistoryView(ctx context.Context) (historyListResponse, err
 		Source:          source,
 		Items:           items,
 	}, nil
+}
+
+// queryHistoryViewWithFallback 在回退落盘后尝试刷新历史列表；刷新失败时以本地快照兜底并记录告警，
+// 同时保证 view.Items 永远为非 nil 空切片，避免 JSON 序列化出 "items":null。
+func (s *Server) queryHistoryViewWithFallback(ctx context.Context, warnMsg string) (historyListResponse, string) {
+	view, viewErr := s.queryHistoryView(ctx)
+	var refreshWarning string
+	if viewErr != nil {
+		slog.Warn(warnMsg, "error", viewErr)
+		refreshWarning = viewErr.Error()
+		rev, maxSteps, _, _, _ := s.localHistorySnapshot(ctx)
+		if view.Revision == 0 {
+			view.Revision = rev
+		}
+		if view.MaxSteps == 0 {
+			view.MaxSteps = maxSteps
+			view.Enabled = maxSteps > 0
+		}
+	}
+	if view.Items == nil {
+		view.Items = []historyEntryView{}
+	}
+	return view, refreshWarning
 }
 
 func (s *Server) handleSettingsHistoryGet(w http.ResponseWriter, r *http.Request) {
@@ -606,10 +630,7 @@ func (s *Server) executeOnlineHistoryRollback(
 		desktopSynced = s.applyRestoredDesktopState(*restoredDoc, true)
 	}
 
-	view, viewErr := s.queryHistoryView(r.Context())
-	if viewErr != nil {
-		slog.Warn("后台配置回退后刷新历史列表失败", "error", viewErr)
-	}
+	view, refreshWarning := s.queryHistoryViewWithFallback(r.Context(), "后台配置回退后刷新历史列表失败")
 	var restoredView *historyEntryView
 	if actionRes.RestoredSnapshot != nil {
 		v := fromModelHistoryEntry(*actionRes.RestoredSnapshot)
@@ -623,29 +644,31 @@ func (s *Server) executeOnlineHistoryRollback(
 		"daemon_synced", daemonSynced,
 		"desktop_synced", desktopSynced,
 	)
+	s.writeJSON(w, http.StatusOK, historyActionResponse{
+		Action:                action,
+		Changed:               actionRes.Changed,
+		RestoredSnapshot:      restoredView,
+		BackupSnapshotID:      actionRes.BackupSnapshotID,
+		DaemonConnected:       true,
+		DaemonSynced:          daemonSynced,
+		DesktopSynced:         desktopSynced,
+		Persisted:             true,
+		Generation:            actionRes.Generation,
+		Revision:              view.Revision,
+		MaxSteps:              view.MaxSteps,
+		MinSteps:              settings.MinHistoryMaxSteps,
+		MaxAllowedSteps:       settings.MaxHistoryMaxSteps,
+		Enabled:               view.Enabled,
+		CanUndo:               view.CanUndo,
+		Items:                 view.Items,
+		HistoryRefreshWarning: refreshWarning,
+	})
+	// 严格在释放业务锁且写出 HTTP 响应后广播，与响应体 revision 对齐，避免客户端 SSE 抢跑。
 	s.Broadcast("settings:history", map[string]any{
 		"action":     action,
 		"changed":    actionRes.Changed,
 		"generation": actionRes.Generation,
 		"revision":   view.Revision,
-	})
-	s.writeJSON(w, http.StatusOK, historyActionResponse{
-		Action:           action,
-		Changed:          actionRes.Changed,
-		RestoredSnapshot: restoredView,
-		BackupSnapshotID: actionRes.BackupSnapshotID,
-		DaemonConnected:  true,
-		DaemonSynced:     daemonSynced,
-		DesktopSynced:    desktopSynced,
-		Persisted:        true,
-		Generation:       actionRes.Generation,
-		Revision:         view.Revision,
-		MaxSteps:         view.MaxSteps,
-		MinSteps:         settings.MinHistoryMaxSteps,
-		MaxAllowedSteps:  settings.MaxHistoryMaxSteps,
-		Enabled:          view.Enabled,
-		CanUndo:          view.CanUndo,
-		Items:            view.Items,
 	})
 }
 
@@ -699,21 +722,22 @@ func (s *Server) executeOfflineHistoryRollback(
 				slog.Warn("离线撤销消费幂等栈顶快照失败", "snapshot_id", snap.Entry.ID, "error", delErr)
 			}
 		}
-		view, _ := s.queryHistoryView(r.Context())
+		view, refreshWarning := s.queryHistoryViewWithFallback(r.Context(), "离线配置回退幂等返回后刷新历史列表失败")
 		s.writeJSON(w, http.StatusOK, historyActionResponse{
-			Action:           action,
-			Changed:          false,
-			RestoredSnapshot: &restoredView,
-			DaemonConnected:  false,
-			DesktopSynced:    true,
-			Persisted:        true,
-			Revision:         view.Revision,
-			MaxSteps:         view.MaxSteps,
-			MinSteps:         settings.MinHistoryMaxSteps,
-			MaxAllowedSteps:  settings.MaxHistoryMaxSteps,
-			Enabled:          view.Enabled,
-			CanUndo:          view.CanUndo,
-			Items:            view.Items,
+			Action:                action,
+			Changed:               false,
+			RestoredSnapshot:      &restoredView,
+			DaemonConnected:       false,
+			DesktopSynced:         true,
+			Persisted:             true,
+			Revision:              view.Revision,
+			MaxSteps:              view.MaxSteps,
+			MinSteps:              settings.MinHistoryMaxSteps,
+			MaxAllowedSteps:       settings.MaxHistoryMaxSteps,
+			Enabled:               view.Enabled,
+			CanUndo:               view.CanUndo,
+			Items:                 view.Items,
+			HistoryRefreshWarning: refreshWarning,
 		})
 		return
 	}
@@ -815,33 +839,35 @@ func (s *Server) executeOfflineHistoryRollback(
 	s.settingsMod.mu.Unlock()
 
 	desktopSynced := s.applyRestoredDesktopState(snap.Document, !logSwitched)
-	view, _ := s.queryHistoryView(r.Context())
+	view, refreshWarning := s.queryHistoryViewWithFallback(r.Context(), "离线配置回退后刷新历史列表失败")
 	slog.Info("桌面离线完成配置历史原子回退",
 		"action", action,
 		"snapshot_id", snap.Entry.ID,
 		"backup_snapshot_id", backupID,
 		"desktop_synced", desktopSynced,
 	)
+	s.writeJSON(w, http.StatusOK, historyActionResponse{
+		Action:                action,
+		Changed:               true,
+		RestoredSnapshot:      &restoredView,
+		BackupSnapshotID:      backupID,
+		DaemonConnected:       false,
+		DesktopSynced:         desktopSynced,
+		Persisted:             true,
+		Revision:              view.Revision,
+		MaxSteps:              view.MaxSteps,
+		MinSteps:              settings.MinHistoryMaxSteps,
+		MaxAllowedSteps:       settings.MaxHistoryMaxSteps,
+		Enabled:               view.Enabled,
+		CanUndo:               view.CanUndo,
+		Items:                 view.Items,
+		HistoryRefreshWarning: refreshWarning,
+	})
+	// 严格在释放业务锁且写出 HTTP 响应后广播，与响应体 revision 对齐，避免客户端 SSE 抢跑。
 	s.Broadcast("settings:history", map[string]any{
 		"action":   action,
 		"changed":  true,
 		"revision": view.Revision,
-	})
-	s.writeJSON(w, http.StatusOK, historyActionResponse{
-		Action:           action,
-		Changed:          true,
-		RestoredSnapshot: &restoredView,
-		BackupSnapshotID: backupID,
-		DaemonConnected:  false,
-		DesktopSynced:    desktopSynced,
-		Persisted:        true,
-		Revision:         view.Revision,
-		MaxSteps:         view.MaxSteps,
-		MinSteps:         settings.MinHistoryMaxSteps,
-		MaxAllowedSteps:  settings.MaxHistoryMaxSteps,
-		Enabled:          view.Enabled,
-		CanUndo:          view.CanUndo,
-		Items:            view.Items,
 	})
 }
 

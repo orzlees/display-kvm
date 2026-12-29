@@ -1,7 +1,7 @@
 import { Contrast, Monitor, RefreshCw, Sun, Volume2, VolumeX } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge, Button, Card, CardHeader, Skeleton, Slider, Switch } from '../../components/ui';
-import { useApp } from '../../context/AppContext';
+import { useI18n, useToastActions } from '../../context/AppContext';
 import { ApiError, api } from '../../lib/api';
 import { type DisplayID, VCP_CODE } from '../../types/api';
 import { extractErrorMessage } from './format';
@@ -106,7 +106,8 @@ export interface DisplayVcpPanelProps {
  * 仅在打开该标签页且无内存缓存时，严格按串行顺序逐项读取 0x10/0x12/0x62/0x8D，避免 DDC 总线并发争抢导致 OSD 跳动。
  */
 export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps) {
-  const { t, toast } = useApp();
+  const { t } = useI18n();
+  const { toast } = useToastActions();
 
   const [state, setState] = useState<DisplayVcpState>(
     () => vcpClientCache.get(displayId) ?? initialDisplayVcpState(),
@@ -172,33 +173,40 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
         readAbortRef.current?.abort();
       }
 
+      const handleWriteFailure = (unsupported: boolean, errorMessage: string) => {
+        if (unsupported) {
+          syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
+            ...cur,
+            [key]: { ...cur[key], supported: false, saving: queue.pending.has(key) },
+          }));
+          return;
+        }
+        if (mountedRef.current) {
+          toast({ title: errorMessage, tone: 'danger' });
+        }
+        if (!queue.pending.has(key)) {
+          const rollbackVal = queue.confirmed[key];
+          syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
+            ...cur,
+            [key]: {
+              ...cur[key],
+              value: typeof rollbackVal === 'number' ? rollbackVal : cur[key].value,
+              saving: false,
+            },
+          }));
+        }
+      };
+
       void (async () => {
         try {
           const resp = await api.setDisplayVCP(targetDisplayId, { code, value });
           if (capturedEpoch !== vcpCacheEpoch) return;
 
           if (resp.result.error) {
-            if (resp.result.error.code === 'unsupported_operation') {
-              syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
-                ...cur,
-                [key]: { ...cur[key], supported: false, saving: queue.pending.has(key) },
-              }));
-              return;
-            }
-            if (mountedRef.current) {
-              toast({ title: resp.result.error.message, tone: 'danger' });
-            }
-            if (!queue.pending.has(key)) {
-              const rollbackVal = queue.confirmed[key];
-              syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
-                ...cur,
-                [key]: {
-                  ...cur[key],
-                  value: typeof rollbackVal === 'number' ? rollbackVal : cur[key].value,
-                  saving: false,
-                },
-              }));
-            }
+            handleWriteFailure(
+              resp.result.error.code === 'unsupported_operation',
+              resp.result.error.message,
+            );
             return;
           }
 
@@ -219,27 +227,10 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
           }
         } catch (err) {
           if (capturedEpoch !== vcpCacheEpoch) return;
-          if (err instanceof ApiError && err.code === 'unsupported_operation') {
-            syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
-              ...cur,
-              [key]: { ...cur[key], supported: false, saving: queue.pending.has(key) },
-            }));
-            return;
-          }
-          if (mountedRef.current) {
-            toast({ title: extractErrorMessage(err), tone: 'danger' });
-          }
-          if (!queue.pending.has(key)) {
-            const rollbackVal = queue.confirmed[key];
-            syncCacheAndView(targetDisplayId, capturedEpoch, (cur) => ({
-              ...cur,
-              [key]: {
-                ...cur[key],
-                value: typeof rollbackVal === 'number' ? rollbackVal : cur[key].value,
-                saving: false,
-              },
-            }));
-          }
+          handleWriteFailure(
+            err instanceof ApiError && err.code === 'unsupported_operation',
+            extractErrorMessage(err),
+          );
         } finally {
           queue.inFlight = false;
           if (queue.pending.size > 0) {
@@ -527,13 +518,13 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
           <span className="inline-flex items-center gap-2">
             <Monitor className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
             <span>
-              {t('displays.vcp_controlling', { name: displayName }, `正在调节：${displayName}`)}
+              {t('displays.vcp_controlling', { name: displayName }, `Controlling: ${displayName}`)}
             </span>
           </span>
         }
         description={t(
           'displays.vcp_hint',
-          '仅在打开本标签页时逐项读取一次参数并缓存，避免频繁打扰显示器硬件菜单。',
+          'Parameters are read serially once when this tab opens and cached in memory.',
         )}
         action={
           <Button
@@ -547,7 +538,7 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
               />
             }
           >
-            {t('displays.vcp_reread', '重新读取')}
+            {t('displays.vcp_reread', 'Re-read')}
           </Button>
         }
       />
@@ -566,12 +557,15 @@ export function DisplayVcpPanel({ displayId, displayName }: DisplayVcpPanelProps
       ) : !hasAnyControl ? (
         <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] bg-[var(--bg-surface-subtle)] px-4 py-5 text-center space-y-1.5">
           <p className="text-[13px] font-medium text-[var(--text-primary)]">
-            {t('workbench.vcp.read_failed', '此显示器暂不支持亮度 / 对比度 / 音量 DDC 读取')}
+            {t(
+              'workbench.vcp.read_failed',
+              'DDC brightness / contrast / volume controls are unavailable for this display',
+            )}
           </p>
           <p className="text-[12px] text-[var(--text-secondary)]">
             {t(
               'displays.vcp_unsupported_hint',
-              '部分 HDMI 线缆、扩展坞或显示器固件会限制 VCP 读回，不影响在「输入端口与测试」中尝试切换输入口。',
+              'Some cables, docks, or monitor firmwares restrict VCP readback; input switching may still work.',
             )}
           </p>
         </div>

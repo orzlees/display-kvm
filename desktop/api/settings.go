@@ -466,7 +466,7 @@ func (m *settingsModule) refreshWriteBaseline(ctx context.Context) {
 	m.documentError = ""
 }
 
-func (m *settingsModule) hotkeysSnapshot(ctx context.Context) ([]settings.HotkeyBinding, config.Config, bool) {
+func (m *settingsModule) hotkeysSnapshot(ctx context.Context) ([]settings.HotkeyBinding, config.Config, bool, uint64) {
 	if err := m.ensureLoaded(ctx); err != nil {
 		slog.Warn("读取全局快捷键配置快照失败，使用内存视图", "error", err)
 	}
@@ -474,13 +474,13 @@ func (m *settingsModule) hotkeysSnapshot(ctx context.Context) ([]settings.Hotkey
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	bindings := append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...)
-	return bindings, m.document.Configuration, !m.unsavedDocument && m.path != ""
+	return bindings, m.document.Configuration, !m.unsavedDocument && m.path != "", m.revision
 }
 
 // saveHotkeys 仅更新 Desktop.Hotkeys 字段并保留 Language、Theme、Runtime 及其他配置分区不动。
 // 在线编辑后台活动配置时经 UpdateSettings 协同落盘（仅 CodeUnsupportedOperation 回退本地）；
 // 所有磁盘 IO 与 IPC 均在锁外执行。
-func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.HotkeyBinding, liveCfg *config.Config) ([]settings.HotkeyBinding, config.Config, bool, error) {
+func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.HotkeyBinding, liveCfg *config.Config) ([]settings.HotkeyBinding, config.Config, bool, uint64, error) {
 	if err := m.ensureLoaded(ctx); err != nil {
 		slog.Warn("保存快捷键前初始化设置状态失败，按当前内存文档继续校验", "error", err)
 	}
@@ -488,7 +488,7 @@ func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.Ho
 	m.mu.Lock()
 	if m.fileUnknown != "" {
 		m.mu.Unlock()
-		return nil, config.Config{}, false, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "配置文件写入结果未知，请先重新读取配置后再保存快捷键"}
+		return nil, config.Config{}, false, 0, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "配置文件写入结果未知，请先重新读取配置后再保存快捷键"}
 	}
 	unsaved := m.unsavedDocument
 	backend := m.backend
@@ -500,7 +500,7 @@ func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.Ho
 		var rpcErr error
 		useDaemonRPC, rpcErr = m.shouldUseDaemonSettingsRPC(ctx, savePath)
 		if rpcErr != nil {
-			return nil, config.Config{}, false, rpcErr
+			return nil, config.Config{}, false, 0, rpcErr
 		}
 		// 无论在线校验目标引用还是离线本地写盘，先静默刷新最新磁盘基线（不递增 revision）。
 		m.refreshWriteBaseline(ctx)
@@ -509,7 +509,7 @@ func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.Ho
 	m.mu.Lock()
 	if m.fileUnknown != "" {
 		m.mu.Unlock()
-		return nil, config.Config{}, false, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "配置文件写入结果未知，请先重新读取配置后再保存快捷键"}
+		return nil, config.Config{}, false, 0, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "配置文件写入结果未知，请先重新读取配置后再保存快捷键"}
 	}
 	beforeDoc := m.document
 	candidate := beforeDoc
@@ -526,10 +526,10 @@ func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.Ho
 		checkDoc := candidate
 		checkDoc.Configuration = *liveCfg
 		if err := checkDoc.Validate(); err != nil {
-			return nil, config.Config{}, false, err
+			return nil, config.Config{}, false, 0, err
 		}
 	} else if err := candidate.Validate(); err != nil {
-		return nil, config.Config{}, false, err
+		return nil, config.Config{}, false, 0, err
 	}
 
 	if useDaemonRPC && m.server != nil && m.server.service != nil {
@@ -558,10 +558,10 @@ func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.Ho
 			}
 			m.revision++
 			slog.Info("已通过后台协同保存全局快捷键", "path", savePath, "count", len(m.document.Desktop.Hotkeys))
-			return append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...), m.document.Configuration, true, nil
+			return append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...), m.document.Configuration, true, m.revision, nil
 		}
 		if model.CodeOf(err) != model.CodeUnsupportedOperation {
-			return nil, candidate.Configuration, false, err
+			return nil, candidate.Configuration, false, 0, err
 		}
 	}
 
@@ -572,23 +572,23 @@ func (m *settingsModule) saveHotkeys(ctx context.Context, bindings []settings.Ho
 		if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
 			m.fileUnknown = savePath
 			slog.Warn("保存快捷键至配置文件结果未知", "path", savePath, "error", err)
-			return nil, candidate.Configuration, false, &apiError{status: http.StatusServiceUnavailable, code: model.CodeIO, message: "快捷键文件保存结果未知，请重新读取文件核对", cause: err}
+			return nil, candidate.Configuration, false, 0, &apiError{status: http.StatusServiceUnavailable, code: model.CodeIO, message: "快捷键文件保存结果未知，请重新读取文件核对", cause: err}
 		}
 		if err != nil || !*res.Saved {
 			slog.Warn("保存快捷键至配置文件失败", "path", savePath, "error", err)
-			return nil, candidate.Configuration, false, &apiError{status: http.StatusConflict, code: model.CodeOf(err), message: "保存快捷键至配置文件失败", cause: err}
+			return nil, candidate.Configuration, false, 0, &apiError{status: http.StatusConflict, code: model.CodeOf(err), message: "保存快捷键至配置文件失败", cause: err}
 		}
 		m.acceptDocumentLocked(*res.Snapshot)
 		m.revision++
 		slog.Info("已保存全局快捷键至配置文件", "path", savePath, "count", len(m.document.Desktop.Hotkeys))
-		return append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...), m.document.Configuration, true, nil
+		return append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...), m.document.Configuration, true, m.revision, nil
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.document = candidate
 	m.revision++
-	return append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...), m.document.Configuration, false, nil
+	return append([]settings.HotkeyBinding{}, m.document.Desktop.Hotkeys...), m.document.Configuration, false, m.revision, nil
 }
 
 func (m *settingsModule) acceptDocumentLocked(snapshot settings.Snapshot) {
@@ -1002,8 +1002,9 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	applyDesktopPreferences := func(appliedLang, appliedTheme string) error {
+	applyDesktopPreferences := func(appliedLang, appliedTheme string) (string, error) {
 		var errs []error
+		var broadcastTheme string
 		if req.Language != nil {
 			if err := s.language.SetPreference(appliedLang); err != nil {
 				slog.Warn("应用桌面语言偏好失败", "language", appliedLang, "error", err)
@@ -1015,21 +1016,26 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 			if theme == "" {
 				theme = "system"
 			}
+			themeOK := true
 			if s.service != nil {
 				if err := s.service.SetAppearance(theme); err != nil {
 					slog.Warn("同步桌面外观主题至共享服务失败", "theme", theme, "error", err)
 					errs = append(errs, err)
+					themeOK = false
 				}
 			}
 			if s.host != nil {
 				if err := s.host.SetTheme(theme); err != nil {
 					slog.Warn("同步桌面外观主题至原生宿主失败", "theme", theme, "error", err)
 					errs = append(errs, err)
+					themeOK = false
 				}
 			}
-			s.Broadcast("desktop:theme", map[string]string{"theme": theme})
+			if themeOK {
+				broadcastTheme = theme
+			}
 		}
-		return errors.Join(errs...)
+		return broadcastTheme, errors.Join(errs...)
 	}
 
 	m.mu.Lock()
@@ -1088,7 +1094,8 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		resp := m.viewLocked()
 		m.mu.Unlock()
 
-		if prefErr := applyDesktopPreferences(appliedLang, appliedTheme); prefErr != nil {
+		broadcastTheme, prefErr := applyDesktopPreferences(appliedLang, appliedTheme)
+		if prefErr != nil {
 			s.writeError(w, http.StatusInternalServerError, &apiError{
 				status:  http.StatusInternalServerError,
 				code:    model.CodeInternal,
@@ -1100,6 +1107,13 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		slog.Info("已更新桌面偏好设置", "language", appliedLang, "theme", appliedTheme, "persisted", fileOutcome != nil && fileOutcome.Succeeded)
 		resp.FileResult = fileOutcome
 		s.writeJSON(w, http.StatusOK, resp)
+		if broadcastTheme != "" {
+			s.Broadcast("desktop:theme", map[string]string{"theme": broadcastTheme})
+		}
+		s.Broadcast("settings:history", map[string]any{
+			"action":   "save",
+			"revision": resp.Revision,
+		})
 		return
 	}
 
@@ -1117,11 +1131,14 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	saveRes, err := backend.Save(r.Context(), saveReq)
 	uncertain := err != nil || saveRes.Configuration.Unknown || saveRes.Service.Unknown || saveRes.Desktop.Unknown
 
-	var prefErr error
+	var (
+		broadcastTheme string
+		prefErr        error
+	)
 	// 文档已落盘且（未切换配置文件选择，或配置文件选择已确认）时应用语言与主题；
 	// 独立开机自启项失败不得回滚已确认文档中的语言/主题偏好。
 	if saveReq.ConfigPath == nil || (err == nil && saveRes.Configuration.Succeeded) {
-		prefErr = applyDesktopPreferences(appliedLang, appliedTheme)
+		broadcastTheme, prefErr = applyDesktopPreferences(appliedLang, appliedTheme)
 		if prefErr != nil {
 			saveRes.Problems = append(saveRes.Problems, startup.Problem{
 				Message:    prefErr.Error(),
@@ -1169,6 +1186,15 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusConflict
 	}
 	s.writeJSON(w, status, resp)
+	if broadcastTheme != "" {
+		s.Broadcast("desktop:theme", map[string]string{"theme": broadcastTheme})
+	}
+	if !failed || (docChanged && fileOutcome != nil && fileOutcome.Succeeded) {
+		s.Broadcast("settings:history", map[string]any{
+			"action":   "save",
+			"revision": resp.Revision,
+		})
+	}
 }
 
 func (s *Server) handleSettingsRuntimeGet(w http.ResponseWriter, r *http.Request) {
@@ -1303,6 +1329,10 @@ func (s *Server) handleSettingsRuntimePut(w http.ResponseWriter, r *http.Request
 			m.mu.Unlock()
 			slog.Info("已通过后台协同更新运行时工具路径", "path", savePath)
 			s.writeJSON(w, http.StatusOK, resp)
+			s.Broadcast("settings:history", map[string]any{
+				"action":   "save",
+				"revision": resp.Revision,
+			})
 			return
 		}
 		if model.CodeOf(err) != model.CodeUnsupportedOperation {
@@ -1364,6 +1394,10 @@ func (s *Server) handleSettingsRuntimePut(w http.ResponseWriter, r *http.Request
 		m.mu.Unlock()
 		slog.Info("已更新并持久化运行时工具路径", "path", savePath)
 		s.writeJSON(w, http.StatusOK, resp)
+		s.Broadcast("settings:history", map[string]any{
+			"action":   "save",
+			"revision": resp.Revision,
+		})
 		return
 	}
 
@@ -1373,6 +1407,10 @@ func (s *Server) handleSettingsRuntimePut(w http.ResponseWriter, r *http.Request
 	resp := m.runtimeViewLocked()
 	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, resp)
+	s.Broadcast("settings:history", map[string]any{
+		"action":   "save",
+		"revision": resp.Revision,
+	})
 }
 
 func (s *Server) handleSettingsRuntimePickTool(w http.ResponseWriter, r *http.Request) {

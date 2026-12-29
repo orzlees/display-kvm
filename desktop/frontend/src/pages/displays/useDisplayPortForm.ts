@@ -84,7 +84,10 @@ export function useDisplayPortForm(
     const parsedVal = parseInputValue(portValue);
     if (parsedVal === null) {
       setPortFormError(
-        t('devices.error.input_value', '输入值必须是 1–65535 的十进制或 0x 十六进制整数'),
+        t(
+          'devices.error.input_value',
+          'The input value must be an integer from 1 to 65535, in decimal or 0x hexadecimal.',
+        ),
       );
       return null;
     }

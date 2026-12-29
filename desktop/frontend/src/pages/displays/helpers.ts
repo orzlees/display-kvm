@@ -110,7 +110,7 @@ export function ddcBadgeInfo(
   if (display.match_status === 'missing') {
     return {
       tone: 'neutral',
-      label: t('displays.ddc.disconnected', '未连接'),
+      label: t('displays.ddc.disconnected', 'Disconnected'),
       detail: display.diagnostic?.message,
     };
   }
@@ -118,7 +118,7 @@ export function ddcBadgeInfo(
   if (ddcStatus === 'ok') {
     return {
       tone: 'success',
-      label: t('displays.ddc.ok', 'DDC 正常'),
+      label: t('displays.ddc.ok', 'DDC Ready'),
     };
   }
   if (ddcStatus === 'error') {
@@ -131,19 +131,19 @@ export function ddcBadgeInfo(
   if (ddcStatus === 'read_unsupported') {
     return {
       tone: 'warning',
-      label: t('displays.ddc.read_unsupported', 'DDC 读回不可用'),
+      label: t('displays.ddc.read_unsupported', 'DDC Readback Unavailable'),
       detail: ddcMessage,
     };
   }
   if (probing) {
     return {
       tone: 'neutral',
-      label: t('displays.probing', '探测中…'),
+      label: t('displays.probing', 'Probing…'),
     };
   }
   return {
     tone: 'neutral',
-    label: t('displays.ddc.unprobed', '未探测'),
+    label: t('displays.ddc.unprobed', 'Not Probed'),
   };
 }
 

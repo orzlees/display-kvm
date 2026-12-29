@@ -1,6 +1,7 @@
 import { Check, Layers, Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { Badge, Button, Card, CardHeader } from '../../components/ui';
+import { isImeComposingKeyEvent } from '../../lib/keyboard';
 import type { DisplayID, TargetsStateResponse } from '../../types/api';
 import {
   type DraftGroup,
@@ -47,7 +48,7 @@ export function GroupsCard({
         title={
           <span className="inline-flex items-center gap-2">
             <Layers className="h-4 w-4 text-[var(--text-tertiary)]" aria-hidden="true" />
-            <span>{t('targets.ui.groups', '屏组（可选）')}</span>
+            <span>{t('targets.ui.groups', 'Screen Groups (Optional)')}</span>
             <Badge tone="neutral" size="sm">
               {draftGroups.length}
             </Badge>
@@ -55,7 +56,7 @@ export function GroupsCard({
         }
         tooltip={t(
           'targets.group_optional_guide',
-          '有多块显示器需要一键同步切换时使用；单屏可忽略',
+          'Use screen groups to switch multiple monitors together; optional for single-monitor setups.',
         )}
         tooltipLabel={t('common.more_info', 'More information')}
         action={
@@ -63,12 +64,13 @@ export function GroupsCard({
             <input
               type="text"
               maxLength={MAX_TARGET_NAME_LENGTH}
-              aria-label={t('targets.new_group_input', '新屏组名称')}
+              aria-label={t('targets.new_group_input', 'New group name')}
               className="dk-input w-full sm:w-[180px]"
-              placeholder={t('targets.new_group_placeholder', '屏组名，如：双屏桌面')}
+              placeholder={t('targets.new_group_placeholder', 'e.g. Dual Desk')}
               value={newGroupName}
               onChange={(ev) => setNewGroupName(ev.target.value)}
               onKeyDown={(ev) => {
+                if (isImeComposingKeyEvent(ev)) return;
                 if (ev.key === 'Enter') {
                   ev.preventDefault();
                   submitAddGroup();
@@ -82,7 +84,7 @@ export function GroupsCard({
               icon={<Plus className="h-3.5 w-3.5" />}
               onClick={submitAddGroup}
             >
-              {t('targets.ui.add_group', '新建屏组')}
+              {t('targets.ui.add_group', 'New Group')}
             </Button>
           </div>
         }
@@ -110,7 +112,7 @@ export function GroupsCard({
                     {t(
                       'targets.group_count',
                       { count: group.display_ids.length },
-                      `${group.display_ids.length} 台显示器`,
+                      `${group.display_ids.length} displays`,
                     )}
                   </Badge>
                 </div>
@@ -135,7 +137,7 @@ export function GroupsCard({
               <div className="flex flex-wrap items-center gap-2">
                 {displays.length === 0 ? (
                   <span className="text-[12px] text-[var(--text-tertiary)]">
-                    {t('targets.displays_empty', '尚未配置显示器')}
+                    {t('targets.displays_empty', 'No configured displays')}
                   </span>
                 ) : (
                   displays.map((disp) => {

@@ -14,6 +14,7 @@ export {
   type BootstrapRequestOptions,
   bootstrapRequest,
   getToken,
+  isConflictError,
   isRetryableBusyError,
   setToken,
   TOKEN_HEADER,

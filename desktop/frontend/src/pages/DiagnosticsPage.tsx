@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, Download, Play, RefreshCw, WifiOff } from 'l
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
 import { Button, Card, EmptyState, ErrorState, PageSkeleton } from '../components/ui';
-import { useApp } from '../context/AppContext';
+import { useDaemon, useI18n, useToastActions } from '../context/AppContext';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import { ApiError, api } from '../lib/api';
 import type { DiagnosticsStateResponse, DisplayID } from '../types/api';
@@ -13,16 +13,9 @@ import { buildTimestampedFilename } from './ops/formatters';
 import { RefreshErrorBanner } from './ops/RefreshErrorBanner';
 
 export function DiagnosticsPage() {
-  const {
-    daemon,
-    loading: appLoading,
-    startDaemon,
-    startingDaemon,
-    reconnect,
-    t,
-    locale,
-    toast,
-  } = useApp();
+  const { daemon, loading: appLoading, startDaemon, startingDaemon, reconnect } = useDaemon();
+  const { t, locale } = useI18n();
+  const { toast } = useToastActions();
 
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);

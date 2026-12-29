@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SelectOption } from '../../../components/ui';
-import { useApp } from '../../../context/AppContext';
-import { ApiError, api } from '../../../lib/api';
+import { useI18n, useNavigation, useToastActions } from '../../../context/AppContext';
+import { ApiError, api, isConflictError } from '../../../lib/api';
 import type { ScheduleItem, SchedulesStateResponse } from '../../../types/api';
 import { detectLocalTimezone, listTimezones } from '../timezones';
 import {
@@ -19,10 +19,6 @@ export interface UseSchedulesTabStateOptions {
   onRemoteConflict?: () => void;
 }
 
-function isConflictError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 409;
-}
-
 export function useSchedulesTabState(
   state: SchedulesStateResponse,
   onStateChange: ((next: SchedulesStateResponse) => void) | undefined,
@@ -30,7 +26,9 @@ export function useSchedulesTabState(
   options: UseSchedulesTabStateOptions = {},
 ) {
   const { reloadToken = 0, onDirtyChange, onRemoteConflict } = options;
-  const { t, locale, toast, requestGuardedAction } = useApp();
+  const { t, locale } = useI18n();
+  const { toast } = useToastActions();
+  const { requestGuardedAction } = useNavigation();
 
   const [form, setForm] = useState<ScheduleFormState | null>(null);
   const initialFormSnapshotRef = useRef<string>('');

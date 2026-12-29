@@ -2,7 +2,7 @@ import { AlertTriangle, History, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { BadgeTone, SelectOption } from '../../components/ui';
 import { Badge, Button, Card, CardHeader, EmptyState, Select } from '../../components/ui';
-import { useApp } from '../../context/AppContext';
+import { useI18n, useToastActions } from '../../context/AppContext';
 import { ApiError, api } from '../../lib/api';
 import type { AutomationRecord, NamedOption } from '../../types/api';
 import { formatTimestamp } from './formatters';
@@ -47,7 +47,8 @@ export function RecordsTab({
   displays,
   onRecordsUpdated,
 }: RecordsTabProps) {
-  const { t, locale, toast } = useApp();
+  const { t, locale } = useI18n();
+  const { toast } = useToastActions();
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [outcomeFilter, setOutcomeFilter] = useState<OutcomeFilter>('all');

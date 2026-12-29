@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useApp } from '../../context/AppContext';
+import { useDaemon, useI18n, useNavigation, useToastActions } from '../../context/AppContext';
 import { api } from '../../lib/api';
 import type { AppResultView, DisplayID, WorkbenchDisplay, WorkbenchGroup } from '../../types/api';
 import {
@@ -19,15 +19,15 @@ export function useWorkbenchState() {
     daemon,
     workbench,
     setWorkbench,
-    navigate,
-    t,
     refresh,
     reloadBootstrap,
     reconnect,
     startDaemon,
     startingDaemon,
-    toast,
-  } = useApp();
+  } = useDaemon();
+  const { navigate } = useNavigation();
+  const { t } = useI18n();
+  const { toast } = useToastActions();
 
   const [reconnecting, setReconnecting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);

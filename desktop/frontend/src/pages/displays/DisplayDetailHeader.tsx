@@ -59,14 +59,17 @@ export function DisplayDetailHeader({
           >
             {diag.currentInputLabel ? (
               <span className="font-medium text-[var(--text-primary)]">
-                {t('displays.current_input_prefix', '当前输入：')}
+                {t('displays.current_input_prefix', 'Current Input: ')}
                 <span className="text-[var(--accent)]">{diag.currentInputLabel}</span>
               </span>
             ) : (
               <span className="text-[var(--text-secondary)]">
                 {diag.probed
-                  ? t('displays.current_input_unreadable', '当前输入：无法读回（仍可尝试切换）')
-                  : t('displays.current_input_pending', '当前输入：待探测')}
+                  ? t(
+                      'displays.current_input_unreadable',
+                      'Current Input: Unreadable (switching may still work)',
+                    )
+                  : t('displays.current_input_pending', 'Current Input: Pending probe')}
               </span>
             )}
           </div>
@@ -102,7 +105,7 @@ export function DisplayDetailHeader({
           icon={<RefreshCw className="h-3.5 w-3.5" />}
           onClick={onReprobeAll}
         >
-          {t('displays.reprobe', '重新探测')}
+          {t('displays.reprobe', 'Re-probe')}
         </Button>
       </div>
 
@@ -127,7 +130,7 @@ export function DisplayDetailHeader({
                       )
                     : t(
                         'displays.ambiguous_hint',
-                        '检测到多台相同型号的显示器，请扫描后选择对应的物理设备重新绑定。',
+                        'Multiple identical monitors detected; scan and rebind to the exact physical monitor.',
                       ))}
             </span>
           </div>

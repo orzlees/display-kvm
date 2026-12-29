@@ -97,7 +97,10 @@ export function DisplaySidebar({
 
         {displays.length === 0 ? (
           <div className="px-2 py-4 text-center text-[12.5px] text-[var(--text-tertiary)]">
-            {t('displays.empty_desc', '点击右上角「扫描显示器」发现并一键纳管物理显示器。')}
+            {t(
+              'displays.empty_desc',
+              'Run a hardware scan to discover connected monitors and bind them in one click.',
+            )}
           </div>
         ) : (
           <div className="space-y-1.5">
@@ -149,13 +152,13 @@ export function DisplaySidebar({
                     </div>
                     <div className="text-[11.5px] text-[var(--text-secondary)] truncate">
                       {diag.currentInputLabel
-                        ? `${t('displays.current_input_prefix', '当前输入：')}${diag.currentInputLabel}`
+                        ? `${t('displays.current_input_prefix', 'Current Input: ')}${diag.currentInputLabel}`
                         : diag.probed
                           ? t(
                               'displays.current_input_unreadable',
-                              '当前输入：无法读回（仍可尝试切换）',
+                              'Current Input: Unreadable (switching may still work)',
                             )
-                          : t('displays.current_input_pending', '当前输入：待探测')}
+                          : t('displays.current_input_pending', 'Current Input: Pending probe')}
                     </div>
                   </button>
 
@@ -222,7 +225,7 @@ export function DisplaySidebar({
           <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 py-1">
             <div className="flex items-center gap-2">
               <span className="text-[12px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
-                {t('displays.candidates', '发现未纳管显示器')}
+                {t('displays.candidates', 'Unbound Displays')}
               </span>
               <Badge tone="accent" size="sm">
                 {unclaimedCandidates.length}
@@ -268,7 +271,7 @@ export function DisplaySidebar({
                       />
                       <input
                         type="text"
-                        aria-label={`${t('devices.display_name', '显示器名称')} ${cand.backend_id}`}
+                        aria-label={`${t('devices.display_name', 'Display name')} ${cand.backend_id}`}
                         className="dk-input text-[12px]"
                         placeholder={defaultCandidateName(cand)}
                         value={draft?.name ?? defaultCandidateName(cand)}
@@ -343,7 +346,7 @@ export function DisplaySidebar({
                     icon={<Link2 className="h-3.5 w-3.5" />}
                     onClick={() => onQuickBind(cand)}
                   >
-                    {t('displays.quick_bind', '一键纳管')}
+                    {t('displays.quick_bind', 'One-Click Bind')}
                   </Button>
                 </div>
               );

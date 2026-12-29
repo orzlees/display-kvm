@@ -49,6 +49,7 @@ type workbenchResponse struct {
 
 func (s *Server) registerWorkbenchRoutes() {
 	s.mux.HandleFunc("GET /api/v1/workbench", s.handleWorkbenchGet)
+	// 保留历史公开路由 /api/v1/overview 兼容既有客户端与契约测试，直接复用 workbench 快照处理器。
 	s.mux.HandleFunc("GET /api/v1/overview", s.handleWorkbenchGet)
 	s.mux.HandleFunc("POST /api/v1/selection", s.handleWorkbenchSelection)
 	s.mux.HandleFunc("POST /api/v1/switch", s.handleWorkbenchSwitch)

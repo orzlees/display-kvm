@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useApp } from '../../context/AppContext';
+import { useDaemon, useI18n, useTheme, useToastActions } from '../../context/AppContext';
+import { useDaemonReconnect } from '../../hooks/useDaemonReconnect';
 import { ApiError } from '../../lib/api';
 import type { LanguagePreference, ThemePreference } from '../../types/api';
 import type {
@@ -32,11 +33,6 @@ function focusFirstInvalidControl(): void {
 export function useSettingsState() {
   const {
     loading: appLoading,
-    theme,
-    setTheme,
-    language,
-    setLanguage,
-    locale,
     platform,
     daemon,
     startDaemon,
@@ -45,9 +41,10 @@ export function useSettingsState() {
     stoppingDaemon,
     reloadBootstrap,
     subscribeResync,
-    t,
-    toast,
-  } = useApp();
+  } = useDaemon();
+  const { theme, setTheme } = useTheme();
+  const { language, setLanguage, locale, t } = useI18n();
+  const { toast } = useToastActions();
 
   const mountedRef = useRef(true);
   const latestRevisionRef = useRef<number | undefined>(undefined);
@@ -225,29 +222,20 @@ export function useSettingsState() {
 
   // 等待 bootstrap 就绪 (!appLoading) 后首拉，并在 daemon.connected 切换时静默同步刷新
   const initialLoadedRef = useRef(false);
-  const prevConnectedRef = useRef<boolean | null>(null);
   useEffect(() => {
-    if (appLoading) return;
-    if (!initialLoadedRef.current) {
-      initialLoadedRef.current = true;
-      prevConnectedRef.current = daemon.connected;
-      void general.loadSettings();
-      void logging.loadLogging();
-      void history.loadHistory();
-      return;
-    }
-    if (prevConnectedRef.current !== daemon.connected) {
-      prevConnectedRef.current = daemon.connected;
+    if (appLoading || initialLoadedRef.current) return;
+    initialLoadedRef.current = true;
+    void general.loadSettings();
+    void logging.loadLogging();
+    void history.loadHistory();
+  }, [appLoading, general.loadSettings, logging.loadLogging, history.loadHistory]);
+
+  useDaemonReconnect(daemon.connected, {
+    enabled: !appLoading,
+    onChange: () => {
       void refreshAllSections({ silent: true });
-    }
-  }, [
-    appLoading,
-    daemon.connected,
-    general.loadSettings,
-    logging.loadLogging,
-    history.loadHistory,
-    refreshAllSections,
-  ]);
+    },
+  });
 
   // 订阅 SSE resync / settings:history / overflow / ready / reconnect
   useEffect(() => {

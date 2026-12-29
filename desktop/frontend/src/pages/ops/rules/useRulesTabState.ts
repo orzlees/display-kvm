@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SelectOption } from '../../../components/ui';
-import { useApp } from '../../../context/AppContext';
-import { ApiError, api } from '../../../lib/api';
+import { useI18n, useNavigation, useToastActions } from '../../../context/AppContext';
+import { ApiError, api, isConflictError } from '../../../lib/api';
 import type { AutomationRule, EventKind, RulesStateResponse } from '../../../types/api';
 import {
   ALL_EVENT_KINDS,
@@ -21,10 +21,6 @@ export interface UseRulesTabStateOptions {
   onRemoteConflict?: () => void;
 }
 
-function isConflictError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 409;
-}
-
 export function useRulesTabState(
   state: RulesStateResponse,
   onStateChange: ((next: RulesStateResponse) => void) | undefined,
@@ -32,7 +28,9 @@ export function useRulesTabState(
   options: UseRulesTabStateOptions = {},
 ) {
   const { reloadToken = 0, onDirtyChange, onRemoteConflict } = options;
-  const { t, toast, requestGuardedAction } = useApp();
+  const { t } = useI18n();
+  const { toast } = useToastActions();
+  const { requestGuardedAction } = useNavigation();
 
   const [form, setForm] = useState<RuleFormState | null>(null);
   const initialFormSnapshotRef = useRef<string>('');

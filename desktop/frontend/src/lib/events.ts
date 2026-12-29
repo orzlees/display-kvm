@@ -1,6 +1,7 @@
 import type {
   AppView,
   HotkeyStatus,
+  HotkeysPausedEventPayload,
   I18nCatalog,
   NavigateEventPayload,
   SettingsHistoryEventPayload,
@@ -13,6 +14,7 @@ export const DESKTOP_EVENTS = {
   LANGUAGE: 'desktop:language',
   THEME: 'desktop:theme',
   HOTKEYS: 'desktop:hotkeys',
+  HOTKEYS_PAUSED: 'desktop:hotkeys:paused',
   NAVIGATE: 'desktop:navigate',
   SETTINGS_HISTORY: 'settings:history',
   READY: 'ready',
@@ -25,6 +27,7 @@ export interface DesktopEventHandlers {
   onLanguage?: (catalog: I18nCatalog) => void;
   onTheme?: (payload: ThemeEventPayload) => void;
   onHotkeys?: (statuses: HotkeyStatus[]) => void;
+  onHotkeysPaused?: (payload: HotkeysPausedEventPayload) => void;
   onNavigate?: (payload: NavigateEventPayload) => void;
   onResync?: (reason: ResyncReason, revision?: number) => void;
   onFocusSync?: () => void;
@@ -140,6 +143,7 @@ function hasSSEHandlers(handlers: DesktopEventHandlers): boolean {
       handlers.onLanguage ||
       handlers.onTheme ||
       handlers.onHotkeys ||
+      handlers.onHotkeysPaused ||
       handlers.onResync,
   );
 }
@@ -285,6 +289,15 @@ export function subscribeDesktopEvents(handlers: DesktopEventHandlers): () => vo
         }),
       );
     }
+    if (handlers.onHotkeysPaused) {
+      offs.push(
+        events.On<HotkeysPausedEventPayload>(DESKTOP_EVENTS.HOTKEYS_PAUSED, (ev) => {
+          if (ev?.data && typeof ev.data.paused === 'boolean') {
+            handlers.onHotkeysPaused?.(ev.data);
+          }
+        }),
+      );
+    }
     if (handlers.onNavigate) {
       offs.push(
         events.On<NavigateEventPayload>(DESKTOP_EVENTS.NAVIGATE, (ev) => {
@@ -328,6 +341,12 @@ export function subscribeDesktopEvents(handlers: DesktopEventHandlers): () => vo
       es.addEventListener(DESKTOP_EVENTS.HOTKEYS, (ev) => {
         const parsed = parseJSON<HotkeyStatus[]>((ev as MessageEvent).data);
         if (Array.isArray(parsed)) handlers.onHotkeys?.(parsed);
+      });
+      es.addEventListener(DESKTOP_EVENTS.HOTKEYS_PAUSED, (ev) => {
+        const parsed = parseJSON<HotkeysPausedEventPayload>((ev as MessageEvent).data);
+        if (parsed && typeof parsed.paused === 'boolean') {
+          handlers.onHotkeysPaused?.(parsed);
+        }
       });
       es.addEventListener(DESKTOP_EVENTS.SETTINGS_HISTORY, (ev) => {
         const parsed = parseJSON<SettingsHistoryEventPayload>((ev as MessageEvent).data);

@@ -90,6 +90,12 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
   });
   const themeRef = useRef<ThemePreference>(theme);
   themeRef.current = theme;
+  // 记录最后一次经服务端/初始持久化确认的主题，并发快切失败回滚时避免回退到未确认的乐观态。
+  const committedThemeRef = useRef<ThemePreference>(theme);
+  const themeRequestSeqRef = useRef<number>(0);
+  const lastCommittedSeqRef = useRef<number>(0);
+  // 追踪本地在途 setTheme 请求计数，防止早发请求的 desktop:theme 广播覆盖最新乐观态或吞掉最新请求失败回滚。
+  const inFlightCountRef = useRef<number>(0);
 
   const resolvedTheme = useMemo(
     () => resolveEffectiveTheme(theme, systemDark),
@@ -118,7 +124,17 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
   }, []);
 
   const syncThemePreference = useCallback((raw: unknown) => {
-    setThemeState(normalizeTheme(raw));
+    const next = normalizeTheme(raw);
+    committedThemeRef.current = next;
+    if (inFlightCountRef.current > 0) {
+      // 存在在途本地 setTheme 请求时仅更新已提交基线，不递增请求序号也不覆写乐观 themeState，
+      // 避免早发落盘广播导致最新乐观主题闪烁，并保证最新请求失败时回滚到服务端真实已提交主题。
+      return;
+    }
+    const syncSeq = ++themeRequestSeqRef.current;
+    lastCommittedSeqRef.current = syncSeq;
+    themeRef.current = next;
+    setThemeState(next);
   }, []);
 
   const syncSystemDark = useCallback((dark: unknown) => {
@@ -139,15 +155,34 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
 
   const setTheme = useCallback(
     async (nextTheme: ThemePreference) => {
-      const prevTheme = themeRef.current;
+      const reqSeq = ++themeRequestSeqRef.current;
+      inFlightCountRef.current += 1;
+      themeRef.current = nextTheme;
       setThemeState(nextTheme);
       try {
         await api.updateSettings({ theme: nextTheme });
+        if (reqSeq > lastCommittedSeqRef.current) {
+          lastCommittedSeqRef.current = reqSeq;
+          committedThemeRef.current = nextTheme;
+        }
       } catch (err) {
-        setThemeState(prevTheme);
         const apiErr = toApiError(err);
-        toast({ title: apiErr.message, tone: 'danger' });
+        if (reqSeq === themeRequestSeqRef.current) {
+          const rollback = committedThemeRef.current;
+          themeRef.current = rollback;
+          setThemeState(rollback);
+          toast({ title: apiErr.message, tone: 'danger' });
+        }
         throw apiErr;
+      } finally {
+        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+        if (inFlightCountRef.current === 0 && themeRef.current !== committedThemeRef.current) {
+          // 全部在途本地请求归零后，若期间发生乱序结算或外部 desktop:theme 广播导致展示态偏离已提交基线，则立即稳态收敛。
+          const settledTheme = committedThemeRef.current;
+          lastCommittedSeqRef.current = themeRequestSeqRef.current;
+          themeRef.current = settledTheme;
+          setThemeState(settledTheme);
+        }
       }
     },
     [toast],

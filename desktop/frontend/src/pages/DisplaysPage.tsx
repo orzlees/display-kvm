@@ -152,7 +152,7 @@ export function DisplaysPage() {
         description={t('displays.short_subtitle', 'Probe DDC status, ports, and picture')}
         tooltip={t(
           'displays.subtitle',
-          '查看每块显示器的 DDC 通信状态与当前输入口，一键纳管新屏幕、添加并测试端口，或调节单屏画质与音量。',
+          'Check DDC status and current input per monitor, bind displays, test ports, or adjust picture and volume.',
         )}
         tooltipLabel={t('common.more_info', 'More information')}
         actions={
@@ -166,7 +166,7 @@ export function DisplaysPage() {
                 icon={<RefreshCw className="h-3.5 w-3.5" />}
                 onClick={() => void handleReprobeAll()}
               >
-                {t('displays.reprobe', '重新探测')}
+                {t('displays.reprobe', 'Re-probe')}
               </Button>
               <Button
                 variant="primary"
@@ -193,7 +193,7 @@ export function DisplaysPage() {
           title={t('workbench.offline_title', 'Service Offline')}
           description={t(
             'workbench.offline_desc',
-            '启动 displaykvmd 后台服务后，即可自动探测显示器 DDC 状态与输入口。',
+            'Start displaykvmd in one click to read display status and switch inputs.',
           )}
           action={
             <Button
@@ -202,7 +202,7 @@ export function DisplaysPage() {
               icon={<Play className="h-3.5 w-3.5" />}
               onClick={() => void startDaemon().catch(() => {})}
             >
-              {t('workbench.start_daemon', '一键启动后台服务')}
+              {t('workbench.start_daemon', 'Start Background Service')}
             </Button>
           }
           secondaryAction={
@@ -336,18 +336,18 @@ export function DisplaysPage() {
 
                   {/* 二级菜单：输入端口与测试 | 画质与音量 */}
                   <SegmentedControl<DetailTab>
-                    ariaLabel={t('displays.detail_tabs', '显示器配置标签页')}
+                    ariaLabel={t('displays.detail_tabs', 'Display configuration tabs')}
                     value={detailTab}
                     onChange={setDetailTab}
                     options={[
                       {
                         value: 'ports',
-                        label: t('displays.tab.ports', '输入端口与测试'),
+                        label: t('displays.tab.ports', 'Input Ports & Test'),
                         icon: <Cable className="h-3.5 w-3.5" />,
                       },
                       {
                         value: 'vcp',
-                        label: t('displays.tab.vcp', '画质与音量'),
+                        label: t('displays.tab.vcp', 'Picture & Volume'),
                         icon: <Sliders className="h-3.5 w-3.5" />,
                       },
                     ]}
@@ -417,10 +417,10 @@ export function DisplaysPage() {
               ) : (
                 <EmptyState
                   icon={<Monitor className="h-5 w-5" />}
-                  title={t('displays.empty_title', '尚未配置显示器')}
+                  title={t('displays.empty_title', 'No displays configured')}
                   description={t(
                     'displays.empty_desc',
-                    '点击右上角「扫描显示器」发现已连接的物理显示器并一键纳管。',
+                    'Run a hardware scan to discover connected monitors and bind them in one click.',
                   )}
                   action={
                     <Button
@@ -445,7 +445,7 @@ export function DisplaysPage() {
         open={deletingScheme !== null}
         onClose={() => setDeletingScheme(null)}
         onConfirm={() => void handleConfirmDeleteScheme()}
-        title={t('displays.delete_scheme_title', '删除此输入端口方案？')}
+        title={t('displays.delete_scheme_title', 'Delete this input port scheme?')}
         description={deleteDescription}
         confirmLabel={t('common.delete', 'Delete')}
         cancelLabel={t('common.cancel', 'Cancel')}

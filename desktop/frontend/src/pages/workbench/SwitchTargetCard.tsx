@@ -1,6 +1,6 @@
 import { ArrowRight, CheckCircle2, Eye, Loader2 } from 'lucide-react';
 import { Badge, Button } from '../../components/ui';
-import { useApp } from '../../context/AppContext';
+import { useI18n } from '../../context/AppContext';
 import type { AppResultView, DisplayID, WorkbenchTargetCard } from '../../types/api';
 import { formatShortTime } from '../core/format';
 import { canConfirmResult, resultTone } from './helpers';
@@ -30,7 +30,7 @@ export function SwitchTargetCard({
   onSwitch,
   onConfirm,
 }: SwitchTargetCardProps) {
-  const { t } = useApp();
+  const { t } = useI18n();
   const disabled = !card.ready || busy || isSending;
   const hasResults = isActive && results.length > 0;
   const allConfirmed =
