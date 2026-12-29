@@ -459,6 +459,55 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
 	}
 }
 
+func (s *Server) applyAPIErrorFields(ae *apiError, status *int, resp *ErrorResponse) {
+	if ae.status != 0 {
+		*status = ae.status
+	}
+	if ae.code != "" {
+		resp.Code = ae.code
+	}
+	resp.Field = ae.field
+	resp.Retryable = ae.retryable
+	if ae.key != "" {
+		text := s.catalog().Text(ae.key, ae.values)
+		if text != ae.key {
+			resp.Error = text
+		}
+	}
+	if resp.Error == "" {
+		resp.Error = ae.message
+	}
+	if ae.cause != nil {
+		resp.Diagnostic = presentation.DiagnosticFromError(ae.cause)
+		var me *model.Error
+		if errors.As(ae.cause, &me) && me != nil {
+			if resp.Field == "" {
+				resp.Field = me.Field
+			}
+			resp.Retryable = resp.Retryable || me.Retryable
+		}
+	}
+}
+
+func (s *Server) applyModelErrorFields(me *model.Error, resp *ErrorResponse) {
+	if resp.Code == "" || resp.Code == model.CodeInternal {
+		resp.Code = me.Code
+	}
+	if resp.Field == "" {
+		resp.Field = me.Field
+	}
+	resp.Retryable = resp.Retryable || me.Retryable
+	if resp.Error == "" {
+		msg := presentation.MessageForError(me)
+		translated := s.catalog().Text(msg.Key, msg.Values)
+		if translated != msg.Key {
+			resp.Error = translated
+		} else {
+			resp.Error = me.Message
+		}
+	}
+}
+
 func (s *Server) writeError(w http.ResponseWriter, fallbackStatus int, err error) {
 	if err == nil {
 		return
@@ -470,52 +519,11 @@ func (s *Server) writeError(w http.ResponseWriter, fallbackStatus int, err error
 	}
 	var ae *apiError
 	if errors.As(err, &ae) && ae != nil {
-		if ae.status != 0 {
-			status = ae.status
-		}
-		if ae.code != "" {
-			resp.Code = ae.code
-		}
-		resp.Field = ae.field
-		resp.Retryable = ae.retryable
-		if ae.key != "" {
-			text := s.catalog().Text(ae.key, ae.values)
-			if text != ae.key {
-				resp.Error = text
-			}
-		}
-		if resp.Error == "" {
-			resp.Error = ae.message
-		}
-		if ae.cause != nil {
-			resp.Diagnostic = presentation.DiagnosticFromError(ae.cause)
-			var me *model.Error
-			if errors.As(ae.cause, &me) && me != nil {
-				if resp.Field == "" {
-					resp.Field = me.Field
-				}
-				resp.Retryable = resp.Retryable || me.Retryable
-			}
-		}
+		s.applyAPIErrorFields(ae, &status, &resp)
 	}
 	var me *model.Error
 	if errors.As(err, &me) && me != nil {
-		if resp.Code == "" || resp.Code == model.CodeInternal {
-			resp.Code = me.Code
-		}
-		if resp.Field == "" {
-			resp.Field = me.Field
-		}
-		resp.Retryable = resp.Retryable || me.Retryable
-		if resp.Error == "" {
-			msg := presentation.MessageForError(me)
-			translated := s.catalog().Text(msg.Key, msg.Values)
-			if translated != msg.Key {
-				resp.Error = translated
-			} else {
-				resp.Error = me.Message
-			}
-		}
+		s.applyModelErrorFields(me, &resp)
 	}
 	if resp.Error == "" {
 		resp.Error = err.Error()
@@ -533,19 +541,9 @@ func (s *Server) writeError(w http.ResponseWriter, fallbackStatus int, err error
 		status = statusForError(err)
 	}
 	if status >= http.StatusInternalServerError {
-		slog.Error("桌面 API 请求失败",
-			"status", status,
-			"code", resp.Code,
-			"field", resp.Field,
-			"error", err,
-		)
+		slog.Error("桌面 API 请求失败", "status", status, "code", resp.Code, "field", resp.Field, "error", err)
 	} else {
-		slog.Debug("桌面 API 返回错误响应",
-			"status", status,
-			"code", resp.Code,
-			"field", resp.Field,
-			"message", resp.Error,
-		)
+		slog.Debug("桌面 API 返回错误响应", "status", status, "code", resp.Code, "field", resp.Field, "message", resp.Error)
 	}
 	s.writeJSON(w, status, resp)
 }

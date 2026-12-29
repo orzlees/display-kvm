@@ -4,432 +4,88 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/diagnostics"
-	"github.com/orzlee/displayKvm/internal/identity"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
-func (s *Server) handleDisplaysBind(w http.ResponseWriter, r *http.Request) {
-	m := s.displays
-	var req struct {
-		Generation model.RuntimeGeneration `json:"generation"`
-		DisplayID  model.DisplayID         `json:"display_id,omitempty"`
-		Name       string                  `json:"name"`
-		BackendID  string                  `json:"backend_id"`
-		Confirmed  bool                    `json:"confirmed"`
-	}
-	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	if !req.Confirmed {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "confirmed", message: "身份绑定需要明确确认"})
-		return
-	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" || len(name) > 256 || req.BackendID == "" {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, message: "显示器名称和扫描设备标识不能为空"})
-		return
-	}
-	if !m.opMu.TryLock() {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "已有显示器管理操作正在执行"})
-		return
-	}
-	defer m.opMu.Unlock()
+type calibrationBeginRequest struct {
+	Generation model.RuntimeGeneration `json:"generation"`
+	TargetID   model.TargetID          `json:"target_id,omitempty"`
+	PortName   string                  `json:"port_name"`
+	Protocol   model.InputProtocol     `json:"protocol"`
+	VCPCode    *uint8                  `json:"vcp_code,omitempty"`
+	Value      uint16                  `json:"value"`
+}
 
-	if err := m.ensureReadyForEdit(req.Generation); err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	id := req.DisplayID
-	if id == "" {
-		generated, err := freshID("display-")
+func resolveCalibrationTargetID(requested model.TargetID, targets []model.Target) (model.TargetID, error) {
+	if requested == "" {
+		generated, err := freshID("target-")
 		if err != nil {
-			s.writeError(w, http.StatusInternalServerError, err)
-			return
+			return "", err
 		}
-		id = model.DisplayID(generated)
+		return model.TargetID(generated), nil
 	}
-	if !model.ValidID(string(id)) {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "display_id", message: "显示器逻辑ID无效"})
-		return
-	}
-	m.mu.Lock()
-	cfg := m.cfg
-	cfg.Displays = append([]model.Display(nil), m.cfg.Displays...)
-	devices := append([]model.Device(nil), m.devices...)
-	gen := m.generation
-	m.mu.Unlock()
-	if !hasConfiguredDisplay(cfg.Displays, id) {
-		cfg.Displays = append(cfg.Displays, model.Display{ID: id, Name: name})
-	}
-	// 严格委托核心 identity.Bind 校验一对一身份与路径绑定，绝不自动合并歧义设备。
-	displays, err := identity.Bind(cfg.Displays, devices, id, req.BackendID)
-	if err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	for i := range displays {
-		if displays[i].ID == id {
-			displays[i].Name = name
+	for _, t := range targets {
+		if t.ID == requested {
+			return requested, nil
 		}
 	}
-	cfg.Displays = displays
-	if err := cfg.Validate(); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	if err := m.prepareCommit(r.Context(), gen, model.ManagementPrepareConfig, "", cfg); err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	s.writeJSON(w, http.StatusOK, m.view())
+	return "", &apiError{status: http.StatusBadRequest, code: model.CodeNotFound, field: "target_id", message: "目标主机不存在"}
 }
 
-func (m *displaysModule) resolveDevicesForBind(ctx context.Context, gen model.RuntimeGeneration, cached []model.Device, requiredIDs []string) []model.Device {
-	hasAll := func(list []model.Device) bool {
-		if len(requiredIDs) == 0 {
-			return true
-		}
-		seen := make(map[string]bool, len(list))
-		for _, dev := range list {
-			seen[dev.BackendID] = true
-		}
-		for _, id := range requiredIDs {
-			if !seen[id] {
-				return false
-			}
-		}
-		return true
+func buildCalibrationScheme(req calibrationBeginRequest) (model.InputScheme, error) {
+	schemeID, err := freshID("input-")
+	if err != nil {
+		return model.InputScheme{}, err
 	}
-	if hasAll(cached) || m.service == nil {
-		return cached
+	// 优先尊重显式传入的 vcp_code，仅在标准 VCP 协议省略时默认 0x60；
+	// LG 原生协议严禁附带非零标准 VCP 码，最终统一交由 scheme.Validate() 核验协议契约。
+	scheme := model.InputScheme{
+		ID:       model.SchemeID(schemeID),
+		Protocol: req.Protocol,
+		Value:    req.Value,
 	}
-	if snapDevs, ok := m.service.DevicesSnapshotState(); ok && hasAll(snapDevs) {
-		m.mu.Lock()
-		m.devices = append([]model.Device(nil), snapDevs...)
-		m.devicesLoaded = true
-		m.mu.Unlock()
-		return snapDevs
+	if req.VCPCode != nil {
+		scheme.VCPCode = *req.VCPCode
+	} else if scheme.Protocol == model.ProtocolVCP {
+		scheme.VCPCode = 0x60
 	}
-	if backend, _, bErr := m.service.DiagnoseBackend(ctx, gen); bErr == nil && backend.Available {
-		devs := append([]model.Device(nil), backend.Devices...)
-		m.mu.Lock()
-		m.devices = append([]model.Device(nil), devs...)
-		m.devicesLoaded = true
-		m.mu.Unlock()
-		return devs
+	if err := scheme.Validate(); err != nil {
+		return model.InputScheme{}, err
 	}
-	return cached
+	return scheme, nil
 }
 
-type displayBatchBindItem struct {
-	DisplayID model.DisplayID `json:"display_id"`
-	Name      string          `json:"name,omitempty"`
-	BackendID string          `json:"backend_id"`
-}
-
-func bindDisplaysBatch(baseCfg config.Config, devices []model.Device, items []displayBatchBindItem) (config.Config, error) {
-	devByID := make(map[string]model.Device, len(devices))
-	pathCount := make(map[string]int, len(devices))
-	for _, dev := range devices {
-		devByID[dev.BackendID] = dev
-		if strings.TrimSpace(dev.Identity.Path) != "" {
-			pathCount[dev.Identity.Path]++
-		}
+func decodeAndVerifyCalibrationEvidence(
+	session *model.CalibrationSession,
+	gen model.RuntimeGeneration,
+	displayID model.DisplayID,
+	targetID model.TargetID,
+	portName string,
+	scheme model.InputScheme,
+) (*diagnostics.CalibrationEvidence, error) {
+	if err := validCalibrationSession(session, gen); err != nil {
+		return nil, err
 	}
-	participating := make(map[model.DisplayID]bool, len(items))
-	for _, item := range items {
-		participating[item.DisplayID] = true
-		dev, ok := devByID[item.BackendID]
-		if !ok {
-			return config.Config{}, &apiError{status: http.StatusNotFound, code: model.CodeNotFound, field: "bindings", message: fmt.Sprintf("批量绑定选择的设备 %s 不在当前枚举中", item.BackendID)}
-		}
-		if strings.TrimSpace(dev.Identity.Path) == "" {
-			return config.Config{}, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "bindings", message: fmt.Sprintf("设备 %s 缺少可保存的物理路径，不能绑定", item.BackendID)}
-		}
-		if pathCount[dev.Identity.Path] != 1 {
-			return config.Config{}, &apiError{status: http.StatusConflict, code: model.CodeIdentityAmbiguous, field: "bindings", message: fmt.Sprintf("设备 %s 的物理路径对应多个枚举对象，不能唯一绑定", item.BackendID)}
-		}
+	var evidence diagnostics.CalibrationEvidence
+	if err := json.Unmarshal(session.Evidence, &evidence); err != nil ||
+		evidence.DisplayID != displayID || evidence.TargetID != targetID ||
+		evidence.PortName != portName || evidence.Scheme != scheme ||
+		(evidence.Basis != diagnostics.BasisManual && evidence.Basis != diagnostics.BasisReadback) {
+		return nil, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "校准回执依据与请求参数不一致"}
 	}
-	nonParticipatingPaths := make(map[string]model.DisplayID, len(baseCfg.Displays))
-	for _, d := range baseCfg.Displays {
-		if participating[d.ID] {
-			continue
-		}
-		occupied := d.Identity.Path
-		if d.Binding != nil && strings.TrimSpace(d.Binding.Path) != "" {
-			occupied = d.Binding.Path
-		}
-		if strings.TrimSpace(occupied) != "" {
-			nonParticipatingPaths[occupied] = d.ID
-		}
-	}
-	for _, item := range items {
-		targetPath := devByID[item.BackendID].Identity.Path
-		if owner, taken := nonParticipatingPaths[targetPath]; taken {
-			return config.Config{}, &apiError{
-				status:  http.StatusConflict,
-				code:    model.CodeIdentityAmbiguous,
-				field:   "bindings",
-				message: fmt.Sprintf("目标路径已由未参与本批的显示器 %s 占用，请将其一并纳入批量重绑", owner),
-			}
-		}
-	}
-	cfg, err := cloneFullConfig(baseCfg)
-	if err != nil {
-		return config.Config{}, err
-	}
-	origNames := make(map[model.DisplayID]string, len(cfg.Displays))
-	existing := make(map[model.DisplayID]bool, len(cfg.Displays))
-	for i := range cfg.Displays {
-		d := &cfg.Displays[i]
-		existing[d.ID] = true
-		origNames[d.ID] = d.Name
-		if participating[d.ID] {
-			// 在克隆副本上先释放参与本批显示器的旧路径占位，再委托 identity.Bind 校验一对一身份与路径约束。
-			d.Binding = nil
-			d.Identity.Path = ""
-		}
-	}
-	for _, item := range items {
-		name := strings.TrimSpace(item.Name)
-		if !existing[item.DisplayID] {
-			if name == "" {
-				return config.Config{}, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "name", message: fmt.Sprintf("新增显示器 %s 时名称不能为空", item.DisplayID)}
-			}
-			cfg.Displays = append(cfg.Displays, model.Display{ID: item.DisplayID, Name: name})
-			existing[item.DisplayID] = true
-			origNames[item.DisplayID] = name
-		}
-	}
-	displays := cfg.Displays
-	for _, item := range items {
-		displays, err = identity.Bind(displays, devices, item.DisplayID, item.BackendID)
-		if err != nil {
-			return config.Config{}, err
-		}
-		name := strings.TrimSpace(item.Name)
-		if name == "" {
-			name = origNames[item.DisplayID]
-		}
-		for i := range displays {
-			if displays[i].ID == item.DisplayID {
-				displays[i].Name = name
-			}
-		}
-	}
-	cfg.Displays = displays
-	if err := cfg.Validate(); err != nil {
-		return config.Config{}, err
-	}
-	return cfg, nil
-}
-
-func (s *Server) handleDisplaysBatchBind(w http.ResponseWriter, r *http.Request) {
-	m := s.displays
-	var req struct {
-		Generation model.RuntimeGeneration `json:"generation,omitempty"`
-		Confirmed  bool                    `json:"confirmed"`
-		Bindings   []displayBatchBindItem  `json:"bindings"`
-	}
-	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	if !req.Confirmed {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "confirmed", message: "批量身份绑定需要明确确认"})
-		return
-	}
-	if len(req.Bindings) == 0 {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "bindings", message: "请至少提供一条绑定项"})
-		return
-	}
-	if len(req.Bindings) > 64 {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "bindings", message: "批量绑定数量超过上限 64"})
-		return
-	}
-	seenDisplays := make(map[model.DisplayID]bool, len(req.Bindings))
-	seenBackends := make(map[string]bool, len(req.Bindings))
-	requiredIDs := make([]string, 0, len(req.Bindings))
-	for i := range req.Bindings {
-		item := &req.Bindings[i]
-		item.BackendID = strings.TrimSpace(item.BackendID)
-		item.Name = strings.TrimSpace(item.Name)
-		if !model.ValidID(string(item.DisplayID)) {
-			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "display_id", message: "显示器逻辑ID无效"})
-			return
-		}
-		if item.BackendID == "" {
-			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "backend_id", message: "扫描设备标识不能为空"})
-			return
-		}
-		if len(item.Name) > 256 {
-			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "name", message: "显示器名称长度不能超过256字节"})
-			return
-		}
-		if seenDisplays[item.DisplayID] {
-			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "bindings", message: fmt.Sprintf("批量绑定包含重复的显示器逻辑ID：%s", item.DisplayID)})
-			return
-		}
-		if seenBackends[item.BackendID] {
-			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "bindings", message: fmt.Sprintf("批量绑定包含重复的扫描设备标识：%s", item.BackendID)})
-			return
-		}
-		seenDisplays[item.DisplayID] = true
-		seenBackends[item.BackendID] = true
-		requiredIDs = append(requiredIDs, item.BackendID)
-	}
-	if !m.opMu.TryLock() {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "已有显示器管理操作正在执行"})
-		return
-	}
-	defer m.opMu.Unlock()
-
-	if err := m.loadSnapshot(r.Context()); err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	if err := m.ensureReadyForEdit(req.Generation); err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	m.mu.Lock()
-	gen := m.generation
-	devices := append([]model.Device(nil), m.devices...)
-	baseCfg := m.cfg
-	m.mu.Unlock()
-
-	devices = m.resolveDevicesForBind(r.Context(), gen, devices, requiredIDs)
-	cfg, err := bindDisplaysBatch(baseCfg, devices, req.Bindings)
-	if err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	if err := m.commitConfigOneClick(r.Context(), cfg); err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	s.BroadcastState()
-	s.writeJSON(w, http.StatusOK, m.view())
-}
-
-func (s *Server) handleDisplaysQuickBind(w http.ResponseWriter, r *http.Request) {
-	m := s.displays
-	var req struct {
-		Generation model.RuntimeGeneration `json:"generation,omitempty"`
-		DisplayID  model.DisplayID         `json:"display_id,omitempty"`
-		BackendID  string                  `json:"backend_id"`
-		Name       string                  `json:"name"`
-	}
-	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" || len(name) > 256 || strings.TrimSpace(req.BackendID) == "" {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, message: "显示器名称和扫描设备标识不能为空"})
-		return
-	}
-	if !m.opMu.TryLock() {
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "已有显示器管理操作正在执行"})
-		return
-	}
-	defer m.opMu.Unlock()
-
-	if err := m.loadSnapshot(r.Context()); err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	m.mu.Lock()
-	gen := m.generation
-	if req.Generation != "" && req.Generation != gen {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, field: "generation", message: "后台运行代已过期，请刷新后重试"})
-		return
-	}
-	if m.hasPendingCommitLocked() {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在未完成的提交，请先处理原提交"})
-		return
-	}
-	if m.hasOpenTrialLocked() {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "存在进行中的试切会话，请先完成或停止试切"})
-		return
-	}
-	devices := append([]model.Device(nil), m.devices...)
-	baseCfg := m.cfg
-	m.mu.Unlock()
-
-	devices = m.resolveDevicesForBind(r.Context(), gen, devices, []string{req.BackendID})
-
-	id := req.DisplayID
-	if id == "" {
-		generated, err := freshID("display-")
-		if err != nil {
-			s.writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		id = model.DisplayID(generated)
-	}
-	if !model.ValidID(string(id)) {
-		s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeInvalidRequest, field: "display_id", message: "显示器逻辑ID无效"})
-		return
-	}
-	cfg, err := cloneFullConfig(baseCfg)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !hasConfiguredDisplay(cfg.Displays, id) {
-		cfg.Displays = append(cfg.Displays, model.Display{ID: id, Name: name})
-	}
-	displays, err := identity.Bind(cfg.Displays, devices, id, req.BackendID)
-	if err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	for i := range displays {
-		if displays[i].ID == id {
-			displays[i].Name = name
-		}
-	}
-	cfg.Displays = displays
-	if err := m.commitConfigOneClick(r.Context(), cfg); err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-
-	// 一键绑定并热重载成功后立即探测该屏并写入内存缓存，免去用户二次手动点检测。
-	m.mu.Lock()
-	newGen := m.generation
-	m.mu.Unlock()
-	if newGen != "" {
-		if snap, _, _ := m.probeDisplay(r.Context(), newGen, id, ""); snap != nil {
-			m.mu.Lock()
-			m.diagnostics[id] = snap
-			m.mu.Unlock()
-		}
-	}
-	s.BroadcastState()
-	s.writeJSON(w, http.StatusOK, m.view())
+	return &evidence, nil
 }
 
 func (s *Server) handleDisplayCalibrationBegin(w http.ResponseWriter, r *http.Request) {
 	m := s.displays
 	displayID := model.DisplayID(r.PathValue("id"))
-	var req struct {
-		Generation model.RuntimeGeneration `json:"generation"`
-		TargetID   model.TargetID          `json:"target_id,omitempty"`
-		PortName   string                  `json:"port_name"`
-		Protocol   model.InputProtocol     `json:"protocol"`
-		VCPCode    *uint8                  `json:"vcp_code,omitempty"`
-		Value      uint16                  `json:"value"`
-	}
+	var req calibrationBeginRequest
 	if !s.decodeJSON(w, r, defaultJSONMaxBytes, &req) {
 		return
 	}
@@ -460,46 +116,14 @@ func (s *Server) handleDisplayCalibrationBegin(w http.ResponseWriter, r *http.Re
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeInvalidRequest, message: "请先对当前显示器执行诊断并确认唯一身份后再校准"})
 		return
 	}
-	targetID := req.TargetID
-	if targetID == "" {
-		generated, err := freshID("target-")
-		if err != nil {
-			s.writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		targetID = model.TargetID(generated)
-	} else {
-		found := false
-		for _, t := range targets {
-			if t.ID == targetID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			s.writeError(w, http.StatusBadRequest, &apiError{status: http.StatusBadRequest, code: model.CodeNotFound, field: "target_id", message: "目标主机不存在"})
-			return
-		}
-	}
-	schemeID, err := freshID("input-")
+	targetID, err := resolveCalibrationTargetID(req.TargetID, targets)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	// 优先尊重显式传入的 vcp_code，仅在标准 VCP 协议省略时默认 0x60；
-	// LG 原生协议严禁附带非零标准 VCP 码，最终统一交由 scheme.Validate() 核验协议契约。
-	scheme := model.InputScheme{
-		ID:       model.SchemeID(schemeID),
-		Protocol: req.Protocol,
-		Value:    req.Value,
-	}
-	if req.VCPCode != nil {
-		scheme.VCPCode = *req.VCPCode
-	} else if scheme.Protocol == model.ProtocolVCP {
-		scheme.VCPCode = 0x60
-	}
-	if err := scheme.Validate(); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
+	scheme, err := buildCalibrationScheme(req)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	payload := model.ManagementCalibrationBeginData{
@@ -516,21 +140,14 @@ func (s *Server) handleDisplayCalibrationBegin(w http.ResponseWriter, r *http.Re
 		s.writeError(w, 0, err)
 		return
 	}
-	if err := validCalibrationSession(response.Session, gen); err != nil {
+	evidence, err := decodeAndVerifyCalibrationEvidence(response.Session, gen, displayID, targetID, portName, scheme)
+	if err != nil {
 		s.writeError(w, http.StatusBadGateway, err)
-		return
-	}
-	var evidence diagnostics.CalibrationEvidence
-	if err := json.Unmarshal(response.Session.Evidence, &evidence); err != nil ||
-		evidence.DisplayID != displayID || evidence.TargetID != targetID ||
-		evidence.PortName != portName || evidence.Scheme != scheme ||
-		(evidence.Basis != diagnostics.BasisManual && evidence.Basis != diagnostics.BasisReadback) {
-		s.writeError(w, http.StatusBadGateway, &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: "校准回执依据与请求参数不一致"})
 		return
 	}
 	m.mu.Lock()
 	m.calibration = response.Session
-	m.calibrationEv = &evidence
+	m.calibrationEv = evidence
 	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, m.view())
 }
@@ -596,6 +213,33 @@ func (s *Server) handleDisplayCalibrationPrepare(w http.ResponseWriter, r *http.
 	s.writeJSON(w, http.StatusOK, m.view())
 }
 
+func (m *displaysModule) applySyncedCommitResult(response model.ManagementResponse, synced bool) {
+	var (
+		newCfg config.Config
+		newGen model.RuntimeGeneration
+		cfgOK  bool
+		devs   []model.Device
+		devsOK bool
+	)
+	if synced && m.service != nil {
+		if c, _, ok := m.service.ConfigSnapshot(); ok {
+			newCfg, cfgOK = c, true
+			newGen = m.service.ManagementGeneration()
+			if newGen == "" && response.Commit != nil && response.Commit.EffectiveGeneration != "" {
+				newGen = response.Commit.EffectiveGeneration
+			}
+			devs, devsOK = m.service.DevicesSnapshotState()
+		}
+	}
+	m.mu.Lock()
+	copyCommit := *response.Commit
+	m.commit = &copyCommit
+	if cfgOK {
+		m.applySyncedServiceStateLocked(newCfg, newGen, devs, devsOK)
+	}
+	m.mu.Unlock()
+}
+
 func (s *Server) handleDisplaysCommitApply(w http.ResponseWriter, r *http.Request) {
 	m := s.displays
 	var req struct {
@@ -655,28 +299,7 @@ func (s *Server) handleDisplaysCommitApply(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	var newCfg config.Config
-	var newGen model.RuntimeGeneration
-	var cfgOK bool
-	var devs []model.Device
-	var devsOK bool
-	if synced && m.service != nil {
-		if c, _, ok := m.service.ConfigSnapshot(); ok {
-			newCfg, cfgOK = c, true
-			newGen = m.service.ManagementGeneration()
-			if newGen == "" && response.Commit != nil && response.Commit.EffectiveGeneration != "" {
-				newGen = response.Commit.EffectiveGeneration
-			}
-			devs, devsOK = m.service.DevicesSnapshotState()
-		}
-	}
-	m.mu.Lock()
-	copyCommit := *response.Commit
-	m.commit = &copyCommit
-	if cfgOK {
-		m.applySyncedServiceStateLocked(newCfg, newGen, devs, devsOK)
-	}
-	m.mu.Unlock()
+	m.applySyncedCommitResult(response, synced)
 	s.writeJSON(w, http.StatusOK, m.view())
 }
 

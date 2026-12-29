@@ -142,6 +142,73 @@ type oneClickCommitOptions struct {
 	VerifyApply       func(resp model.ManagementResponse, commitID model.RequestID) error
 }
 
+func wrapAmbiguousCommitErr(err error, errorStatus int, unknownMsg string) error {
+	if unknownMsg != "" {
+		status := errorStatus
+		if status == 0 {
+			status = http.StatusServiceUnavailable
+		}
+		return &apiError{
+			status:  status,
+			code:    model.CodeOf(err),
+			message: unknownMsg,
+			cause:   err,
+		}
+	}
+	if errorStatus != 0 {
+		return &apiError{
+			status:  errorStatus,
+			code:    model.CodeOf(err),
+			message: err.Error(),
+			cause:   err,
+		}
+	}
+	return err
+}
+
+func verifyPrepareReceipt(resp model.ManagementResponse, commitID model.RequestID, opts commitPrepareOptions) error {
+	if opts.CheckResponseGen && opts.Generation != "" && resp.Generation != opts.Generation {
+		return &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeInvalidRequest,
+			field:   "generation",
+			message: "后台运行代已变化，请刷新后重试",
+		}
+	}
+	invalidMsg := opts.InvalidReceiptMsg
+	if invalidMsg == "" {
+		invalidMsg = "后台未返回有效的预备提交回执"
+	}
+	if opts.Verify != nil {
+		if err := opts.Verify(resp, commitID); err != nil {
+			return err
+		}
+		if opts.RequireAccepted && (resp.Commit == nil || resp.Commit.Phase != model.CommitAccepted) {
+			slog.Warn("后台预备提交回执校验失败",
+				"scope", opts.Scope,
+				"action", opts.Action,
+				"commit_id", commitID,
+				"generation", opts.Generation,
+			)
+			return &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: invalidMsg}
+		}
+		return nil
+	}
+	if resp.Commit == nil || resp.Commit.ID != commitID ||
+		(opts.Action != "" && resp.Commit.Kind != "" && resp.Commit.Kind != opts.Action) ||
+		(opts.RequireAccepted && resp.Commit.Phase != model.CommitAccepted) ||
+		(opts.Generation != "" && resp.Commit.PreparedGeneration != "" && resp.Commit.PreparedGeneration != opts.Generation) {
+		slog.Warn("后台预备提交回执校验失败",
+			"scope", opts.Scope,
+			"action", opts.Action,
+			"commit_id", commitID,
+			"generation", opts.Generation,
+		)
+		return &apiError{status: http.StatusBadGateway, code: model.CodeInvalidRequest, message: invalidMsg}
+	}
+	return nil
+}
+
 func (p *commitPipeline) prepare(ctx context.Context, opts commitPrepareOptions) (model.ManagementResponse, error) {
 	if p.service == nil {
 		return model.ManagementResponse{}, &apiError{
@@ -191,73 +258,13 @@ func (p *commitPipeline) prepare(ctx context.Context, opts commitPrepareOptions)
 			return model.ManagementResponse{}, err
 		}
 		if opts.UnknownErrorMsg != "" {
-			status := opts.ErrorStatus
-			if status == 0 {
-				status = http.StatusServiceUnavailable
-			}
-			return model.ManagementResponse{}, &apiError{
-				status:  status,
-				code:    model.CodeOf(err),
-				message: opts.UnknownErrorMsg,
-				cause:   err,
-			}
+			return model.ManagementResponse{}, wrapAmbiguousCommitErr(err, opts.ErrorStatus, opts.UnknownErrorMsg)
 		}
 		return model.ManagementResponse{}, err
 	}
-	if opts.CheckResponseGen && opts.Generation != "" && resp.Generation != opts.Generation {
+	if err := verifyPrepareReceipt(resp, commitID, opts); err != nil {
 		reject()
-		return model.ManagementResponse{}, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			field:   "generation",
-			message: "后台运行代已变化，请刷新后重试",
-		}
-	}
-	if opts.Verify != nil {
-		if err := opts.Verify(resp, commitID); err != nil {
-			reject()
-			return model.ManagementResponse{}, err
-		}
-		if opts.RequireAccepted && (resp.Commit == nil || resp.Commit.Phase != model.CommitAccepted) {
-			reject()
-			msg := opts.InvalidReceiptMsg
-			if msg == "" {
-				msg = "后台未返回有效的预备提交回执"
-			}
-			slog.Warn("后台预备提交回执校验失败",
-				"scope", opts.Scope,
-				"action", opts.Action,
-				"commit_id", commitID,
-				"generation", opts.Generation,
-			)
-			return model.ManagementResponse{}, &apiError{
-				status:  http.StatusBadGateway,
-				code:    model.CodeInvalidRequest,
-				message: msg,
-			}
-		}
-	} else {
-		if resp.Commit == nil || resp.Commit.ID != commitID ||
-			(opts.Action != "" && resp.Commit.Kind != "" && resp.Commit.Kind != opts.Action) ||
-			(opts.RequireAccepted && resp.Commit.Phase != model.CommitAccepted) ||
-			(opts.Generation != "" && resp.Commit.PreparedGeneration != "" && resp.Commit.PreparedGeneration != opts.Generation) {
-			reject()
-			msg := opts.InvalidReceiptMsg
-			if msg == "" {
-				msg = "后台未返回有效的预备提交回执"
-			}
-			slog.Warn("后台预备提交回执校验失败",
-				"scope", opts.Scope,
-				"action", opts.Action,
-				"commit_id", commitID,
-				"generation", opts.Generation,
-			)
-			return model.ManagementResponse{}, &apiError{
-				status:  http.StatusBadGateway,
-				code:    model.CodeInvalidRequest,
-				message: msg,
-			}
-		}
+		return model.ManagementResponse{}, err
 	}
 	slog.Debug("管理提交预备已受理",
 		"scope", opts.Scope,
@@ -268,158 +275,70 @@ func (p *commitPipeline) prepare(ctx context.Context, opts commitPrepareOptions)
 	return resp, nil
 }
 
-func (p *commitPipeline) apply(ctx context.Context, opts commitApplyOptions) (model.ManagementResponse, bool, error) {
-	if p.service == nil {
-		return model.ManagementResponse{}, false, &apiError{
-			status:  http.StatusServiceUnavailable,
-			code:    model.CodeDaemonUnavailable,
-			message: "共享后台服务不可用",
-		}
-	}
-	applyReq := model.ManagementRequest{
-		Action:             model.ManagementApplyCommit,
-		ExpectedGeneration: opts.Generation,
-		CommitID:           opts.CommitID,
-		Confirmed:          true,
-	}
-	if err := applyReq.Validate(); err != nil {
-		return model.ManagementResponse{}, false, err
-	}
-	if opts.VerifyPrior {
-		prior, err := p.service.Management(ctx, model.ManagementRequest{
-			Action:   model.ManagementCommitStatus,
-			CommitID: opts.CommitID,
-		})
-		if err != nil {
-			slog.Warn("应用提交前核验原提交状态失败",
-				"scope", opts.Scope,
-				"commit_id", opts.CommitID,
-				"error", err,
-			)
-			if !isAmbiguousTransportErr(err) {
-				return model.ManagementResponse{}, false, err
-			}
-			if opts.ErrorStatus != 0 {
-				return model.ManagementResponse{}, false, &apiError{
-					status:  opts.ErrorStatus,
-					code:    model.CodeOf(err),
-					message: err.Error(),
-					cause:   err,
-				}
-			}
-			return model.ManagementResponse{}, false, err
-		}
-		// 后台未登记该提交时会返回 {ID, Phase: CommitUnknown, Kind: ""}；跳过 502 类型断言直落 409 Conflict。
-		isPriorUnknown := prior.Commit != nil && prior.Commit.ID == opts.CommitID &&
-			prior.Commit.Phase == model.CommitUnknown && prior.Commit.Kind == ""
-		if !isPriorUnknown {
-			if opts.Verify != nil {
-				if err := opts.Verify(prior, opts.CommitID); err != nil {
-					return model.ManagementResponse{}, false, err
-				}
-			} else if prior.Commit == nil || prior.Commit.ID != opts.CommitID ||
-				(opts.ExpectedKind != "" && prior.Commit.Kind != opts.ExpectedKind) {
-				msg := opts.InvalidReceiptMsg
-				if msg == "" {
-					msg = "后台未返回匹配的提交回执"
-				}
-				return model.ManagementResponse{}, false, &apiError{
-					status:  http.StatusBadGateway,
-					code:    model.CodeInvalidRequest,
-					message: msg,
-				}
-			}
-		}
-		if isPriorUnknown || prior.Generation != opts.Generation ||
-			(prior.Commit.PreparedGeneration != "" && prior.Commit.PreparedGeneration != opts.Generation) ||
-			prior.Commit.Phase != model.CommitAccepted {
-			msg := opts.PriorConflictMsg
-			if msg == "" {
-				msg = "预备提交状态或运行代已变化，不能重复应用"
-			}
-			return model.ManagementResponse{}, false, &apiError{
-				status:  http.StatusConflict,
-				code:    model.CodeInvalidRequest,
-				message: msg,
-			}
-		}
-	}
-	if p.beforeApply != nil {
-		if err := p.beforeApply(ctx, CommitHookMeta{
-			Scope:      opts.Scope,
-			Action:     opts.ExpectedKind,
-			Generation: opts.Generation,
-			CommitID:   opts.CommitID,
-		}); err != nil {
-			slog.Warn("提交应用前钩子执行失败，已中止应用",
-				"scope", opts.Scope,
-				"commit_id", opts.CommitID,
-				"error", err,
-			)
-			return model.ManagementResponse{}, false, err
-		}
-	}
-	if opts.BeforeSend != nil {
-		opts.BeforeSend()
-	}
-
-	resp, err := p.service.Management(ctx, applyReq)
+func (p *commitPipeline) verifyPriorCommit(ctx context.Context, opts commitApplyOptions) error {
+	prior, err := p.service.Management(ctx, model.ManagementRequest{
+		Action:   model.ManagementCommitStatus,
+		CommitID: opts.CommitID,
+	})
 	if err != nil {
-		slog.Warn("管理提交应用请求失败",
+		slog.Warn("应用提交前核验原提交状态失败",
 			"scope", opts.Scope,
 			"commit_id", opts.CommitID,
-			"generation", opts.Generation,
 			"error", err,
 		)
 		if !isAmbiguousTransportErr(err) {
-			if opts.OnRejected != nil {
-				opts.OnRejected()
-			}
-			// desktop/app 在 ApplyCommit 报错后会保守置 connected=false；非本地忙态的确定性拒绝后最佳努力恢复连接态。
-			if !errors.Is(err, app.ErrBusy) && !p.service.Snapshot().Connected {
-				_ = p.service.Reconnect(ctx)
-			}
-			return model.ManagementResponse{}, false, err
+			return err
 		}
-		if opts.UnknownErrorMsg != "" {
-			status := opts.ErrorStatus
-			if status == 0 {
-				status = http.StatusServiceUnavailable
-			}
-			return model.ManagementResponse{}, false, &apiError{
-				status:  status,
-				code:    model.CodeOf(err),
-				message: opts.UnknownErrorMsg,
-				cause:   err,
-			}
-		}
-		if opts.ErrorStatus != 0 {
-			return model.ManagementResponse{}, false, &apiError{
-				status:  opts.ErrorStatus,
-				code:    model.CodeOf(err),
-				message: err.Error(),
-				cause:   err,
-			}
-		}
-		return model.ManagementResponse{}, false, err
+		return wrapAmbiguousCommitErr(err, opts.ErrorStatus, "")
 	}
-	if opts.Verify != nil {
-		if err := opts.Verify(resp, opts.CommitID); err != nil {
-			return model.ManagementResponse{}, false, err
+	// 后台未登记该提交时会返回 {ID, Phase: CommitUnknown, Kind: ""}；跳过 502 类型断言直落 409 Conflict。
+	isPriorUnknown := prior.Commit != nil && prior.Commit.ID == opts.CommitID &&
+		prior.Commit.Phase == model.CommitUnknown && prior.Commit.Kind == ""
+	if !isPriorUnknown {
+		if err := verifyApplyReceipt(prior, opts); err != nil {
+			return err
 		}
-	} else if resp.Commit == nil || resp.Commit.ID != opts.CommitID ||
+	}
+	if isPriorUnknown || prior.Generation != opts.Generation ||
+		(prior.Commit.PreparedGeneration != "" && prior.Commit.PreparedGeneration != opts.Generation) ||
+		prior.Commit.Phase != model.CommitAccepted {
+		msg := opts.PriorConflictMsg
+		if msg == "" {
+			msg = "预备提交状态或运行代已变化，不能重复应用"
+		}
+		return &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeInvalidRequest,
+			message: msg,
+		}
+	}
+	return nil
+}
+
+func verifyApplyReceipt(resp model.ManagementResponse, opts commitApplyOptions) error {
+	if opts.Verify != nil {
+		return opts.Verify(resp, opts.CommitID)
+	}
+	if resp.Commit == nil || resp.Commit.ID != opts.CommitID ||
 		(opts.ExpectedKind != "" && resp.Commit.Kind != opts.ExpectedKind) {
 		msg := opts.InvalidReceiptMsg
 		if msg == "" {
 			msg = "后台未返回匹配的提交回执"
 		}
-		return model.ManagementResponse{}, false, &apiError{
+		return &apiError{
 			status:  http.StatusBadGateway,
 			code:    model.CodeInvalidRequest,
 			message: msg,
 		}
 	}
+	return nil
+}
 
+func (p *commitPipeline) finalizeApplyCommit(
+	ctx context.Context,
+	resp model.ManagementResponse,
+	opts commitApplyOptions,
+) (model.ManagementResponse, bool) {
 	settled, synced := settleHotReloadCommit(ctx, p.service, opts.CommitID, resp)
 	if opts.Verify != nil {
 		if err := opts.Verify(settled, opts.CommitID); err == nil {
@@ -453,7 +372,101 @@ func (p *commitPipeline) apply(ctx context.Context, opts commitApplyOptions) (mo
 			"synced", synced,
 		)
 	}
-	return resp, synced, nil
+	return resp, synced
+}
+
+func (p *commitPipeline) apply(ctx context.Context, opts commitApplyOptions) (model.ManagementResponse, bool, error) {
+	if p.service == nil {
+		return model.ManagementResponse{}, false, &apiError{
+			status:  http.StatusServiceUnavailable,
+			code:    model.CodeDaemonUnavailable,
+			message: "共享后台服务不可用",
+		}
+	}
+	applyReq := model.ManagementRequest{
+		Action:             model.ManagementApplyCommit,
+		ExpectedGeneration: opts.Generation,
+		CommitID:           opts.CommitID,
+		Confirmed:          true,
+	}
+	if err := applyReq.Validate(); err != nil {
+		return model.ManagementResponse{}, false, err
+	}
+	if opts.VerifyPrior {
+		if err := p.verifyPriorCommit(ctx, opts); err != nil {
+			return model.ManagementResponse{}, false, err
+		}
+	}
+	if p.beforeApply != nil {
+		if err := p.beforeApply(ctx, CommitHookMeta{
+			Scope:      opts.Scope,
+			Action:     opts.ExpectedKind,
+			Generation: opts.Generation,
+			CommitID:   opts.CommitID,
+		}); err != nil {
+			slog.Warn("提交应用前钩子执行失败，已中止应用", "scope", opts.Scope, "commit_id", opts.CommitID, "error", err)
+			return model.ManagementResponse{}, false, err
+		}
+	}
+	if opts.BeforeSend != nil {
+		opts.BeforeSend()
+	}
+
+	resp, err := p.service.Management(ctx, applyReq)
+	if err != nil {
+		slog.Warn("管理提交应用请求失败",
+			"scope", opts.Scope,
+			"commit_id", opts.CommitID,
+			"generation", opts.Generation,
+			"error", err,
+		)
+		if !isAmbiguousTransportErr(err) {
+			if opts.OnRejected != nil {
+				opts.OnRejected()
+			}
+			// desktop/app 在 ApplyCommit 报错后会保守置 connected=false；非本地忙态的确定性拒绝后最佳努力恢复连接态。
+			if !errors.Is(err, app.ErrBusy) && !p.service.Snapshot().Connected {
+				_ = p.service.Reconnect(ctx)
+			}
+			return model.ManagementResponse{}, false, err
+		}
+		return model.ManagementResponse{}, false, wrapAmbiguousCommitErr(err, opts.ErrorStatus, opts.UnknownErrorMsg)
+	}
+	if err := verifyApplyReceipt(resp, opts); err != nil {
+		return model.ManagementResponse{}, false, err
+	}
+	finalResp, synced := p.finalizeApplyCommit(ctx, resp, opts)
+	return finalResp, synced, nil
+}
+
+func validateOneClickApplyResult(applyResp model.ManagementResponse, commitID model.RequestID, opts oneClickCommitOptions) error {
+	if applyResp.Commit != nil && applyResp.Commit.Phase == model.CommitFailed {
+		if opts.OnRejected != nil {
+			opts.OnRejected(commitID)
+		}
+		if applyResp.Commit.Error != nil {
+			return applyResp.Commit.Error
+		}
+		msg := opts.FailedFallbackMsg
+		if msg == "" {
+			msg = "配置保存未生效"
+		}
+		return &apiError{
+			status:  http.StatusInternalServerError,
+			code:    model.CodeIO,
+			message: msg,
+		}
+	}
+	if applyResp.Commit == nil || applyResp.Commit.Phase != model.CommitApplied {
+		// apply 已发出但热重载仍未达终态时绝不清理本地提交锁，也不假装成功返回 200。
+		return &apiError{
+			status:    http.StatusGatewayTimeout,
+			code:      model.CodeTimeout,
+			retryable: true,
+			message:   "后台配置仍在热重载生效中，请稍后查询原提交状态",
+		}
+	}
+	return nil
 }
 
 func (p *commitPipeline) executeOneClick(ctx context.Context, opts oneClickCommitOptions) (model.ManagementResponse, bool, error) {
@@ -514,31 +527,8 @@ func (p *commitPipeline) executeOneClick(ctx context.Context, opts oneClickCommi
 		}
 		return model.ManagementResponse{}, false, err
 	}
-	if applyResp.Commit != nil && applyResp.Commit.Phase == model.CommitFailed {
-		if opts.OnRejected != nil {
-			opts.OnRejected(commitID)
-		}
-		if applyResp.Commit.Error != nil {
-			return applyResp, synced, applyResp.Commit.Error
-		}
-		msg := opts.FailedFallbackMsg
-		if msg == "" {
-			msg = "配置保存未生效"
-		}
-		return applyResp, synced, &apiError{
-			status:  http.StatusInternalServerError,
-			code:    model.CodeIO,
-			message: msg,
-		}
-	}
-	if applyResp.Commit == nil || applyResp.Commit.Phase != model.CommitApplied {
-		// apply 已发出但热重载仍未达终态时绝不清理本地提交锁，也不假装成功返回 200。
-		return applyResp, synced, &apiError{
-			status:    http.StatusGatewayTimeout,
-			code:      model.CodeTimeout,
-			retryable: true,
-			message:   "后台配置仍在热重载生效中，请稍后查询原提交状态",
-		}
+	if err := validateOneClickApplyResult(applyResp, commitID, opts); err != nil {
+		return applyResp, synced, err
 	}
 	return applyResp, synced, nil
 }

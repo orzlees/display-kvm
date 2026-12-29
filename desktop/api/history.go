@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/orzlee/displayKvm/desktop/views/startup"
-	"github.com/orzlee/displayKvm/internal/logging"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
 )
@@ -141,22 +140,6 @@ func (m *settingsModule) saveDocumentWithHistory(
 	return res, err
 }
 
-func (s *Server) beginHistoryRollback() bool {
-	s.historyMu.Lock()
-	defer s.historyMu.Unlock()
-	if s.historyInFlight {
-		return false
-	}
-	s.historyInFlight = true
-	return true
-}
-
-func (s *Server) endHistoryRollback() {
-	s.historyMu.Lock()
-	s.historyInFlight = false
-	s.historyMu.Unlock()
-}
-
 func (s *Server) localHistorySnapshot(ctx context.Context) (revision uint64, maxSteps int, cfgPath string, persisted bool, fileUnknown bool) {
 	m := s.settingsMod
 	if err := m.ensureLoaded(ctx); err != nil {
@@ -286,125 +269,93 @@ func (s *Server) handleSettingsHistoryConfigPut(w http.ResponseWriter, r *http.R
 	if err := m.ensureLoaded(r.Context()); err != nil {
 		slog.Warn("更新配置历史步数前初始化设置失败", "error", err)
 	}
-	m.mu.Lock()
-	if req.Revision != nil && *req.Revision != m.revision {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			field:   "revision",
-			message: "配置历史设置版本已过期，请刷新后重试",
-		})
-		return
+	writeOpts := localWriteOptions{
+		expectedRevision: req.Revision,
+		revisionErrMsg:   "配置历史设置版本已过期，请刷新后重试",
+		checkFileUnknown: true,
+		fileUnknownMsg:   "配置文件上次写入结果未知，请先重新读取核对",
 	}
-	if m.fileUnknown != "" {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			message: "配置文件上次写入结果未知，请先重新读取核对",
-		})
+	precheckOpts := writeOpts
+	precheckOpts.skipRefresh = true
+	snap, err := m.prepareLocalWrite(r.Context(), precheckOpts)
+	if err != nil {
+		s.writeError(w, 0, err)
 		return
 	}
 
 	if s.daemonConnected() {
-		backend := m.backend
-		cfgPath := m.path
-		m.mu.Unlock()
-
-		if _, err := s.service.HistorySetConfig(r.Context(), maxSteps); err != nil {
-			s.writeError(w, 0, err)
-			return
-		}
-		var refreshed *settings.Snapshot
-		if backend != nil && cfgPath != "" {
-			if snap, readErr := backend.ReadDocument(r.Context(), cfgPath); readErr == nil {
-				refreshed = &snap
-			}
-		}
-		m.mu.Lock()
-		if refreshed != nil {
-			m.acceptDocumentLocked(*refreshed)
-		} else {
-			m.document.SetHistoryMaxSteps(maxSteps)
-		}
-		m.revision++
-		m.mu.Unlock()
-
-		view, err := s.queryHistoryView(r.Context())
-		if err != nil {
-			s.writeError(w, 0, err)
-			return
-		}
-		s.Broadcast("settings:history", map[string]any{"action": "config", "max_steps": maxSteps, "revision": view.Revision})
-		s.writeJSON(w, http.StatusOK, historyConfigResponse{
-			historyListResponse: view,
-			Persisted:           true,
-			DaemonSynced:        true,
-		})
+		s.updateHistoryConfigOnline(w, r, snap, maxSteps)
 		return
 	}
+	s.updateHistoryConfigOffline(w, r, writeOpts, maxSteps)
+}
 
-	// 离线修改历史步数前在锁外静默刷新写基线（不递增 revision），再复核版本与未知写状态。
-	m.mu.Unlock()
-	m.refreshWriteBaseline(r.Context())
-
+func (s *Server) updateHistoryConfigOnline(w http.ResponseWriter, r *http.Request, snap localWriteSnapshot, maxSteps int) {
+	if _, err := s.service.HistorySetConfig(r.Context(), maxSteps); err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	refreshed := refreshPersistedSnapshot(r.Context(), snap.backend, snap.path, "")
+	m := s.settingsMod
 	m.mu.Lock()
-	if req.Revision != nil && *req.Revision != m.revision {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			field:   "revision",
-			message: "配置历史设置版本已过期，请刷新后重试",
-		})
-		return
+	if refreshed != nil {
+		m.acceptDocumentLocked(*refreshed)
+	} else {
+		m.document.SetHistoryMaxSteps(maxSteps)
 	}
-	if m.fileUnknown != "" {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			message: "配置文件上次写入结果未知，请先重新读取核对",
-		})
-		return
-	}
-	beforeDoc := m.document
-	candidateDoc := beforeDoc
-	candidateDoc.SetHistoryMaxSteps(maxSteps)
-	backend := m.backend
-	needPersist := backend != nil && !m.unsavedDocument && m.path != ""
-	savePath := m.path
-	docRev := m.documentRevision
+	m.revision++
 	m.mu.Unlock()
 
+	view, err := s.queryHistoryView(r.Context())
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, historyConfigResponse{
+		historyListResponse: view,
+		Persisted:           true,
+		DaemonSynced:        true,
+	})
+	s.Broadcast("settings:history", map[string]any{"action": "config", "max_steps": maxSteps, "revision": view.Revision})
+}
+
+func (s *Server) updateHistoryConfigOffline(w http.ResponseWriter, r *http.Request, writeOpts localWriteOptions, maxSteps int) {
+	m := s.settingsMod
+	// 离线修改历史步数前在锁外静默刷新写基线（不递增 revision），再复核版本与未知写状态。
+	snap, err := m.prepareLocalWrite(r.Context(), writeOpts)
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	candidateDoc := snap.document
+	candidateDoc.SetHistoryMaxSteps(maxSteps)
 	if err := candidateDoc.Validate(); err != nil {
 		s.writeError(w, http.StatusBadRequest, err)
 		return
 	}
 
 	persisted := false
-	if needPersist {
-		res, err := backend.SaveDocument(r.Context(), savePath, candidateDoc, docRev)
+	if snap.needPersist() {
+		res, saveErr := snap.backend.SaveDocument(r.Context(), snap.path, candidateDoc, snap.documentRevision)
 		if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
 			m.mu.Lock()
-			m.fileUnknown = savePath
+			m.fileUnknown = snap.path
 			m.revision++
 			m.mu.Unlock()
 			s.writeError(w, http.StatusServiceUnavailable, &apiError{
 				status:  http.StatusServiceUnavailable,
 				code:    model.CodeIO,
 				message: "配置历史步数保存结果未知，请重新读取核对",
-				cause:   err,
+				cause:   saveErr,
 			})
 			return
 		}
-		if err != nil || !*res.Saved {
+		if saveErr != nil || !*res.Saved {
 			s.writeError(w, http.StatusConflict, &apiError{
 				status:  http.StatusConflict,
-				code:    model.CodeOf(err),
+				code:    model.CodeOf(saveErr),
 				message: "保存配置历史步数失败（可能被外部修改或后台持有写锁）",
-				cause:   err,
+				cause:   saveErr,
 			})
 			return
 		}
@@ -413,8 +364,8 @@ func (s *Server) handleSettingsHistoryConfigPut(w http.ResponseWriter, r *http.R
 		m.revision++
 		m.mu.Unlock()
 		persisted = true
-		if s.canRecordLocalHistory(savePath) {
-			if _, pruneErr := s.historyStore.Prune(r.Context(), savePath, maxSteps); pruneErr != nil {
+		if s.canRecordLocalHistory(snap.path) {
+			if _, pruneErr := s.historyStore.Prune(r.Context(), snap.path, maxSteps); pruneErr != nil {
 				slog.Warn("离线更新配置历史步数后裁剪快照失败", "max_steps", maxSteps, "error", pruneErr)
 			}
 		}
@@ -431,11 +382,11 @@ func (s *Server) handleSettingsHistoryConfigPut(w http.ResponseWriter, r *http.R
 		return
 	}
 	slog.Info("桌面配置历史保存步数已更新", "max_steps", maxSteps, "persisted", persisted)
-	s.Broadcast("settings:history", map[string]any{"action": "config", "max_steps": maxSteps, "revision": view.Revision})
 	s.writeJSON(w, http.StatusOK, historyConfigResponse{
 		historyListResponse: view,
 		Persisted:           persisted,
 	})
+	s.Broadcast("settings:history", map[string]any{"action": "config", "max_steps": maxSteps, "revision": view.Revision})
 }
 
 func (s *Server) handleSettingsHistoryUndo(w http.ResponseWriter, r *http.Request) {
@@ -467,452 +418,4 @@ func (s *Server) handleSettingsHistoryRestore(w http.ResponseWriter, r *http.Req
 		return
 	}
 	s.executeSettingsHistoryRollback(w, r, model.ManagementHistoryRestore, req.SnapshotID, req.Revision)
-}
-
-func (s *Server) executeSettingsHistoryRollback(
-	w http.ResponseWriter,
-	r *http.Request,
-	action model.ManagementAction,
-	snapshotID string,
-	expectedRevision *uint64,
-) {
-	if !s.beginHistoryRollback() {
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			message: "已有配置回退操作正在执行，请等待当前回退完成",
-		})
-		return
-	}
-	defer s.endHistoryRollback()
-
-	m := s.settingsMod
-	if err := m.ensureLoaded(r.Context()); err != nil {
-		slog.Warn("执行配置历史回退前初始化设置失败", "error", err)
-	}
-	m.mu.Lock()
-	if expectedRevision != nil && *expectedRevision != m.revision {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			field:   "revision",
-			message: "设置页面版本已过期，请刷新后重试",
-		})
-		return
-	}
-	if m.fileUnknown != "" {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			message: "配置文件上次写入结果未知，请先重新读取核对",
-		})
-		return
-	}
-	if s.daemonConnected() {
-		backend := m.backend
-		cfgPath := m.path
-		m.mu.Unlock()
-		s.executeOnlineHistoryRollback(w, r, action, snapshotID, backend, cfgPath)
-		return
-	}
-	m.mu.Unlock()
-
-	// 离线回退前在锁外静默刷新写基线（不递增 revision），避免外部改盘后触发假 409 或拿旧文档作基线。
-	m.refreshWriteBaseline(r.Context())
-	m.mu.Lock()
-	if expectedRevision != nil && *expectedRevision != m.revision {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			field:   "revision",
-			message: "设置页面版本已过期，请刷新后重试",
-		})
-		return
-	}
-	if m.fileUnknown != "" {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			message: "配置文件上次写入结果未知，请先重新读取核对",
-		})
-		return
-	}
-	backend := m.backend
-	cfgPath := m.path
-	unsaved := m.unsavedDocument
-	docRev := m.documentRevision
-	currentDoc := m.document
-	m.mu.Unlock()
-
-	s.executeOfflineHistoryRollback(w, r, action, snapshotID, backend, cfgPath, unsaved, docRev, currentDoc)
-}
-
-func (s *Server) executeOnlineHistoryRollback(
-	w http.ResponseWriter,
-	r *http.Request,
-	action model.ManagementAction,
-	snapshotID string,
-	backend startup.Backend,
-	cfgPath string,
-) {
-	var (
-		resp      model.ManagementResponse
-		actionRes model.ManagementHistoryActionResult
-		err       error
-	)
-	if action == model.ManagementHistoryUndo {
-		resp, actionRes, err = s.service.HistoryUndo(r.Context())
-	} else {
-		resp, actionRes, err = s.service.HistoryRestore(r.Context(), snapshotID)
-	}
-	if err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-
-	daemonSynced := !actionRes.Changed
-	if resp.Commit != nil && resp.Commit.ID != "" {
-		settled, synced := settleHotReloadCommit(r.Context(), s.service, resp.Commit.ID, resp)
-		if settled.Commit != nil && settled.Commit.Phase == model.CommitFailed {
-			if settled.Commit.Error != nil {
-				s.writeError(w, 0, settled.Commit.Error)
-				return
-			}
-			s.writeError(w, http.StatusInternalServerError, &apiError{
-				status:  http.StatusInternalServerError,
-				code:    model.CodeIO,
-				message: "后台配置历史回退未生效",
-			})
-			return
-		}
-		if settled.Commit == nil || settled.Commit.Phase != model.CommitApplied {
-			s.writeError(w, http.StatusGatewayTimeout, &apiError{
-				status:    http.StatusGatewayTimeout,
-				code:      model.CodeTimeout,
-				message:   "后台配置历史回退仍在生效中，请稍后刷新核对",
-				retryable: true,
-			})
-			return
-		}
-		if settled.Commit.EffectiveGeneration != "" {
-			actionRes.Generation = settled.Commit.EffectiveGeneration
-		} else if gen := s.service.ManagementGeneration(); gen != "" {
-			actionRes.Generation = gen
-		}
-		daemonSynced = synced
-	}
-
-	// 只读重读磁盘已落盘的 settings.json，确保本地 documentRevision 及桌面偏好/快捷键/日志全部热同步。
-	var restoredDoc *settings.Document
-	if backend != nil && cfgPath != "" {
-		if snap, readErr := backend.ReadDocument(r.Context(), cfgPath); readErr == nil {
-			docCopy := snap.Document
-			restoredDoc = &docCopy
-			s.settingsMod.mu.Lock()
-			s.settingsMod.acceptDocumentLocked(snap)
-			s.settingsMod.revision++
-			s.settingsMod.mu.Unlock()
-		} else {
-			slog.Warn("后台配置回退后只读刷新本地配置文档失败", "path", cfgPath, "error", readErr)
-		}
-	} else {
-		s.settingsMod.mu.Lock()
-		s.settingsMod.revision++
-		s.settingsMod.mu.Unlock()
-	}
-
-	desktopSynced := true
-	if restoredDoc != nil {
-		desktopSynced = s.applyRestoredDesktopState(*restoredDoc, true)
-	}
-
-	view, refreshWarning := s.queryHistoryViewWithFallback(r.Context(), "后台配置回退后刷新历史列表失败")
-	var restoredView *historyEntryView
-	if actionRes.RestoredSnapshot != nil {
-		v := fromModelHistoryEntry(*actionRes.RestoredSnapshot)
-		restoredView = &v
-	}
-	slog.Info("桌面协同在线后台完成配置历史回退",
-		"action", action,
-		"snapshot_id", snapshotID,
-		"changed", actionRes.Changed,
-		"generation", actionRes.Generation,
-		"daemon_synced", daemonSynced,
-		"desktop_synced", desktopSynced,
-	)
-	s.writeJSON(w, http.StatusOK, historyActionResponse{
-		Action:                action,
-		Changed:               actionRes.Changed,
-		RestoredSnapshot:      restoredView,
-		BackupSnapshotID:      actionRes.BackupSnapshotID,
-		DaemonConnected:       true,
-		DaemonSynced:          daemonSynced,
-		DesktopSynced:         desktopSynced,
-		Persisted:             true,
-		Generation:            actionRes.Generation,
-		Revision:              view.Revision,
-		MaxSteps:              view.MaxSteps,
-		MinSteps:              settings.MinHistoryMaxSteps,
-		MaxAllowedSteps:       settings.MaxHistoryMaxSteps,
-		Enabled:               view.Enabled,
-		CanUndo:               view.CanUndo,
-		Items:                 view.Items,
-		HistoryRefreshWarning: refreshWarning,
-	})
-	// 严格在释放业务锁且写出 HTTP 响应后广播，与响应体 revision 对齐，避免客户端 SSE 抢跑。
-	s.Broadcast("settings:history", map[string]any{
-		"action":     action,
-		"changed":    actionRes.Changed,
-		"generation": actionRes.Generation,
-		"revision":   view.Revision,
-	})
-}
-
-func (s *Server) executeOfflineHistoryRollback(
-	w http.ResponseWriter,
-	r *http.Request,
-	action model.ManagementAction,
-	snapshotID string,
-	backend startup.Backend,
-	cfgPath string,
-	unsaved bool,
-	docRev settings.Revision,
-	currentDoc settings.Document,
-) {
-	if backend == nil || unsaved || cfgPath == "" || !s.canRecordLocalHistory(cfgPath) {
-		s.writeError(w, http.StatusNotFound, &apiError{
-			status:  http.StatusNotFound,
-			code:    model.CodeNotFound,
-			message: "当前未绑定已保存的配置文件或没有可回退的历史记录",
-		})
-		return
-	}
-	isUndo := action == model.ManagementHistoryUndo
-	var (
-		snap settings.HistorySnapshot
-		err  error
-	)
-	if isUndo {
-		snap, err = s.historyStore.Latest(cfgPath)
-	} else {
-		snap, err = s.historyStore.Load(cfgPath, snapshotID)
-	}
-	if err != nil {
-		s.writeError(w, 0, err)
-		return
-	}
-	if err := snap.Document.Validate(); err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-
-	restoredView := fromSettingsHistoryEntry(snap.Entry)
-	same, err := settings.DocumentEqual(currentDoc, snap.Document)
-	if err != nil {
-		s.writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	if same {
-		if isUndo {
-			if delErr := s.historyStore.Delete(r.Context(), cfgPath, snap.Entry.ID); delErr != nil {
-				slog.Warn("离线撤销消费幂等栈顶快照失败", "snapshot_id", snap.Entry.ID, "error", delErr)
-			}
-		}
-		view, refreshWarning := s.queryHistoryViewWithFallback(r.Context(), "离线配置回退幂等返回后刷新历史列表失败")
-		s.writeJSON(w, http.StatusOK, historyActionResponse{
-			Action:                action,
-			Changed:               false,
-			RestoredSnapshot:      &restoredView,
-			DaemonConnected:       false,
-			DesktopSynced:         true,
-			Persisted:             true,
-			Revision:              view.Revision,
-			MaxSteps:              view.MaxSteps,
-			MinSteps:              settings.MinHistoryMaxSteps,
-			MaxAllowedSteps:       settings.MaxHistoryMaxSteps,
-			Enabled:               view.Enabled,
-			CanUndo:               view.CanUndo,
-			Items:                 view.Items,
-			HistoryRefreshWarning: refreshWarning,
-		})
-		return
-	}
-
-	var (
-		prevDesktopLogCfg logging.Config
-		logSwitched       bool
-	)
-	if s.logging != nil && currentDoc.Logging.Effective() != snap.Document.Logging.Effective() {
-		prevDesktopLogCfg = s.logging.Config()
-		if err := s.logging.Reconfigure(snap.Document.Logging.ToLoggingConfig("desktop")); err != nil {
-			s.writeError(w, 0, classifyDesktopLoggingError("回退切换桌面日志目录或参数失败", "dir", err, http.StatusBadRequest))
-			return
-		}
-		logSwitched = true
-	}
-
-	// 严格先落盘再记录/消费历史，避免撞锁或版本冲突时提前驱逐最旧快照。
-	res, saveErr := backend.SaveDocument(r.Context(), cfgPath, snap.Document, docRev)
-	if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
-		if logSwitched {
-			_ = s.logging.Reconfigure(prevDesktopLogCfg)
-		}
-		var unknownBackupID string
-		if !isUndo && s.canRecordLocalHistory(cfgPath) {
-			backupEntry, recorded, recErr := s.historyStore.Record(
-				r.Context(),
-				cfgPath,
-				currentDoc,
-				snap.Document,
-				"history_restore_unknown",
-				currentDoc.EffectiveHistoryMaxSteps(),
-			)
-			if recErr != nil {
-				slog.Warn("离线回退落盘结果未知后补录备份快照失败", "path", cfgPath, "error", recErr)
-			} else if recorded && backupEntry != nil {
-				unknownBackupID = backupEntry.ID
-			}
-		}
-		slog.Warn("离线配置历史回退落盘结果未知",
-			"action", action,
-			"path", cfgPath,
-			"snapshot_id", snapshotID,
-			"backup_snapshot_id", unknownBackupID,
-			"error", saveErr,
-		)
-		s.settingsMod.mu.Lock()
-		s.settingsMod.fileUnknown = cfgPath
-		s.settingsMod.revision++
-		s.settingsMod.mu.Unlock()
-		s.writeError(w, http.StatusServiceUnavailable, &apiError{
-			status:  http.StatusServiceUnavailable,
-			code:    model.CodeIO,
-			message: "配置历史回退落盘结果未知，请重新读取核对",
-			cause:   saveErr,
-		})
-		return
-	}
-	if saveErr != nil || !*res.Saved {
-		if logSwitched {
-			_ = s.logging.Reconfigure(prevDesktopLogCfg)
-		}
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeOf(saveErr),
-			message: "配置历史回退保存失败（可能被外部修改或后台持有写锁）",
-			cause:   saveErr,
-		})
-		return
-	}
-
-	var backupID string
-	if !isUndo {
-		backupEntry, recorded, recErr := s.historyStore.Record(
-			r.Context(),
-			cfgPath,
-			currentDoc,
-			snap.Document,
-			"history_restore",
-			currentDoc.EffectiveHistoryMaxSteps(),
-		)
-		if recErr != nil {
-			slog.Warn("离线回退成功后备份当前配置失败", "path", cfgPath, "error", recErr)
-		} else if recorded && backupEntry != nil {
-			backupID = backupEntry.ID
-		}
-	} else {
-		if delErr := s.historyStore.Delete(r.Context(), cfgPath, snap.Entry.ID); delErr != nil {
-			slog.Warn("离线撤销成功后消费历史条目失败", "snapshot_id", snap.Entry.ID, "error", delErr)
-		}
-	}
-	if _, pruneErr := s.historyStore.Prune(r.Context(), cfgPath, snap.Document.EffectiveHistoryMaxSteps()); pruneErr != nil {
-		slog.Warn("离线回退后按目标步数裁剪历史失败", "max_steps", snap.Document.EffectiveHistoryMaxSteps(), "error", pruneErr)
-	}
-
-	s.settingsMod.mu.Lock()
-	s.settingsMod.acceptDocumentLocked(*res.Snapshot)
-	s.settingsMod.revision++
-	s.settingsMod.mu.Unlock()
-
-	desktopSynced := s.applyRestoredDesktopState(snap.Document, !logSwitched)
-	view, refreshWarning := s.queryHistoryViewWithFallback(r.Context(), "离线配置回退后刷新历史列表失败")
-	slog.Info("桌面离线完成配置历史原子回退",
-		"action", action,
-		"snapshot_id", snap.Entry.ID,
-		"backup_snapshot_id", backupID,
-		"desktop_synced", desktopSynced,
-	)
-	s.writeJSON(w, http.StatusOK, historyActionResponse{
-		Action:                action,
-		Changed:               true,
-		RestoredSnapshot:      &restoredView,
-		BackupSnapshotID:      backupID,
-		DaemonConnected:       false,
-		DesktopSynced:         desktopSynced,
-		Persisted:             true,
-		Revision:              view.Revision,
-		MaxSteps:              view.MaxSteps,
-		MinSteps:              settings.MinHistoryMaxSteps,
-		MaxAllowedSteps:       settings.MaxHistoryMaxSteps,
-		Enabled:               view.Enabled,
-		CanUndo:               view.CanUndo,
-		Items:                 view.Items,
-		HistoryRefreshWarning: refreshWarning,
-	})
-	// 严格在释放业务锁且写出 HTTP 响应后广播，与响应体 revision 对齐，避免客户端 SSE 抢跑。
-	s.Broadcast("settings:history", map[string]any{
-		"action":   action,
-		"changed":  true,
-		"revision": view.Revision,
-	})
-}
-
-// applyRestoredDesktopState 将回退后的完整配置文档同步热生效到桌面端语言、主题、全局快捷键与日志管理器。
-func (s *Server) applyRestoredDesktopState(doc settings.Document, syncLogging bool) bool {
-	allOK := true
-	lang := doc.Desktop.Language
-	if lang == "" {
-		lang = "system"
-	}
-	if s.language != nil {
-		if err := s.language.SetPreference(lang); err != nil {
-			slog.Warn("回退配置后同步桌面语言失败", "language", lang, "error", err)
-			allOK = false
-		}
-	}
-
-	theme := doc.Desktop.Theme
-	if theme == "" {
-		theme = "system"
-	}
-	if s.service != nil {
-		if err := s.service.SetAppearance(theme); err != nil {
-			slog.Warn("回退配置后同步共享服务主题失败", "theme", theme, "error", err)
-			allOK = false
-		}
-	}
-	if s.host != nil {
-		if err := s.host.SetTheme(theme); err != nil {
-			slog.Warn("回退配置后同步原生宿主主题失败", "theme", theme, "error", err)
-			allOK = false
-		}
-	}
-	s.Broadcast("desktop:theme", map[string]string{"theme": theme})
-
-	if s.hotkeys != nil {
-		statuses := s.hotkeys.Sync(doc.Desktop.Hotkeys)
-		s.Broadcast("desktop:hotkeys", statuses)
-	}
-
-	if syncLogging && s.logging != nil {
-		if err := s.logging.Reconfigure(doc.Logging.ToLoggingConfig("desktop")); err != nil {
-			slog.Warn("回退配置后同步桌面日志策略失败", "error", err)
-			allOK = false
-		}
-	}
-	return allOK
 }

@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/orzlee/displayKvm/internal/logging"
@@ -310,115 +309,76 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 	if err := m.ensureLoaded(r.Context()); err != nil {
 		slog.Warn("更新日志配置前初始化设置失败", "error", err)
 	}
+	writeOpts := localWriteOptions{
+		expectedRevision: expectedRevision,
+		revisionErrMsg:   "日志设置版本已过期，请刷新后重试",
+		checkFileUnknown: true,
+		fileUnknownMsg:   "配置文件上次写入结果未知，请先重新读取核对",
+	}
+	precheckOpts := writeOpts
+	precheckOpts.skipRefresh = true
+	snap, err := m.prepareLocalWrite(r.Context(), precheckOpts)
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+
+	if s.daemonConnected() {
+		s.applyLoggingUpdateOnline(w, r, snap, candidate)
+		return
+	}
+	s.applyLoggingUpdateOffline(w, r, writeOpts, candidate)
+}
+
+func (s *Server) applyLoggingUpdateOnline(w http.ResponseWriter, r *http.Request, snap localWriteSnapshot, candidate settings.LoggingSettings) {
+	daemonState, err := s.service.UpdateLogging(r.Context(), toModelLoggingConfig(candidate))
+	if err != nil {
+		s.writeError(w, 0, err)
+		return
+	}
+	refreshed := refreshPersistedSnapshot(r.Context(), snap.backend, snap.path, "后台日志落盘后只读刷新本地配置快照失败")
+
+	// 后台落盘已成功，无论桌面端日志热切换成败都先更新本地快照与 Revision，
+	// 避免后续桌面偏好写入仍携带旧 documentRevision 触发假版本冲突。
+	m := s.settingsMod
 	m.mu.Lock()
-	if expectedRevision != nil && *expectedRevision != m.revision {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			field:   "revision",
-			message: "日志设置版本已过期，请刷新后重试",
-		})
-		return
+	if refreshed != nil {
+		m.acceptDocumentLocked(*refreshed)
+	} else {
+		m.document.Logging = candidate
 	}
-	if m.fileUnknown != "" {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			message: "配置文件上次写入结果未知，请先重新读取核对",
-		})
-		return
-	}
+	m.revision++
+	rev, latestPath, fileUnknown := m.revision, m.path, m.fileUnknown != ""
+	m.mu.Unlock()
 
-	connected := s.daemonConnected()
-	if connected {
-		backend := m.backend
-		cfgPath := m.path
-		// 释放 settingsMod 锁后再发起网络 IPC 与磁盘只读重读，避免持锁执行外部通信或 IO。
-		m.mu.Unlock()
-
-		daemonState, err := s.service.UpdateLogging(r.Context(), toModelLoggingConfig(candidate))
-		if err != nil {
-			s.writeError(w, 0, err)
+	desktopSynced := false
+	if s.logging != nil {
+		if err := s.logging.Reconfigure(candidate.ToLoggingConfig("desktop")); err != nil {
+			s.writeError(w, 0, classifyDesktopLoggingError("后台日志配置已保存并热生效，但桌面端日志热切换失败", "dir", err, http.StatusInternalServerError))
 			return
 		}
-
-		var refreshed *settings.Snapshot
-		if backend != nil && cfgPath != "" {
-			if snapshot, readErr := backend.ReadDocument(r.Context(), cfgPath); readErr == nil {
-				refreshed = &snapshot
-			} else {
-				slog.Warn("后台日志落盘后只读刷新本地配置快照失败", "path", cfgPath, "error", readErr)
-			}
-		}
-
-		// 后台落盘已成功，无论桌面端日志热切换成败都先更新本地快照与 Revision，
-		// 避免后续桌面偏好写入仍携带旧 documentRevision 触发假版本冲突。
-		m.mu.Lock()
-		if refreshed != nil {
-			m.acceptDocumentLocked(*refreshed)
-		} else {
-			m.document.Logging = candidate
-		}
-		m.revision++
-		rev, latestPath, fileUnknown := m.revision, m.path, m.fileUnknown != ""
-		m.mu.Unlock()
-
-		desktopSynced := false
-		if s.logging != nil {
-			if err := s.logging.Reconfigure(candidate.ToLoggingConfig("desktop")); err != nil {
-				s.writeError(w, 0, classifyDesktopLoggingError("后台日志配置已保存并热生效，但桌面端日志热切换失败", "dir", err, http.StatusInternalServerError))
-				return
-			}
-			desktopSynced = true
-		}
-
-		s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
-			candidate, rev, latestPath, true, fileUnknown, true, &daemonState, true, desktopSynced,
-		))
-		s.Broadcast("settings:history", map[string]any{
-			"action":   "save",
-			"revision": rev,
-		})
-		return
+		desktopSynced = true
 	}
 
-	// 离线模式：先释放 mu 在锁外静默刷新写前基线（不递增 revision），再复核版本与未知写状态。
-	m.mu.Unlock()
-	m.refreshWriteBaseline(r.Context())
+	s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
+		candidate, rev, latestPath, true, fileUnknown, true, &daemonState, true, desktopSynced,
+	))
+	s.Broadcast("settings:history", map[string]any{
+		"action":   "save",
+		"revision": rev,
+	})
+}
 
-	m.mu.Lock()
-	if expectedRevision != nil && *expectedRevision != m.revision {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			field:   "revision",
-			message: "日志设置版本已过期，请刷新后重试",
-		})
+func (s *Server) applyLoggingUpdateOffline(w http.ResponseWriter, r *http.Request, writeOpts localWriteOptions, candidate settings.LoggingSettings) {
+	m := s.settingsMod
+	// 离线模式：先在锁外静默刷新写前基线（不递增 revision），再复核版本与未知写状态。
+	snap, err := m.prepareLocalWrite(r.Context(), writeOpts)
+	if err != nil {
+		s.writeError(w, 0, err)
 		return
 	}
-	if m.fileUnknown != "" {
-		m.mu.Unlock()
-		s.writeError(w, http.StatusConflict, &apiError{
-			status:  http.StatusConflict,
-			code:    model.CodeInvalidRequest,
-			message: "配置文件上次写入结果未知，请先重新读取核对",
-		})
-		return
-	}
-
-	// 仅在锁内快照文档与版本，随后释放 mu 在锁外执行日志目录热切换与磁盘原子保存。
-	beforeDoc := m.document
-	candidateDoc := beforeDoc
+	candidateDoc := snap.document
 	candidateDoc.Logging = candidate
-	backend := m.backend
-	needPersist := backend != nil && !m.unsavedDocument && m.path != ""
-	savePath := m.path
-	docRev := m.documentRevision
-	m.mu.Unlock()
-
 	if err := candidateDoc.Validate(); err != nil {
 		s.writeError(w, http.StatusBadRequest, err)
 		return
@@ -437,54 +397,8 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 		desktopSynced = true
 	}
 
-	persisted := false
-	if needPersist {
-		res, err := m.saveDocumentWithHistory(r.Context(), backend, savePath, beforeDoc, candidateDoc, docRev, "logging", true)
-		if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
-			if desktopSynced {
-				if rollbackErr := s.logging.Reconfigure(prevDesktopCfg); rollbackErr != nil {
-					slog.Warn("日志配置写入结果未知后回滚桌面日志策略失败", "error", rollbackErr)
-				}
-			}
-			m.mu.Lock()
-			m.fileUnknown = savePath
-			m.revision++
-			m.mu.Unlock()
-			s.writeError(w, http.StatusServiceUnavailable, &apiError{
-				status:  http.StatusServiceUnavailable,
-				code:    model.CodeIO,
-				message: "日志配置写入结果未知，请重新读取配置文件核对",
-				cause:   err,
-			})
-			return
-		}
-		if err != nil || !*res.Saved {
-			if desktopSynced {
-				if rollbackErr := s.logging.Reconfigure(prevDesktopCfg); rollbackErr != nil {
-					slog.Warn("日志配置落盘失败后回滚桌面日志策略失败", "error", rollbackErr)
-				}
-			}
-			s.writeError(w, http.StatusConflict, &apiError{
-				status:  http.StatusConflict,
-				code:    model.CodeOf(err),
-				message: "保存日志配置至配置文件失败（可能被外部修改或后台持有写锁）",
-				cause:   err,
-			})
-			return
-		}
-		m.mu.Lock()
-		m.acceptDocumentLocked(*res.Snapshot)
-		m.revision++
-		rev, latestPath, fileUnknown := m.revision, m.path, m.fileUnknown != ""
-		m.mu.Unlock()
-		persisted = true
-		s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
-			candidate, rev, latestPath, persisted, fileUnknown, false, nil, false, desktopSynced,
-		))
-		s.Broadcast("settings:history", map[string]any{
-			"action":   "save",
-			"revision": rev,
-		})
+	if snap.needPersist() {
+		s.persistLoggingOffline(w, r, snap, candidate, candidateDoc, prevDesktopCfg, desktopSynced)
 		return
 	}
 
@@ -494,7 +408,7 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 	rev, latestPath, fileUnknown := m.revision, m.path, m.fileUnknown != ""
 	m.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
-		candidate, rev, latestPath, persisted, fileUnknown, false, nil, false, desktopSynced,
+		candidate, rev, latestPath, false, fileUnknown, false, nil, false, desktopSynced,
 	))
 	s.Broadcast("settings:history", map[string]any{
 		"action":   "save",
@@ -502,251 +416,59 @@ func (s *Server) applyLoggingUpdate(w http.ResponseWriter, r *http.Request, cand
 	})
 }
 
-func (s *Server) handleLoggingPickDir(w http.ResponseWriter, r *http.Request) {
-	var req loggingPickDirRequest
-	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	picker := s.directoryPicker()
-	if picker == nil {
-		s.writeError(w, http.StatusNotImplemented, &apiError{
-			status:  http.StatusNotImplemented,
-			code:    model.CodeUnsupportedOperation,
-			message: "当前宿主未启用原生目录选择器",
-		})
-		return
-	}
-	initialDir := strings.TrimSpace(req.Dir)
-	if initialDir == "" {
-		initialDir = s.currentEffectiveLogDir(r.Context())
-	}
-	chosen, canceled, err := picker.PickDirectory(r.Context(), initialDir)
-	if err != nil {
-		s.writeError(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	s.writeJSON(w, http.StatusOK, loggingPickDirResponse{
-		Path:     chosen,
-		Canceled: canceled,
-	})
-}
-
-func (s *Server) handleLoggingOpenDir(w http.ResponseWriter, r *http.Request) {
-	var req loggingOpenDirRequest
-	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	opener := s.directoryOpener()
-	if opener == nil {
-		s.writeError(w, http.StatusNotImplemented, &apiError{
-			status:  http.StatusNotImplemented,
-			code:    model.CodeUnsupportedOperation,
-			message: "当前宿主未启用打开系统文件管理器能力",
-		})
-		return
-	}
-	targetDir := strings.TrimSpace(req.Dir)
-	usingEffectiveDir := false
-	if targetDir == "" {
-		targetDir = s.currentEffectiveLogDir(r.Context())
-		usingEffectiveDir = true
-	}
-	// 拒绝空路径、控制字符、非绝对路径与 UNC 网络路径（含混合斜杠），
-	// 先 Clean 再统一校验前缀，避免在 Windows 下触发 SMB 外联探测。
-	cleaned := filepath.Clean(targetDir)
-	if targetDir == "" ||
-		strings.ContainsAny(targetDir, "\x00\r\n\t") ||
-		strings.HasPrefix(targetDir, `\\`) ||
-		strings.HasPrefix(targetDir, "//") ||
-		strings.HasPrefix(targetDir, `\/`) ||
-		strings.HasPrefix(targetDir, `/\`) ||
-		strings.HasPrefix(cleaned, `\\`) ||
-		strings.HasPrefix(cleaned, "//") ||
-		strings.HasPrefix(filepath.VolumeName(cleaned), `\\`) ||
-		!filepath.IsAbs(cleaned) {
-		s.writeError(w, http.StatusBadRequest, &apiError{
-			status:  http.StatusBadRequest,
-			code:    model.CodeInvalidRequest,
-			field:   "dir",
-			message: "日志目录必须为有效的本地绝对路径",
-		})
-		return
-	}
-	targetDir = cleaned
-	if !usingEffectiveDir && !s.isAllowedLogOpenDir(r.Context(), targetDir) {
-		s.writeError(w, http.StatusBadRequest, &apiError{
-			status:  http.StatusBadRequest,
-			code:    model.CodeInvalidRequest,
-			field:   "dir",
-			message: "只允许打开当前生效、已配置或默认的日志目录",
-		})
-		return
-	}
-	info, statErr := os.Lstat(targetDir)
-	if errors.Is(statErr, os.ErrNotExist) && usingEffectiveDir {
-		// 首次打开尚未产生日志的默认/生效目录时先安全创建目录，提升一键打开体验。
-		if mkErr := os.MkdirAll(targetDir, 0o700); mkErr != nil {
-			s.writeError(w, http.StatusInternalServerError, &apiError{
-				status:  http.StatusInternalServerError,
-				code:    model.CodeIO,
-				message: "创建日志目录失败",
-				cause:   mkErr,
-			})
-			return
+func (s *Server) persistLoggingOffline(
+	w http.ResponseWriter,
+	r *http.Request,
+	snap localWriteSnapshot,
+	candidate settings.LoggingSettings,
+	candidateDoc settings.Document,
+	prevDesktopCfg logging.Config,
+	desktopSynced bool,
+) {
+	m := s.settingsMod
+	res, err := m.saveDocumentWithHistory(r.Context(), snap.backend, snap.path, snap.document, candidateDoc, snap.documentRevision, "logging", true)
+	if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
+		if desktopSynced {
+			if rollbackErr := s.logging.Reconfigure(prevDesktopCfg); rollbackErr != nil {
+				slog.Warn("日志配置写入结果未知后回滚桌面日志策略失败", "error", rollbackErr)
+			}
 		}
-		info, statErr = os.Lstat(targetDir)
-	}
-	if statErr != nil {
-		s.writeError(w, http.StatusBadRequest, &apiError{
-			status:  http.StatusBadRequest,
-			code:    model.CodeNotFound,
-			field:   "dir",
-			message: "日志目录不存在或无法访问",
-			cause:   statErr,
-		})
-		return
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		s.writeError(w, http.StatusBadRequest, &apiError{
-			status:  http.StatusBadRequest,
-			code:    model.CodeInvalidRequest,
-			field:   "dir",
-			message: "日志目录不能是符号链接或普通文件",
-		})
-		return
-	}
-	if err := opener.OpenDirectory(r.Context(), targetDir); err != nil {
+		m.mu.Lock()
+		m.fileUnknown = snap.path
+		m.revision++
+		m.mu.Unlock()
 		s.writeError(w, http.StatusServiceUnavailable, &apiError{
 			status:  http.StatusServiceUnavailable,
 			code:    model.CodeIO,
-			message: "打开日志目录失败",
+			message: "日志配置写入结果未知，请重新读取配置文件核对",
 			cause:   err,
 		})
 		return
 	}
-	s.writeJSON(w, http.StatusOK, loggingOpenDirResponse{
-		Opened: true,
-		Dir:    targetDir,
-	})
-}
-
-func (s *Server) handleLoggingClean(w http.ResponseWriter, r *http.Request) {
-	var req loggingCleanRequest
-	if !s.decodeOptionalJSON(w, r, defaultJSONMaxBytes, &req) {
-		return
-	}
-	if req.RetentionDays != nil && *req.RetentionDays < logging.MinRetentionDays {
-		s.writeError(w, http.StatusBadRequest, &apiError{
-			status:  http.StatusBadRequest,
-			code:    model.CodeInvalidConfig,
-			field:   "retention_days",
-			message: "清理保留天数不能为负数",
+	if err != nil || !*res.Saved {
+		if desktopSynced {
+			if rollbackErr := s.logging.Reconfigure(prevDesktopCfg); rollbackErr != nil {
+				slog.Warn("日志配置落盘失败后回滚桌面日志策略失败", "error", rollbackErr)
+			}
+		}
+		s.writeError(w, http.StatusConflict, &apiError{
+			status:  http.StatusConflict,
+			code:    model.CodeOf(err),
+			message: "保存日志配置至配置文件失败（可能被外部修改或后台持有写锁）",
+			cause:   err,
 		})
 		return
 	}
-
-	if s.daemonConnected() {
-		daemonRes, err := s.service.CleanLogs(r.Context(), req.RetentionDays)
-		if err == nil {
-			removed := daemonRes.RemovedFiles
-			freed := daemonRes.FreedBytes
-			// 正常双端同目录，若罕见情况下桌面端仍停留在旧目录，按同一白名单补清桌面目录归档。
-			if s.logging != nil {
-				desktopEff := s.logging.EffectiveConfig()
-				if filepath.Clean(desktopEff.Dir) != filepath.Clean(daemonRes.Dir) {
-					retention := desktopEff.RetentionDays
-					if req.RetentionDays != nil {
-						retention = *req.RetentionDays
-					}
-					if extra, extraErr := logging.CleanDir(desktopEff.Dir, desktopManagedLogFileBases, retention); extraErr == nil {
-						removed += extra.RemovedFiles
-						freed += extra.FreedBytes
-					} else {
-						slog.Warn("在线清理日志后补清异目录桌面端归档失败", "dir", desktopEff.Dir, "error", extraErr)
-					}
-				}
-			}
-			s.writeJSON(w, http.StatusOK, loggingCleanResponse{
-				Dir:          daemonRes.Dir,
-				RemovedFiles: removed,
-				FreedBytes:   freed,
-				Source:       "daemon",
-			})
-			return
-		}
-		// 仅当在线后台是旧版本不支持 logging_clean 时才回退本地清理；其他错误直接透传。
-		if model.CodeOf(err) != model.CodeUnsupportedOperation {
-			s.writeError(w, 0, err)
-			return
-		}
-	}
-
-	cfg, _, _, _, _ := s.localLoggingSnapshot(r.Context())
-	eff := cfg.ToLoggingConfig("desktop")
-	dir := eff.EffectiveDir()
-	retentionDays := eff.RetentionDays
-	if s.logging != nil {
-		live := s.logging.EffectiveConfig()
-		dir = live.Dir
-		retentionDays = live.RetentionDays
-	}
-	if req.RetentionDays != nil {
-		retentionDays = *req.RetentionDays
-	}
-	cleanRes, err := logging.CleanDir(dir, desktopManagedLogFileBases, retentionDays)
-	if err != nil {
-		s.writeError(w, 0, classifyDesktopLoggingError("清理历史日志归档失败", "dir", err, http.StatusInternalServerError))
-		return
-	}
-	s.writeJSON(w, http.StatusOK, loggingCleanResponse{
-		Dir:          dir,
-		RemovedFiles: cleanRes.RemovedFiles,
-		FreedBytes:   cleanRes.FreedBytes,
-		Source:       "local",
+	m.mu.Lock()
+	m.acceptDocumentLocked(*res.Snapshot)
+	m.revision++
+	rev, latestPath, fileUnknown := m.revision, m.path, m.fileUnknown != ""
+	m.mu.Unlock()
+	s.writeJSON(w, http.StatusOK, s.buildLoggingResponse(
+		candidate, rev, latestPath, true, fileUnknown, false, nil, false, desktopSynced,
+	))
+	s.Broadcast("settings:history", map[string]any{
+		"action":   "save",
+		"revision": rev,
 	})
-}
-
-func (s *Server) isAllowedLogOpenDir(ctx context.Context, targetDir string) bool {
-	candidates := []string{logging.DefaultDir()}
-	if s.logging != nil {
-		if eff := s.logging.EffectiveConfig().Dir; eff != "" {
-			candidates = append(candidates, eff)
-		}
-	}
-	if s.daemonConnected() {
-		if st, err := s.service.LoggingState(ctx); err == nil {
-			if st.EffectiveDir != "" {
-				candidates = append(candidates, st.EffectiveDir)
-			}
-			if st.Config.Dir != "" {
-				candidates = append(candidates, st.Config.Dir)
-			}
-		}
-	}
-	cfg, _, _, _, _ := s.localLoggingSnapshot(ctx)
-	if cfg.Dir != "" {
-		candidates = append(candidates, cfg.Dir)
-	}
-	if effDir := cfg.ToLoggingConfig("desktop").EffectiveDir(); effDir != "" {
-		candidates = append(candidates, effDir)
-	}
-	for _, allowed := range candidates {
-		if sameSettingsFilePath(targetDir, allowed) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Server) currentEffectiveLogDir(ctx context.Context) string {
-	if s.daemonConnected() {
-		if st, err := s.service.LoggingState(ctx); err == nil && st.EffectiveDir != "" {
-			return st.EffectiveDir
-		}
-	}
-	if s.logging != nil {
-		return s.logging.EffectiveConfig().Dir
-	}
-	cfg, _, _, _, _ := s.localLoggingSnapshot(ctx)
-	return cfg.ToLoggingConfig("desktop").EffectiveDir()
 }
