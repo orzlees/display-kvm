@@ -14,6 +14,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDaemon, useI18n, useNavigation, useToast } from '../../context/AppContext';
 import { isEditableElement } from '../../hooks/useAppShortcuts';
 import type { PageId } from '../../types/api';
+import { shouldShowUpdateBadge } from '../../types/update';
 import { ConfirmModal, Modal } from '../ui/Modal';
 import { ToastViewport } from '../ui/Toast';
 import { InfoTooltip, Tooltip } from '../ui/Tooltip';
@@ -172,6 +173,8 @@ export function AppShell({ children }: AppShellProps) {
     daemon,
     workbench,
     hotkeys,
+    updateView,
+    applyingUpdateRestart,
     refresh,
     reloadBootstrap,
     startDaemon,
@@ -320,6 +323,8 @@ export function AppShell({ children }: AppShellProps) {
     : 'h-[var(--titlebar-height)]';
   const conflictCount = hotkeys.filter((h) => h.state === 'conflict').length;
   const unconfiguredCount = workbench?.unconfigured_count ?? 0;
+  const showSettingsUpdateBadge =
+    !applyingUpdateRestart && shouldShowUpdateBadge(updateView?.state?.status);
   const bootstrapFailed = !loading && !reloading && Boolean(error && !workbench);
 
   const activeNav = NAV_ITEMS.find((item) => item.id === activePage);
@@ -402,6 +407,7 @@ export function AppShell({ children }: AppShellProps) {
                   ? conflictCount
                   : 0;
             const badgeWarning = item.id === 'hotkeys' && conflictCount > 0;
+            const showUpdateDot = item.id === 'settings' && showSettingsUpdateBadge;
             const shortcutText = `${modKeyLabel}${item.shortcutDigit}`;
 
             return (
@@ -469,6 +475,17 @@ export function AppShell({ children }: AppShellProps) {
                         {badgeCount}
                       </span>
                     ))}
+                  {showUpdateDot && (
+                    <span
+                      data-testid="nav-settings-update-badge"
+                      aria-hidden="true"
+                      className={
+                        collapsed
+                          ? 'absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--accent)]'
+                          : 'h-2 w-2 rounded-full bg-[var(--accent)] shrink-0'
+                      }
+                    />
+                  )}
                 </button>
               </Tooltip>
             );
@@ -488,7 +505,7 @@ export function AppShell({ children }: AppShellProps) {
             bootstrapFailed={bootstrapFailed}
             daemon={daemon}
             startingDaemon={startingDaemon}
-            stoppingDaemon={stoppingDaemon}
+            stoppingDaemon={stoppingDaemon || applyingUpdateRestart}
             onNavigate={handleNavClick}
             onRefresh={handleRefresh}
             onRetryBootstrap={handleRetryBootstrap}

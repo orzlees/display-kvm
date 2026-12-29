@@ -12,3 +12,4 @@ export * from './api/logging';
 export * from './api/settings';
 export * from './api/targets';
 export * from './api/workbench';
+export * from './update';

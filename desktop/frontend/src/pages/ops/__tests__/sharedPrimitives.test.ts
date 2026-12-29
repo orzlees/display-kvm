@@ -86,11 +86,11 @@ describe('K01 locale catalog assertions', () => {
   const en = enLocale as Record<string, string>;
   const zh = zhLocale as Record<string, string>;
 
-  it('keeps en.json and zh-CN.json symmetric at 825 keys', () => {
+  it('keeps en.json and zh-CN.json symmetric at 914 keys', () => {
     const enKeys = Object.keys(en).sort();
     const zhKeys = Object.keys(zh).sort();
-    expect(enKeys).toHaveLength(825);
-    expect(zhKeys).toHaveLength(825);
+    expect(enKeys).toHaveLength(914);
+    expect(zhKeys).toHaveLength(914);
     expect(enKeys).toEqual(zhKeys);
   });
 

@@ -451,6 +451,24 @@ function ThemeRaceProbe({
   );
 }
 
+function UpdateEventProbe({ onStatus }: { onStatus: (status: string) => void }) {
+  const { updateView, subscribeUpdate } = useDaemon();
+  return (
+    <div
+      data-testid="update-probe"
+      ref={(el) => {
+        if (!el || el.dataset.bound) return;
+        el.dataset.bound = '1';
+        subscribeUpdate((payload) => {
+          onStatus(payload.state.status);
+        });
+      }}
+    >
+      {updateView ? `${updateView.state.status}:${updateView.state.target_version ?? ''}` : 'none'}
+    </div>
+  );
+}
+
 describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -1728,5 +1746,51 @@ describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
     expect(screen.getByTestId('theme-race-val').textContent).toBe('dark');
     expect(document.documentElement.dataset.theme).toBe('dark');
     expect(window.localStorage.getItem('displaykvm-theme')).toBe('dark');
+  });
+
+  it('desktop:update 经全局唯一 EventSource 透传至 DaemonContext 且 EventSource 构造次数严格为 1', async () => {
+    const receivedStatuses: string[] = [];
+
+    render(
+      <AppProvider initialPage="workbench">
+        <UpdateEventProbe
+          onStatus={(status) => {
+            receivedStatuses.push(status);
+          }}
+        />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+    });
+
+    act(() => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.UPDATE, {
+        desktop_version: 'v1.0.0',
+        daemon_connected: true,
+        manager_source: 'daemon',
+        topology: 'macos-app',
+        trusted_key_ids: ['k1'],
+        busy_for_restart: false,
+        config: {
+          auto_check: true,
+          auto_install: true,
+          include_prerelease: false,
+          check_interval_days: 1,
+        },
+        state: {
+          schema_version: 1,
+          status: 'available',
+          target_version: 'v1.2.0',
+        },
+        effective_auto_install: true,
+        can_apply_restart: false,
+      });
+    });
+
+    expect(screen.getByTestId('update-probe').textContent).toBe('available:v1.2.0');
+    expect(receivedStatuses).toEqual(['available']);
+    expect(FakeEventSource.instances).toHaveLength(1);
   });
 });

@@ -927,4 +927,67 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
       consoleErr.mockRestore();
     }
   });
+
+  it('lights sidebar settings update badge strictly for available, available_manual_only, and staged_pending_restart in expanded and collapsed states', async () => {
+    const litStatuses = new Set(['available', 'available_manual_only', 'staged_pending_restart']);
+    const allStatuses = [
+      'idle',
+      'checking',
+      'up_to_date',
+      'available',
+      'available_manual_only',
+      'downloading',
+      'staging',
+      'staged_pending_restart',
+      'applying',
+      'applied_relaunching',
+      'failed',
+    ] as const;
+
+    for (const status of allStatuses) {
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+        if (url === '/api/v1/update') {
+          return jsonResponse({
+            desktop_version: 'v1.0.0',
+            daemon_connected: true,
+            manager_source: 'daemon',
+            topology: 'macos-app',
+            trusted_key_ids: ['k1'],
+            busy_for_restart: false,
+            config: {
+              auto_check: true,
+              auto_install: true,
+              include_prerelease: false,
+              check_interval_days: 1,
+            },
+            state: { schema_version: 1, status, target_version: 'v1.1.0' },
+            effective_auto_install: true,
+            can_apply_restart: status === 'staged_pending_restart',
+          });
+        }
+        return jsonResponse({});
+      }) as typeof fetch;
+
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: '设置' })).toBeTruthy();
+      });
+
+      if (litStatuses.has(status)) {
+        await waitFor(() => {
+          expect(screen.getByTestId('nav-settings-update-badge')).toBeTruthy();
+        });
+        // 收起侧边栏后依然点亮徽标
+        fireEvent.click(screen.getByTestId('sidebar-collapse-toggle'));
+        expect(screen.getByTestId('nav-settings-update-badge')).toBeTruthy();
+      } else {
+        await waitFor(() => {
+          expect(screen.queryByTestId('nav-settings-update-badge')).toBeNull();
+        });
+      }
+      cleanup();
+    }
+  });
 });

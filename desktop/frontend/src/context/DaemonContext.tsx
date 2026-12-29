@@ -16,8 +16,10 @@ import type {
   ErrorCode,
   HotkeyStatus,
   HotkeysPausedEventPayload,
+  UpdateViewResponse,
   WorkbenchResponse,
 } from '../types/api';
+import { isUpdateViewResponse } from '../types/update';
 import {
   deriveDaemonStatus,
   extractThemeUpdate,
@@ -34,6 +36,7 @@ import { type DaemonLifecycleRefs, useDaemonLifecycle } from './useDaemonLifecyc
 
 export type ResyncListener = (reason: ResyncReason, revision?: number) => void;
 export type HotkeysPausedListener = (payload: HotkeysPausedEventPayload) => void;
+export type UpdateListener = (payload: UpdateViewResponse) => void;
 
 export interface DaemonActionsContextValue {
   refresh: () => Promise<void>;
@@ -43,8 +46,11 @@ export interface DaemonActionsContextValue {
   reloadBootstrap: (opts?: { notifyOnError?: boolean }) => Promise<void>;
   setWorkbench: React.Dispatch<React.SetStateAction<WorkbenchResponse | null>>;
   setHotkeys: React.Dispatch<React.SetStateAction<HotkeyStatus[]>>;
+  setUpdateView: (next: UpdateViewResponse | null) => void;
+  setApplyingUpdateRestart: (restarting: boolean) => void;
   subscribeResync: (listener: ResyncListener) => () => void;
   subscribeHotkeysPaused: (listener: HotkeysPausedListener) => () => void;
+  subscribeUpdate: (listener: UpdateListener) => () => void;
 }
 
 export interface DaemonContextValue extends DaemonActionsContextValue {
@@ -56,6 +62,8 @@ export interface DaemonContextValue extends DaemonActionsContextValue {
   workbench: WorkbenchResponse | null;
   daemon: DaemonStatus;
   hotkeys: HotkeyStatus[];
+  updateView: UpdateViewResponse | null;
+  applyingUpdateRestart: boolean;
   startingDaemon: boolean;
   stoppingDaemon: boolean;
 }
@@ -80,21 +88,29 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
   const [bootstrapData, setBootstrapData] = useState<BootstrapResponse | null>(null);
   const [workbench, setWorkbenchState] = useState<WorkbenchResponse | null>(null);
   const [hotkeys, setHotkeys] = useState<HotkeyStatus[]>([]);
+  const [updateView, setUpdateViewState] = useState<UpdateViewResponse | null>(null);
+  const [applyingUpdateRestart, setApplyingUpdateRestartState] = useState(false);
 
   // 单一真源 ref 集合：主 Provider 唯一持有并透传生命周期子 Hook，杜绝双份 ref 造成屏障失效
   const workbenchRef = useRef<WorkbenchResponse | null>(workbench);
   workbenchRef.current = workbench;
+  const updateViewRef = useRef<UpdateViewResponse | null>(updateView);
+  updateViewRef.current = updateView;
+  const applyingUpdateRestartRef = useRef(false);
   // 互斥锁：确保 startDaemon 与 stopDaemon 不可重入，并作为异步快照回填写屏障。
   const daemonTransitionRef = useRef<'start' | 'stop' | null>(null);
   // 写屏障世代号：本地发起启停或停止落地时递增，使更早发出的 focus/补拉响应全部失效。
   const workbenchEpochRef = useRef(0);
   const syncSeqRef = useRef(0);
   const bootstrapSeqRef = useRef(0);
+  const updateSeqRef = useRef(0);
   const syncAbortRef = useRef<AbortController | null>(null);
   const bootstrapAbortRef = useRef<AbortController | null>(null);
+  const updateAbortRef = useRef<AbortController | null>(null);
   const initialLoadDoneRef = useRef(false);
   const resyncListenersRef = useRef<Set<ResyncListener>>(new Set());
   const hotkeysPausedListenersRef = useRef<Set<HotkeysPausedListener>>(new Set());
+  const updateListenersRef = useRef<Set<UpdateListener>>(new Set());
 
   const lifecycleRefs = useMemo<DaemonLifecycleRefs>(
     () => ({
@@ -172,7 +188,7 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
   );
 
   const syncWorkbench = useCallback(() => {
-    if (daemonTransitionRef.current !== null) return;
+    if (daemonTransitionRef.current !== null || applyingUpdateRestartRef.current) return;
     syncAbortRef.current?.abort();
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     syncAbortRef.current = controller;
@@ -202,6 +218,69 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       });
   }, [applyWorkbenchSnapshot]);
 
+  const setUpdateView = useCallback((next: UpdateViewResponse | null) => {
+    if (next !== null && !isUpdateViewResponse(next)) return;
+    if (
+      applyingUpdateRestartRef.current &&
+      next !== null &&
+      next.state.status !== 'applied_relaunching'
+    ) {
+      return;
+    }
+    updateSeqRef.current += 1;
+    updateAbortRef.current?.abort();
+    updateAbortRef.current = null;
+    updateViewRef.current = next;
+    setUpdateViewState(next);
+  }, []);
+
+  const setApplyingUpdateRestart = useCallback((restarting: boolean) => {
+    applyingUpdateRestartRef.current = restarting;
+    if (restarting) {
+      updateSeqRef.current += 1;
+      updateAbortRef.current?.abort();
+      updateAbortRef.current = null;
+      syncSeqRef.current += 1;
+      syncAbortRef.current?.abort();
+      syncAbortRef.current = null;
+    }
+    setApplyingUpdateRestartState(restarting);
+  }, []);
+
+  const syncUpdateView = useCallback(() => {
+    if (applyingUpdateRestartRef.current) return;
+    updateAbortRef.current?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    updateAbortRef.current = controller;
+    const seq = ++updateSeqRef.current;
+
+    void api
+      .getUpdate(controller?.signal)
+      .then((view) => {
+        if (
+          controller?.signal.aborted ||
+          seq !== updateSeqRef.current ||
+          applyingUpdateRestartRef.current ||
+          !isUpdateViewResponse(view)
+        ) {
+          return;
+        }
+        updateViewRef.current = view;
+        setUpdateViewState(view);
+        for (const listener of updateListenersRef.current) {
+          listener(view);
+        }
+      })
+      .catch(() => {
+        // 静默拉取更新视图失败时优雅降级，严禁弹 Toast。
+      })
+      .finally(() => {
+        if (updateAbortRef.current === controller) {
+          updateAbortRef.current = null;
+        }
+      });
+  }, []);
+
   const subscribeResync = useCallback((listener: ResyncListener) => {
     resyncListenersRef.current.add(listener);
     return () => {
@@ -213,6 +292,13 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
     hotkeysPausedListenersRef.current.add(listener);
     return () => {
       hotkeysPausedListenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const subscribeUpdate = useCallback((listener: UpdateListener) => {
+    updateListenersRef.current.add(listener);
+    return () => {
+      updateListenersRef.current.delete(listener);
     };
   }, []);
 
@@ -314,13 +400,14 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
     ],
   );
 
-  // 首次挂载拉取 bootstrap，并建立全局唯一桌面事件订阅。
+  // 首次挂载拉取 bootstrap 与权威更新视图，并建立全局唯一桌面事件订阅。
   useEffect(() => {
     void reloadBootstrap();
+    syncUpdateView();
 
     const unsubscribe = subscribeDesktopEvents({
       onState: (payload) => {
-        if (daemonTransitionRef.current !== null) return;
+        if (daemonTransitionRef.current !== null || applyingUpdateRestartRef.current) return;
         if (isWorkbenchResponse(payload)) {
           applyWorkbenchSnapshot(payload);
         } else {
@@ -357,15 +444,41 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
           listener(payload);
         }
       },
+      onUpdate: (payload) => {
+        if (!isUpdateViewResponse(payload)) return;
+        if (applyingUpdateRestartRef.current && payload.state.status !== 'applied_relaunching') {
+          return;
+        }
+        updateSeqRef.current += 1;
+        updateAbortRef.current?.abort();
+        updateAbortRef.current = null;
+        updateViewRef.current = payload;
+        setUpdateViewState(payload);
+        for (const listener of updateListenersRef.current) {
+          listener(payload);
+        }
+      },
       onResync: (reason, revision) => {
+        if (applyingUpdateRestartRef.current) return;
         for (const listener of resyncListenersRef.current) {
           listener(reason, revision);
         }
         if (reason === 'overflow' || reason === 'reconnect') {
           syncWorkbench();
+          syncUpdateView();
+        } else if (reason === 'history') {
+          syncUpdateView();
+        } else if (
+          reason === 'ready' &&
+          (!updateViewRef.current ||
+            (updateViewRef.current.manager_source === 'desktop_offline' &&
+              updateViewRef.current.state.status === 'idle'))
+        ) {
+          syncUpdateView();
         }
       },
       onFocusSync: () => {
+        if (applyingUpdateRestartRef.current) return;
         syncWorkbench();
       },
     });
@@ -376,6 +489,8 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       syncAbortRef.current = null;
       bootstrapAbortRef.current?.abort();
       bootstrapAbortRef.current = null;
+      updateAbortRef.current?.abort();
+      updateAbortRef.current = null;
     };
   }, [
     reloadBootstrap,
@@ -384,6 +499,7 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
     syncSystemDark,
     syncThemePreference,
     syncWorkbench,
+    syncUpdateView,
   ]);
 
   const { startingDaemon, stoppingDaemon, refresh, reconnect, startDaemon, stopDaemon } =
@@ -413,8 +529,11 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       reloadBootstrap,
       setWorkbench,
       setHotkeys,
+      setUpdateView,
+      setApplyingUpdateRestart,
       subscribeResync,
       subscribeHotkeysPaused,
+      subscribeUpdate,
     }),
     [
       refresh,
@@ -423,8 +542,11 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       stopDaemon,
       reloadBootstrap,
       setWorkbench,
+      setUpdateView,
+      setApplyingUpdateRestart,
       subscribeResync,
       subscribeHotkeysPaused,
+      subscribeUpdate,
     ],
   );
 
@@ -438,6 +560,8 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       workbench,
       daemon,
       hotkeys,
+      updateView,
+      applyingUpdateRestart,
       startingDaemon,
       stoppingDaemon,
       refresh,
@@ -447,8 +571,11 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       reloadBootstrap,
       setWorkbench,
       setHotkeys,
+      setUpdateView,
+      setApplyingUpdateRestart,
       subscribeResync,
       subscribeHotkeysPaused,
+      subscribeUpdate,
     }),
     [
       loading,
@@ -459,6 +586,8 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       workbench,
       daemon,
       hotkeys,
+      updateView,
+      applyingUpdateRestart,
       startingDaemon,
       stoppingDaemon,
       refresh,
@@ -467,8 +596,11 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       stopDaemon,
       reloadBootstrap,
       setWorkbench,
+      setUpdateView,
+      setApplyingUpdateRestart,
       subscribeResync,
       subscribeHotkeysPaused,
+      subscribeUpdate,
     ],
   );
 

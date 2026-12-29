@@ -6,6 +6,7 @@ import type {
   NavigateEventPayload,
   SettingsHistoryEventPayload,
   ThemeEventPayload,
+  UpdateViewResponse,
   WorkbenchResponse,
 } from '../types/api';
 
@@ -15,6 +16,7 @@ export const DESKTOP_EVENTS = {
   THEME: 'desktop:theme',
   HOTKEYS: 'desktop:hotkeys',
   HOTKEYS_PAUSED: 'desktop:hotkeys:paused',
+  UPDATE: 'desktop:update',
   NAVIGATE: 'desktop:navigate',
   SETTINGS_HISTORY: 'settings:history',
   READY: 'ready',
@@ -28,6 +30,7 @@ export interface DesktopEventHandlers {
   onTheme?: (payload: ThemeEventPayload) => void;
   onHotkeys?: (statuses: HotkeyStatus[]) => void;
   onHotkeysPaused?: (payload: HotkeysPausedEventPayload) => void;
+  onUpdate?: (payload: UpdateViewResponse) => void;
   onNavigate?: (payload: NavigateEventPayload) => void;
   onResync?: (reason: ResyncReason, revision?: number) => void;
   onFocusSync?: () => void;
@@ -144,6 +147,7 @@ function hasSSEHandlers(handlers: DesktopEventHandlers): boolean {
       handlers.onTheme ||
       handlers.onHotkeys ||
       handlers.onHotkeysPaused ||
+      handlers.onUpdate ||
       handlers.onResync,
   );
 }
@@ -298,6 +302,13 @@ export function subscribeDesktopEvents(handlers: DesktopEventHandlers): () => vo
         }),
       );
     }
+    if (handlers.onUpdate) {
+      offs.push(
+        events.On<UpdateViewResponse>(DESKTOP_EVENTS.UPDATE, (ev) => {
+          if (ev?.data) handlers.onUpdate?.(ev.data);
+        }),
+      );
+    }
     if (handlers.onNavigate) {
       offs.push(
         events.On<NavigateEventPayload>(DESKTOP_EVENTS.NAVIGATE, (ev) => {
@@ -347,6 +358,10 @@ export function subscribeDesktopEvents(handlers: DesktopEventHandlers): () => vo
         if (parsed && typeof parsed.paused === 'boolean') {
           handlers.onHotkeysPaused?.(parsed);
         }
+      });
+      es.addEventListener(DESKTOP_EVENTS.UPDATE, (ev) => {
+        const parsed = parseJSON<UpdateViewResponse>((ev as MessageEvent).data);
+        if (parsed) handlers.onUpdate?.(parsed);
       });
       es.addEventListener(DESKTOP_EVENTS.SETTINGS_HISTORY, (ev) => {
         const parsed = parseJSON<SettingsHistoryEventPayload>((ev as MessageEvent).data);

@@ -1452,6 +1452,25 @@ describe('SettingsPage', () => {
       if (url === '/api/v1/logging' && method === 'GET') return jsonResponse(makeLoggingResponse());
       if (url === '/api/v1/settings/history' && method === 'GET')
         return jsonResponse(makeHistoryResponse());
+      if (url === '/api/v1/update' && method === 'GET') {
+        return jsonResponse({
+          desktop_version: 'v1.0.0',
+          daemon_connected: true,
+          manager_source: 'daemon',
+          topology: 'macos-app',
+          trusted_key_ids: ['k1'],
+          busy_for_restart: false,
+          config: {
+            auto_check: true,
+            auto_install: true,
+            include_prerelease: false,
+            check_interval_days: 1,
+          },
+          state: { schema_version: 1, status: 'idle' },
+          effective_auto_install: true,
+          can_apply_restart: false,
+        });
+      }
       return jsonResponse({});
     }) as typeof fetch;
 
@@ -1488,14 +1507,15 @@ describe('SettingsPage', () => {
       ).disabled,
     ).toBe(true);
 
-    // 5 分区速跳胶囊、scroll-mt-16 与 prefers-reduced-motion
+    // 6 分区速跳胶囊、scroll-mt-16 与 prefers-reduced-motion
     const nav = screen.getByTestId('settings-quick-jump');
-    expect(within(nav).getAllByRole('button').length).toBe(5);
+    expect(within(nav).getAllByRole('button').length).toBe(6);
     const sections = Array.from(container.querySelectorAll('[data-settings-section]'));
-    expect(sections.length).toBe(5);
+    expect(sections.length).toBe(6);
     for (const sec of sections) {
       expect(sec.className).toContain('scroll-mt-16');
     }
+    expect(screen.getByTestId('settings-nav-update')).toBeTruthy();
     fireEvent.click(screen.getByTestId('settings-nav-logging'));
     expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'auto', block: 'start' });
   });

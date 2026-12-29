@@ -1,8 +1,8 @@
-import { FileText, FolderCog, Power, SlidersHorizontal, Wrench } from 'lucide-react';
+import { Download, FileText, FolderCog, Power, SlidersHorizontal, Wrench } from 'lucide-react';
 import { useCallback, useMemo } from 'react';
 import { PageHeader } from '../components/layout/AppShell';
 import { ConfirmModal, ErrorState, RemoteUpdateBanner } from '../components/ui';
-import { useNavigation, useUnsavedDraftGuard } from '../context/AppContext';
+import { useDaemon, useNavigation, useUnsavedDraftGuard } from '../context/AppContext';
 import { usePageShortcuts } from '../hooks/useAppShortcuts';
 import type { SettingsResponse } from '../types/api';
 import { RefreshErrorBanner } from './ops/RefreshErrorBanner';
@@ -15,6 +15,7 @@ import { type ProfileActionMeta, ProfileSettingsCard } from './settings/ProfileS
 import { RuntimePathsCard } from './settings/RuntimePathsCard';
 import { SettingsSection } from './settings/SettingsSection';
 import type { SettingsSectionId } from './settings/types';
+import { UpdateSection } from './settings/UpdateSection';
 import { useSettingsState } from './settings/useSettingsState';
 
 const SECTION_ICONS = {
@@ -22,6 +23,7 @@ const SECTION_ICONS = {
   logging: <FileText className="h-4 w-4" />,
   daemonAutostart: <Power className="h-4 w-4" />,
   profileHistory: <FolderCog className="h-4 w-4" />,
+  update: <Download className="h-4 w-4" />,
   advanced: <Wrench className="h-4 w-4" />,
 } as const;
 
@@ -34,6 +36,7 @@ interface QuickJumpItem {
 
 export function SettingsPage() {
   const { requestGuardedAction } = useNavigation();
+  const { applyingUpdateRestart } = useDaemon();
   const {
     theme,
     language,
@@ -284,6 +287,12 @@ export function SettingsPage() {
         hasError: Boolean(historyStepsError),
       },
       {
+        id: 'update',
+        label: t('settings.section.update', 'Software Update'),
+        dirty: false,
+        hasError: false,
+      },
+      {
         id: 'advanced',
         label: t('settings.section.advanced', 'Advanced'),
         dirty: runtimeDirty,
@@ -397,7 +406,7 @@ export function SettingsPage() {
         ))}
       </nav>
 
-      {staleError && (
+      {staleError && !applyingUpdateRestart && (
         <RefreshErrorBanner
           testId="settings-stale-banner"
           message={`${t('settings.stale_refresh_error', 'Showing cached settings because the latest refresh failed.')} (${staleError})`}
@@ -551,7 +560,21 @@ export function SettingsPage() {
         />
       </SettingsSection>
 
-      {/* 分区 5：高级（默认折叠的运行时工具路径，按 OS 显隐并配原生浏览） */}
+      {/* 分区 5：软件更新（零弹窗内联状态、偏好策略与安全发布页） */}
+      <SettingsSection
+        id="update"
+        icon={SECTION_ICONS.update}
+        title={t('settings.section.update', 'Software Update')}
+        tooltip={t(
+          'settings.section.update_tooltip',
+          'Check the current version, configure automatic update preferences, and stage or restart to apply updates.',
+        )}
+        tooltipLabel={t('common.more_info', 'More information')}
+      >
+        <UpdateSection />
+      </SettingsSection>
+
+      {/* 分区 6：高级（默认折叠的运行时工具路径，按 OS 显隐并配原生浏览） */}
       <SettingsSection
         id="advanced"
         icon={SECTION_ICONS.advanced}

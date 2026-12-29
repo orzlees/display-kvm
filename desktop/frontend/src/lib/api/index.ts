@@ -6,6 +6,7 @@ import { hotkeysApi } from './hotkeys';
 import { loggingApi } from './logging';
 import { settingsApi } from './settings';
 import { targetsApi } from './targets';
+import { updateApi } from './update';
 import { workbenchApi } from './workbench';
 
 export { automationApi } from './automation';
@@ -27,6 +28,7 @@ export { hotkeysApi } from './hotkeys';
 export { loggingApi } from './logging';
 export { settingsApi } from './settings';
 export { targetsApi } from './targets';
+export { getUpdateBusyReason, UpdateApiError, updateApi } from './update';
 export { workbenchApi } from './workbench';
 
 export const api = {
@@ -39,4 +41,5 @@ export const api = {
   ...settingsApi,
   ...loggingApi,
   ...historyApi,
+  ...updateApi,
 };

@@ -85,3 +85,5 @@ export interface RuntimePickToolResponse {
   path: string;
   canceled: boolean;
 }
+
+export * from '../update';

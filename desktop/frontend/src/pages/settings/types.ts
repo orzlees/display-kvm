@@ -9,6 +9,7 @@ export type SettingsSectionId =
   | 'logging'
   | 'daemon-autostart'
   | 'profile-history'
+  | 'update'
   | 'advanced';
 
 export interface LoadSectionOptions {
