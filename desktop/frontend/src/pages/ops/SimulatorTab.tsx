@@ -1,78 +1,20 @@
-import { FlaskConical, Play, Plus, ShieldCheck, Trash2 } from 'lucide-react';
+import { Play, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { BadgeTone, SelectOption } from '../../components/ui';
-import {
-  Badge,
-  Button,
-  Card,
-  CardFooter,
-  CardHeader,
-  EmptyState,
-  Select,
-} from '../../components/ui';
+import type { SelectOption } from '../../components/ui';
+import { Badge, Button, Card, CardFooter, CardHeader, Select } from '../../components/ui';
 import { useI18n, useToastActions } from '../../context/AppContext';
 import { ApiError, api } from '../../lib/api';
-import type { EventKind, HardwareEvent, RuleDecision, RulesStateResponse } from '../../types/api';
-import { parseUint16Input } from './formatters';
-import { buildCleanUsbFilter, normalizeEventAttributes } from './sharedModels';
-
-const PAGE_STEP = 100;
-const ISO_TIMESTAMP_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
-
-type SimErrorField = 'source' | 'observedAt' | 'vid' | 'pid' | 'extraAttrs';
-
-interface AttrRow {
-  id: string;
-  key: string;
-  value: string;
-}
-
-const DEFAULT_SOURCES: Record<EventKind, string> = {
-  usb_added: 'usb',
-  usb_removed: 'usb',
-  resume: 'power',
-  session_started: 'session',
-  timer: 'scheduler',
-  custom: 'simulator',
-};
-
-const ERROR_FIELD_SELECTOR: Record<SimErrorField, string> = {
-  source: '#sim-source-input',
-  observedAt: '#sim-observed-at',
-  vid: '#sim-usb-vid',
-  pid: '#sim-usb-pid',
-  extraAttrs: '[data-sim-attr-input="first"]',
-};
-
-function isValidIsoTimestamp(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!ISO_TIMESTAMP_RE.test(trimmed)) return false;
-  return !Number.isNaN(Date.parse(trimmed));
-}
-
-function cmpStr(a: string, b: string): number {
-  if (a === b) return 0;
-  return a < b ? -1 : 1;
-}
-
-function decisionTone(reason: string): BadgeTone {
-  switch (reason) {
-    case 'ready':
-    case 'submitted':
-    case 'completed':
-      return 'success';
-    case 'conflict':
-      return 'danger';
-    case 'pending':
-    case 'cooldown':
-    case 'in_flight':
-      return 'warning';
-    default:
-      return 'neutral';
-  }
-}
+import type { EventKind, RuleDecision, RulesStateResponse } from '../../types/api';
+import { SimulatorDecisionList } from './SimulatorDecisionList';
+import {
+  type AttrRow,
+  buildSimulationEvent,
+  DEFAULT_SOURCES,
+  ERROR_FIELD_SELECTOR,
+  PAGE_STEP,
+  type SimErrorField,
+} from './simulatorHelpers';
 
 export interface SimulatorTabProps {
   state: RulesStateResponse;
@@ -176,42 +118,6 @@ export function SimulatorTab({ state, isActive = true }: SimulatorTabProps) {
     });
   }, [state.capabilities, t]);
 
-  // 先过滤与排序再按 visibleLimit 截断，保留真实匹配总数
-  const filteredDecisions = useMemo(() => {
-    if (!decisions) return [];
-    const q = decisionFilter.trim().toLowerCase();
-    const keyed = decisions.map((dec, order) => ({
-      dec,
-      order,
-      rowKey: `${dec.rule_id || 'rule'}-${dec.event_id || 'ev'}-${dec.reason}-${dec.request?.target_id || ''}-${order}`,
-    }));
-    const matched = q
-      ? keyed.filter(({ dec }) => {
-          const targetId = dec.request?.target_id ?? '';
-          const targetName = targetId ? (targetMap.get(targetId) ?? targetId) : '';
-          const hay = [dec.rule_id ?? '', dec.reason ?? '', targetId, targetName]
-            .join(' ')
-            .toLowerCase();
-          return hay.includes(q);
-        })
-      : keyed;
-
-    return [...matched].sort((a, b) => {
-      const ruleCmp = cmpStr(a.dec.rule_id ?? '', b.dec.rule_id ?? '');
-      if (ruleCmp !== 0) return ruleCmp;
-      const reasonCmp = cmpStr(a.dec.reason ?? '', b.dec.reason ?? '');
-      if (reasonCmp !== 0) return reasonCmp;
-      const targetCmp = cmpStr(a.dec.request?.target_id ?? '', b.dec.request?.target_id ?? '');
-      if (targetCmp !== 0) return targetCmp;
-      return a.order - b.order;
-    });
-  }, [decisions, decisionFilter, targetMap]);
-
-  const visibleDecisions = useMemo(
-    () => filteredDecisions.slice(0, visibleLimit),
-    [filteredDecisions, visibleLimit],
-  );
-
   const showUsb = kind === 'usb_added' || kind === 'usb_removed';
   const showSession = kind === 'session_started';
   const showName = kind === 'timer' || kind === 'custom';
@@ -237,70 +143,14 @@ export function SimulatorTab({ state, isActive = true }: SimulatorTabProps) {
     setErrorMsg('');
     setErrorField(null);
 
-    if (!source.trim()) {
-      setErrorField('source');
-      setErrorMsg(t('rules.preview_source_placeholder', 'Event source is required.'));
-      return;
-    }
-
-    const trimmedObserved = observedAt.trim();
-    const effectiveObserved = trimmedObserved || new Date().toISOString();
-    if (!isValidIsoTimestamp(effectiveObserved)) {
-      setErrorField('observedAt');
-      setErrorMsg(
-        t(
-          'simulator.error.observed_at_invalid',
-          'Observed time must be a valid ISO-8601 timestamp.',
-        ),
-      );
-      return;
-    }
-
-    const event: HardwareEvent = {
-      id: `sim-${Date.now()}`,
-      kind,
-      source: source.trim(),
-      observed_at: effectiveObserved,
-    };
-
-    if (showName && name.trim()) {
-      event.name = name.trim();
-    }
-
-    if (showUsb) {
-      if (parseUint16Input(vid).error) {
-        setErrorField('vid');
-        setErrorMsg(t('automation.invalid_vid', 'Invalid VID: enter decimal or 0x hex (0–65535).'));
-        return;
-      }
-      if (parseUint16Input(pid).error) {
-        setErrorField('pid');
-        setErrorMsg(t('automation.invalid_pid', 'Invalid PID: enter decimal or 0x hex (0–65535).'));
-        return;
-      }
-      const cleanUsb = buildCleanUsbFilter({ vid, pid, serial, path }, t);
-      if (cleanUsb.error) {
-        setErrorField('vid');
-        setErrorMsg(cleanUsb.error);
-        return;
-      }
-      if (cleanUsb.usb) {
-        // K02/K04：严禁在未填 VID/PID 时强注 vendor_id:0 / product_id:0；types/ 冻结不可改，此处仅做编译期类型收窄
-        event.usb = cleanUsb.usb as HardwareEvent['usb'];
-      }
-    }
-
-    const attrsRes = normalizeEventAttributes(sessionId, extraAttrs, {
-      includeSession: showSession,
+    const built = buildSimulationEvent(
+      { kind, source, name, observedAt, vid, pid, serial, path, sessionId, extraAttrs },
       t,
-    });
-    if (attrsRes.error) {
-      setErrorField('extraAttrs');
-      setErrorMsg(attrsRes.error);
+    );
+    if (!built.ok) {
+      setErrorField(built.field);
+      setErrorMsg(built.error);
       return;
-    }
-    if (attrsRes.attributes) {
-      event.attributes = attrsRes.attributes;
     }
 
     const seq = simSeqRef.current + 1;
@@ -309,7 +159,7 @@ export function SimulatorTab({ state, isActive = true }: SimulatorTabProps) {
     try {
       const resp = await api.previewRules({
         generation: state.generation,
-        event,
+        event: built.event,
       });
       if (!mountedRef.current || seq !== simSeqRef.current) return;
       setDecisions(resp.decisions ?? []);
@@ -651,101 +501,19 @@ export function SimulatorTab({ state, isActive = true }: SimulatorTabProps) {
 
       {/* 模拟匹配结果 */}
       {decisions !== null && (
-        <Card>
-          <CardHeader
-            title={t('rules.decision', 'Simulated Rule Matches')}
-            action={
-              <Badge
-                tone={filteredDecisions.length > 0 ? 'accent' : 'neutral'}
-                size="sm"
-                className="tabular-nums"
-              >
-                {filteredDecisions.length}
-              </Badge>
-            }
-          />
-
-          {decisions.length > 0 && (
-            <div className="mb-3">
-              <input
-                type="search"
-                className="dk-input"
-                aria-label={t('common.search', 'Search…')}
-                placeholder={t('common.search', 'Search…')}
-                value={decisionFilter}
-                onChange={(ev) => {
-                  setDecisionFilter(ev.target.value);
-                  setVisibleLimit(PAGE_STEP);
-                }}
-              />
-            </div>
-          )}
-
-          {decisions.length === 0 ? (
-            <EmptyState
-              compact
-              icon={<FlaskConical className="h-5 w-5" aria-hidden="true" />}
-              title={t('rules.preview_empty', 'No rules matched this simulated event.')}
-            />
-          ) : filteredDecisions.length === 0 ? (
-            <EmptyState
-              compact
-              icon={<FlaskConical className="h-5 w-5" aria-hidden="true" />}
-              title={t(
-                'rules.records.empty_filtered',
-                'No execution records match the current filter.',
-              )}
-            />
-          ) : (
-            <div className="space-y-2">
-              {visibleDecisions.map(({ dec, rowKey }) => {
-                const reasonLabel = t(`rules.reason.${dec.reason}`, dec.reason);
-                const targetId = dec.request?.target_id;
-                const targetName = targetId ? (targetMap.get(targetId) ?? targetId) : '—';
-                const displayList = dec.display_ids?.length
-                  ? dec.display_ids.map((id) => displayMap.get(id) ?? id).join(', ')
-                  : t('rules.all_displays', 'All displays in target');
-                return (
-                  <div
-                    key={rowKey}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/70 px-3.5 py-2.5"
-                  >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="min-w-0 break-all text-[13px] font-semibold text-[var(--text-primary)]">
-                        {dec.rule_id || t('rules.none', 'None')}
-                      </div>
-                      <div className="min-w-0 break-words text-[12px] text-[var(--text-secondary)]">
-                        {targetName} · {displayList}
-                      </div>
-                    </div>
-                    <Badge tone={decisionTone(dec.reason)} dot>
-                      {reasonLabel}
-                    </Badge>
-                  </div>
-                );
-              })}
-
-              {filteredDecisions.length > visibleDecisions.length && (
-                <div className="flex justify-center pt-1">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    className="tabular-nums"
-                    data-testid="simulator-show-more"
-                    onClick={() => setVisibleLimit((prev) => prev + PAGE_STEP)}
-                  >
-                    {t(
-                      'automation.list_truncated',
-                      { shown: visibleDecisions.length, total: filteredDecisions.length },
-                      `Showing ${visibleDecisions.length} of ${filteredDecisions.length} items — show more`,
-                    )}
-                  </Button>
-                </div>
-              )}
-            </div>
-          )}
-        </Card>
+        <SimulatorDecisionList
+          decisions={decisions}
+          decisionFilter={decisionFilter}
+          onDecisionFilterChange={(next) => {
+            setDecisionFilter(next);
+            setVisibleLimit(PAGE_STEP);
+          }}
+          visibleLimit={visibleLimit}
+          onShowMore={() => setVisibleLimit((prev) => prev + PAGE_STEP)}
+          displayMap={displayMap}
+          targetMap={targetMap}
+          t={t}
+        />
       )}
     </div>
   );

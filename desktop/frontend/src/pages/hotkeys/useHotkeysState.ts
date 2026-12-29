@@ -1,115 +1,31 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { BadgeTone, SelectOption } from '../../components/ui';
+import type { SelectOption } from '../../components/ui';
 import { useDaemon, useI18n, useToastActions } from '../../context/AppContext';
 import { useDaemonReconnect } from '../../hooks/useDaemonReconnect';
 import { useSyncedBaseline } from '../../hooks/useSyncedBaseline';
 import { ApiError, api } from '../../lib/api';
-import type {
-  HotkeyBinding,
-  HotkeyStatus,
-  HotkeyStatusState,
-  HotkeysResponse,
-  SwitchRequest,
-} from '../../types/api';
+import type { HotkeyBinding, HotkeyStatus, HotkeysResponse } from '../../types/api';
 import { extractErrorPresentation } from '../core/format';
-import { captureKeyboardEvent } from '../ops/hotkeyFormat';
+import {
+  applyScopeToAction,
+  consumeTrackedRevision,
+  createInitialBinding,
+  deriveScopeMap,
+  EMPTY_BINDINGS,
+  hasExternalPendingHistory,
+  isBindingsEqual,
+  isScopeEqual,
+  resolveRecordedKeyEvent,
+  type ScopeMode,
+  sameHotkeyStatuses,
+  toggleDisplayInAction,
+  trackBoundedRevision,
+  validateBindings,
+} from './hotkeysHelpers';
+import { type HotkeysPauseRefs, useHotkeysPauseConverge } from './useHotkeysPauseConverge';
 
-export type ScopeMode = 'all' | 'group' | 'displays';
-
-// 常量化空数组引用，避免 useSyncedBaseline 在无数据时因新数组引用重复触发比较
-const EMPTY_BINDINGS: HotkeyBinding[] = [];
-// 前端录制态本地兜底超时（略早于后端 120s Pause TTL），确保前端与宿主暂挂态双保险收敛
-const RECORDING_FALLBACK_TIMEOUT_MS = 115_000;
-
-export function getScopeMode(action: SwitchRequest): ScopeMode {
-  if (action.group_id) return 'group';
-  if (action.display_ids && action.display_ids.length > 0) return 'displays';
-  return 'all';
-}
-
-function deriveScopeMap(bindings: HotkeyBinding[]): Record<string, ScopeMode> {
-  const map: Record<string, ScopeMode> = {};
-  for (const binding of bindings) {
-    map[binding.id] = getScopeMode(binding.action);
-  }
-  return map;
-}
-
-function isScopeEqual(a: Record<string, ScopeMode>, b: Record<string, ScopeMode>): boolean {
-  const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) return false;
-  for (const key of aKeys) {
-    if (a[key] !== b[key]) return false;
-  }
-  return true;
-}
-
-function isBindingEqual(a: HotkeyBinding, b: HotkeyBinding): boolean {
-  if (a.id !== b.id || a.enabled !== b.enabled || a.accelerator !== b.accelerator) {
-    return false;
-  }
-  if ((a.action.target_id ?? '') !== (b.action.target_id ?? '')) return false;
-  if ((a.action.group_id ?? '') !== (b.action.group_id ?? '')) return false;
-  const aIds = a.action.display_ids ?? [];
-  const bIds = b.action.display_ids ?? [];
-  if (aIds.length !== bIds.length) return false;
-  for (let i = 0; i < aIds.length; i++) {
-    if (aIds[i] !== bIds[i]) return false;
-  }
-  return true;
-}
-
-function isBindingsEqual(a: HotkeyBinding[], b: HotkeyBinding[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (!isBindingEqual(a[i], b[i])) return false;
-  }
-  return true;
-}
-
-function sameHotkeyStatuses(a: HotkeyStatus[] | null, b: HotkeyStatus[] | null): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i];
-    const y = b[i];
-    if (
-      x.id !== y.id ||
-      x.accelerator !== y.accelerator ||
-      x.enabled !== y.enabled ||
-      x.state !== y.state ||
-      (x.reason ?? '') !== (y.reason ?? '')
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-export function statusBadgeTone(state: HotkeyStatusState): BadgeTone {
-  switch (state) {
-    case 'active':
-      return 'success';
-    case 'conflict':
-      return 'danger';
-    case 'unsupported':
-      return 'warning';
-    default:
-      return 'neutral';
-  }
-}
-
-function nextBindingId(bindings: HotkeyBinding[]): string {
-  const used = new Set(bindings.map((b) => b.id));
-  for (let i = 1; i < 1000; i++) {
-    const candidate = `hotkey-${i}`;
-    if (!used.has(candidate)) return candidate;
-  }
-  return `hotkey-${Date.now()}`;
-}
+export { getScopeMode, type ScopeMode, statusBadgeTone } from './hotkeysHelpers';
 
 export function useHotkeysState() {
   const {
@@ -154,7 +70,7 @@ export function useHotkeysState() {
     isEqual: isBindingsEqual,
   });
 
-  // 同步最新引用供异步回调、微任务排空器与卸载清理读取
+  // 单一真源 ref 集合：主 Hook 唯一持有并透传给子 Hook，同步最新引用供异步回调、微任务排空器与卸载清理读取
   const mountedRef = useRef(true);
   const isPageDirtyRef = useRef(isPageDirty);
   isPageDirtyRef.current = isPageDirty;
@@ -193,29 +109,40 @@ export function useHotkeysState() {
   // 记录本页最近写入 DaemonContext.hotkeys 的引用，避免自身操作引发冗余回拉
   const lastAppliedStatusesRef = useRef<HotkeyStatus[] | null>(null);
 
+  const pauseRefs = useMemo<HotkeysPauseRefs>(
+    () => ({
+      mountedRef,
+      daemonConnectedRef,
+      recordingIdRef,
+      desiredPausedRef,
+      pausedRef,
+      needsPauseRenewRef,
+      drainingRef,
+      convergeQueuedRef,
+      recordingTimeoutRef,
+      lastAppliedStatusesRef,
+      toastRef,
+      tRef,
+      setHotkeysRef,
+    }),
+    [],
+  );
+
+  const { clearRecordingTimer, schedulePauseConverge, enterRecording, exitRecording } =
+    useHotkeysPauseConverge({
+      refs: pauseRefs,
+      subscribeHotkeysPaused,
+      setRecordingId,
+      setRecordHint,
+      setData,
+    });
+
   const recordSelfSavedRevision = useCallback((rev: number | undefined) => {
-    if (typeof rev !== 'number' || !Number.isFinite(rev)) return;
-    const set = selfSavedRevisionsRef.current;
-    set.add(rev);
-    if (set.size > 16) {
-      const oldest = set.values().next().value;
-      if (oldest !== undefined) set.delete(oldest);
-    }
+    trackBoundedRevision(selfSavedRevisionsRef.current, rev);
   }, []);
 
   const isSelfSavedRevision = useCallback((rev: number | undefined): boolean => {
-    if (typeof rev !== 'number' || !Number.isFinite(rev)) return false;
-    const set = selfSavedRevisionsRef.current;
-    if (!set.has(rev)) return false;
-    set.delete(rev);
-    return true;
-  }, []);
-
-  const clearRecordingTimer = useCallback(() => {
-    if (recordingTimeoutRef.current !== null) {
-      window.clearTimeout(recordingTimeoutRef.current);
-      recordingTimeoutRef.current = null;
-    }
+    return consumeTrackedRevision(selfSavedRevisionsRef.current, rev);
   }, []);
 
   const applyBindingsSnapshot = useCallback((bindings: HotkeyBinding[]) => {
@@ -225,101 +152,6 @@ export function useHotkeysState() {
     setLocalDraft(bindings);
     setScopeById(deriveScopeMap(bindings));
   }, []);
-
-  const onConvergeError = useCallback((err: unknown, want: boolean) => {
-    if (!mountedRef.current) return;
-    const pres = extractErrorPresentation(
-      err,
-      want
-        ? tRef.current('hotkeys.error.pause_failed', 'Failed to pause global hotkeys')
-        : tRef.current('hotkeys.error.resume_failed', 'Failed to resume global hotkeys'),
-      want ? 'hotkeys.pause' : 'hotkeys.resume',
-    );
-    toastRef.current({
-      title: pres.message,
-      tone: 'warning',
-      copyText: pres.copyText,
-    });
-  }, []);
-
-  const schedulePauseConverge = useCallback(() => {
-    if (convergeQueuedRef.current || drainingRef.current) return;
-    convergeQueuedRef.current = true;
-    // 同帧 A 卡 onBlur + B 卡 onClick 经微任务合并，避免无意义的 resume/pause 往返
-    queueMicrotask(() => {
-      convergeQueuedRef.current = false;
-      if (drainingRef.current) return;
-      if (pausedRef.current === desiredPausedRef.current && !needsPauseRenewRef.current) return;
-
-      drainingRef.current = true;
-      void (async () => {
-        try {
-          while (pausedRef.current !== desiredPausedRef.current || needsPauseRenewRef.current) {
-            if (!daemonConnectedRef.current) {
-              // 守护进程离线时直接本地复位并退出循环，避免发出必败的离线 resume 请求
-              pausedRef.current = false;
-              desiredPausedRef.current = false;
-              needsPauseRenewRef.current = false;
-              clearRecordingTimer();
-              if (mountedRef.current) {
-                recordingIdRef.current = null;
-                setRecordingId(null);
-                setRecordHint('');
-              }
-              break;
-            }
-
-            const want = desiredPausedRef.current;
-            if (want) {
-              // 进入 pauseHotkeys 前无条件清零续期标记，防止 resume 在途期间切卡录制导致落地后连发 2 次 pause。
-              needsPauseRenewRef.current = false;
-            }
-            try {
-              if (want) {
-                const resp = await api.pauseHotkeys();
-                pausedRef.current = true;
-                if (resp?.statuses) {
-                  lastAppliedStatusesRef.current = resp.statuses;
-                }
-              } else {
-                needsPauseRenewRef.current = false;
-                const resp = await api.resumeHotkeys();
-                pausedRef.current = false;
-                if (resp?.statuses) {
-                  const nextStatuses = resp.statuses;
-                  lastAppliedStatusesRef.current = nextStatuses;
-                  setHotkeysRef.current(nextStatuses);
-                  if (mountedRef.current) {
-                    setData((prev) =>
-                      prev ? { ...prev, statuses: nextStatuses, paused: false } : prev,
-                    );
-                  }
-                }
-              }
-            } catch (err) {
-              if (want) {
-                desiredPausedRef.current = false;
-                needsPauseRenewRef.current = false;
-                clearRecordingTimer();
-                if (mountedRef.current) {
-                  recordingIdRef.current = null;
-                  setRecordingId(null);
-                  setRecordHint('');
-                }
-              } else if (!daemonConnectedRef.current) {
-                pausedRef.current = false;
-              }
-              onConvergeError(err, want);
-              // 单轮失败即跳出，防止零延迟请求风暴
-              break;
-            }
-          }
-        } finally {
-          drainingRef.current = false;
-        }
-      })();
-    });
-  }, [clearRecordingTimer, onConvergeError]);
 
   const loadHotkeys = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -416,13 +248,7 @@ export function useHotkeysState() {
   useDaemonReconnect(daemon.connected, {
     enabled: !daemonLoading,
     onDisconnect: () => {
-      clearRecordingTimer();
-      recordingIdRef.current = null;
-      setRecordingId(null);
-      setRecordHint('');
-      desiredPausedRef.current = false;
-      needsPauseRenewRef.current = false;
-      schedulePauseConverge();
+      exitRecording();
     },
     onReconnect: () => {
       if (hasLoadedRef.current) {
@@ -465,23 +291,6 @@ export function useHotkeysState() {
     });
   }, [subscribeResync, isSelfSavedRevision, loadHotkeys]);
 
-  // 订阅宿主热键暂挂 TTL 自动恢复广播，立即收敛本地录制态与 pause 状态机
-  useEffect(() => {
-    return subscribeHotkeysPaused((payload) => {
-      if (payload.paused) return;
-      clearRecordingTimer();
-      pausedRef.current = false;
-      desiredPausedRef.current = false;
-      needsPauseRenewRef.current = false;
-      recordingIdRef.current = null;
-      if (mountedRef.current) {
-        setRecordingId(null);
-        setRecordHint('');
-        setData((prev) => (prev ? { ...prev, paused: false } : prev));
-      }
-    });
-  }, [subscribeHotkeysPaused, clearRecordingTimer]);
-
   // 订阅外部 DaemonContext.hotkeys 变化，跳过保存期间、自身写入等价快照及录制/排空期
   const prevDaemonHotkeysRef = useRef(liveStatuses);
   const prevHotkeysBootLoadingRef = useRef(daemonLoading);
@@ -520,38 +329,6 @@ export function useHotkeysState() {
     };
   }, [clearRecordingTimer, schedulePauseConverge]);
 
-  const exitRecording = useCallback(() => {
-    clearRecordingTimer();
-    recordingIdRef.current = null;
-    setRecordingId(null);
-    setRecordHint('');
-    desiredPausedRef.current = false;
-    needsPauseRenewRef.current = false;
-    schedulePauseConverge();
-  }, [clearRecordingTimer, schedulePauseConverge]);
-
-  const enterRecording = useCallback(
-    (id: string) => {
-      setRecordHint('');
-      recordingIdRef.current = id;
-      setRecordingId(id);
-      desiredPausedRef.current = true;
-      if (pausedRef.current) {
-        // 含同帧 A.onBlur -> B.onClick 微任务合并场景：保持零 resume 往返，但主动向后端续期 120s Pause TTL
-        needsPauseRenewRef.current = true;
-      }
-      clearRecordingTimer();
-      recordingTimeoutRef.current = window.setTimeout(() => {
-        recordingTimeoutRef.current = null;
-        if (recordingIdRef.current !== null) {
-          exitRecording();
-        }
-      }, RECORDING_FALLBACK_TIMEOUT_MS);
-      schedulePauseConverge();
-    },
-    [clearRecordingTimer, exitRecording, schedulePauseConverge],
-  );
-
   const statusById = useMemo(() => {
     const map = new Map<string, HotkeyStatus>();
     for (const st of data?.statuses ?? []) {
@@ -582,30 +359,12 @@ export function useHotkeysState() {
   );
 
   const handleAddBinding = useCallback(() => {
-    const firstTarget = data?.targets?.[0]?.id ?? '';
-    const firstGroup = data?.groups?.[0]?.id;
-    const firstDisplay = data?.displays?.[0]?.id;
-    const action: SwitchRequest = { target_id: firstTarget };
-    let initialScope: ScopeMode = 'all';
-    if (firstGroup) {
-      action.group_id = firstGroup;
-      initialScope = 'group';
-    } else if (firstDisplay) {
-      action.display_ids = [firstDisplay];
-      initialScope = 'displays';
-    }
-    const id = nextBindingId(localDraftRef.current);
+    const { binding, initialScope } = createInitialBinding(data, localDraftRef.current);
     isPageDirtyRef.current = true;
-    const nextBinding: HotkeyBinding = {
-      id,
-      enabled: true,
-      accelerator: '',
-      action,
-    };
-    localDraftRef.current = [...localDraftRef.current, nextBinding];
-    setScopeById((prev) => ({ ...prev, [id]: initialScope }));
-    setLocalDraft((prev) => [...prev, nextBinding]);
-  }, [data?.targets, data?.groups, data?.displays]);
+    localDraftRef.current = [...localDraftRef.current, binding];
+    setScopeById((prev) => ({ ...prev, [binding.id]: initialScope }));
+    setLocalDraft((prev) => [...prev, binding]);
+  }, [data]);
 
   const handleConfirmDelete = useCallback(() => {
     if (!deleteTarget) return;
@@ -630,33 +389,15 @@ export function useHotkeysState() {
       ev.preventDefault();
       ev.stopPropagation();
 
-      const captured = captureKeyboardEvent(ev.nativeEvent, platform);
-      if (captured.kind === 'cancel') {
+      const outcome = resolveRecordedKeyEvent(ev.nativeEvent, platform, t);
+      if (outcome.kind === 'cancel') {
         exitRecording();
-        return;
+      } else if (outcome.kind === 'hint') {
+        setRecordHint(outcome.message);
+      } else if (outcome.kind === 'captured') {
+        updateBinding(bindingId, (b) => ({ ...b, accelerator: outcome.accelerator }));
+        exitRecording();
       }
-      if (captured.kind === 'modifier_only') {
-        return;
-      }
-      if (captured.kind === 'missing_modifier') {
-        setRecordHint(
-          t(
-            'hotkeys.error.modifier_required',
-            'Please include at least one modifier key (Cmd / Ctrl / Alt / Shift).',
-          ),
-        );
-        return;
-      }
-      if (captured.kind === 'unsupported_key' || !captured.accelerator) {
-        setRecordHint(
-          t('hotkeys.error.unsupported_key', 'This key is not supported as a global shortcut.'),
-        );
-        return;
-      }
-
-      const accelerator = captured.accelerator;
-      updateBinding(bindingId, (b) => ({ ...b, accelerator }));
-      exitRecording();
     },
     [platform, exitRecording, t, updateBinding],
   );
@@ -665,18 +406,12 @@ export function useHotkeysState() {
     (bindingId: string, scope: ScopeMode) => {
       isPageDirtyRef.current = true;
       setScopeById((prev) => ({ ...prev, [bindingId]: scope }));
-      updateBinding(bindingId, (b) => {
-        const nextAction: SwitchRequest = { target_id: b.action.target_id };
-        if (scope === 'group') {
-          nextAction.group_id = data?.groups?.[0]?.id ?? '';
-        } else if (scope === 'displays') {
-          const first = data?.displays?.[0]?.id;
-          nextAction.display_ids = first ? [first] : [];
-        }
-        return { ...b, action: nextAction };
-      });
+      updateBinding(bindingId, (b) => ({
+        ...b,
+        action: applyScopeToAction(b.action.target_id, scope, data),
+      }));
     },
-    [updateBinding, data?.groups, data?.displays],
+    [updateBinding, data],
   );
 
   const toggleDisplayForBinding = useCallback(
@@ -684,81 +419,18 @@ export function useHotkeysState() {
       isPageDirtyRef.current = true;
       // 取消最后 1 屏时显式保持 'displays'，防止静默坍缩回 'all'
       setScopeById((prev) => ({ ...prev, [bindingId]: 'displays' }));
-      updateBinding(bindingId, (b) => {
-        const current = b.action.display_ids ?? [];
-        const exists = current.includes(displayId);
-        const nextIds = exists ? current.filter((id) => id !== displayId) : [...current, displayId];
-        return {
-          ...b,
-          action: {
-            target_id: b.action.target_id,
-            display_ids: nextIds,
-          },
-        };
-      });
+      updateBinding(bindingId, (b) => ({
+        ...b,
+        action: toggleDisplayInAction(b.action, displayId),
+      }));
     },
     [updateBinding],
   );
 
-  const validateBindings = useCallback(
-    (bindings: HotkeyBinding[], scopes: Record<string, ScopeMode>): string | null => {
-      const seenEnabledAccelerators = new Map<string, string>();
-      for (const binding of bindings) {
-        const accel = binding.accelerator.trim();
-        if (!accel) {
-          return t(
-            'hotkeys.error.accelerator_required',
-            { id: binding.id },
-            `Shortcut is required for ${binding.id}.`,
-          );
-        }
-        if (!binding.action.target_id?.trim()) {
-          return t(
-            'hotkeys.error.target_required',
-            { id: binding.id },
-            `Target is required for ${binding.id}.`,
-          );
-        }
-        const scope = scopes[binding.id] ?? getScopeMode(binding.action);
-        if (scope === 'group' && !binding.action.group_id?.trim()) {
-          return t(
-            'hotkeys.error.group_required',
-            { id: binding.id },
-            `Display group is required for ${binding.id}.`,
-          );
-        }
-        if (scope === 'displays' && (binding.action.display_ids?.length ?? 0) === 0) {
-          return t(
-            'hotkeys.error.displays_required',
-            { id: binding.id },
-            `Select at least one display for ${binding.id}.`,
-          );
-        }
-        if (binding.enabled) {
-          const normalized = accel.toLowerCase();
-          const existingId = seenEnabledAccelerators.get(normalized);
-          if (existingId) {
-            return t(
-              'hotkeys.error.duplicate_accelerator',
-              { accelerator: accel, first: existingId, second: binding.id },
-              `Duplicate shortcut ${accel} used by ${existingId} and ${binding.id}.`,
-            );
-          }
-          seenEnabledAccelerators.set(normalized, binding.id);
-        }
-      }
-      return null;
-    },
-    [t],
-  );
-
   const handleSave = useCallback(async (): Promise<boolean> => {
-    const validationError = validateBindings(localDraft, scopeById);
+    const validationError = validateBindings(localDraft, scopeById, t);
     if (validationError) {
-      toast({
-        title: validationError,
-        tone: 'danger',
-      });
+      toast({ title: validationError, tone: 'danger' });
       return false;
     }
 
@@ -802,17 +474,16 @@ export function useHotkeysState() {
       setSaving(false);
       const pendingRevs = pendingHistoryRevsRef.current;
       pendingHistoryRevsRef.current = [];
-      if (pendingRevs.length > 0 && mountedRef.current && daemonConnectedRef.current) {
-        const hasExternalHistory = pendingRevs.some(
-          (rev) => savedRevision === undefined || rev === undefined || rev !== savedRevision,
-        );
-        if (hasExternalHistory) {
-          void loadHotkeys({ silent: true });
-        }
+      if (
+        pendingRevs.length > 0 &&
+        mountedRef.current &&
+        daemonConnectedRef.current &&
+        hasExternalPendingHistory(pendingRevs, savedRevision)
+      ) {
+        void loadHotkeys({ silent: true });
       }
     }
   }, [
-    validateBindings,
     localDraft,
     scopeById,
     toast,
