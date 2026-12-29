@@ -76,3 +76,32 @@ func TestValidateReleaseURL(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateReleaseURL_InvalidUTF8CfAndPercentEncoded(t *testing.T) {
+	cases := []struct {
+		name string
+		url  string
+	}{
+		{"非法UTF-8原始字节", "https://github.com/orzlees/display-kvm/releases/\xff"},
+		{"非法UTF-8截断序列", "https://github.com/orzlees/display-kvm/releases/\xe2\x80"},
+		{"零宽空格U+200B_Cf", "https://github.com/orzlees/display-kvm/releases/\u200bv1"},
+		{"零宽非连接符U+200C_Cf", "https://github.com/orzlees/display-kvm/releases/\u200cv1"},
+		{"BOM_U+FEFF_Cf", "https://github.com/orzlees/display-kvm/releases/\ufeffv1"},
+		{"软连字符U+00AD_Cf", "https://github.com/orzlees/display-kvm/releases/\u00adv1"},
+		{"百分号编码NUL_%00", "https://github.com/orzlees/display-kvm/releases/%00"},
+		{"百分号编码换行_%0a", "https://github.com/orzlees/display-kvm/releases/%0a"},
+		{"百分号编码回车_%0D", "https://github.com/orzlees/display-kvm/releases/%0D"},
+		{"百分号编码制表_%09", "https://github.com/orzlees/display-kvm/releases/%09"},
+		{"百分号编码空格_%20", "https://github.com/orzlees/display-kvm/releases/v1%20tag"},
+		{"百分号编码RLO_%e2%80%ae", "https://github.com/orzlees/display-kvm/releases/%e2%80%aev1"},
+		{"百分号编码ZWSP_%e2%80%8b", "https://github.com/orzlees/display-kvm/releases/%e2%80%8bv1"},
+		{"百分号编码非法UTF-8_%ff", "https://github.com/orzlees/display-kvm/releases/%ff"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateReleaseURL(tc.url); err == nil {
+				t.Fatalf("期望拒绝非法链接 %q，实际放行", tc.url)
+			}
+		})
+	}
+}

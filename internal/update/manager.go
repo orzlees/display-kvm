@@ -372,7 +372,7 @@ func (m *Manager) triggerInternal(ctx context.Context, req TriggerRequest, perio
 }
 
 // shouldBypassETag 判定本次检查是否必须忽略旧 ETag（不走 304 保留旧态），
-// 防止频道切换、显式暂存、周期自动安装推进、暂存缺失损坏或拓扑/降级条件恢复后卡在陈旧状态。
+// 防止频道切换、显式暂存、过渡态、本地版本序变化、周期自动安装推进、暂存缺失损坏或拓扑/签验条件变化后卡在陈旧状态。
 func (m *Manager) shouldBypassETag(
 	st State,
 	prevStatus UpdateStatus,
@@ -387,7 +387,19 @@ func (m *Manager) shouldBypassETag(
 	if st.ETagIncludePrerelease != cfg.IncludePrerelease || req.Mode == TriggerModeStageInstall {
 		return true
 	}
-	if prevStatus == "" || prevStatus == StatusIdle || IsActiveStatus(prevStatus) || prevStatus == StatusFailed {
+	if prevStatus == "" || prevStatus == StatusIdle || IsActiveStatus(prevStatus) ||
+		prevStatus == StatusFailed || prevStatus == StatusAppliedRelaunching {
+		return true
+	}
+	cmp, cmpErr := CompareVersion(st.TargetVersion, m.currentVersion)
+	if prevStatus == StatusUpToDate {
+		return st.Reason != "no_formal_release" && (cmpErr != nil || cmp > 0)
+	}
+	if cmpErr != nil || cmp <= 0 {
+		return true
+	}
+	if (prevStatus == StatusAvailable || prevStatus == StatusStagedPendingRestart) &&
+		(topo.ManualOnly || len(m.trustedKeys) == 0 || m.isDev) {
 		return true
 	}
 	if periodic && prevStatus == StatusAvailable && !topo.ManualOnly &&

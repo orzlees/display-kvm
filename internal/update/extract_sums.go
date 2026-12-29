@@ -35,29 +35,46 @@ func verifySHA256SUMSFile(rootDir, sumsPath string, exclude map[string]bool) err
 }
 
 // verifyExpectedSumsTree 校验 rootDir 内所有磁盘条目与 expected 映射的 100% 双向覆盖：
-// 拒绝任何符号链接、非普通文件、未登记文件、哈希篡改或登记文件缺失，skipFiles 中列出的清单文件自身除外。
+// 拒绝根目录或子条目符号链接、非普通文件、未登记文件、未登记空目录、哈希篡改或登记文件缺失，skipFiles 中列出的清单文件自身除外。
 func verifyExpectedSumsTree(rootDir string, expected map[string]string, skipFiles map[string]bool) error {
+	rootInfo, err := os.Lstat(rootDir)
+	if err != nil {
+		return fmt.Errorf("读取载荷根目录失败: %w", err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("载荷目录包含非法符号链接: %s", rootDir)
+	}
+	if !rootInfo.IsDir() {
+		return fmt.Errorf("载荷根目录不是有效目录: %s", rootDir)
+	}
+	allowedDirs := collectAllowedDirs(expected, skipFiles)
 	seen := make(map[string]struct{}, len(expected))
 	buf := make([]byte, streamCopyBufSize)
 	hasher := sha256.New()
-	err := filepath.WalkDir(rootDir, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || p == rootDir {
+	err = filepath.WalkDir(rootDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
 			return walkErr
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("载荷目录包含非法符号链接: %s", p)
 		}
-		if d.IsDir() {
+		if p == rootDir {
 			return nil
-		}
-		if !d.Type().IsRegular() {
-			return fmt.Errorf("载荷目录包含非普通文件: %s", p)
 		}
 		rel, err := filepath.Rel(rootDir, p)
 		if err != nil {
 			return err
 		}
 		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if _, ok := allowedDirs[relSlash]; !ok {
+				return fmt.Errorf("存在未登记在 SHA256SUMS 中的多余目录: %s", relSlash)
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("载荷目录包含非普通文件: %s", p)
+		}
 		if skipFiles[relSlash] {
 			return nil
 		}
@@ -86,6 +103,27 @@ func verifyExpectedSumsTree(rootDir string, expected map[string]string, skipFile
 		}
 	}
 	return nil
+}
+
+func collectAllowedDirs(expected map[string]string, skipFiles map[string]bool) map[string]struct{} {
+	allowed := make(map[string]struct{})
+	addParents := func(rel string) {
+		for dir := path.Dir(rel); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
+			if _, ok := allowed[dir]; ok {
+				break
+			}
+			allowed[dir] = struct{}{}
+		}
+	}
+	for rel := range expected {
+		addParents(rel)
+	}
+	for rel, ok := range skipFiles {
+		if ok {
+			addParents(rel)
+		}
+	}
+	return allowed
 }
 
 func parseSHA256SUMSFile(sumsPath string) (map[string]string, error) {

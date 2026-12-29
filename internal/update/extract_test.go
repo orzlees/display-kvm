@@ -322,6 +322,65 @@ func TestVerifyExtractedSHA256SUMS(t *testing.T) {
 	}
 }
 
+func TestVerifyExtractedSHA256SUMS_RejectsRootSymlinkAndEmptyDirs(t *testing.T) {
+	setupValidDir := func(t *testing.T) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "payload")
+		if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		aData := []byte("bin-data")
+		bData := []byte("sub-data")
+		if err := os.WriteFile(filepath.Join(dir, "a.bin"), aData, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "sub", "b.txt"), bData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sumA := sha256.Sum256(aData)
+		sumB := sha256.Sum256(bData)
+		sums := fmt.Sprintf("%s  a.bin\n%s  sub/b.txt\n", hex.EncodeToString(sumA[:]), hex.EncodeToString(sumB[:]))
+		if err := os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(sums), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("unlisted_top_level_empty_dir_rejected", func(t *testing.T) {
+		dir := setupValidDir(t)
+		if err := os.MkdirAll(filepath.Join(dir, "extra_empty"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyExtractedSHA256SUMS(dir); err == nil || !strings.Contains(err.Error(), "多余目录") {
+			t.Fatalf("顶层未登记空目录必须被拦截，实际: %v", err)
+		}
+	})
+
+	t.Run("unlisted_nested_empty_dir_rejected", func(t *testing.T) {
+		dir := setupValidDir(t)
+		if err := os.MkdirAll(filepath.Join(dir, "sub", "nested_empty"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyExtractedSHA256SUMS(dir); err == nil || !strings.Contains(err.Error(), "多余目录") {
+			t.Fatalf("嵌套未登记空目录必须被拦截，实际: %v", err)
+		}
+	})
+
+	t.Run("root_dir_symlink_rejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("符号链接创建需 Unix 环境或管理员权限")
+		}
+		realDir := setupValidDir(t)
+		linkDir := filepath.Join(t.TempDir(), "payload-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyExtractedSHA256SUMS(linkDir); err == nil || !strings.Contains(err.Error(), "符号链接") {
+			t.Fatalf("载荷根目录为符号链接时必须被拦截，实际: %v", err)
+		}
+	})
+}
+
 func TestDownloadArchiveToFile_StreamRedirectAndOversizeCleanup(t *testing.T) {
 	payload := bytes.Repeat([]byte("displaykvm-archive-"), 2048)
 	wantSum := sha256.Sum256(payload)

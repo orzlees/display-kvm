@@ -25,7 +25,7 @@ func (m *Manager) applyCheckResult(
 	st.LastErrorCode, st.LastErrorMessage, st.LastErrorAt = "", "", nil
 
 	if res.NotModified {
-		if prevStatus == "" || IsActiveStatus(prevStatus) || prevStatus == StatusFailed {
+		if prevStatus == "" || IsActiveStatus(prevStatus) || prevStatus == StatusFailed || prevStatus == StatusAppliedRelaunching {
 			st.Status = StatusUpToDate
 		} else {
 			st.Status = prevStatus
@@ -241,9 +241,11 @@ func (m *Manager) handleCheckError(ctx context.Context, st *State, installDir st
 			resetAt = now.Add(MaxJitterDuration)
 		}
 		st.NextAllowedCheckAt = &resetAt
-		return st.Clone(), m.failState(st, "rate_limited", rlErr.Error(), err)
+		failErr := m.failState(st, "rate_limited", rlErr.Error(), err)
+		return st.Clone(), failErr
 	}
-	return st.Clone(), m.failState(st, "check_failed", err.Error(), err)
+	failErr := m.failState(st, "check_failed", err.Error(), err)
+	return st.Clone(), failErr
 }
 
 func (m *Manager) handleCancelLocked(st *State, installDir string) {
@@ -279,6 +281,13 @@ func verifyManagerStagedReady(stateDir, installDir, expectedSHA256 string) (*Sta
 }
 
 func (m *Manager) failState(st *State, code, msg string, cause error) error {
+	// 落盘失败态前核验暂存指针：已失效或与磁盘 staged-ready.json 不匹配时归零，避免残留悬空路径。
+	if st.StagedDir != "" || st.StagedMetaSHA256 != "" {
+		meta, _, err := verifyManagerStagedReady(m.stateDir, st.InstallDir, st.StagedMetaSHA256)
+		if err != nil || meta == nil || (st.StagedDir != "" && meta.StagedDir != st.StagedDir) {
+			st.StagedDir, st.StagedMetaSHA256 = "", ""
+		}
+	}
 	now := m.now().UTC()
 	st.Status, st.Reason, st.Holder = StatusFailed, code, nil
 	st.LastErrorCode, st.LastErrorMessage, st.LastErrorAt = code, msg, &now

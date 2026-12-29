@@ -499,3 +499,214 @@ func TestManager_SyncDesktopInstallDirSurvivesLockContention(t *testing.T) {
 		t.Fatalf("锁竞争后的最新桌面目录被旧磁盘值覆盖: got=%q want=%q", st.LastDesktopInstallDir, "/opt/new-desktop")
 	}
 }
+
+func TestManager_ETagBypassOnVersionChange(t *testing.T) {
+	const asset = "displaykvm-v26.02.01-linux-amd64.tar.gz"
+	cases := []struct {
+		name           string
+		status         UpdateStatus
+		reason, target string
+		currentVersion string
+		manualOnly     bool
+		wantStatus     UpdateStatus
+		wantETag       string
+	}{
+		{"available_manual_only_upgraded", StatusAvailableManualOnly, "install_dir_not_writable", "v26.02.01", "v26.02.01", true, StatusUpToDate, ""},
+		{"available_upgraded", StatusAvailable, "", "v26.02.01", "v26.02.01", false, StatusUpToDate, ""},
+		{"up_to_date_local_downgrade", StatusUpToDate, "", "v26.02.01", "v26.01.01", false, StatusAvailable, ""},
+		{"up_to_date_invalid_target", StatusUpToDate, "", "not-a-version", "v26.02.01", false, StatusUpToDate, ""},
+		{"up_to_date_same_version_304", StatusUpToDate, "", "v26.02.01", "v26.02.01", false, StatusUpToDate, `"etag-v26"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := realTempStateDir(t)
+			initState := State{
+				SchemaVersion: StateSchemaVersion, Status: tc.status, Reason: tc.reason,
+				ETag: `"etag-v26"`, TargetVersion: tc.target,
+			}
+			if err := WriteStateAtomic(stateDir, initState); err != nil {
+				t.Fatal(err)
+			}
+			fetcher, keys := signedReleaseFetcher(t, "v26.02.01", asset)
+			files := map[string]string{"/opt/dk/displaykvmd": "github.com/orzlee/displayKvm"}
+			var autostartFn func(context.Context) string
+			if tc.manualOnly {
+				files["/opt/other-desktop/displaykvm"] = desktopMainModulePath
+				autostartFn = func(context.Context) string { return "/opt/other-desktop/displaykvm" }
+			}
+			eval, stat, readBI := makeVirtualFS(files)
+			mgr, err := NewManager(ManagerOptions{
+				Client: fetcher, StateDir: stateDir, SelfExe: "/opt/dk/displaykvmd",
+				GOOS: "linux", GOARCH: "amd64", CurrentVersion: tc.currentVersion, IsDevBuild: boolPtr(false),
+				TrustedKeys: keys, InitialSettings: settings.DefaultUpdateSettings(),
+				AutostartDesktopPathFunc: autostartFn, EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly})
+			if err != nil || st.Status != tc.wantStatus {
+				t.Fatalf("期望状态 %s，实际 st=%+v err=%v", tc.wantStatus, st, err)
+			}
+			if fetcher.checkReqs[0].ETag != tc.wantETag {
+				t.Fatalf("请求 ETag 不符: got=%q want=%q", fetcher.checkReqs[0].ETag, tc.wantETag)
+			}
+		})
+	}
+}
+
+func TestManager_ETagBypassOnAppliedRelaunching(t *testing.T) {
+	const asset = "displaykvm-v26.02.01-linux-amd64.tar.gz"
+	stateDir := realTempStateDir(t)
+	if err := WriteStateAtomic(stateDir, State{
+		SchemaVersion: StateSchemaVersion,
+		Status:        StatusAppliedRelaunching,
+		ETag:          `"etag-v26"`,
+		TargetVersion: "v26.02.01",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fetcher, keys := signedReleaseFetcher(t, "v26.02.01", asset)
+	eval, stat, readBI := makeVirtualFS(map[string]string{"/opt/dk/displaykvmd": "github.com/orzlee/displayKvm"})
+	mgr, err := NewManager(ManagerOptions{
+		Client: fetcher, StateDir: stateDir, SelfExe: "/opt/dk/displaykvmd",
+		GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v26.02.01", IsDevBuild: boolPtr(false),
+		TrustedKeys: keys, InitialSettings: settings.DefaultUpdateSettings(),
+		EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly})
+	if err != nil || st.Status != StatusUpToDate {
+		t.Fatalf("applied_relaunching 态重查应绕过 304 收敛 up_to_date: st=%+v err=%v", st, err)
+	}
+	if fetcher.checkReqs[0].ETag != "" {
+		t.Fatalf("applied_relaunching 应清空 ETag，实际发送 %q", fetcher.checkReqs[0].ETag)
+	}
+}
+
+func TestManager_ETagBypassOnDegradation(t *testing.T) {
+	const asset = "displaykvm-v26.02.01-linux-amd64.tar.gz"
+	cases := []struct {
+		name       string
+		seeded     bool
+		manualOnly bool
+		dropKeys   bool
+	}{
+		{name: "available_to_manual_only_topology", manualOnly: true},
+		{name: "available_to_missing_trusted_keys", dropKeys: true},
+		{name: "staged_pending_restart_to_manual_only_topology", seeded: true, manualOnly: true},
+		{name: "staged_pending_restart_to_missing_trusted_keys", seeded: true, dropKeys: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stateDir, installDir string
+			if tc.seeded {
+				stateDir, installDir, _, _ = seedStagedReadyFixture(t, "v26.02.01", asset)
+				stInit, _ := ReadStateSnapshot(StateFilePath(stateDir))
+				stInit.ETag = `"etag-v26"`
+				if err := WriteStateAtomic(stateDir, stInit); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				stateDir = realTempStateDir(t)
+				installDir = "/opt/dk"
+				if err := WriteStateAtomic(stateDir, State{
+					SchemaVersion: StateSchemaVersion, Status: StatusAvailable,
+					ETag: `"etag-v26"`, TargetVersion: "v26.02.01", InstallDir: installDir,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fetcher, keys := signedReleaseFetcher(t, "v26.02.01", asset)
+			if tc.dropKeys {
+				keys = map[string][32]byte{}
+			}
+			selfExe := filepath.Join(installDir, "displaykvmd")
+			files := map[string]string{selfExe: "github.com/orzlee/displayKvm"}
+			var autostartFn func(context.Context) string
+			if tc.manualOnly {
+				files["/opt/other-desktop/displaykvm"] = desktopMainModulePath
+				autostartFn = func(context.Context) string { return "/opt/other-desktop/displaykvm" }
+			}
+			eval, stat, readBI := makeVirtualFS(files)
+			mgr, err := NewManager(ManagerOptions{
+				Client: fetcher, StateDir: stateDir, InstallDir: installDir, SelfExe: selfExe,
+				GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v26.01.01", IsDevBuild: boolPtr(false),
+				TrustedKeys: keys, InitialSettings: settings.DefaultUpdateSettings(),
+				AutostartDesktopPathFunc: autostartFn, EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly})
+			if err != nil || st.Status != StatusAvailableManualOnly || st.StagedDir != "" || st.StagedMetaSHA256 != "" {
+				t.Fatalf("降级后应绕过 ETag 收敛为 available_manual_only 且清空暂存指针: st=%+v err=%v", st, err)
+			}
+			if fetcher.checkReqs[0].ETag != "" {
+				t.Fatalf("降级重评应清空 ETag，实际发送 %q", fetcher.checkReqs[0].ETag)
+			}
+		})
+	}
+}
+
+func TestManager_FailStateClearsInvalidStagedPointers(t *testing.T) {
+	const asset = "displaykvm-v26.02.01-linux-amd64.tar.gz"
+
+	t.Run("corrupt_staged_on_version_invalid_clears_pointers", func(t *testing.T) {
+		stateDir, installDir, readyDir, _ := seedStagedReadyFixture(t, "v26.02.01", asset)
+		if err := os.RemoveAll(readyDir); err != nil {
+			t.Fatal(err)
+		}
+		fetcher := &fakeFetcher{
+			checkFn: func(ctx context.Context, req CheckRequest) (CheckResult, error) {
+				return CheckResult{ETag: `"etag-bad"`, Release: &ReleaseInfo{TagName: "bad-tag"}}, nil
+			},
+		}
+		eval, stat, readBI := makeVirtualFS(map[string]string{filepath.Join(installDir, "displaykvmd"): "github.com/orzlee/displayKvm"})
+		mgr, err := NewManager(ManagerOptions{
+			Client: fetcher, StateDir: stateDir, InstallDir: installDir, SelfExe: filepath.Join(installDir, "displaykvmd"),
+			GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v26.01.01", IsDevBuild: boolPtr(false),
+			InitialSettings: settings.DefaultUpdateSettings(),
+			EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly, Force: true})
+		if err == nil || st.Status != StatusFailed || st.LastErrorCode != "version_invalid" {
+			t.Fatalf("应进入 version_invalid 失败态: st=%+v err=%v", st, err)
+		}
+		if st.StagedDir != "" || st.StagedMetaSHA256 != "" {
+			t.Fatalf("失效暂存落盘 failed 时必须清空 StagedDir/StagedMetaSHA256: %+v", st)
+		}
+	})
+
+	t.Run("valid_staged_preserved_on_transient_check_error", func(t *testing.T) {
+		stateDir, installDir, readyDir, digest := seedStagedReadyFixture(t, "v26.02.01", asset)
+		fetcher := &fakeFetcher{
+			checkFn: func(ctx context.Context, req CheckRequest) (CheckResult, error) {
+				return CheckResult{}, errors.New("temporary network outage")
+			},
+		}
+		eval, stat, readBI := makeVirtualFS(map[string]string{filepath.Join(installDir, "displaykvmd"): "github.com/orzlee/displayKvm"})
+		mgr, err := NewManager(ManagerOptions{
+			Client: fetcher, StateDir: stateDir, InstallDir: installDir, SelfExe: filepath.Join(installDir, "displaykvmd"),
+			GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v26.01.01", IsDevBuild: boolPtr(false),
+			InitialSettings: settings.DefaultUpdateSettings(),
+			EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly, Force: true})
+		if err == nil || st.Status != StatusFailed || st.LastErrorCode != "check_failed" {
+			t.Fatalf("网络故障应落盘 check_failed: st=%+v err=%v", st, err)
+		}
+		if st.StagedDir != readyDir || st.StagedMetaSHA256 != digest {
+			t.Fatalf("磁盘暂存完好时临时检查失败不应误清有效暂存指针: %+v", st)
+		}
+	})
+}
