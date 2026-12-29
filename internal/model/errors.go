@@ -64,6 +64,18 @@ func (e *Error) Unwrap() error {
 	return e.cause
 }
 
+// CloneWithCause 复制错误结构体并替换底层 cause 与 Retryable 标志。
+// 采用结构体值浅拷贝，确保未来新增字段不会遗漏；接收者为 nil 时安全返回 nil。
+func (e *Error) CloneWithCause(cause error, retryable bool) *Error {
+	if e == nil {
+		return nil
+	}
+	cloned := *e
+	cloned.Retryable = retryable
+	cloned.cause = cause
+	return &cloned
+}
+
 func CodeOf(err error) ErrorCode {
 	if err == nil {
 		return ""

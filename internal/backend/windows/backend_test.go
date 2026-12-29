@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/orzlee/displayKvm/internal/backend"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
@@ -657,7 +658,7 @@ func TestRetryableSemanticsAndTransportErrorDetails(t *testing.T) {
 	direct := model.NewError(model.CodeTransport, "direct transient", readCause)
 	direct.Field = "f1"
 	direct.Retryable = true
-	cloned := withoutRetry(direct)
+	cloned := backend.WithoutRetry(direct)
 	var clonedErr *model.Error
 	if !errors.As(cloned, &clonedErr) || clonedErr == direct || clonedErr.Retryable || !direct.Retryable || clonedErr.Field != "f1" || !errors.Is(cloned, readCause) {
 		t.Fatalf("withoutRetry 必须克隆而非原地修改：direct=%#v cloned=%#v", direct, clonedErr)

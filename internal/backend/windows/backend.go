@@ -383,7 +383,7 @@ func (b *Backend) withDevice(ctx context.Context, device model.Device, requireLG
 		closeErr := monitors.close()
 		cancelErr := operationError(ctx, "结束Windows显示器操作", nil, readonly)
 		if closeErr != nil || cancelErr != nil {
-			err = withoutRetry(err)
+			err = backend.WithoutRetry(err)
 		}
 		err = errors.Join(err, closeErr, cancelErr)
 	}()
@@ -424,7 +424,7 @@ func (b *Backend) scanMonitors(ctx context.Context, targetLogicalID string, read
 	defer func() {
 		if err != nil {
 			if closeErr := set.close(); closeErr != nil {
-				err = errors.Join(withoutRetry(err), closeErr)
+				err = errors.Join(backend.WithoutRetry(err), closeErr)
 			}
 			set = nil
 		}
@@ -534,31 +534,4 @@ func transportError(stage string, cause error, readonly bool) error {
 		err.Retryable = false
 	}
 	return err
-}
-
-// withoutRetry 克隆 *model.Error 并强制清除 Retryable，保留 Field 与原 cause 链，
-// 防止双错 errors.Join 时首错的 Retryable=true 污染外层 errors.As 判定，且不修改原指针。
-func withoutRetry(err error) error {
-	if err == nil {
-		return nil
-	}
-	var classified *model.Error
-	if !errors.As(err, &classified) || classified == nil || !classified.Retryable {
-		return err
-	}
-	cloned := model.NewError(classified.Code, classified.Message, classified.Unwrap())
-	cloned.Field = classified.Field
-	cloned.Retryable = false
-	if err == classified {
-		return cloned
-	}
-	if multi, ok := err.(interface{ Unwrap() []error }); ok {
-		subs := multi.Unwrap()
-		next := make([]error, 0, len(subs))
-		for _, sub := range subs {
-			next = append(next, withoutRetry(sub))
-		}
-		return errors.Join(next...)
-	}
-	return errors.Join(cloned, err)
 }

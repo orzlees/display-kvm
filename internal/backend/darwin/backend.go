@@ -150,7 +150,7 @@ func (b *Backend) SetInput(ctx context.Context, device model.Device, scheme mode
 		return model.WriteReceipt{}, err
 	}
 	if err := b.validateDevice(ctx, device); err != nil {
-		return model.WriteReceipt{}, withoutRetry(err)
+		return model.WriteReceipt{}, backend.WithoutRetry(err)
 	}
 	field, err := inputField(scheme.Protocol)
 	if err != nil {
@@ -257,7 +257,7 @@ func (b *Backend) SetVCP(ctx context.Context, device model.Device, code uint8, v
 		return err
 	}
 	if err := b.validateDevice(ctx, device); err != nil {
-		return withoutRetry(err)
+		return backend.WithoutRetry(err)
 	}
 	vcpLabel := fmt.Sprintf("0x%02X", code)
 	valueText := strconv.FormatUint(uint64(value), 10)
@@ -413,22 +413,6 @@ func causeText(err error) string {
 		return cmdrun.TruncateDiag(cause.Error(), cmdrun.MaxDiagBytes)
 	}
 	return ""
-}
-
-// withoutRetry克隆*model.Error并强制清除Retryable，同时保留Code、Message、Field与Unwrap原链，
-// 防止写前validateDevice失败时将只读枚举的瞬时Retryable标记透传到写接口。
-func withoutRetry(err error) error {
-	if err == nil {
-		return nil
-	}
-	var classified *model.Error
-	if !errors.As(err, &classified) || classified == nil || !classified.Retryable {
-		return err
-	}
-	cloned := model.NewError(classified.Code, classified.Message, classified.Unwrap())
-	cloned.Field = classified.Field
-	cloned.Retryable = false
-	return cloned
 }
 
 func (b *Backend) run(ctx context.Context, stage string, write bool, args ...string) (CommandOutput, error) {

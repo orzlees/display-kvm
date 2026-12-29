@@ -80,7 +80,7 @@ func New(b backend.Backend, cfg config.Config) (*Queue, error) {
 	if b == nil {
 		return nil, model.NewError(model.CodeBackendUnavailable, "切换队列未配置后端", nil)
 	}
-	snapshot := cloneConfig(cfg)
+	snapshot := cfg.Clone()
 	if err := snapshot.Validate(); err != nil {
 		return nil, err
 	}
@@ -683,42 +683,6 @@ func sameRequest(a, b model.SwitchRequest) bool {
 		}
 	}
 	return true
-}
-
-func cloneConfig(cfg config.Config) config.Config {
-	copy := cfg
-	copy.Displays = append([]model.Display(nil), cfg.Displays...)
-	for i := range copy.Displays {
-		if cfg.Displays[i].Binding != nil {
-			binding := *cfg.Displays[i].Binding
-			copy.Displays[i].Binding = &binding
-		}
-	}
-	copy.InputSchemes = append([]model.InputScheme(nil), cfg.InputSchemes...)
-	copy.Targets = append([]model.Target(nil), cfg.Targets...)
-	for i := range copy.Targets {
-		copy.Targets[i].Inputs = append([]model.TargetInput(nil), cfg.Targets[i].Inputs...)
-	}
-	copy.Groups = append([]model.Group(nil), cfg.Groups...)
-	for i := range copy.Groups {
-		copy.Groups[i].DisplayIDs = append([]model.DisplayID(nil), cfg.Groups[i].DisplayIDs...)
-	}
-	copy.Calibrations = append([]config.CalibrationMetadata(nil), cfg.Calibrations...)
-	for i := range copy.Calibrations {
-		if cfg.Calibrations[i].Observation != nil {
-			obs := cloneObservation(*cfg.Calibrations[i].Observation)
-			copy.Calibrations[i].Observation = &obs
-		}
-		if cfg.Calibrations[i].ObservationIssue != nil {
-			issue := *cfg.Calibrations[i].ObservationIssue
-			copy.Calibrations[i].ObservationIssue = &issue
-		}
-		if cfg.Calibrations[i].ConfirmedAt != nil {
-			confirmedAt := *cfg.Calibrations[i].ConfirmedAt
-			copy.Calibrations[i].ConfirmedAt = &confirmedAt
-		}
-	}
-	return copy
 }
 
 func cloneObservation(observation model.InputObservation) model.InputObservation {

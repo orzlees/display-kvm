@@ -1,51 +1,11 @@
 package automation
 
 import (
-	"github.com/orzlee/displayKvm/internal/config"
 	"github.com/orzlee/displayKvm/internal/model"
 )
 
-// 配置、规则及查询结果都可能由调用者保留。逐层复制切片、映射和指针，避免外部
+// 规则及查询结果都可能由调用者保留。逐层复制切片、映射和指针，避免外部
 // 编辑改变已注册动作，或查询者通过返回值改写冷却、事件证据和逐屏结果。
-func cloneConfig(cfg config.Config) config.Config {
-	cfg.Displays = append([]model.Display(nil), cfg.Displays...)
-	for i := range cfg.Displays {
-		if cfg.Displays[i].Binding != nil {
-			binding := *cfg.Displays[i].Binding
-			cfg.Displays[i].Binding = &binding
-		}
-	}
-	cfg.InputSchemes = append([]model.InputScheme(nil), cfg.InputSchemes...)
-	cfg.Targets = append([]model.Target(nil), cfg.Targets...)
-	for i := range cfg.Targets {
-		cfg.Targets[i].Inputs = append([]model.TargetInput(nil), cfg.Targets[i].Inputs...)
-	}
-	cfg.Groups = append([]model.Group(nil), cfg.Groups...)
-	for i := range cfg.Groups {
-		cfg.Groups[i].DisplayIDs = append([]model.DisplayID(nil), cfg.Groups[i].DisplayIDs...)
-	}
-	cfg.Calibrations = append([]config.CalibrationMetadata(nil), cfg.Calibrations...)
-	for i := range cfg.Calibrations {
-		item := &cfg.Calibrations[i]
-		if item.Observation != nil {
-			obs := *item.Observation
-			if obs.Value != nil {
-				value := *obs.Value
-				obs.Value = &value
-			}
-			item.Observation = &obs
-		}
-		if item.ObservationIssue != nil {
-			item.ObservationIssue = cloneError(item.ObservationIssue)
-		}
-		if item.ConfirmedAt != nil {
-			at := *item.ConfirmedAt
-			item.ConfirmedAt = &at
-		}
-	}
-	return cfg
-}
-
 func cloneRules(rules []Rule) []Rule {
 	rules = append([]Rule(nil), rules...)
 	for i := range rules {

@@ -1252,7 +1252,7 @@ func TestCloneConfigDeepCopiesCalibrations(t *testing.T) {
 		ObservationIssue: model.NewError(model.CodeTransport, "原问题", nil),
 		ConfirmedAt:      &confirmedAt,
 	}}
-	cloned := cloneConfig(cfg)
+	cloned := cfg.Clone()
 	cfg.Calibrations[0].PortName = "DP 2"
 	*cfg.Calibrations[0].Observation.Value = 99
 	cfg.Calibrations[0].ObservationIssue.Message = "已改问题"

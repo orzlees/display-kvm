@@ -200,7 +200,7 @@ func (b *Backend) SetInput(ctx context.Context, device model.Device, scheme mode
 		return model.WriteReceipt{}, model.NewError(model.CodeUnsupportedProtocol, "ddcutil后端未实现该输入协议", nil)
 	}
 	if err := b.validateDevice(ctx, device); err != nil {
-		return model.WriteReceipt{}, withoutRetry(err)
+		return model.WriteReceipt{}, backend.WithoutRetry(err)
 	}
 	bus, err := busFromBackendID(device.BackendID)
 	if err != nil {
@@ -263,7 +263,7 @@ func (b *Backend) SetVCP(ctx context.Context, device model.Device, code uint8, v
 		return model.NewError(model.CodeInvalidRequest, "VCP特性码必须为1至255", nil)
 	}
 	if err := b.validateDevice(ctx, device); err != nil {
-		return withoutRetry(err)
+		return backend.WithoutRetry(err)
 	}
 	bus, err := busFromBackendID(device.BackendID)
 	if err != nil {
@@ -316,22 +316,6 @@ func busFromBackendID(backendID string) (string, error) {
 		return "", model.NewError(model.CodeInvalidRequest, "ddcutil设备总线号超出范围", fmt.Errorf("backend_id=%q: %w", backendID, err))
 	}
 	return strconv.FormatUint(bus, 10), nil
-}
-
-// withoutRetry 克隆 *model.Error 并强制清除 Retryable，保留 Field 与 cause 链，
-// 防止写前 validateDevice 透传只读 Enumerate 的 Retryable=true 标记。
-func withoutRetry(err error) error {
-	if err == nil {
-		return nil
-	}
-	var classified *model.Error
-	if !errors.As(err, &classified) || classified == nil || !classified.Retryable {
-		return err
-	}
-	cloned := model.NewError(classified.Code, classified.Message, classified.Unwrap())
-	cloned.Field = classified.Field
-	cloned.Retryable = false
-	return cloned
 }
 
 func diagCause(err error) string {

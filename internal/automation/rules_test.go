@@ -295,7 +295,7 @@ func TestCloneConfigDeepCopiesCalibrations(t *testing.T) {
 		ObservationIssue: model.NewError(model.CodeUnreachable, "orig issue", nil),
 		ConfirmedAt:      &confirmedAt,
 	}}
-	cloned := cloneConfig(orig)
+	cloned := orig.Clone()
 	*orig.Calibrations[0].Observation.Value = 99
 	orig.Calibrations[0].Observation.ObservedAt = time.Unix(999, 0)
 	orig.Calibrations[0].ObservationIssue.Message = "mutated"

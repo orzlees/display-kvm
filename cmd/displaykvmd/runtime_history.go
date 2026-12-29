@@ -383,9 +383,10 @@ func (m *runtimeManager) persistHistoryRollback(ctx context.Context, commit *man
 		prevLogCfg  logging.Config
 		logSwitched bool
 	)
+	targetLogCfg := targetDoc.Logging.ToLoggingConfig("displaykvmd")
 	if m.logManager != nil && beforeDoc.Logging.Effective() != targetDoc.Logging.Effective() {
 		prevLogCfg = m.logManager.Config()
-		if err := m.logManager.Reconfigure(targetDoc.Logging.ToLoggingConfig("displaykvmd")); err != nil {
+		if err := m.logManager.Reconfigure(targetLogCfg); err != nil {
 			m.rollbackPreSaveSnapshotLocked(ctx, backupID)
 			return persistenceResult{saved: known(false), err: classifyLoggingError("回退切换后台日志目录或参数失败", err)}
 		}
@@ -398,7 +399,7 @@ func (m *runtimeManager) persistHistoryRollback(ctx context.Context, commit *man
 			m.rollbackPreSaveSnapshotLocked(ctx, backupID)
 		}
 		if logSwitched {
-			_ = m.logManager.Reconfigure(prevLogCfg)
+			m.rollbackLogManagerLocked(prevLogCfg, targetLogCfg.EffectiveDir(), string(commit.status.Kind))
 		}
 		return persistenceResult{saved: result.Saved, err: err}
 	}

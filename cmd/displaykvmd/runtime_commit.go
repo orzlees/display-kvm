@@ -65,66 +65,6 @@ func sanitizeAndValidateCalibrations(cfg *config.Config) error {
 	return nil
 }
 
-// cloneConfig 深拷贝运行代配置的所有切片与指针字段，供 PrepareCalibration 在不污染
-// 活动轮次的前提下离线投影并校验候选配置。
-func cloneConfig(cfg config.Config) config.Config {
-	copied := config.Config{Version: cfg.Version}
-	if cfg.Displays != nil {
-		copied.Displays = make([]model.Display, len(cfg.Displays))
-		for i, display := range cfg.Displays {
-			if display.Binding != nil {
-				binding := *display.Binding
-				display.Binding = &binding
-			}
-			copied.Displays[i] = display
-		}
-	}
-	if cfg.InputSchemes != nil {
-		copied.InputSchemes = append([]model.InputScheme(nil), cfg.InputSchemes...)
-	}
-	if cfg.Targets != nil {
-		copied.Targets = make([]model.Target, len(cfg.Targets))
-		for i, target := range cfg.Targets {
-			if target.Inputs != nil {
-				target.Inputs = append([]model.TargetInput(nil), target.Inputs...)
-			}
-			copied.Targets[i] = target
-		}
-	}
-	if cfg.Groups != nil {
-		copied.Groups = make([]model.Group, len(cfg.Groups))
-		for i, group := range cfg.Groups {
-			if group.DisplayIDs != nil {
-				group.DisplayIDs = append([]model.DisplayID(nil), group.DisplayIDs...)
-			}
-			copied.Groups[i] = group
-		}
-	}
-	if cfg.Calibrations != nil {
-		copied.Calibrations = make([]config.CalibrationMetadata, len(cfg.Calibrations))
-		for i, item := range cfg.Calibrations {
-			if item.Observation != nil {
-				obs := *item.Observation
-				if obs.Value != nil {
-					v := *obs.Value
-					obs.Value = &v
-				}
-				item.Observation = &obs
-			}
-			if item.ObservationIssue != nil {
-				issue := *item.ObservationIssue
-				item.ObservationIssue = &issue
-			}
-			if item.ConfirmedAt != nil {
-				at := *item.ConfirmedAt
-				item.ConfirmedAt = &at
-			}
-			copied.Calibrations[i] = item
-		}
-	}
-	return copied
-}
-
 func calibrationSchemeReferenced(targets []model.Target, id model.SchemeID) bool {
 	for _, target := range targets {
 		for _, input := range target.Inputs {
@@ -140,7 +80,7 @@ func calibrationSchemeReferenced(targets []model.Target, id model.SchemeID) bool
 // 的方案追加/回收、目标映射更新与探测 ConfirmedAt 元数据 upsert，随后执行孤儿校准清理与
 // Config.Validate()，确保非法校准在 Prepare 阶段即被拦截而不关闭运行中的旧队列。
 func projectCalibrationConfig(base config.Config, evidence diagnostics.CalibrationEvidence, confirmedAt time.Time) (config.Config, error) {
-	updated := cloneConfig(base)
+	updated := base.Clone()
 	foundScheme := false
 	for _, scheme := range updated.InputSchemes {
 		if scheme.ID == evidence.Scheme.ID {

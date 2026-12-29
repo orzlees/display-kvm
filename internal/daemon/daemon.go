@@ -6,10 +6,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"math/rand/v2"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/events"
@@ -53,6 +51,8 @@ const (
 const (
 	defaultSourceRetryBase = 500 * time.Millisecond
 	defaultSourceRetryMax  = 30 * time.Second
+	invalidEventLogWindow  = time.Minute
+	invalidEventLogBurst   = 3
 )
 
 type AutomationRuntime struct {
@@ -74,6 +74,49 @@ type responseDrain struct {
 	done   chan struct{}
 	err    error
 	closed bool
+}
+
+type invalidEventLogLimiter struct {
+	windowStart  time.Time
+	windowLogged int
+	suppressed   int
+	totalDropped int
+}
+
+func (l *invalidEventLogLimiter) record(now time.Time, event model.Event, err error) {
+	if l.windowStart.IsZero() || now.Sub(l.windowStart) >= invalidEventLogWindow {
+		if l.suppressed > 0 {
+			slog.Error("事件转发防线上一时间窗汇总丢弃非法事件",
+				"suppressed", l.suppressed,
+				"dropped_total", l.totalDropped,
+			)
+		}
+		l.windowStart = now
+		l.windowLogged = 0
+		l.suppressed = 0
+	}
+	l.totalDropped++
+	if l.windowLogged < invalidEventLogBurst {
+		l.windowLogged++
+		slog.Error("事件转发防线拦截并丢弃非法越界事件",
+			"source", event.Source,
+			"kind", event.Kind,
+			"dropped_total", l.totalDropped,
+			"error", ipc.PublicError(err),
+		)
+		return
+	}
+	l.suppressed++
+}
+
+func (l *invalidEventLogLimiter) flush() {
+	if l.suppressed > 0 {
+		slog.Error("事件转发防线退出前汇总丢弃非法事件",
+			"suppressed", l.suppressed,
+			"dropped_total", l.totalDropped,
+		)
+		l.suppressed = 0
+	}
 }
 
 type Daemon struct {
@@ -156,24 +199,14 @@ func (d *Daemon) RunEmbedded(ctx context.Context) error {
 }
 
 func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token string, serveIPC bool) (result error) {
-	d.mu.Lock()
-	if d.started {
-		d.mu.Unlock()
-		return model.NewError(model.CodeInvalidRequest, "同一后台只能Run一次", nil)
+	life, cancel, factories, automationFactories, err := d.beginLifecycle(ctx)
+	if err != nil {
+		return err
 	}
-	d.started = true
-	life, cancel := context.WithCancel(ctx)
-	d.life, d.input, d.consumers = life, make(chan model.Event, 64), len(d.automations)
-	factories := append([]SourceFactory(nil), d.sources...)
-	automationFactories := append([]AutomationFactory(nil), d.automations...)
-	d.caps = make([][]model.EventCapability, len(factories))
-	d.provided = make([]map[model.EventKind]bool, len(factories))
-	d.sourceErrs = make([]error, len(factories))
-	d.mu.Unlock()
 	defer cancel()
 	defer func() {
-		if err := d.queue.Close(); err != nil {
-			result = errors.Join(result, err)
+		if closeErr := d.queue.Close(); closeErr != nil {
+			result = errors.Join(result, closeErr)
 		}
 	}()
 	defer d.stopRuntime(cancel)
@@ -187,6 +220,49 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 		}
 	}
 
+	automations, outputs, signalOutputs, err := d.initAutomations(automationFactories)
+	if err != nil {
+		return err
+	}
+	var workers sync.WaitGroup
+	failures := make(chan error, len(automations)+1)
+	cleanupFailures := make(chan error, len(automations)+len(factories))
+	// 通道始终由后台创建与关闭。退出先取消全部生产者并等待，再关闭输入；转发者
+	// 结束后才关闭每个消费者通道，不会与来源或IPC发送并发关闭同一通道。
+	forwardDone := d.startForwarder(life, outputs)
+	d.startAutomations(life, cancel, automations, &workers, failures, cleanupFailures)
+	initial := d.probeInitialSources(life, factories)
+	d.startSourceSupervisors(life, factories, initial, &workers, cleanupFailures)
+	if d.ready != nil {
+		close(d.ready)
+	}
+	slog.Info("守护进程生命周期已就绪",
+		"serve_ipc", serveIPC,
+		"event_sources", len(factories),
+		"automations", len(automations),
+	)
+	result = d.serveOrWaitLifecycle(life, cancel, listener, token, serveIPC)
+	return d.awaitShutdown(ctx, cancel, &workers, forwardDone, outputs, signalOutputs, failures, cleanupFailures, serveIPC, result)
+}
+
+func (d *Daemon) beginLifecycle(ctx context.Context) (context.Context, context.CancelFunc, []SourceFactory, []AutomationFactory, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.started {
+		return nil, nil, nil, nil, model.NewError(model.CodeInvalidRequest, "同一后台只能Run一次", nil)
+	}
+	d.started = true
+	life, cancel := context.WithCancel(ctx)
+	d.life, d.input, d.consumers = life, make(chan model.Event, 64), len(d.automations)
+	factories := append([]SourceFactory(nil), d.sources...)
+	automationFactories := append([]AutomationFactory(nil), d.automations...)
+	d.caps = make([][]model.EventCapability, len(factories))
+	d.provided = make([]map[model.EventKind]bool, len(factories))
+	d.sourceErrs = make([]error, len(factories))
+	return life, cancel, factories, automationFactories, nil
+}
+
+func (d *Daemon) initAutomations(automationFactories []AutomationFactory) ([]Automation, []chan model.Event, []chan SourceSignal, error) {
 	outputs := make([]chan model.Event, len(automationFactories))
 	signalOutputs := make([]chan SourceSignal, len(automationFactories))
 	automations := make([]Automation, len(automationFactories))
@@ -201,36 +277,38 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 		}
 		automation, err := factory(runtime)
 		if err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 		if automation == nil {
-			return model.NewError(model.CodeInvalidRequest, "自动化工厂返回空实例", nil)
+			return nil, nil, nil, model.NewError(model.CodeInvalidRequest, "自动化工厂返回空实例", nil)
 		}
 		automations[index] = automation
 	}
 	d.mu.Lock()
 	d.signalOutputs = signalOutputs
 	d.mu.Unlock()
-	var workers sync.WaitGroup
-	failures := make(chan error, len(automations)+1)
-	cleanupFailures := make(chan error, len(automations)+len(factories))
-	// 通道始终由后台创建与关闭。退出先取消全部生产者并等待，再关闭输入；转发者
-	// 结束后才关闭每个消费者通道，不会与来源或IPC发送并发关闭同一通道。
+	return automations, outputs, signalOutputs, nil
+}
+
+func (d *Daemon) startForwarder(life context.Context, outputs []chan model.Event) <-chan struct{} {
 	forwardDone := make(chan struct{})
 	go func() {
 		defer close(forwardDone)
+		var limiter invalidEventLogLimiter
+		defer limiter.flush()
 		for {
 			select {
 			case <-life.Done():
 				return
 			case event := <-d.input:
 				if err := event.Validate(); err != nil {
-					// 非法来源事件不能静默进入规则，也不能默默丢弃后继续声称来源健康。
-					slog.Error("事件来源产生非法事件，后台即将停止", "source", event.Source, "kind", event.Kind, "error", ipc.PublicError(err))
-					failures <- model.NewError(model.CodeInvalidRequest, "事件来源产生非法事件，后台已停止", err)
-					cancel()
-					return
+					// superviseSource 与 emit 已前置拦截非法事件；此处作为最后防线仅限频记错并丢弃越界畸形事件，
+					// 绝不写入 failures 或调用 cancel() 误杀整个主进程生命周期。
+					limiter.record(time.Now(), event, err)
+					continue
 				}
+				// outputs 为每个自动化消费者维护 64 槽有界缓冲；若单个慢消费者塞满其通道，
+				// 扇出将在此背压直至消费者取走或 life 取消，避免无界内存增长。
 				for _, output := range outputs {
 					select {
 					case output <- cloneEvent(event):
@@ -241,6 +319,17 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 			}
 		}
 	}()
+	return forwardDone
+}
+
+func (d *Daemon) startAutomations(
+	life context.Context,
+	cancel context.CancelFunc,
+	automations []Automation,
+	workers *sync.WaitGroup,
+	failures chan<- error,
+	cleanupFailures chan<- error,
+) {
 	for _, automation := range automations {
 		workers.Add(1)
 		go func() {
@@ -259,70 +348,38 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 			}
 		}()
 	}
-	type initialSourceState struct {
-		source Source
-		failed bool
-	}
-	initial := make([]initialSourceState, len(factories))
-	for index, factory := range factories {
-		source := factory()
-		if source == nil {
-			d.sourceFailed(index, model.NewError(model.CodeBackendUnavailable, "事件来源工厂返回空实例", nil))
-			initial[index].failed = true
-			continue
-		}
-		probe, finish := context.WithTimeout(life, model.DefaultRequestTimeout)
-		caps, err := source.Capabilities(probe)
-		finish()
-		if err == nil {
-			for _, capability := range caps {
-				if err = capability.Validate(); err != nil {
-					break
-				}
-			}
-		}
-		if err != nil {
-			d.sourceFailed(index, err)
-			initial[index].failed = true
-			continue
-		}
-		d.mu.Lock()
-		d.caps[index] = cloneCapabilities(caps)
-		d.provided[index] = providedFromCaps(caps, nil)
-		d.mu.Unlock()
-		initial[index].source = source
-	}
-	for index, factory := range factories {
-		state := initial[index]
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			d.superviseSource(life, index, factory, state.source, state.failed, cleanupFailures)
-		}()
-	}
-	if d.ready != nil {
-		close(d.ready)
-	}
-	slog.Info("守护进程生命周期已就绪",
-		"serve_ipc", serveIPC,
-		"event_sources", len(factories),
-		"automations", len(automations),
-	)
-	if serveIPC {
-		serverDone := make(chan error, 1)
-		go func() { serverDone <- ipc.Serve(life, listener, token, d.handle) }()
-		select {
-		case result = <-serverDone:
-			cancel()
-		case <-life.Done():
-			cancel()
-			result = <-serverDone
-		}
-	} else {
+}
+
+func (d *Daemon) serveOrWaitLifecycle(life context.Context, cancel context.CancelFunc, listener net.Listener, token string, serveIPC bool) error {
+	if !serveIPC {
 		<-life.Done()
 		cancel()
-		result = life.Err()
+		return life.Err()
 	}
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- ipc.Serve(life, listener, token, d.handle) }()
+	select {
+	case result := <-serverDone:
+		cancel()
+		return result
+	case <-life.Done():
+		cancel()
+		return <-serverDone
+	}
+}
+
+func (d *Daemon) awaitShutdown(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	workers *sync.WaitGroup,
+	forwardDone <-chan struct{},
+	outputs []chan model.Event,
+	signalOutputs []chan SourceSignal,
+	failures <-chan error,
+	cleanupFailures chan error,
+	serveIPC bool,
+	result error,
+) error {
 	// Serve（若启用）已经关闭并等待全部连接处理器；来源及自动化都响应同一个取消 context。
 	// rescan 自身等待临时来源回收，queue.Close 最后等待所有后端工作，不遗留第二写入者。
 	workers.Wait()
@@ -356,209 +413,6 @@ func (d *Daemon) runLifecycle(ctx context.Context, listener net.Listener, token 
 		}
 		return result
 	}
-}
-
-// Drain只排空已受理响应，不取消业务context或关闭连接。准入与响应登记共用mu，
-// 归零通道也在该锁下关闭，避免WaitGroup在等待期间漏接新登记的取消操作。
-// 成功后门禁保持到Run关闭；失败则恢复旧轮次，调用方不能继续保存或另建队列。
-func (d *Daemon) Drain(ctx context.Context) error {
-	d.mu.Lock()
-	if d.life == nil || d.life.Err() != nil || d.draining {
-		d.mu.Unlock()
-		return model.NewError(model.CodeBackendUnavailable, "后台未运行、已停止或正在排空", nil)
-	}
-	batch := &responseDrain{done: make(chan struct{})}
-	d.draining, d.drain = true, batch
-	if d.responses+d.automationInFlight == 0 {
-		batch.closed = true
-		close(batch.done)
-	}
-	d.mu.Unlock()
-	select {
-	case <-batch.done:
-	case <-ctx.Done():
-	}
-	d.mu.Lock()
-	err := errors.Join(batch.err, ctx.Err())
-	d.drain = nil
-	if err != nil {
-		d.draining = false
-		slog.Warn("守护进程排空在途响应失败", "error", ipc.PublicError(err))
-	} else {
-		slog.Debug("守护进程已完成在途响应排空")
-	}
-	d.mu.Unlock()
-	return err
-}
-
-func (d *Daemon) responseComplete(err error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.responses--
-	if d.drain != nil {
-		d.drain.err = errors.Join(d.drain.err, err)
-		if !d.drain.closed && d.responses+d.automationInFlight == 0 {
-			d.drain.closed = true
-			close(d.drain.done)
-		}
-	}
-}
-
-func validateRequestPayload(request model.Request) error {
-	if request.Operation != model.OperationManagement && request.Management != nil {
-		return model.NewError(model.CodeInvalidRequest, "其他操作不能包含管理负载", nil)
-	}
-	switch request.Operation {
-	case model.OperationSwitch:
-		if request.Switch == nil || request.Event != nil {
-			return model.NewError(model.CodeInvalidRequest, "切换负载必须存在且不能包含其他操作负载", nil)
-		}
-		if request.ID != "" && request.Switch.ID != request.ID {
-			return model.NewError(model.CodeInvalidRequest, "切换负载关联ID与请求不一致", nil)
-		}
-		return request.Switch.Validate()
-	case model.OperationEnumerate, model.OperationEventCapabilities, model.OperationManagementCapabilities:
-		if request.Switch != nil || request.Event != nil {
-			return model.NewError(model.CodeInvalidRequest, "只读操作不接受其他负载", nil)
-		}
-	case model.OperationEmitEvent:
-		if request.Event == nil || request.Switch != nil {
-			return model.NewError(model.CodeInvalidRequest, "事件负载必须存在且不能包含其他操作负载", nil)
-		}
-	case model.OperationManagement:
-		if request.Management == nil || request.Switch != nil || request.Event != nil {
-			return model.NewError(model.CodeInvalidRequest, "管理操作需要独占管理负载", nil)
-		}
-		return request.Management.Validate()
-	default:
-		return model.NewError(model.CodeUnsupportedOperation, "不支持的后台操作", nil)
-	}
-	return nil
-}
-
-func (d *Daemon) handle(ctx context.Context, request model.Request) model.Response {
-	response := model.Response{Version: model.ProtocolVersion, ID: request.ID, Operation: request.Operation}
-	d.mu.Lock()
-	tracked := true
-	if d.draining {
-		// 新查询不延长排空；Stop只取消已有试切，必须仍计入屏障，否则可能在其
-		// 响应尚未写出时换代。归零后不再接受Stop，保证关闭窗口不会重新长出写入者。
-		switch {
-		case request.Operation == model.OperationManagementCapabilities || request.Operation == model.OperationEventCapabilities:
-			tracked = false
-		case request.Operation == model.OperationManagement && request.Management != nil && request.Management.Action == model.ManagementCommitStatus:
-			tracked = false
-		case request.Operation == model.OperationManagement && request.Management != nil && request.Management.Action == model.ManagementTrialStop && d.responses > 0:
-		default:
-			d.mu.Unlock()
-			slog.Warn("后台正在排空，拒绝新请求", "request_id", request.ID, "operation", request.Operation)
-			response.Error = model.NewError(model.CodeBackendUnavailable, "后台正在排空已受理结果，未接受新操作", nil)
-			return response
-		}
-	}
-	payloadErr := validateRequestPayload(request)
-	if payloadErr == nil && tracked {
-		d.responses++
-		if !ipc.OnResponseComplete(ctx, d.responseComplete) {
-			// 直接调用处理器没有网络帧；必须在同步返回时清理，不能留下永不触发的计数。
-			defer d.responseComplete(nil)
-		}
-	}
-	d.mu.Unlock()
-	if payloadErr != nil {
-		pubErr := ipc.PublicError(payloadErr)
-		slog.Warn("守护进程拒绝非法请求负载",
-			"request_id", request.ID,
-			"operation", request.Operation,
-			"code", pubErr.Code,
-			"error", pubErr,
-		)
-		return model.Response{Version: model.ProtocolVersion, ID: request.ID, Operation: request.Operation, Error: pubErr}
-	}
-	slog.Debug("守护进程开始处理请求", "request_id", request.ID, "operation", request.Operation)
-	var err error
-	switch request.Operation {
-	case model.OperationSwitch:
-		var result model.SwitchResult
-		result, err = d.queue.Switch(ctx, *request.Switch)
-		if err == nil {
-			response.SwitchResult = &result
-			logSwitchResult(request.ID, request.Switch.TargetID, result)
-		}
-	case model.OperationEnumerate:
-		response.Devices, err = d.queue.Enumerate(ctx)
-	case model.OperationEventCapabilities:
-		response.EventCapabilities = d.Capabilities()
-	case model.OperationManagementCapabilities:
-		d.mu.Lock()
-		available := d.management != nil
-		d.mu.Unlock()
-		if !available {
-			err = model.NewError(model.CodeUnsupportedOperation, "后台未接入管理能力", nil)
-		} else {
-			response.Accepted = true
-		}
-	case model.OperationManagement:
-		d.mu.Lock()
-		handler := d.management
-		d.mu.Unlock()
-		if handler == nil {
-			err = model.NewError(model.CodeUnsupportedOperation, "后台未接入管理能力", nil)
-		} else {
-			var result model.ManagementResponse
-			result, err = handler(ctx, *request.Management)
-			if err == nil {
-				response.Management = &result
-			}
-		}
-	case model.OperationEmitEvent:
-		err = d.emit(ctx, *request.Event)
-		response.Accepted = err == nil
-	default:
-		err = model.NewError(model.CodeUnsupportedOperation, "不支持的后台操作", nil)
-	}
-	if err != nil {
-		// 只有请求级拒绝进入外层 Error；switcher 队列已受理的逐屏失败始终保留在 SwitchResult 中。
-		pubErr := ipc.PublicError(err)
-		slog.Warn("守护进程处理请求返回错误",
-			"request_id", request.ID,
-			"operation", request.Operation,
-			"code", pubErr.Code,
-			"error", pubErr,
-		)
-		return model.Response{Version: model.ProtocolVersion, ID: request.ID, Operation: request.Operation, Error: pubErr}
-	}
-	return response
-}
-
-func logSwitchResult(requestID model.RequestID, targetID model.TargetID, result model.SwitchResult) {
-	var confirmed, sent, failed, unknown int
-	for _, display := range result.Displays {
-		switch display.State {
-		case model.StateConfirmed:
-			confirmed++
-		case model.StateSent:
-			sent++
-		case model.StateFailed:
-			failed++
-		default:
-			unknown++
-		}
-	}
-	attrs := []any{
-		"request_id", requestID,
-		"target_id", targetID,
-		"displays", len(result.Displays),
-		"confirmed", confirmed,
-		"sent", sent,
-		"failed", failed,
-		"unknown", unknown,
-	}
-	if failed > 0 || unknown > 0 {
-		slog.Warn("切屏请求执行完成但存在失败或未知屏幕", attrs...)
-		return
-	}
-	slog.Info("切屏请求执行完成", attrs...)
 }
 
 func (d *Daemon) switchRequest(ctx context.Context, request model.SwitchRequest) (model.SwitchResult, error) {
@@ -596,279 +450,6 @@ func (d *Daemon) stopRuntime(cancel context.CancelFunc) {
 	d.mu.Lock()
 	d.mu.Unlock() //nolint:staticcheck // SA2001: 锁屏障确保取消后无新增 active 登记
 	d.active.Wait()
-}
-
-func (d *Daemon) emit(ctx context.Context, event model.Event) error {
-	d.mu.Lock()
-	life, input, consumers, draining := d.life, d.input, d.consumers, d.draining
-	if life == nil || consumers == 0 || life.Err() != nil || draining {
-		d.mu.Unlock()
-		return model.NewError(model.CodeBackendUnavailable, "后台尚未接入自动化消费者，未接受自定义事件", nil)
-	}
-	// 与 switchRequest/rescan 对称登记 active，确保 stopRuntime 在 close(d.input) 前排空在途 emit。
-	d.active.Add(1)
-	d.mu.Unlock()
-	defer d.active.Done()
-	if event.Kind != model.EventCustom {
-		return model.NewError(model.CodeInvalidRequest, "外部入口只接受自定义事件", nil)
-	}
-	if err := event.Validate(); err != nil {
-		return err
-	}
-	select {
-	case <-life.Done():
-		return life.Err()
-	case <-ctx.Done():
-		return ctx.Err()
-	case input <- cloneEvent(event):
-		return nil
-	}
-}
-
-// sendLatestSignal 在单槽信号通道上抽旧写新，保证不阻塞且不丢失最新状态边沿。
-// 调用方须持有 d.mu 且保证 ch 在 workers.Wait() 之前不会被关闭。
-func sendLatestSignal(ch chan SourceSignal, sig SourceSignal) {
-	if ch == nil {
-		return
-	}
-	for {
-		select {
-		case ch <- sig:
-			return
-		default:
-		}
-		select {
-		case <-ch:
-		default:
-		}
-	}
-}
-
-func (d *Daemon) broadcastSignalLocked(sig SourceSignal) {
-	for _, ch := range d.signalOutputs {
-		sendLatestSignal(ch, sig)
-	}
-}
-
-func (d *Daemon) allSourcesHealthyLocked() bool {
-	for _, err := range d.sourceErrs {
-		if err != nil {
-			return false
-		}
-	}
-	return true
-}
-
-func (d *Daemon) sourceRecovered(index int, caps []model.EventCapability, aborted *atomic.Bool) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if aborted != nil && aborted.Load() {
-		return false
-	}
-	d.caps[index] = cloneCapabilities(caps)
-	d.provided[index] = providedFromCaps(caps, nil)
-	wasErr := d.sourceErrs[index] != nil
-	d.sourceErrs[index] = nil
-	if wasErr && d.allSourcesHealthyLocked() {
-		d.broadcastSignalLocked(SourceRecovered)
-	}
-	return true
-}
-
-func (d *Daemon) nextSourceBackoff(round int) time.Duration {
-	d.mu.Lock()
-	fn := d.sourceBackoff
-	base, max := d.retryBase, d.retryMax
-	d.mu.Unlock()
-	if fn != nil {
-		return fn(round)
-	}
-	if base <= 0 {
-		base = defaultSourceRetryBase
-	}
-	if max <= 0 {
-		max = defaultSourceRetryMax
-	}
-	if max < base {
-		max = base
-	}
-	delay := base
-	for i := 1; i < round && delay < max; i++ {
-		if delay > max/2 {
-			delay = max
-			break
-		}
-		delay *= 2
-	}
-	// ±20% 抖动避免多事件源同步重连产生惊群。
-	jittered := time.Duration(float64(delay) * (0.8 + rand.Float64()*0.4))
-	if jittered <= 0 {
-		return time.Millisecond
-	}
-	return jittered
-}
-
-func (d *Daemon) superviseSource(life context.Context, index int, factory SourceFactory, initialSource Source, initialFailed bool, cleanupFailures chan<- error) {
-	round := 0
-	if initialFailed {
-		round = 1
-	}
-	for {
-		if life.Err() != nil {
-			return
-		}
-		var source Source
-		var caps []model.EventCapability
-		if round == 0 {
-			// 首轮探测已同步成功，直接复用已构造实例以保持轮次计数一致。
-			source = initialSource
-		} else {
-			wait := d.nextSourceBackoff(round)
-			timer := time.NewTimer(wait)
-			select {
-			case <-life.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-			source = factory()
-			if source == nil {
-				d.sourceFailed(index, model.NewError(model.CodeBackendUnavailable, "事件来源工厂返回空实例", nil))
-				round++
-				continue
-			}
-			probe, finish := context.WithTimeout(life, model.DefaultRequestTimeout)
-			var err error
-			caps, err = source.Capabilities(probe)
-			finish()
-			if err == nil {
-				for _, capability := range caps {
-					if err = capability.Validate(); err != nil {
-						break
-					}
-				}
-			}
-			if err != nil {
-				if life.Err() != nil {
-					return
-				}
-				d.sourceFailed(index, err)
-				round++
-				continue
-			}
-		}
-
-		sourceCtx, cancelSource := context.WithCancel(life)
-		srcOut := make(chan model.Event, 64)
-		runDone := make(chan struct{})
-		var runErr error
-		go func() {
-			defer close(runDone)
-			runErr = source.Run(sourceCtx, srcOut)
-		}()
-		var aborted atomic.Bool
-		forwardSrcDone := make(chan struct{})
-		go func() {
-			defer close(forwardSrcDone)
-			for {
-				select {
-				case <-sourceCtx.Done():
-					return
-				case event, ok := <-srcOut:
-					if !ok {
-						return
-					}
-					if err := event.Validate(); err != nil {
-						// 单源畸形事件仅隔离该来源并进退避重连，严禁取消守护进程主 life。
-						slog.Error("事件来源产生非法事件，仅隔离该来源并进入退避重连",
-							"source_index", index,
-							"source", event.Source,
-							"kind", event.Kind,
-							"error", ipc.PublicError(err),
-						)
-						aborted.Store(true)
-						d.sourceFailed(index, model.NewError(model.CodeInvalidRequest, "事件来源产生非法事件，已隔离等待重连", err))
-						cancelSource()
-						// 排空缓冲直至 Run 退出，防止来源在响应取消前阻塞写 srcOut。
-						for {
-							select {
-							case <-runDone:
-								return
-							case <-srcOut:
-							}
-						}
-					}
-					select {
-					case d.input <- cloneEvent(event):
-					case <-sourceCtx.Done():
-						return
-					}
-				}
-			}
-		}()
-
-		var connectedAt time.Time
-		if round >= 1 {
-			// 重连轮次必须先并发起 Run 与 srcOut 转发，再短退避探 Snapshot，防止先调 Snapshot 死锁。
-			probe, finish := context.WithTimeout(sourceCtx, model.DefaultRequestTimeout)
-			_, snapErr := waitSourceSnapshot(probe, source, runDone)
-			finish()
-			if snapErr != nil || aborted.Load() {
-				cancelSource()
-				<-runDone
-				close(srcOut)
-				<-forwardSrcDone
-				if life.Err() != nil {
-					if remaining := nonCancellation(runErr); remaining != nil {
-						d.sourceFailed(index, remaining)
-						cleanupFailures <- remaining
-					}
-					return
-				}
-				if !aborted.Load() {
-					failErr := snapErr
-					if remaining := nonCancellation(runErr); remaining != nil {
-						failErr = errors.Join(failErr, remaining)
-					}
-					if failErr == nil {
-						failErr = model.NewError(model.CodeBackendUnavailable, "事件来源重连探测失败", nil)
-					}
-					d.sourceFailed(index, failErr)
-				}
-				round++
-				continue
-			}
-			if d.sourceRecovered(index, caps, &aborted) {
-				connectedAt = time.Now()
-			}
-		} else {
-			connectedAt = time.Now()
-		}
-
-		<-runDone
-		cancelSource()
-		close(srcOut)
-		<-forwardSrcDone
-
-		if life.Err() != nil {
-			if remaining := nonCancellation(runErr); remaining != nil {
-				d.sourceFailed(index, remaining)
-				cleanupFailures <- remaining
-			}
-			return
-		}
-		if !aborted.Load() {
-			if runErr == nil {
-				runErr = model.NewError(model.CodeBackendUnavailable, "事件来源意外停止", nil)
-			}
-			d.sourceFailed(index, runErr)
-		}
-		if !connectedAt.IsZero() && time.Since(connectedAt) >= defaultSourceRetryMax {
-			round = 1
-		} else {
-			round++
-		}
-	}
 }
 
 func cloneEvent(event model.Event) model.Event {

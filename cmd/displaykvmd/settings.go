@@ -180,6 +180,22 @@ func classifyLoggingError(message string, err error) error {
 	return model.NewError(model.CodeIO, message, err)
 }
 
+// rollbackLogManagerLocked 在日志热切后落盘失败时回滚 logManager 至旧策略；
+// 回滚失败显式输出结构化 slog.Warn，避免内存日志配置与磁盘配置静默漂移。
+func (m *runtimeManager) rollbackLogManagerLocked(prevLogCfg logging.Config, targetDir, action string) {
+	if m.logManager == nil {
+		return
+	}
+	if rollbackErr := m.logManager.Reconfigure(prevLogCfg); rollbackErr != nil {
+		slog.Warn("配置保存失败后回滚后台日志策略失败",
+			"action", action,
+			"target_dir", targetDir,
+			"rollback_dir", prevLogCfg.EffectiveDir(),
+			"error", rollbackErr,
+		)
+	}
+}
+
 // updateLogging 通过守护进程唯一持有的 settings.json 写者协同更新 logging 分区并原地热切换日志参数：
 // 1. 先执行严格字段与路径校验，再调用 logManager.Reconfigure 验证目标目录可写；
 // 2. 随后在 settingsMu 串行保护下按最新 Revision 原子保存 settings.json；
@@ -236,10 +252,16 @@ func (m *runtimeManager) updateLogging(ctx context.Context, raw json.RawMessage)
 			m.rollbackPreSaveSnapshotLocked(ctx, preSnapshotID)
 		}
 		if switched {
-			_ = m.logManager.Reconfigure(prevLogCfg)
+			m.rollbackLogManagerLocked(prevLogCfg, nextLogCfg.EffectiveDir(), "update_logging")
 		}
 		if createdMgr != nil {
-			_ = createdMgr.Close()
+			if closeErr := createdMgr.Close(); closeErr != nil {
+				slog.Warn("日志配置保存失败后关闭新建日志管理器失败",
+					"action", "update_logging",
+					"target_dir", nextLogCfg.EffectiveDir(),
+					"error", closeErr,
+				)
+			}
 		}
 		if err != nil {
 			return model.ManagementLoggingState{}, err

@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/orzlee/displayKvm/internal/client"
 	"github.com/orzlee/displayKvm/internal/logging"
 	"github.com/orzlee/displayKvm/internal/model"
+	"github.com/orzlee/displayKvm/internal/settings"
 )
 
 type lockedLogBuf struct {
@@ -116,4 +119,130 @@ func TestRuntimeHotReloadAndVCPLoggingLevels(t *testing.T) {
 			t.Fatalf("expected runtime log to contain %s, got:\n%s", want, out)
 		}
 	}
+}
+
+func TestLoggingRollbackFailureEmitsStructuredWarning(t *testing.T) {
+	t.Run("update_logging", func(t *testing.T) {
+		m, doc, root := unifiedRuntimeFixture(t)
+		prevDir := filepath.Join(root, "logs-prev")
+		nextDir := filepath.Join(root, "logs-next")
+		doc.Logging = settings.LoggingSettings{
+			Dir:           prevDir,
+			Level:         logging.LevelInfo,
+			MaxSizeMB:     10,
+			AutoClean:     false,
+			RetentionDays: 7,
+		}
+		managementSetDocument(t, m, doc)
+
+		logMgr, err := logging.New(doc.Logging.ToLoggingConfig("displaykvmd"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer logMgr.Close()
+		m.settingsMu.Lock()
+		m.logManager = logMgr
+		m.settingsMu.Unlock()
+
+		// 模拟落盘失败且旧日志目录已变为普通文件，强制触发回滚 Reconfigure 失败。
+		m.saveSettings = func(context.Context, settings.Document, settings.Revision) (settings.SaveResult, error) {
+			if rmErr := os.RemoveAll(prevDir); rmErr != nil {
+				return settings.SaveResult{Saved: known(false)}, rmErr
+			}
+			if writeErr := os.WriteFile(prevDir, []byte("blocker"), 0o600); writeErr != nil {
+				return settings.SaveResult{Saved: known(false)}, writeErr
+			}
+			return settings.SaveResult{Saved: known(false)}, model.NewError(model.CodeIO, "模拟保存失败", nil)
+		}
+
+		buf := installRuntimeLogCapture(t, slog.LevelWarn)
+		raw, err := json.Marshal(model.ManagementLoggingConfig{
+			Dir:           nextDir,
+			Level:         logging.LevelDebug,
+			MaxSizeMB:     10,
+			AutoClean:     false,
+			RetentionDays: 7,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.updateLogging(context.Background(), raw); err == nil {
+			t.Fatal("预期 updateLogging 在保存失败时返回错误")
+		}
+
+		out := buf.String()
+		for _, want := range []string{
+			`"level":"WARN"`,
+			`配置保存失败后回滚后台日志策略失败`,
+			`"action":"update_logging"`,
+			`"target_dir":`,
+			`"rollback_dir":`,
+			`"error":`,
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("updateLogging 回滚失败告警缺少 %s，实际日志:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("history_rollback", func(t *testing.T) {
+		m, doc, root := unifiedRuntimeFixture(t)
+		prevDir := filepath.Join(root, "hist-logs-prev")
+		targetDir := filepath.Join(root, "hist-logs-target")
+		doc.Logging = settings.LoggingSettings{
+			Dir:           prevDir,
+			Level:         logging.LevelInfo,
+			MaxSizeMB:     10,
+			AutoClean:     false,
+			RetentionDays: 7,
+		}
+		managementSetDocument(t, m, doc)
+
+		logMgr, err := logging.New(doc.Logging.ToLoggingConfig("displaykvmd"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer logMgr.Close()
+		m.settingsMu.Lock()
+		m.logManager = logMgr
+		m.settingsMu.Unlock()
+
+		m.saveSettings = func(context.Context, settings.Document, settings.Revision) (settings.SaveResult, error) {
+			if rmErr := os.RemoveAll(prevDir); rmErr != nil {
+				return settings.SaveResult{Saved: known(false)}, rmErr
+			}
+			if writeErr := os.WriteFile(prevDir, []byte("blocker"), 0o600); writeErr != nil {
+				return settings.SaveResult{Saved: known(false)}, writeErr
+			}
+			return settings.SaveResult{Saved: known(false)}, model.NewError(model.CodeIO, "模拟历史回退落盘失败", nil)
+		}
+
+		targetDoc := doc
+		targetDoc.Logging.Dir = targetDir
+		commit := &managedCommit{
+			status: model.CommitStatus{Kind: model.ManagementHistoryUndo},
+			doc:    &targetDoc,
+			isUndo: true,
+		}
+
+		buf := installRuntimeLogCapture(t, slog.LevelWarn)
+		res := m.persistHistoryRollback(context.Background(), commit)
+		if res.err == nil {
+			t.Fatal("预期 persistHistoryRollback 返回保存失败错误")
+		}
+
+		out := buf.String()
+		for _, want := range []string{
+			`"level":"WARN"`,
+			`配置保存失败后回滚后台日志策略失败`,
+			`"action":"history_undo"`,
+			`"target_dir":`,
+			`"rollback_dir":`,
+			`"error":`,
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("persistHistoryRollback 回滚失败告警缺少 %s，实际日志:\n%s", want, out)
+			}
+		}
+	})
 }

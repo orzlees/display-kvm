@@ -821,7 +821,7 @@ func TestRetryableAndReadWriteErrorPrompts(t *testing.T) {
 		orig.Field = "display_id"
 		orig.Retryable = true
 
-		got := withoutRetry(orig)
+		got := backend.WithoutRetry(orig)
 		var classified *model.Error
 		if !errors.As(got, &classified) || classified.Retryable || classified.Field != "display_id" || !errors.Is(got, root) {
 			t.Fatalf("withoutRetry应保留Field/Unwrap并清零Retryable：%+v", classified)

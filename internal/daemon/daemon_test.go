@@ -1,9 +1,12 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -970,5 +973,226 @@ func TestEmitEventConcurrentNonDrainingShutdownNoPanic(t *testing.T) {
 		}
 		close(stop)
 		wg.Wait()
+	}
+}
+
+func TestSuperviseSourceIsolatesRepeatedInvalidEventsWithoutKillingDaemon(t *testing.T) {
+	d, err := New(&fakeQueue{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var backoffCalls atomic.Int32
+	d.sourceBackoff = func(round int) time.Duration {
+		backoffCalls.Add(1)
+		return 5 * time.Millisecond
+	}
+
+	var runs atomic.Int32
+	if err := d.RegisterEventSource(func() Source {
+		return &scriptedSource{
+			name: "bad-source",
+			caps: []model.EventCapability{{Kind: model.EventUSBAdded, Available: true, FilterFields: []string{"source"}}},
+			runFn: func(ctx context.Context, out chan<- model.Event) error {
+				runs.Add(1)
+				// 持续发出缺少 ID/ObservedAt 的非法事件，验证单源隔离退避而不杀主进程。
+				select {
+				case out <- model.Event{Kind: model.EventUSBAdded, Source: "bad-source"}:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			snapshotFn: func(context.Context) (Baseline, error) {
+				return Baseline{ObservedAt: time.Now(), USBKnown: true}, nil
+			},
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	received := make(chan model.Event, 4)
+	if err := d.RegisterAutomation(func(rt AutomationRuntime) (Automation, error) {
+		return automationFunc(func(ctx context.Context) error {
+			for {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case ev, ok := <-rt.Events:
+					if !ok {
+						return nil
+					}
+					received <- ev
+				}
+			}
+		}), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.RunEmbedded(ctx) }()
+	<-d.Ready()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runs.Load() >= 3 && backoffCalls.Load() >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if runs.Load() < 3 || backoffCalls.Load() < 2 {
+		t.Fatalf("单源持续发非法事件应触发多次退避隔离重连，runs=%d backoff=%d", runs.Load(), backoffCalls.Load())
+	}
+
+	// 确认守护进程主 life 仍存活且能正常处理自定义合法事件。
+	select {
+	case runErr := <-done:
+		t.Fatalf("单源非法事件不应杀停主进程，实际提前退出：%v", runErr)
+	default:
+	}
+	validEv := model.Event{
+		ID:         "custom-ok-1",
+		Kind:       model.EventCustom,
+		Source:     "cli",
+		Name:       "still-alive",
+		ObservedAt: time.Now(),
+	}
+	resp := d.Handle(context.Background(), model.Request{
+		Version:   model.ProtocolVersion,
+		ID:        "req-alive",
+		Operation: model.OperationEmitEvent,
+		Event:     &validEv,
+	})
+	if resp.Error != nil || !resp.Accepted {
+		t.Fatalf("单源隔离期间守护进程应持续受理合法事件：resp=%+v", resp)
+	}
+	select {
+	case got := <-received:
+		if got.ID != validEv.ID {
+			t.Fatalf("收到非预期事件：%#v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("守护进程未将后续合法事件转发给自动化")
+	}
+
+	cancel()
+	select {
+	case runErr := <-done:
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("正常取消退出不应夹带单源非法事件致命错误：%v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("守护进程取消后未退出")
+	}
+}
+
+type syncedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestForwarderDropsOutOfBoundsInvalidEventsWithRateLimitAndKeepsDaemonAlive(t *testing.T) {
+	logBuf := &syncedLogBuffer{}
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	d, err := New(&fakeQueue{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	received := make(chan model.Event, 4)
+	if err := d.RegisterAutomation(func(rt AutomationRuntime) (Automation, error) {
+		return automationFunc(func(ctx context.Context) error {
+			for {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case ev, ok := <-rt.Events:
+					if !ok {
+						return nil
+					}
+					received <- ev
+				}
+			}
+		}), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.RunEmbedded(ctx) }()
+	<-d.Ready()
+
+	// 绕过前置校验直接向 d.input 注入 10 条越界畸形事件，验证 forwardDone 防御性丢弃、限频且不杀主进程。
+	const burstCount = 10
+	for i := 0; i < burstCount; i++ {
+		d.input <- model.Event{Kind: model.EventCustom, Source: "injected-bad"}
+	}
+
+	// 随后注入 1 条合法事件，确认转发器继续存活并完整投递。
+	validEv := model.Event{
+		ID:         "valid-after-bad",
+		Kind:       model.EventCustom,
+		Source:     "cli",
+		Name:       "after-malformed",
+		ObservedAt: time.Now(),
+	}
+	resp := d.Handle(context.Background(), model.Request{
+		Version:   model.ProtocolVersion,
+		ID:        "req-after-bad",
+		Operation: model.OperationEmitEvent,
+		Event:     &validEv,
+	})
+	if resp.Error != nil || !resp.Accepted {
+		t.Fatalf("注入越界畸形事件后守护进程应持续存活受理请求：%#v", resp)
+	}
+	select {
+	case got := <-received:
+		if got.ID != validEv.ID {
+			t.Fatalf("转发器投递了非预期事件：%#v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("转发器未投递后续合法事件，疑似因越界事件退出")
+	}
+
+	select {
+	case runErr := <-done:
+		t.Fatalf("越界畸形事件不应导致守护进程退出：%v", runErr)
+	default:
+	}
+
+	cancel()
+	select {
+	case runErr := <-done:
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("取消退出返回非预期错误：%v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("守护进程取消后未退出")
+	}
+
+	logs := logBuf.String()
+	detailedCount := strings.Count(logs, "事件转发防线拦截并丢弃非法越界事件")
+	if detailedCount != invalidEventLogBurst {
+		t.Fatalf("限频日志应仅详细记录前 %d 条，实际=%d\n日志:\n%s", invalidEventLogBurst, detailedCount, logs)
+	}
+	if !strings.Contains(logs, `"suppressed":7`) || !strings.Contains(logs, `"dropped_total":10`) {
+		t.Fatalf("退出前汇总日志应记录 suppressed=7 与 dropped_total=10，实际日志:\n%s", logs)
 	}
 }

@@ -1679,7 +1679,7 @@ func TestManagementCalibrationPruneAndEvidenceValidation(t *testing.T) {
 
 		// 2. 删除目标 "laptop"（即使提交载荷中仍带着旧 Calibrations 孤儿条目），且模拟 sync-error 触发 reload()，
 		// 验证孤儿校准被清理且空 Calibrations 归一为 nil 与 reload() DeepEqual 一致，最终达成 CommitApplied。
-		cfgWithoutLaptop := cloneConfig(actual1.Document.Configuration)
+		cfgWithoutLaptop := actual1.Document.Configuration.Clone()
 		var keptTargets []model.Target
 		for _, target := range cfgWithoutLaptop.Targets {
 			if target.ID != "laptop" {
@@ -1733,7 +1733,7 @@ func TestManagementCalibrationPruneAndEvidenceValidation(t *testing.T) {
 		}
 
 		// 3. 重建同名目标 "laptop"，验证不会复活旧校准记录。
-		cfgRecreated := cloneConfig(actual2.Document.Configuration)
+		cfgRecreated := actual2.Document.Configuration.Clone()
 		cfgRecreated.Targets = append(cfgRecreated.Targets, model.Target{
 			ID:     "laptop",
 			Name:   "Rebuilt-Laptop",

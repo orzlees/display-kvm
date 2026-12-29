@@ -262,7 +262,7 @@ func (s *Service) ConfigSnapshot() (config.Config, uint64, bool) {
 	if !s.connected {
 		return config.Config{}, s.generation, false
 	}
-	return cloneConfig(s.cfg), s.generation, true
+	return s.cfg.Clone(), s.generation, true
 }
 
 // isDeterministicDaemonRejection 判定错误是否属于后台在执行前明确拒绝的结构化协议错误。
@@ -290,68 +290,6 @@ func isDeterministicDaemonRejection(err error) bool {
 	default:
 		return false
 	}
-}
-
-// cloneConfig 显式深拷贝配置切片与全部嵌套指针，避免 ConfigSnapshot 频繁 JSON 往返编解码开销。
-func cloneConfig(cfg config.Config) config.Config {
-	cloned := cfg
-	if cfg.Displays != nil {
-		cloned.Displays = make([]model.Display, len(cfg.Displays))
-		copy(cloned.Displays, cfg.Displays)
-		for i := range cloned.Displays {
-			if cfg.Displays[i].Binding != nil {
-				binding := *cfg.Displays[i].Binding
-				cloned.Displays[i].Binding = &binding
-			}
-		}
-	}
-	if cfg.InputSchemes != nil {
-		cloned.InputSchemes = make([]model.InputScheme, len(cfg.InputSchemes))
-		copy(cloned.InputSchemes, cfg.InputSchemes)
-	}
-	if cfg.Targets != nil {
-		cloned.Targets = make([]model.Target, len(cfg.Targets))
-		copy(cloned.Targets, cfg.Targets)
-		for i := range cloned.Targets {
-			if cfg.Targets[i].Inputs != nil {
-				cloned.Targets[i].Inputs = make([]model.TargetInput, len(cfg.Targets[i].Inputs))
-				copy(cloned.Targets[i].Inputs, cfg.Targets[i].Inputs)
-			}
-		}
-	}
-	if cfg.Groups != nil {
-		cloned.Groups = make([]model.Group, len(cfg.Groups))
-		copy(cloned.Groups, cfg.Groups)
-		for i := range cloned.Groups {
-			if cfg.Groups[i].DisplayIDs != nil {
-				cloned.Groups[i].DisplayIDs = make([]model.DisplayID, len(cfg.Groups[i].DisplayIDs))
-				copy(cloned.Groups[i].DisplayIDs, cfg.Groups[i].DisplayIDs)
-			}
-		}
-	}
-	if cfg.Calibrations != nil {
-		cloned.Calibrations = make([]config.CalibrationMetadata, len(cfg.Calibrations))
-		copy(cloned.Calibrations, cfg.Calibrations)
-		for i := range cloned.Calibrations {
-			if cfg.Calibrations[i].Observation != nil {
-				obs := *cfg.Calibrations[i].Observation
-				if obs.Value != nil {
-					value := *obs.Value
-					obs.Value = &value
-				}
-				cloned.Calibrations[i].Observation = &obs
-			}
-			if cfg.Calibrations[i].ObservationIssue != nil {
-				issue := *cfg.Calibrations[i].ObservationIssue
-				cloned.Calibrations[i].ObservationIssue = &issue
-			}
-			if cfg.Calibrations[i].ConfirmedAt != nil {
-				confirmedAt := *cfg.Calibrations[i].ConfirmedAt
-				cloned.Calibrations[i].ConfirmedAt = &confirmedAt
-			}
-		}
-	}
-	return cloned
 }
 
 // ManagementGeneration 返回当前已记录的后台管理运行代（尚未读取管理快照时为空）。
