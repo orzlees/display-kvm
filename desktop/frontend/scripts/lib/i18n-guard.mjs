@@ -6,7 +6,7 @@ export { lineNumberAt, stripCommentsPreservingLayout };
 
 export const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts']);
 const TEST_FILE_RE = /\.(?:test|spec)\.(?:[cm]?[jt]sx?)$/;
-const GO_DYNAMIC_PREFIXES = ['error.', 'host.dialog.open.'];
+const GO_DYNAMIC_PREFIXES = ['app.', 'error.', 'host.dialog.open.'];
 
 const NON_CALL_T_PREV_TOKENS = new Set([
   '.',

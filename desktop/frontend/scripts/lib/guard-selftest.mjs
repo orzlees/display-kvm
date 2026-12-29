@@ -184,31 +184,47 @@ function writeI18nFixture(tmpBase) {
   const i18nSrc = path.join(tmpBase, 'i18n-src');
   const i18nLocales = path.join(tmpBase, 'i18n-locales');
   const i18nGo = path.join(tmpBase, 'i18n-go');
-  fs.mkdirSync(path.join(i18nSrc, 'pages'), { recursive: true });
+  fs.mkdirSync(path.join(i18nSrc, 'pages', '__tests__'), { recursive: true });
   fs.mkdirSync(i18nLocales, { recursive: true });
   fs.mkdirSync(i18nGo, { recursive: true });
 
   const enCatalog = {
-    'app.ok': 'OK',
-    'app.nested': 'Nested',
-    'app.obj_key': 'Obj',
-    'app.dynamic.a': 'Dyn A',
+    'app.reserved': 'Reserved',
     'error.internal': 'Internal',
     'go.exact': 'Go Exact',
+    'go.test_only': 'Go Test Only',
+    'host.dialog.open.config.title': 'Open config',
+    'ui.dynamic.a': 'Dyn A',
+    'ui.nested': 'Nested',
+    'ui.obj_key': 'Obj',
+    'ui.ok': 'OK',
+    'ui.test_only': 'UI Test Only',
     'dead.unused': 'Unused',
   };
   const zhCatalog = {
-    'app.ok': '确定',
-    'app.nested': '嵌套',
-    'app.obj_key': '对象',
-    'app.dynamic.a': '动态 A',
+    'app.reserved': '预留',
     'error.internal': '内部错误',
     'go.exact': 'Go 精确',
+    'go.test_only': 'Go 测试专用',
+    'host.dialog.open.config.title': '打开配置',
+    'ui.dynamic.a': '动态 A',
+    'ui.nested': '嵌套',
+    'ui.obj_key': '对象',
+    'ui.ok': '确定',
+    'ui.test_only': '前端测试专用',
     'dead.unused': '未引用',
   };
   fs.writeFileSync(path.join(i18nLocales, 'en.json'), JSON.stringify(enCatalog, null, 2));
   fs.writeFileSync(path.join(i18nLocales, 'zh-CN.json'), JSON.stringify(zhCatalog, null, 2));
   fs.writeFileSync(path.join(i18nGo, 'sample.go'), 'package sample\nconst K = "go.exact"\n');
+  fs.writeFileSync(
+    path.join(i18nGo, 'sample_test.go'),
+    'package sample\nconst TestKey = "go.test_only"\n',
+  );
+  fs.writeFileSync(
+    path.join(i18nSrc, 'pages', '__tests__', 'Sample.test.tsx'),
+    "export const tested = ['ui.test_only'];\n",
+  );
   fs.writeFileSync(
     path.join(i18nSrc, 'pages', 'Ok.tsx'),
     [
@@ -216,10 +232,10 @@ function writeI18nFixture(tmpBase) {
       "/* t('block.fake') */",
       'const x = "t(\'string.fake\')";',
       "function kwStr() { return'not_apostrophe'; }",
-      `const tmplFake = \`prefix t('tmpl.fake') $` + `{t('app.nested', 'Nested')}\`;`,
-      "const jsx = <p>Don't break, {t('app.ok', 'OK')}</p>;",
-      "const obj = { labelKey: 'app.obj_key' };",
-      `export const render = (t: any, k: string) => [t('app.ok', 'OK'), t(\`app.dynamic.$` +
+      `const tmplFake = \`prefix t('tmpl.fake') $` + `{t('ui.nested', 'Nested')}\`;`,
+      "const jsx = <p>Don't break, {t('ui.ok', 'OK')}</p>;",
+      "const obj = { labelKey: 'ui.obj_key' };",
+      `export const render = (t: any, k: string) => [t('ui.ok', 'OK'), t(\`ui.dynamic.$` +
         '{k}`)];',
     ].join('\r\n'),
   );
@@ -233,6 +249,7 @@ function testI18nGuardsEndToEnd(tmpBase, entrypointScript) {
 
   const audit = auditUnusedI18nKeys({ srcDir: i18nSrc, localesDir: i18nLocales, goDir: i18nGo });
   assert.deepEqual(audit.unusedKeys, ['dead.unused']);
+  assert.deepEqual(audit.dynamicPrefixes, ['app.', 'error.', 'host.dialog.open.', 'ui.dynamic.']);
 
   const cliOut = execFileSync(
     process.execPath,
@@ -280,9 +297,9 @@ function testI18nGuardsEndToEnd(tmpBase, entrypointScript) {
   fs.rmSync(path.join(i18nSrc, 'pages', 'Missing.tsx'));
   fs.writeFileSync(
     path.join(i18nLocales, 'zh-CN.json'),
-    JSON.stringify({ 'app.ok': '   ', 'app.nested': '嵌套' }, null, 2),
+    JSON.stringify({ 'ui.ok': '   ', 'ui.nested': '嵌套' }, null, 2),
   );
-  assert.throws(() => scanI18nLiteralKeys(i18nSrc, i18nLocales), /"app\.ok".*zh-CN\.json/);
+  assert.throws(() => scanI18nLiteralKeys(i18nSrc, i18nLocales), /"ui\.ok".*zh-CN\.json/);
 }
 
 export function runGuardSelftest({
