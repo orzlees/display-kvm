@@ -100,13 +100,14 @@ type Manager struct {
 	lockTimeout        time.Duration
 	onStateChange      func(State)
 
-	mu       sync.RWMutex
-	cfg      settings.UpdateSettings
-	state    State
-	running  bool
-	cancel   context.CancelFunc
-	doneCh   chan struct{}
-	reloadCh chan struct{}
+	mu             sync.RWMutex
+	cfg            settings.UpdateSettings
+	state          State
+	lastDesktopDir string
+	running        bool
+	cancel         context.CancelFunc
+	doneCh         chan struct{}
+	reloadCh       chan struct{}
 }
 
 // NewManager 构造更新调度器并尝试加载既有状态快照（缺失时以 idle 启动）。
@@ -170,6 +171,59 @@ func (m *Manager) Snapshot() State {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.state.Clone()
+}
+
+// CurrentSettings 返回当前生效的更新策略副本。
+func (m *Manager) CurrentSettings() settings.UpdateSettings {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg
+}
+
+// StateDir 返回管理器绑定的跨进程更新私有状态目录。
+func (m *Manager) StateDir() string { return m.stateDir }
+
+// DetectCurrentTopology 按当前已知桌面安装目录执行一次确定性安装拓扑探测。
+func (m *Manager) DetectCurrentTopology(ctx context.Context) TopologyResult {
+	m.mu.RLock()
+	lastDir := firstNonEmpty(m.lastDesktopDir, m.state.LastDesktopInstallDir)
+	m.mu.RUnlock()
+	return m.detectTopology(ctx, lastDir)
+}
+
+// SyncDesktopInstallDir 记录桌面端上报的最新安装目录（非阻塞）：
+// 若目录非空且发生变化，先更新内存态，再以非阻塞 TryAcquireLock 最佳努力同步至磁盘状态快照。
+func (m *Manager) SyncDesktopInstallDir(dir string) {
+	if dir == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.lastDesktopDir == dir && m.state.LastDesktopInstallDir == dir {
+		m.mu.Unlock()
+		return
+	}
+	m.lastDesktopDir = dir
+	m.state.LastDesktopInstallDir = dir
+	m.mu.Unlock()
+
+	lock, err := TryAcquireLock(m.stateDir)
+	if err != nil {
+		return
+	}
+	defer func() { _ = lock.Release() }()
+	st := NewIdleState()
+	if diskState, readErr := ReadStateSnapshot(StateFilePath(m.stateDir)); readErr == nil {
+		st = diskState
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return
+	}
+	if st.LastDesktopInstallDir == dir {
+		return
+	}
+	st.LastDesktopInstallDir = dir
+	if WriteStateAtomic(m.stateDir, st) == nil {
+		m.setMemoryState(st)
+	}
 }
 
 func (m *Manager) setMemoryState(st State) {
@@ -330,8 +384,13 @@ func (m *Manager) prepareLockedState(ctx context.Context, req TriggerRequest, cf
 		return m.Snapshot(), TopologyResult{}, "", readErr, false
 	}
 	m.setMemoryState(st)
+	m.mu.RLock()
+	knownDesktopDir := m.lastDesktopDir
+	m.mu.RUnlock()
 	if req.DesktopInstallDir != "" {
 		st.LastDesktopInstallDir = req.DesktopInstallDir
+	} else if knownDesktopDir != "" && st.LastDesktopInstallDir == "" {
+		st.LastDesktopInstallDir = knownDesktopDir
 	}
 	topo := m.detectTopology(ctx, st.LastDesktopInstallDir)
 	installDir := firstNonEmpty(m.installDir, topo.InstallDir)

@@ -84,6 +84,9 @@ func (rt *hostRuntime) setupMainWindow() {
 		rt.native.Event.Emit(name, payload)
 	})
 	rt.lifecycle.quitApp = rt.native.Quit
+	if rt.opts.UpdateBridge != nil {
+		rt.opts.UpdateBridge.bindQuit(func() { application.InvokeAsync(rt.lifecycle.quit) })
+	}
 	rt.window.RegisterHook(events.Common.WindowClosing, rt.lifecycle.closeWindow)
 }
 
@@ -219,6 +222,11 @@ func (rt *hostRuntime) onApplicationStarted(*application.ApplicationEvent) {
 }
 
 func (rt *hostRuntime) reconnectDaemonOnStart() {
+	defer func() {
+		if rt.opts.UpdateBridge != nil {
+			rt.opts.UpdateBridge.markInitialDaemonConnectDone()
+		}
+	}()
 	// 首次连接附加有界超时，避免后台 IPC 异常悬挂导致启动探测协程永久阻塞。
 	reconnCtx, cancelReconn := context.WithTimeout(rt.ctx, 5*time.Second)
 	err := rt.service.Reconnect(reconnCtx)

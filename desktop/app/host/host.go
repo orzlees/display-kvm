@@ -26,6 +26,7 @@ const (
 	EventDesktopHotkeys       = "desktop:hotkeys"
 	EventDesktopHotkeysPaused = "desktop:hotkeys:paused"
 	EventDesktopNavigate      = "desktop:navigate"
+	EventDesktopUpdate        = "desktop:update"
 )
 
 // NavigateEventPayload 描述宿主向前端派发的站内路由导航事件负载。
@@ -83,6 +84,7 @@ type RuntimeOptions struct {
 	OnHotkeyAutoResume   func([]HotkeyStatus)
 	OnShutdown           func()
 	DaemonLauncher       *DaemonLauncher
+	UpdateBridge         *UpdateBridge
 	Pages                []Page
 }
 

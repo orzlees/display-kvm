@@ -115,6 +115,7 @@ type settingsResponse struct {
 	Language          string                   `json:"language"`
 	Theme             string                   `json:"theme"`
 	HistoryMaxSteps   int                      `json:"history_max_steps"`
+	Update            settings.UpdateSettings  `json:"update"`
 	ConfigPath        string                   `json:"config_path"`
 	ActiveConfigPath  string                   `json:"active_config_path"`
 	ConfigKnown       bool                     `json:"config_known"`
@@ -264,7 +265,8 @@ func settingsViewMetadataChanged(prev, next settings.Document) bool {
 		prev.Desktop.Theme != next.Desktop.Theme ||
 		!slices.EqualFunc(prev.Desktop.Hotkeys, next.Desktop.Hotkeys, hotkeyBindingEqual) ||
 		prev.Runtime != next.Runtime ||
-		prev.EffectiveHistoryMaxSteps() != next.EffectiveHistoryMaxSteps()
+		prev.EffectiveHistoryMaxSteps() != next.EffectiveHistoryMaxSteps() ||
+		prev.EffectiveUpdateSettings() != next.EffectiveUpdateSettings()
 }
 
 // reloadPersistedDocument 仅在已绑定非空本地路径且无未保存草稿/未知写/待确认覆盖时只读同步磁盘文档；
@@ -450,6 +452,7 @@ func (m *settingsModule) viewLocked() settingsResponse {
 		Language:          lang,
 		Theme:             theme,
 		HistoryMaxSteps:   m.document.EffectiveHistoryMaxSteps(),
+		Update:            m.document.EffectiveUpdateSettings(),
 		ConfigPath:        m.path,
 		ActiveConfigPath:  m.state.ConfigPath,
 		ConfigKnown:       m.state.ConfigKnown,

@@ -133,6 +133,7 @@ func (s *Server) handleSettingsProfileSave(w http.ResponseWriter, r *http.Reques
 		}
 		slog.Info("已创建并保存新配置文件", "path", targetPath, "new_draft", replacingDraft)
 		s.writeJSON(w, http.StatusOK, resp)
+		s.notifyUpdateConfigChanged(r.Context(), resp.Update)
 	case err != nil:
 		slog.Warn("检查目标配置文件状态失败", "path", targetPath, "error", err)
 		s.writeError(w, http.StatusConflict, &apiError{status: http.StatusConflict, code: model.CodeOf(err), message: "无法检查目标配置文件状态", cause: err})
@@ -218,6 +219,7 @@ func (s *Server) handleSettingsProfileOpen(w http.ResponseWriter, r *http.Reques
 	s.syncDesktopLoggingOffline(snapshot.Document.Logging)
 	slog.Info("已打开配置文件", "path", targetPath)
 	s.writeJSON(w, http.StatusOK, resp)
+	s.notifyUpdateConfigChanged(r.Context(), resp.Update)
 }
 
 func (s *Server) handleSettingsProfileConfirmOverwrite(w http.ResponseWriter, r *http.Request) {
@@ -284,6 +286,7 @@ func (s *Server) handleSettingsProfileConfirmOverwrite(w http.ResponseWriter, r 
 	}
 	slog.Info("已确认覆盖配置文件", "path", path)
 	s.writeJSON(w, http.StatusOK, resp)
+	s.notifyUpdateConfigChanged(r.Context(), resp.Update)
 }
 
 func (s *Server) handleSettingsProfileCancelOverwrite(w http.ResponseWriter, r *http.Request) {
@@ -356,6 +359,9 @@ func (s *Server) handleSettingsProfileReload(w http.ResponseWriter, r *http.Requ
 	}
 	slog.Info("已重新加载桌面设置与配置档案", "path", resp.ConfigPath)
 	s.writeJSON(w, http.StatusOK, resp)
+	if docAvail {
+		s.notifyUpdateConfigChanged(r.Context(), resp.Update)
+	}
 }
 
 func (m *settingsModule) writeDocument(ctx context.Context, backend startup.Backend, path string, rev settings.Revision, existingDoc *settings.Document, doc settings.Document) (startup.Outcome, error) {

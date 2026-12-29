@@ -53,9 +53,11 @@ type Options struct {
 	Now             func() time.Time
 	NewLoginStart   func() (*loginstart.Manager, error)
 	NewSettings     func() (*settings.Store, error)
-	UpdateStateDir  func() (string, error)
-	NewUpdateClient func() (update.ReleaseFetcher, error)
-	SettingsPath    func() string
+	UpdateStateDir     func() (string, error)
+	NewUpdateClient    func() (update.ReleaseFetcher, error)
+	NewUpdateStage     func(update.ReleaseFetcher) func(context.Context, update.StageRequest) (update.StageResult, error)
+	UpdatePollInterval time.Duration
+	SettingsPath       func() string
 }
 
 // Envelope版本只描述CLI输出格式，不与后台协议或配置版本混用。五个字段始终输出，
@@ -178,6 +180,8 @@ const usage = `DisplayKVM 命令行
   update status [--file PATH]  查看当前更新配置、状态快照与安装拓扑
   update config [--auto-check BOOL] [--auto-install BOOL] [--include-prerelease BOOL] [--interval-days 1|7|15] [--file PATH]
   update check [--file PATH] [--force]  检查远端更新（只查不装）
+  update install [--file PATH] [--force]
+                               检查、校验并暂存更新（不自动重启）
   help                         显示帮助
 通用参数也可放在具体命令后。切换发送或读回一致均不证明主机画面已出现。
 startup使用当前用户固定设置目录，不接受作为IPC目录参数的--config-dir。
@@ -275,7 +279,7 @@ func Run(ctx context.Context, args []string, opts Options) int {
 	case "diagnose":
 		result = r.diagnose(ctx, remaining[1:])
 	case "version":
-		result = r.version(remaining[1:])
+		result = r.version(ctx, remaining[1:])
 	case "update":
 		command, result = r.updateCmd(ctx, remaining[1:])
 	default:

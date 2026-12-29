@@ -153,6 +153,7 @@ func (s *Server) writeAuthoritativeSSESnapshot(w io.Writer, flusher http.Flusher
 		{name: "desktop:language", payload: s.catalog()},
 		{name: "desktop:theme", payload: map[string]string{"theme": theme}},
 		{name: "desktop:hotkeys", payload: s.currentHotkeyStatuses()},
+		{name: "desktop:update", payload: s.updateSnapshotForSSE()},
 		{name: "settings:history", payload: map[string]any{"action": "resync"}},
 	}
 	for _, ev := range events {

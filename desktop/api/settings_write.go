@@ -13,18 +13,20 @@ import (
 )
 
 type settingsPutRequest struct {
-	Revision        *uint64 `json:"revision,omitempty"`
-	Language        *string `json:"language,omitempty"`
-	Theme           *string `json:"theme,omitempty"`
-	HistoryMaxSteps *int    `json:"history_max_steps,omitempty"`
-	ServiceEnabled  *bool   `json:"service_enabled,omitempty"`
-	DesktopEnabled  *bool   `json:"desktop_enabled,omitempty"`
+	Revision        *uint64                              `json:"revision,omitempty"`
+	Language        *string                              `json:"language,omitempty"`
+	Theme           *string                              `json:"theme,omitempty"`
+	HistoryMaxSteps *int                                 `json:"history_max_steps,omitempty"`
+	Update          *model.ManagementUpdateSettingsPatch `json:"update,omitempty"`
+	ServiceEnabled  *bool                                `json:"service_enabled,omitempty"`
+	DesktopEnabled  *bool                                `json:"desktop_enabled,omitempty"`
 }
 
 type settingsPatchDiff struct {
 	candidate           settings.Document
 	prefChanged         bool
 	historyStepsChanged bool
+	updateChanged       bool
 	docChanged          bool
 }
 
@@ -48,15 +50,21 @@ func validateSettingsPutRequest(req settingsPutRequest) error {
 			return err
 		}
 	}
+	if req.Update != nil {
+		if err := req.Update.Validate(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 // diffSettingsPatchLocked 在持 m.mu 期间计算普通设置补丁差异：
-// 仅修改 Desktop.Language / Desktop.Theme / HistoryMaxSteps，绝不触碰 Document.Runtime 或 Desktop.Hotkeys。
+// 仅修改 Desktop.Language / Desktop.Theme / HistoryMaxSteps / Update，绝不触碰 Document.Runtime 或 Desktop.Hotkeys。
 func (m *settingsModule) diffSettingsPatchLocked(req settingsPutRequest) settingsPatchDiff {
 	candidate := m.document
 	prefChanged := false
 	historyStepsChanged := false
+	updateChanged := false
 	if req.Language != nil && candidate.Desktop.Language != *req.Language {
 		candidate.Desktop.Language = *req.Language
 		prefChanged = true
@@ -69,11 +77,20 @@ func (m *settingsModule) diffSettingsPatchLocked(req settingsPutRequest) setting
 		candidate.SetHistoryMaxSteps(*req.HistoryMaxSteps)
 		historyStepsChanged = true
 	}
+	if req.Update != nil {
+		nextUpd := candidate.EffectiveUpdateSettings()
+		applyDesktopUpdatePatch(&nextUpd, *req.Update)
+		if !updateSettingsPtrEqual(candidate.Update, &nextUpd) {
+			candidate.SetUpdateSettings(nextUpd)
+			updateChanged = true
+		}
+	}
 	return settingsPatchDiff{
 		candidate:           candidate,
 		prefChanged:         prefChanged,
 		historyStepsChanged: historyStepsChanged,
-		docChanged:          prefChanged || historyStepsChanged,
+		updateChanged:       updateChanged,
+		docChanged:          prefChanged || historyStepsChanged || updateChanged,
 	}
 }
 
@@ -119,7 +136,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hasDocPatch := req.Language != nil || req.Theme != nil || req.HistoryMaxSteps != nil
+	hasDocPatch := req.Language != nil || req.Theme != nil || req.HistoryMaxSteps != nil || req.Update != nil
 	useDaemonRPC := false
 	if snap.fileUnknown == "" && hasDocPatch && snap.needPersist() {
 		var rpcErr error
@@ -180,7 +197,7 @@ func (s *Server) persistSettingsDocument(
 		if wroteResp || handled {
 			return outcome, diff.docChanged, wroteResp
 		}
-	} else if snap.backend == nil && diff.historyStepsChanged && !diff.prefChanged && s.daemonConnected() {
+	} else if snap.backend == nil && diff.historyStepsChanged && !diff.prefChanged && !diff.updateChanged && s.daemonConnected() {
 		// 保留无本地 startup.Backend 的纯 RPC 场景在线修改 history_max_steps 兼容路径。
 		if _, err := s.service.HistorySetConfig(r.Context(), *req.HistoryMaxSteps); err != nil {
 			s.writeError(w, 0, err)
@@ -224,6 +241,10 @@ func (s *Server) persistSettingsOnline(
 		v := *req.HistoryMaxSteps
 		patch.HistoryMaxSteps = &v
 	}
+	if diff.updateChanged && req.Update != nil {
+		v := *req.Update
+		patch.Update = &v
+	}
 	_, localGen, mgmtGen := m.daemonConnKey()
 	res, err := s.service.UpdateSettings(r.Context(), patch)
 	if err == nil {
@@ -243,6 +264,11 @@ func (s *Server) persistSettingsOnline(
 			if patch.HistoryMaxSteps != nil {
 				m.document.SetHistoryMaxSteps(*patch.HistoryMaxSteps)
 			}
+			if patch.Update != nil {
+				nextUpd := m.document.EffectiveUpdateSettings()
+				applyDesktopUpdatePatch(&nextUpd, *patch.Update)
+				m.document.SetUpdateSettings(nextUpd)
+			}
 		}
 		m.mu.Unlock()
 		return &outcome, true, false
@@ -251,7 +277,7 @@ func (s *Server) persistSettingsOnline(
 		s.writeError(w, 0, err)
 		return nil, false, true
 	}
-	if !diff.historyStepsChanged || diff.prefChanged {
+	if !diff.historyStepsChanged || diff.prefChanged || diff.updateChanged {
 		return nil, false, false
 	}
 	if _, hErr := s.service.HistorySetConfig(r.Context(), *req.HistoryMaxSteps); hErr != nil {
@@ -305,7 +331,7 @@ func (s *Server) persistSettingsOffline(
 		}
 	}
 
-	res, err := m.saveDocumentWithHistory(r.Context(), snap.backend, snap.path, snap.document, diff.candidate, snap.documentRevision, "desktop", diff.prefChanged)
+	res, err := m.saveDocumentWithHistory(r.Context(), snap.backend, snap.path, snap.document, diff.candidate, snap.documentRevision, "desktop", diff.prefChanged || diff.updateChanged)
 	outcome := startup.Outcome{Attempted: true}
 	m.mu.Lock()
 	if res.Saved == nil || (*res.Saved && res.Snapshot == nil) {
@@ -505,6 +531,9 @@ func (s *Server) finishSettingsPreferencesOnly(
 	if broadcastTheme != "" {
 		s.Broadcast("desktop:theme", map[string]string{"theme": broadcastTheme})
 	}
+	if req.Update != nil {
+		s.notifyUpdateConfigChanged(context.Background(), resp.Update)
+	}
 	s.Broadcast("settings:history", map[string]any{
 		"action":   "save",
 		"revision": resp.Revision,
@@ -583,6 +612,9 @@ func (s *Server) finishSettingsWithBackendSave(
 	s.writeJSON(w, status, resp)
 	if broadcastTheme != "" {
 		s.Broadcast("desktop:theme", map[string]string{"theme": broadcastTheme})
+	}
+	if req.Update != nil && (!failed || (docChanged && fileOutcome != nil && fileOutcome.Succeeded)) {
+		s.notifyUpdateConfigChanged(r.Context(), resp.Update)
 	}
 	if !failed || (docChanged && fileOutcome != nil && fileOutcome.Succeeded) {
 		s.Broadcast("settings:history", map[string]any{

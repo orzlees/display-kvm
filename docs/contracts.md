@@ -265,7 +265,8 @@ type EventSource interface {
 | 通用 VCP 与端口直测 | `vcp_get`、`vcp_set`、`input_test` |
 | 滚动日志与清理 | `logging_get`、`logging_set`、`logging_clean` |
 | 配置改动历史与回退 | `history_list`、`history_undo`、`history_restore`、`history_set_config` |
-| 协同设置与优雅停机 | `settings_set`、`shutdown` |
+| 协同设置与优雅停机 | `settings_set`（含可选 `update` 补丁：`auto_check`/`auto_install`/`include_prerelease`/`check_interval_days`）、`shutdown` |
+| 自动更新管理 | `update_get`（只读免代际、排空/提交期间放行并返回 `busy_for_restart`/`busy_reason`）、`update_trigger`（异步非阻塞 `check_only`/`stage_install`，排空期拒绝） |
 
 一个消息不能混合不同操作负载；请求级错误不携带成功负载。未知操作可用原操作名关联错误响应。`Request.Validate() error`和`Response.Validate() error`检查消息形状，`DecodeRequest(data []byte) (Request, error)`与`DecodeResponse(data []byte) (Response, error)`先限大小，再严格解码和校验。它们接受已拆帧正文，不读取网络、不校验令牌真实性；解码失败返回零值和错误。服务器在版本/结构识别及认证后才允许产生业务动作，客户端必须另行核对响应ID与操作。不能获得可信关联ID的非法帧可以关闭连接；有有效关联的已认证请求应返回明确版本、操作或参数错误，不生成孤立逐屏结果。
 

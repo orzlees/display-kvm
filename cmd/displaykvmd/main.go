@@ -118,7 +118,9 @@ func parseOptions(args []string, load func(string) (loginstart.ServiceProfile, e
 
 func run(ctx context.Context, opts options) (result error) {
 	// 早于日志、配置与 IPC 独占锁执行冷启动暂存更新无锁快检与接力提交。
-	update.MaybeCommitOnColdStart(update.RoleDaemon, os.Args[1:], update.ColdStartOptions{})
+	update.MaybeCommitOnColdStart(update.RoleDaemon, os.Args[1:], update.ColdStartOptions{
+		IsDaemonBusyFunc: isDaemonBusyForColdStart,
+	})
 
 	// 启动早期即以默认临时目录 + warn 兜底初始化 displaykvmd.log，
 	// 保证在读取 settings.json 之前、读取失败或被桌面 DaemonLauncher 脱离拉起（无 stdout/stderr）时
@@ -207,6 +209,11 @@ func run(ctx context.Context, opts options) (result error) {
 	manager.settingsMu.Lock()
 	manager.logManager = logManager
 	manager.settingsMu.Unlock()
+	if updMgr, updErr := initDaemonUpdateManager(document.EffectiveUpdateSettings()); updErr == nil {
+		manager.startUpdateManager(ctx, updMgr)
+	} else {
+		slog.Warn("初始化后台更新调度器失败，自动检查将不可用", "error", ipc.PublicError(updErr))
+	}
 	activeManager = manager
 	err = manager.run(ctx, cfg, rules)
 	// 仅纯取消表示正常停止；若取消与清理错误一起返回，仍继续向外报告真实失败。

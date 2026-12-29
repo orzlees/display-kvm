@@ -361,6 +361,12 @@ func (m *runtimeManager) updateSettings(ctx context.Context, raw json.RawMessage
 		return model.ManagementSettingsUpdateResult{}, err
 	}
 
+	var reloadUpdateCfg *settings.UpdateSettings
+	defer func() {
+		if reloadUpdateCfg != nil {
+			m.reloadUpdateManager(*reloadUpdateCfg)
+		}
+	}()
 	m.settingsMu.Lock()
 	defer m.settingsMu.Unlock()
 	if m.saveSettings == nil {
@@ -404,6 +410,14 @@ func (m *runtimeManager) updateSettings(ctx context.Context, raw json.RawMessage
 	if req.UdevadmPath != nil {
 		candidateDoc.Runtime.UdevadmPath = *req.UdevadmPath
 	}
+	if req.Update != nil {
+		u := candidateDoc.EffectiveUpdateSettings()
+		applyUpdateSettingsPatch(&u, *req.Update)
+		if err := settings.ValidateUpdateSettings(u); err != nil {
+			return model.ManagementSettingsUpdateResult{}, err
+		}
+		candidateDoc.SetUpdateSettings(u)
+	}
 	if err := candidateDoc.Validate(); err != nil {
 		return model.ManagementSettingsUpdateResult{}, err
 	}
@@ -432,10 +446,12 @@ func (m *runtimeManager) updateSettings(ctx context.Context, raw json.RawMessage
 		}
 	}
 
+	updateChanged := !updateSettingsPtrEqual(beforeDoc.Update, candidateDoc.Update)
 	contentChanged := candidateDoc.Desktop.Language != beforeDoc.Desktop.Language ||
 		candidateDoc.Desktop.Theme != beforeDoc.Desktop.Theme ||
 		!slices.EqualFunc(candidateDoc.Desktop.Hotkeys, beforeDoc.Desktop.Hotkeys, hotkeyBindingEqual) ||
-		runtimeChanged
+		runtimeChanged ||
+		updateChanged
 	maxStepsChanged := candidateDoc.EffectiveHistoryMaxSteps() != beforeDoc.EffectiveHistoryMaxSteps()
 	if !contentChanged && !maxStepsChanged {
 		return model.ManagementSettingsUpdateResult{
@@ -470,8 +486,34 @@ func (m *runtimeManager) updateSettings(ctx context.Context, raw json.RawMessage
 			slog.Warn("协同更新设置后按新保留步数裁剪历史快照失败", "max_steps", nextMaxSteps, "error", pruneErr)
 		}
 	}
+	effUpdate := candidateDoc.EffectiveUpdateSettings()
+	if updateChanged {
+		reloadUpdateCfg = &effUpdate
+	}
 	return model.ManagementSettingsUpdateResult{
 		SettingsPath:    m.settingsSnapshot.Path,
 		HistoryMaxSteps: nextMaxSteps,
 	}, nil
+}
+
+func applyUpdateSettingsPatch(dst *settings.UpdateSettings, patch model.ManagementUpdateSettingsPatch) {
+	if patch.AutoCheck != nil {
+		dst.AutoCheck = *patch.AutoCheck
+	}
+	if patch.AutoInstall != nil {
+		dst.AutoInstall = *patch.AutoInstall
+	}
+	if patch.IncludePrerelease != nil {
+		dst.IncludePrerelease = *patch.IncludePrerelease
+	}
+	if patch.CheckIntervalDays != nil {
+		dst.CheckIntervalDays = *patch.CheckIntervalDays
+	}
+}
+
+func updateSettingsPtrEqual(a, b *settings.UpdateSettings) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }

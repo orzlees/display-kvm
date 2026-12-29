@@ -104,6 +104,7 @@ type Options struct {
 	HistoryStore    *settings.HistoryStore
 	Assets          fs.FS
 	BeforeCommitApp CommitHookFunc
+	Update          *UpdateOptions
 }
 
 // ErrorResponse 是所有 /api/v1/* 错误响应的唯一 JSON 外壳，保持错误码、字段和诊断证据一致。
@@ -160,6 +161,7 @@ type Server struct {
 	schedules   *schedulesModule
 	diagnostics *diagnosticsModule
 	settingsMod *settingsModule
+	updateMod   *updateModule
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -232,6 +234,7 @@ func NewServer(opts Options) (*Server, error) {
 		sseHeartbeatInterval: defaultSSEHeartbeatInterval,
 	}
 	s.settingsMod = newSettingsModule(s, opts.Settings, opts.Dialogs)
+	s.updateMod = newUpdateModule(s, opts.Update)
 	s.registerRoutes()
 	if s.service != nil {
 		go s.watchChanges()
@@ -245,6 +248,9 @@ func (s *Server) Token() string { return s.token }
 // Close 停止后台变更监听并关闭所有活跃 SSE 连接。
 func (s *Server) Close() {
 	s.cancel()
+	if s.updateMod != nil {
+		s.updateMod.Close()
+	}
 	s.sseMu.Lock()
 	defer s.sseMu.Unlock()
 	if s.closed {
@@ -282,6 +288,8 @@ func (s *Server) registerRoutes() {
 	s.registerLoggingRoutes()
 	// 配置改动历史列表、保存步数配置、一键撤销与按快照 ID 原子回退
 	s.registerHistoryRoutes()
+	// 自动更新状态、策略配置、手动检查/暂存与协调重启
+	s.registerUpdateRoutes()
 }
 
 // ServeHTTP 统一执行同源校验、写操作 CSRF 令牌门禁、/api/v1/* 分发与 SPA 回退。

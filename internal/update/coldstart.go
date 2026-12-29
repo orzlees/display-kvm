@@ -35,6 +35,64 @@ type ColdStartOptions struct {
 	Now              func() time.Time
 }
 
+// StartRelayOptions 配置校验并脱离启动暂存接力助手的参数（桌面协调重启与冷启动共用）。
+type StartRelayOptions struct {
+	Role      string
+	StateDir  string
+	RawArgs   []string
+	GOOS      string
+	StartFunc func(exe string, args []string) error
+}
+
+// VerifyStagedRelay 复验暂存目录 staged-ready.json 摘要、接力助手白名单相对路径、普通文件属性及实际 SHA-256。
+func VerifyStagedRelay(meta StagedReadyMeta, expectedMetaSHA256 string) error {
+	if expectedMetaSHA256 != "" && !verifyStageDirMetaMatches(meta.StagedDir, expectedMetaSHA256) {
+		return errors.New("暂存目录 staged-ready.json 摘要与状态目录不一致")
+	}
+	if !isAllowedRelayRelPath(meta.RelayRelPath) || !isLowerHex(meta.RelaySHA256, 64) {
+		return errors.New("接力助手相对路径或预期摘要无效")
+	}
+	relaySrc := filepath.Join(meta.StagedDir, filepath.FromSlash(meta.RelayRelPath))
+	if !fileExistsRegular(relaySrc) {
+		return errors.New("暂存接力助手缺失或为符号链接")
+	}
+	gotSHA, _, err := hashFileSHA256(relaySrc)
+	if err != nil || gotSHA != meta.RelaySHA256 {
+		return errors.New("暂存接力助手 SHA-256 校验失败")
+	}
+	return nil
+}
+
+// StartVerifiedRelay 复验暂存目录 staged-ready.json 摘要与固定相对路径接力助手 SHA-256，
+// 在 Windows 复制至同卷父目录 .displaykvm-relay-*.exe，全平台以 os.TempDir() 为工作目录脱离拉起接力助手。
+func StartVerifiedRelay(meta StagedReadyMeta, expectedMetaSHA256 string, opts StartRelayOptions) error {
+	if err := VerifyStagedRelay(meta, expectedMetaSHA256); err != nil {
+		return err
+	}
+	goos := firstNonEmpty(opts.GOOS, runtime.GOOS)
+	relayExe, cleanupCopy, err := prepareVerifiedRelayExecutable(meta, goos)
+	if err != nil {
+		return err
+	}
+	relayArgs := buildRelayCLIArgs(opts.Role, opts.StateDir, meta.InstallDir, os.Getpid(), currentProcessStartTime(), opts.RawArgs)
+	startFn := opts.StartFunc
+	if startFn == nil {
+		startFn = startDetachedRelay
+	}
+	if err := startFn(relayExe, relayArgs); err != nil {
+		if cleanupCopy != "" {
+			_ = os.Remove(cleanupCopy)
+		}
+		return err
+	}
+	return nil
+}
+
+// SameInstallDir 按目标平台路径语义判断两个安装目录是否指向同一位置。
+func SameInstallDir(goos, a, b string) bool {
+	return topoSameDir(firstNonEmpty(goos, runtime.GOOS), a, b)
+}
+
 // MaybeCommitOnColdStart 在进程冷启动最早期（早于 Wails/单实例锁/配置加载/IPC 建链）
 // 执行 <0.5ms 无锁快检；若发现校验完好的新版本暂存更新，则校验固定相对路径接力助手 SHA-256 并脱离拉起，
 // 成功后立即退出原进程（不提前在父进程抢/释 update.lock，杜绝双退风险）。
@@ -85,19 +143,13 @@ func MaybeCommitOnColdStart(role string, rawArgs []string, opts ColdStartOptions
 		return false
 	}
 
-	relayExe, cleanupCopy, err := prepareVerifiedRelayExecutable(*meta, goos)
-	if err != nil {
-		return false
-	}
-	relayArgs := buildRelayCLIArgs(role, stateDir, meta.InstallDir, os.Getpid(), currentProcessStartTime(), rawArgs)
-	startFn := opts.StartRelayFunc
-	if startFn == nil {
-		startFn = startDetachedRelay
-	}
-	if err := startFn(relayExe, relayArgs); err != nil {
-		if cleanupCopy != "" {
-			_ = os.Remove(cleanupCopy)
-		}
+	if err := StartVerifiedRelay(*meta, digest, StartRelayOptions{
+		Role:      role,
+		StateDir:  stateDir,
+		RawArgs:   rawArgs,
+		GOOS:      goos,
+		StartFunc: opts.StartRelayFunc,
+	}); err != nil {
 		return false
 	}
 	exitFn := opts.ExitFunc
@@ -166,20 +218,10 @@ func verifyStageDirMetaMatches(stageDir, expectedDigest string) bool {
 	return hex.EncodeToString(sum[:]) == expectedDigest
 }
 
-// prepareVerifiedRelayExecutable 严格校验暂存目录内固定相对路径接力助手 SHA-256；
+// prepareVerifiedRelayExecutable 在通过 VerifyStagedRelay 后定位接力助手路径；
 // Windows 上将其复制至同卷父目录 .displaykvm-relay-<runid>.exe 执行（Carbon R4-[P2-1]），绝不锁住 <stagedDir>。
 func prepareVerifiedRelayExecutable(meta StagedReadyMeta, goos string) (string, string, error) {
-	if !isAllowedRelayRelPath(meta.RelayRelPath) || !isLowerHex(meta.RelaySHA256, 64) {
-		return "", "", errors.New("接力助手相对路径或预期摘要无效")
-	}
 	relaySrc := filepath.Join(meta.StagedDir, filepath.FromSlash(meta.RelayRelPath))
-	if !fileExistsRegular(relaySrc) {
-		return "", "", errors.New("暂存接力助手缺失或为符号链接")
-	}
-	gotSHA, _, err := hashFileSHA256(relaySrc)
-	if err != nil || gotSHA != meta.RelaySHA256 {
-		return "", "", errors.New("暂存接力助手 SHA-256 校验失败")
-	}
 	if goos != "windows" {
 		return relaySrc, "", nil
 	}

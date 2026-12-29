@@ -15,6 +15,8 @@ type restoredDesktopBroadcast struct {
 	theme          string
 	hotkeyStatuses []HotkeyStatus
 	hasHotkeys     bool
+	hasUpdate      bool
+	updateCfg      settings.UpdateSettings
 }
 
 func (s *Server) beginHistoryRollback() bool {
@@ -489,6 +491,10 @@ func (s *Server) applyRestoredDesktopState(doc settings.Document, syncLogging bo
 			allOK = false
 		}
 	}
+	effUpdate := doc.EffectiveUpdateSettings()
+	s.syncOfflineUpdateConfig(effUpdate)
+	broadcast.hasUpdate = true
+	broadcast.updateCfg = effUpdate
 	return allOK, broadcast
 }
 
@@ -498,5 +504,8 @@ func (s *Server) broadcastRestoredDesktopState(b restoredDesktopBroadcast) {
 	}
 	if b.hasHotkeys {
 		s.Broadcast("desktop:hotkeys", b.hotkeyStatuses)
+	}
+	if b.hasUpdate {
+		s.notifyUpdateConfigChanged(context.Background(), b.updateCfg)
 	}
 }

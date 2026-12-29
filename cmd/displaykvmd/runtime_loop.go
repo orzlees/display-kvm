@@ -30,6 +30,7 @@ func (m *runtimeManager) run(ctx context.Context, cfg config.Config, rules []aut
 		serverErr = ipc.Serve(serverCtx, listener, token, m.dispatch)
 	}()
 	defer func() {
+		m.stopUpdateManager()
 		cancelServer()
 		_ = listener.Close()
 		<-serverExited
@@ -123,6 +124,7 @@ func (m *runtimeManager) stopRoundAndWait(round *runtimeRound) error {
 }
 
 func (m *runtimeManager) shutdownServerAndRound(round *runtimeRound, cancelServer context.CancelFunc, listener net.Listener, serverExited <-chan struct{}, ignoreCanceled bool) error {
+	m.stopUpdateManager()
 	cancelServer()
 	_ = listener.Close()
 	err := m.stopRoundAndWait(round)
@@ -173,6 +175,7 @@ func (m *runtimeManager) applyCommit(ctx context.Context, round *runtimeRound, r
 	// 再于 m.mu 锁内释放提交载荷、失效旧代草稿并关闭 reloadDone 屏障。
 	if shouldFinalizeHistory {
 		m.finalizeHistoryRollback(ctx, commit)
+		m.reloadUpdateManagerFromSettings()
 	}
 	m.releaseReloadBarrier(commit, reloadDone, true)
 

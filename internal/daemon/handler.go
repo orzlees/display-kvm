@@ -97,7 +97,8 @@ func (d *Daemon) admitRequestLocked(request model.Request) (tracked bool, reject
 	switch {
 	case request.Operation == model.OperationManagementCapabilities || request.Operation == model.OperationEventCapabilities:
 		return false, false
-	case request.Operation == model.OperationManagement && request.Management != nil && request.Management.Action == model.ManagementCommitStatus:
+	case request.Operation == model.OperationManagement && request.Management != nil &&
+		(request.Management.Action == model.ManagementCommitStatus || request.Management.Action == model.ManagementUpdateGet):
 		return false, false
 	case request.Operation == model.OperationManagement && request.Management != nil && request.Management.Action == model.ManagementTrialStop && d.responses > 0:
 		return true, false

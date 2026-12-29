@@ -107,6 +107,9 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 	if request.Action == model.ManagementCommitStatus {
 		return m.handleCommitStatusLocked(request, response)
 	}
+	if request.Action == model.ManagementUpdateGet {
+		return m.handleUpdateGetLocked(round, request, response)
+	}
 	if request.Action == model.ManagementActionShutdown {
 		return m.handleShutdownLocked(round, request, response)
 	}
@@ -123,6 +126,7 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 		request.Action != model.ManagementHistoryRestore &&
 		request.Action != model.ManagementHistorySetConfig &&
 		request.Action != model.ManagementSettingsSet &&
+		request.Action != model.ManagementUpdateTrigger &&
 		request.ExpectedGeneration != round.generation {
 		m.mu.Unlock()
 		return response, managementError("expected_generation", "草稿运行代已过期，请重新读取后编辑")
@@ -180,6 +184,8 @@ func (m *runtimeManager) management(ctx context.Context, round *runtimeRound, re
 		}
 		response.Data, err = json.Marshal(res)
 		return response, err
+	case model.ManagementUpdateTrigger:
+		return m.handleUpdateTrigger(round, request, response)
 	default:
 		return response, model.NewError(model.CodeUnsupportedOperation, "不支持的管理动作", nil)
 	}

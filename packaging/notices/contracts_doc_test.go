@@ -290,6 +290,8 @@ func validateContractsDoc(doc string) []string {
 			model.ManagementHistoryRestore,
 			model.ManagementHistorySetConfig,
 			model.ManagementSettingsSet,
+			model.ManagementUpdateGet,
+			model.ManagementUpdateTrigger,
 			model.ManagementActionShutdown,
 		}
 		for _, action := range allActions {

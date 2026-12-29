@@ -226,10 +226,11 @@ type ManagementSettingsUpdateRequest struct {
 	Theme           *string                    `json:"theme,omitempty"`
 	Hotkeys         *[]ManagementHotkeyBinding `json:"hotkeys,omitempty"`
 	HistoryMaxSteps *int                       `json:"history_max_steps,omitempty"`
-	ToolPath        *string                    `json:"tool_path,omitempty"`
-	BusctlPath      *string                    `json:"busctl_path,omitempty"`
-	UdevadmPath     *string                    `json:"udevadm_path,omitempty"`
-	Source          string                     `json:"source,omitempty"`
+	ToolPath        *string                        `json:"tool_path,omitempty"`
+	BusctlPath      *string                        `json:"busctl_path,omitempty"`
+	UdevadmPath     *string                        `json:"udevadm_path,omitempty"`
+	Update          *ManagementUpdateSettingsPatch `json:"update,omitempty"`
+	Source          string                         `json:"source,omitempty"`
 }
 
 func (r ManagementSettingsUpdateRequest) Validate() error {
@@ -239,7 +240,8 @@ func (r ManagementSettingsUpdateRequest) Validate() error {
 		r.HistoryMaxSteps == nil &&
 		r.ToolPath == nil &&
 		r.BusctlPath == nil &&
-		r.UdevadmPath == nil {
+		r.UdevadmPath == nil &&
+		r.Update == nil {
 		return invalid("", "至少需要指定一项待更新的设置字段")
 	}
 	if r.Language != nil {
@@ -300,6 +302,11 @@ func (r ManagementSettingsUpdateRequest) Validate() error {
 		p := *item.value
 		if strings.TrimSpace(p) != p || strings.ContainsAny(p, "\x00\r\n") || !filepath.IsAbs(p) {
 			return invalid(item.field, "非空运行工具位置必须是有效绝对路径")
+		}
+	}
+	if r.Update != nil {
+		if err := r.Update.Validate(); err != nil {
+			return err
 		}
 	}
 	if strings.ContainsAny(r.Source, "\x00\r\n") {
@@ -654,7 +661,7 @@ func (r ManagementRequest) Validate() error {
 	case ManagementSnapshotAction, ManagementCommitStatus, ManagementActionShutdown,
 		ManagementLoggingGet, ManagementLoggingSet, ManagementLoggingClean,
 		ManagementHistoryList, ManagementHistoryUndo, ManagementHistoryRestore, ManagementHistorySetConfig,
-		ManagementSettingsSet:
+		ManagementSettingsSet, ManagementUpdateGet, ManagementUpdateTrigger:
 	case ManagementDiagnose, ManagementCalibrationBegin, ManagementTrialBegin,
 		ManagementTrialStep, ManagementTrialStop, ManagementPrepareConfig,
 		ManagementPrepareRules, ManagementPrepareCalibration, ManagementApplyCommit,
@@ -678,6 +685,10 @@ func (r ManagementRequest) Validate() error {
 		ManagementActionShutdown, ManagementLoggingGet, ManagementHistoryList, ManagementHistoryUndo:
 		if hasManagementData(r.Data) {
 			return invalid("data", "该管理操作不接受负载数据")
+		}
+	case ManagementUpdateGet, ManagementUpdateTrigger:
+		if err := validateUpdateManagementRequest(r); err != nil {
+			return err
 		}
 	}
 	// Confirmed仅允许显式确认动作：trial_step/prepare_calibration必填，

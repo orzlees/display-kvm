@@ -21,6 +21,7 @@ import (
 	"github.com/orzlee/displayKvm/internal/scheduler"
 	"github.com/orzlee/displayKvm/internal/settings"
 	"github.com/orzlee/displayKvm/internal/switcher"
+	"github.com/orzlee/displayKvm/internal/update"
 )
 
 const managementLifetime = 15 * time.Minute
@@ -88,8 +89,17 @@ type runtimeManager struct {
 	settingsWriter   *settings.Writer
 	settingsSnapshot settings.Snapshot
 	saveSettings     func(context.Context, settings.Document, settings.Revision) (settings.SaveResult, error)
-	historyStore     *settings.HistoryStore
-	logManager       *logging.Manager
+	historyStore          *settings.HistoryStore
+	logManager            *logging.Manager
+	updateMu              sync.Mutex
+	updateManager         *update.Manager
+	updateCancel          context.CancelFunc
+	updateTriggerCh       chan update.TriggerRequest
+	updateTopology        update.Topology
+	updateStarted         bool
+	updateTriggerInFlight bool
+	updateTriggerMode     update.TriggerMode
+	updateWorkerWG        sync.WaitGroup
 }
 
 func newRuntimeManager(opts options, instance *ipc.Instance, selected backend.Backend, schedules []scheduler.Schedule) *runtimeManager {

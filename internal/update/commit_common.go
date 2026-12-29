@@ -170,10 +170,6 @@ func verifyStagedSingleFile(stageDir, relPath, wantSHA string) error {
 }
 
 func verifyStagedLibAgainstSums(payloadDir string, topo Topology) error {
-	libDir := filepath.Join(payloadDir, "lib")
-	if _, err := os.Stat(libDir); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
 	sumsName := "SHA256SUMS"
 	if topo == TopologyLinuxMerged {
 		sumsName = "SHA256SUMS.core"
@@ -187,6 +183,16 @@ func verifyStagedLibAgainstSums(payloadDir string, topo Topology) error {
 		if strings.HasPrefix(rel, "lib/") {
 			expectedLibCount++
 		}
+	}
+	libDir := filepath.Join(payloadDir, "lib")
+	if _, err := os.Stat(libDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if expectedLibCount == 0 {
+				return nil
+			}
+			return fmt.Errorf("暂存 lib/ 目录缺失: want=%d", expectedLibCount)
+		}
+		return err
 	}
 	matchedLibCount := 0
 	buf := make([]byte, streamCopyBufSize)

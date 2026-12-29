@@ -409,3 +409,28 @@ func TestCleanupPostUpdateBackups(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyStagedLibAgainstSums_MissingLibDirBehavior(t *testing.T) {
+	t.Run("rejects_missing_lib_dir_when_sums_expect_lib_entries", func(t *testing.T) {
+		payload := t.TempDir()
+		sumContent := strings.Repeat("a", 64) + "  lib/libfoo.so\n" + strings.Repeat("b", 64) + "  displaykvmd\n"
+		if err := os.WriteFile(filepath.Join(payload, "SHA256SUMS.core"), []byte(sumContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := verifyStagedLibAgainstSums(payload, TopologyLinuxMerged)
+		if err == nil || !strings.Contains(err.Error(), "lib/") {
+			t.Fatalf("预期 lib/ 整目录缺失报错，实际: %v", err)
+		}
+	})
+
+	t.Run("allows_missing_lib_dir_when_sums_have_zero_lib_entries", func(t *testing.T) {
+		payload := t.TempDir()
+		sumContent := strings.Repeat("b", 64) + "  displaykvmd\n"
+		if err := os.WriteFile(filepath.Join(payload, "SHA256SUMS"), []byte(sumContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyStagedLibAgainstSums(payload, TopologyCoreOnly); err != nil {
+			t.Fatalf("SHA256SUMS 无 lib/ 条目时应允许缺失 lib/，实际: %v", err)
+		}
+	})
+}

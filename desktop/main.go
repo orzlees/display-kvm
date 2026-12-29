@@ -26,6 +26,7 @@ import (
 // desktop:language 由 host.languageTarget 直接推送，desktop:theme 由 host.ThemeManager
 // 推送带 effective/systemDark 的完整状态，此处跳过重复转发以避免 Wails 同事件双发。
 type hostBridgeAdapter struct {
+	*host.UpdateBridge
 	theme    *host.ThemeManager
 	events   *host.EventBridge
 	launcher *host.DaemonLauncher
@@ -260,7 +261,9 @@ func runMain() error {
 	if handled, code := update.RunRelayFromArgs(os.Args[1:], update.RelayRuntimeOptions{}); handled {
 		os.Exit(code)
 	}
-	update.MaybeCommitOnColdStart(update.RoleDesktop, os.Args[1:], update.ColdStartOptions{})
+	update.MaybeCommitOnColdStart(update.RoleDesktop, os.Args[1:], update.ColdStartOptions{
+		IsDaemonBusyFunc: app.IsDaemonBusyForColdStart,
+	})
 
 	// 启动最早期即以默认临时目录 + warn 兜底初始化 desktop.log，
 	// 读取 settings.json 成功后立即热切换至配置参数；日志异常绝不阻断桌面端启动。
@@ -327,6 +330,7 @@ func runMain() error {
 	bridge.SetLanguage(language)
 	settingsBackend := startup.NewBackend(manager, files, appPath)
 	daemonLauncher := host.NewDaemonLauncher(manager)
+	updateBridge := host.NewUpdateBridge(cancelApp)
 
 	var (
 		serverMu  sync.RWMutex
@@ -348,16 +352,18 @@ func runMain() error {
 		InitialHotkeys: prefs.Hotkeys,
 		Events:         events,
 		DaemonLauncher: daemonLauncher,
+		UpdateBridge:   updateBridge,
 		RootHandler: func(service *app.Service) http.Handler {
 			srv, srvErr := api.NewServer(api.Options{
 				Service:  service,
 				Settings: settingsBackend,
 				Dialogs:  bridge,
 				Host: hostBridgeAdapter{
-					theme:    theme,
-					events:   events,
-					launcher: daemonLauncher,
-					service:  service,
+					UpdateBridge: updateBridge,
+					theme:        theme,
+					events:       events,
+					launcher:     daemonLauncher,
+					service:      service,
 				},
 				Hotkeys: hotkeyBridgeAdapter{manager: hotkeys},
 				Logging: logManager,
