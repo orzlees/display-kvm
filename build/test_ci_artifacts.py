@@ -503,6 +503,95 @@ class CollectReleaseTests(_TmpMixin, unittest.TestCase):
         self.assertIn("os.UserConfigDir()/DisplayKVM", notes)
         self.assertEqual(len(list(out.glob("*.zip"))) + len(list(out.glob("*.tar.gz"))), 11)
         self.assertEqual(len(list(out.glob("*.sha256"))), 11)
+        manifest = json.loads((out / "release-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(manifest["repo"], ci_artifacts.DEFAULT_RELEASE_REPO)
+        self.assertEqual(manifest["version"], "1.2.3")
+        self.assertEqual(len(manifest["assets"]), 11)
+        self.assertEqual([a["name"] for a in manifest["assets"]], sorted(a["name"] for a in manifest["assets"]))
+        self.assertFalse((out / "release-manifest.json.sig").exists())
+
+    def test_collect_release_signs_and_self_verifies_with_real_notices_and_enforces_require_signature(self):
+        tmp = self._tmp_root()
+        cands = tmp / "candidates"
+        cands.mkdir()
+        self._populate_candidates(cands, version="v1.2.3")
+
+        # 1) --require-signature 且未设置私钥时阻断
+        args_req = type("A", (), {
+            "version": "v1.2.3",
+            "expected_toolchain": TOOLCHAIN,
+            "repo": "orzlees/display-kvm",
+            "commit": VALID_COMMIT,
+            "min_updater_version": "0.0.0",
+            "key_id": "prod-2026-01",
+            "notices_bin": None,
+            "require_signature": True,
+            "artifacts": str(cands),
+            "output": str(tmp / "rel_req_fail"),
+        })()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ci_artifacts.SIGNING_PRIVATE_KEY_ENV, None)
+            with self.assertRaisesRegex(RuntimeError, "require-signature"):
+                ci_artifacts.collect_release(args_req)
+
+        # 2) 设置 32B seed hex 私钥后使用真实 notices 编译产物签发并自动 verify-manifest 自验
+        notices_bin = tmp / ("notices.exe" if os.name == "nt" else "notices")
+        built = subprocess.run(
+            ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", str(notices_bin), "./packaging/notices"],
+            cwd=str(REPO_ROOT),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(built.returncode, 0, built.stderr)
+
+        out_signed = tmp / "rel_signed"
+        args_sign = type("A", (), {
+            "version": "v1.2.3",
+            "expected_toolchain": TOOLCHAIN,
+            "repo": "orzlees/display-kvm",
+            "commit": VALID_COMMIT,
+            "min_updater_version": "v1.0.0",
+            "key_id": "prod-2026-01",
+            "notices_bin": str(notices_bin),
+            "require_signature": True,
+            "artifacts": str(cands),
+            "output": str(out_signed),
+        })()
+        seed_hex = "0123456789abcdef" * 4
+        with mock.patch.dict(os.environ, {ci_artifacts.SIGNING_PRIVATE_KEY_ENV: seed_hex}, clear=False):
+            ci_artifacts.collect_release(args_sign)
+        sig_doc = json.loads((out_signed / "release-manifest.json.sig").read_text(encoding="utf-8"))
+        self.assertEqual(sig_doc["schema_version"], 1)
+        self.assertEqual(sig_doc["key_id"], "prod-2026-01")
+        self.assertEqual(sig_doc["algorithm"], "ed25519")
+        self.assertTrue(len(sig_doc["signature"]) > 0)
+
+    def test_sign_and_verify_cleans_up_sig_when_verify_fails(self):
+        tmp = self._tmp_root()
+        manifest_path = tmp / "release-manifest.json"
+        manifest_path.write_text('{"schema_version":1}\n', encoding="utf-8")
+        sig_path = tmp / "release-manifest.json.sig"
+        fake_notices = tmp / "fake_notices.py"
+        fake_notices.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "if sys.argv[1] == 'sign-manifest':\n"
+            "    out = pathlib.Path(sys.argv[sys.argv.index('--sig-out') + 1])\n"
+            "    out.write_text('{\"bad\":true}\\n', encoding='utf-8')\n"
+            "    print('pubkey_hex=' + 'a' * 64)\n"
+            "    sys.exit(0)\n"
+            "sys.stderr.write('simulated verify failure\\n')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_notices, 0o755)
+        with self.assertRaisesRegex(RuntimeError, "verify-manifest 自验失败"):
+            ci_artifacts.release_manifest.sign_and_verify_release_manifest(
+                REPO_ROOT, manifest_path, sig_path, "prod-2026-01", str(fake_notices)
+            )
+        self.assertFalse(sig_path.exists(), "verify-manifest 失败后不得残留不可信 .sig 文件")
 
     def test_collect_release_rejects_empty_binaries_array(self):
         tmp = self._tmp_root()
@@ -678,23 +767,70 @@ sys.exit(2)
 
 
 class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
-    def _prepare_release_dir(self, tmp, *, version="v1.2.3"):
+    def _prepare_release_dir(
+        self,
+        tmp,
+        *,
+        version="v1.2.3",
+        repo="orzlees/display-kvm",
+        commit=VALID_COMMIT,
+        with_sig=False,
+    ):
         rel_dir = tmp / "ci-release"
         rel_dir.mkdir()
         names = _expected_release_names(version=version)
         assets = {}
-        for name in names:
+        manifest_assets = []
+        for name in sorted(names):
             arc = rel_dir / name
             sidecar = _build_release_archive(arc, [{"file": "displaykvm", "go_version": TOOLCHAIN}])
             assets[arc.name] = arc.stat().st_size
             assets[sidecar.name] = sidecar.stat().st_size
+            manifest_assets.append({
+                "name": arc.name,
+                "size": arc.stat().st_size,
+                "sha256": ci_artifacts.sha256_file(arc),
+            })
+        manifest_doc = {
+            "schema_version": 1,
+            "repo": repo,
+            "version": version,
+            "commit": commit,
+            "published_at": "2026-02-01T10:00:00Z",
+            "min_updater_version": "0.0.0",
+            "assets": manifest_assets,
+        }
+        manifest_path = rel_dir / "release-manifest.json"
+        manifest_path.write_text(json.dumps(manifest_doc, indent=2) + "\n", encoding="utf-8")
+        assets[manifest_path.name] = manifest_path.stat().st_size
+        if with_sig:
+            sig_doc = {
+                "schema_version": 1,
+                "key_id": "prod-2026-01",
+                "algorithm": "ed25519",
+                "signature": "A" * 86 + "==",
+            }
+            sig_path = rel_dir / "release-manifest.json.sig"
+            sig_path.write_text(json.dumps(sig_doc, indent=2) + "\n", encoding="utf-8")
+            assets[sig_path.name] = sig_path.stat().st_size
         (rel_dir / "RELEASE-NOTES.txt").write_text("notes\n", encoding="utf-8")
         return rel_dir, assets
 
-    def _run_publish(self, tmp, state, *, tag="v1.2.3", version=None, commit=VALID_COMMIT, release_dir=None):
+    def _run_publish(
+        self,
+        tmp,
+        state,
+        *,
+        tag="v1.2.3",
+        version=None,
+        repo="orzlees/display-kvm",
+        commit=VALID_COMMIT,
+        release_dir=None,
+        require_signature=False,
+    ):
         eff_version = tag if version is None else version
         if release_dir is None:
-            release_dir, _ = self._prepare_release_dir(tmp, version=eff_version)
+            release_dir, _ = self._prepare_release_dir(tmp, version=eff_version, repo=repo, commit=commit)
         state_path = tmp / "gh_state.json"
         log_path = tmp / "gh_calls.json"
         gh_path = tmp / "fake_gh.py"
@@ -703,8 +839,10 @@ class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
         args = type("A", (), {
             "tag": tag,
             "version": eff_version,
+            "repo": repo,
             "commit": commit,
             "release_dir": str(release_dir),
+            "require_signature": require_signature,
             "gh": str(gh_path),
             "prerelease_script": None,
         })()
@@ -735,7 +873,84 @@ class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
         self.assertFalse(final_state["release"]["isDraft"])
         self.assertTrue(final_state["release"]["isPrerelease"])
         self.assertEqual(final_state["release"]["targetCommitish"], VALID_COMMIT)
-        self.assertEqual(len(final_state["release"]["assets"]), 22)
+        self.assertEqual(len(final_state["release"]["assets"]), 23)
+
+    def test_publish_with_signature_uploads_24_assets_and_enforces_require_signature(self):
+        tmp_ok = self._tmp_root()
+        rel_dir, local_sizes = self._prepare_release_dir(tmp_ok, with_sig=True)
+        self.assertEqual(len(local_sizes), 24)
+        err, calls, final_state = self._run_publish(
+            tmp_ok, {"release": None}, release_dir=rel_dir, require_signature=True
+        )
+        self.assertIsNone(err)
+        self.assertEqual([c[1] for c in calls], ["view", "create", "view", "edit"])
+        self.assertEqual(len(final_state["release"]["assets"]), 24)
+
+        tmp_missing_sig = self._tmp_root()
+        rel_no_sig, _ = self._prepare_release_dir(tmp_missing_sig, with_sig=False)
+        err2, calls2, _ = self._run_publish(
+            tmp_missing_sig, {"release": None}, release_dir=rel_no_sig, require_signature=True
+        )
+        self.assertIsInstance(err2, ValueError)
+        self.assertIn("release-manifest.json.sig", str(err2))
+        self.assertEqual(calls2, [])
+
+    def test_publish_rejects_unknown_file_and_manifest_tamper_or_commit_mismatch(self):
+        # 1) 未知文件拒收（目录白名单）
+        tmp1 = self._tmp_root()
+        rel1, _ = self._prepare_release_dir(tmp1)
+        (rel1 / "unexpected.txt").write_text("oops\n", encoding="utf-8")
+        err1, calls1, _ = self._run_publish(tmp1, {"release": None}, release_dir=rel1)
+        self.assertIsInstance(err1, ValueError)
+        self.assertIn("未知文件", str(err1))
+        self.assertEqual(calls1, [])
+
+        # 2) manifest commit 与发布目标 commit 不一致拦截
+        tmp2 = self._tmp_root()
+        rel2, _ = self._prepare_release_dir(tmp2, commit=OTHER_COMMIT)
+        err2, calls2, _ = self._run_publish(tmp2, {"release": None}, commit=VALID_COMMIT, release_dir=rel2)
+        self.assertIsInstance(err2, ValueError)
+        self.assertIn("commit", str(err2))
+        self.assertEqual(calls2, [])
+
+        # 3) manifest 资产摘要被篡改拦截
+        tmp3 = self._tmp_root()
+        rel3, _ = self._prepare_release_dir(tmp3)
+        m_path = rel3 / "release-manifest.json"
+        m_doc = json.loads(m_path.read_text(encoding="utf-8"))
+        m_doc["assets"][0]["sha256"] = "0" * 64
+        m_path.write_text(json.dumps(m_doc, indent=2) + "\n", encoding="utf-8")
+        err3, calls3, _ = self._run_publish(tmp3, {"release": None}, release_dir=rel3)
+        self.assertIsInstance(err3, ValueError)
+        self.assertIn("资产元数据", str(err3))
+        self.assertEqual(calls3, [])
+
+    def test_publish_rejects_manifest_and_sig_schema_drift_before_gh(self):
+        cases = [
+            ("manifest_schema_bool_true", False, lambda m, _: m.__setitem__("schema_version", True), "schema_version"),
+            ("sig_schema_bool_true", True, lambda _, s: s.__setitem__("schema_version", True), "schema_version"),
+            ("sig_invalid_base64", True, lambda _, s: s.__setitem__("signature", "not-valid-base64!!!"), "Base64"),
+            ("sig_non_64b_base64", True, lambda _, s: s.__setitem__("signature", "AAAA"), "64 字节"),
+            ("manifest_missing_published_at", False, lambda m, _: m.pop("published_at"), "字段与契约不符"),
+            ("manifest_extra_unknown_key", False, lambda m, _: m.__setitem__("evil_extra", 1), "字段与契约不符"),
+            ("sig_extra_unknown_key", True, lambda _, s: s.__setitem__("evil_extra", 1), "字段与契约不符"),
+        ]
+        for case_name, with_sig, mutator, expected_msg in cases:
+            with self.subTest(case=case_name):
+                tmp = self._tmp_root()
+                rel_dir, _ = self._prepare_release_dir(tmp, with_sig=with_sig)
+                m_path = rel_dir / "release-manifest.json"
+                s_path = rel_dir / "release-manifest.json.sig"
+                m_doc = json.loads(m_path.read_text(encoding="utf-8"))
+                s_doc = json.loads(s_path.read_text(encoding="utf-8")) if with_sig else None
+                mutator(m_doc, s_doc)
+                m_path.write_text(json.dumps(m_doc, indent=2) + "\n", encoding="utf-8")
+                if with_sig:
+                    s_path.write_text(json.dumps(s_doc, indent=2) + "\n", encoding="utf-8")
+                err, calls, _ = self._run_publish(tmp, {"release": None}, release_dir=rel_dir, require_signature=with_sig)
+                self.assertIsInstance(err, ValueError)
+                self.assertIn(expected_msg, str(err))
+                self.assertEqual(calls, [])
 
     def test_fake_gh_catches_missing_target_flag(self):
         """确保假 gh 桩在漏传 --target 时返回 targetCommitish='main' 并被校验拦截。"""
@@ -1860,6 +2075,36 @@ class CommonSHGuardTests(_TmpMixin, unittest.TestCase):
                 self.assertEqual(g.returncode, 0, g.stderr)
                 self.assertEqual(g.stdout.strip(), ver)
             self.assertEqual(plist_src.read_text(encoding="utf-8"), plist_before, "源码 Info.plist 严禁被修改")
+
+    @unittest.skipIf(os.name == "nt", "POSIX buildinfo_ldflags 守卫仅在 Unix 运行")
+    def test_buildinfo_ldflags_and_four_build_scripts_contract(self):
+        env = os.environ.copy()
+        env["DISPLAYKVM_BUILD_COMMIT"] = VALID_COMMIT
+        env["DISPLAYKVM_BUILD_DATE"] = "2026-02-01T12:00:00Z"
+        res = self._run_sh(f'buildinfo_ldflags "{REPO_ROOT}" "v26.02.01" "-H=windowsgui"', env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        flags = res.stdout.strip()
+        self.assertTrue(flags.startswith("-H=windowsgui "), flags)
+        self.assertIn("-X github.com/orzlee/displayKvm/internal/buildinfo.Version=v26.02.01", flags)
+        self.assertIn(f"-X github.com/orzlee/displayKvm/internal/buildinfo.Commit={VALID_COMMIT}", flags)
+        self.assertIn("-X github.com/orzlee/displayKvm/internal/buildinfo.BuildDate=2026-02-01T12:00:00Z", flags)
+        self.assertNotIn("-s", flags.split())
+        self.assertNotIn("-w", flags.split())
+
+        for rel in (
+            "build/build-core.sh",
+            "build/build-windows.sh",
+            "build/build-linux-desktop.sh",
+            "desktop/build-macos.sh",
+        ):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("buildinfo_ldflags", text, f"{rel} 必须注入 buildinfo ldflags")
+            for line in text.splitlines():
+                stripped = line.lstrip()
+                if stripped.startswith("#"):
+                    continue
+                if "ldflags" in stripped:
+                    self.assertNotRegex(stripped, r"""[\s'"=]-[sw](?:[\s'"]|$)""", f"{rel} ldflags 严禁包含 -s/-w: {stripped}")
 
 
 if __name__ == "__main__":

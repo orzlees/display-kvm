@@ -183,6 +183,12 @@ func run() error {
 		return errors.New("缺少record-core、record-desktop、record-windows、record-linux-desktop、core、desktop、windows或linux-desktop模式")
 	}
 	mode := os.Args[1]
+	switch mode {
+	case "sign-manifest":
+		return runSignManifest(os.Args[2:])
+	case "verify-manifest":
+		return runVerifyManifest(os.Args[2:])
+	}
 	flags := flag.NewFlagSet("notices", flag.ContinueOnError)
 	repoFlag := flags.String("repo", "", "项目根")
 	runFlag := flags.String("run", "", "本次独占目录")

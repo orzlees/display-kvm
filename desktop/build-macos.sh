@@ -249,16 +249,23 @@ printf '%s\n' "{
 }" > "$app_bundle/Contents/Resources/bundled-tools.json"
 
 # 前端静态产物已由前置步骤生成于 desktop/uiassets/dist，这里通过 -tags production 离线内嵌，不调用 npm。
-# readonly 使模块声明缺失时立即失败，不能在验证阶段修补工程输入。
+# readonly 使模块声明缺失时立即失败，不能在验证阶段修补工程输入；保留 debug/buildinfo（禁加 -s -w）。
+macos_build_ver=$version
+if [ "$version_set" != 1 ]; then
+  macos_build_ver='0.0.0-dev'
+fi
+macos_ldflags=$(buildinfo_ldflags "$repo_root" "$macos_build_ver")
 go -C "$desktop_root" build -mod=readonly -tags production \
-  -trimpath -buildvcs=false \
+  -trimpath -buildvcs=false -ldflags="$macos_ldflags" \
   -o "$app_bundle/Contents/MacOS/displaykvm" .
 
 # 两个辅助程序来自根模块的真实入口；后台保持CGO=1以保留macOS原生事件。
 # 共用本机离线缓存及13.0部署约束，不借用旧核心构建目录或伪装GUI副本。
 go -C "$repo_root" build -mod=readonly -trimpath -buildvcs=false \
+  -ldflags="$macos_ldflags" \
   -o "$app_bundle/Contents/MacOS/displaykvmd" ./cmd/displaykvmd
 go -C "$repo_root" build -mod=readonly -trimpath -buildvcs=false \
+  -ldflags="$macos_ldflags" \
   -o "$app_bundle/Contents/MacOS/displaykvm-cli" ./cmd/displaykvm
 
 # 签名前归一化权限，消除脚本 umask 077 导致的组/其他用户不可读或不可执行问题。

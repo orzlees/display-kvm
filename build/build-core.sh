@@ -54,6 +54,7 @@ setup_build_gocache "$run/cache/build"
 host_os=$(go env GOHOSTOS)
 host_arch=$(go env GOHOSTARCH)
 cd "$root"
+core_ldflags=$(buildinfo_ldflags "$root" "$version")
 GOOS=$host_os GOARCH=$host_arch go build -mod=readonly -trimpath -buildvcs=false -o "$run/tools/notices" ./packaging/notices
 for item in $targets; do
     os=${item%-*}
@@ -67,10 +68,10 @@ for item in $targets; do
             # 部署目标固定为 13.0，与桌面应用包及 Go 1.27+ macOS 最低支持保持一致。
             GOOS=$os GOARCH=$arch CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=13.0 \
                 CGO_CFLAGS='-mmacosx-version-min=13.0' CGO_LDFLAGS='-mmacosx-version-min=13.0' \
-                go build -mod=readonly -trimpath -buildvcs=false -o "$run/bin/$item/$program$suffix" "./cmd/$program"
+                go build -mod=readonly -trimpath -buildvcs=false -ldflags="$core_ldflags" -o "$run/bin/$item/$program$suffix" "./cmd/$program"
         else
             GOOS=$os GOARCH=$arch CGO_ENABLED=0 \
-                go build -mod=readonly -trimpath -buildvcs=false -o "$run/bin/$item/$program$suffix" "./cmd/$program"
+                go build -mod=readonly -trimpath -buildvcs=false -ldflags="$core_ldflags" -o "$run/bin/$item/$program$suffix" "./cmd/$program"
         fi
     done
 done

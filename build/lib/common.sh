@@ -226,3 +226,36 @@ setup_build_gocache() {
         export GOCACHE="$_sbg_default"
     fi
 }
+
+# 构造 internal/buildinfo 注入用 -ldflags（绝不加 -s -w，保留 debug/buildinfo 供 notices 与 loginstart 核验）。
+# 参数：$1=repo_root $2=version（默认 0.0.0-dev） $3=extra_ldflags（可选，例如 Windows 的 -H=windowsgui）
+buildinfo_ldflags() {
+    _bi_root=$1
+    _bi_ver=${2:-0.0.0-dev}
+    _bi_extra=${3:-}
+    if [ -z "$_bi_ver" ]; then
+        _bi_ver='0.0.0-dev'
+    fi
+    valid_label "$_bi_ver" '构建版本'
+    _bi_commit=${DISPLAYKVM_BUILD_COMMIT:-}
+    if [ -z "$_bi_commit" ]; then
+        _bi_commit=$(git -C "$_bi_root" rev-parse HEAD 2>/dev/null || true)
+    fi
+    case "$_bi_commit" in
+        ''|*[!0-9a-fA-F]*) _bi_commit= ;;
+    esac
+    _bi_date=${DISPLAYKVM_BUILD_DATE:-}
+    if [ -z "$_bi_date" ]; then
+        _bi_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    fi
+    case "$_bi_date" in
+        *[!0-9A-Za-z:+._-]*) die "DISPLAYKVM_BUILD_DATE 含非法字符：${_bi_date}" ;;
+    esac
+    _bi_pkg='github.com/orzlee/displayKvm/internal/buildinfo'
+    _bi_flags="-X ${_bi_pkg}.Version=${_bi_ver} -X ${_bi_pkg}.Commit=${_bi_commit} -X ${_bi_pkg}.BuildDate=${_bi_date}"
+    if [ -n "$_bi_extra" ]; then
+        printf '%s %s' "$_bi_extra" "$_bi_flags"
+    else
+        printf '%s' "$_bi_flags"
+    fi
+}

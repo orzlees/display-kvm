@@ -54,10 +54,11 @@ host_os=$(go env GOHOSTOS)
 host_arch=$(go env GOHOSTARCH)
 cd "$root"
 GOOS=$host_os GOARCH=$host_arch go build -mod=readonly -trimpath -buildvcs=false -o "$run/tools/notices" ./packaging/notices
-# 当前项目没有额外版本ldflags；预构建前端产物通过 -tags production 离线内嵌。保留调试/构建信息供许可及入口核查，
-# 只加Windows GUI子系统标记，不运行Wails模板的tidy、图标生成、npm或安装器任务。
+# 预构建前端产物通过 -tags production 离线内嵌；合并 Windows GUI 子系统标记与 buildinfo 注入，
+# 严禁加 -s -w，保留调试/构建信息供 notices 与 loginstart 核查。
+win_ldflags=$(buildinfo_ldflags "$root" "$version" '-H=windowsgui')
 GOMODCACHE="$root/desktop/.cache/gomod" GOOS=windows GOARCH=${target#windows-} \
     go -C "$root/desktop" build -mod=readonly -tags production -trimpath -buildvcs=false \
-    -ldflags='-H=windowsgui' -o "$run/displaykvm.exe" .
+    -ldflags="$win_ldflags" -o "$run/displaykvm.exe" .
 "$run/tools/notices" record-windows --repo "$root" --run "$run" --version "$version" --target "$target"
 printf 'Windows桌面构建候选：%s\n' "$run"

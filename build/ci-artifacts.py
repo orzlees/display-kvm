@@ -8,19 +8,30 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
+
+_BUILD_DIR = str(Path(__file__).resolve().parent)
+if _BUILD_DIR not in sys.path:
+    sys.path.insert(0, _BUILD_DIR)
+
+import release_manifest  # noqa: E402
+from release_manifest import (  # noqa: E402
+    COMMIT40_RE, DEFAULT_KEY_ID, DEFAULT_MIN_UPDATER_VERSION, DEFAULT_RELEASE_REPO,
+    GH_REPO_RE, HEX64_RE, KEY_ID_RE, RELEASE_MANIFEST_MAX_BYTES, RELEASE_MANIFEST_NAME,
+    RELEASE_MANIFEST_SIG_MAX_BYTES, RELEASE_MANIFEST_SIG_NAME, SIGNING_PRIVATE_KEY_ENV,
+    resolve_manifest_commit, validate_release_manifest_for_publish,
+    validate_release_sig_file, write_and_sign_release_manifest,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 OWNER = b"displaykvm-linux-tools-v1\n"
 UNPACK_MAX_BYTES = 128 * 1024 * 1024
 UNPACK_MAX_ENTRIES = 10000
 MANIFEST_MAX_BYTES = 16 * 1024 * 1024
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-COMMIT40_RE = re.compile(r"^[0-9a-f]{40}$")
 RUN_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
-GH_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 TOP_PREFIXES = ("dist", "dist-licenses")
 DEFAULT_RELEASE_FLAGS_SCRIPT = ROOT / "build/ci/release-flags.sh"
 ALLOWED_SOURCE_RUN_EVENTS = frozenset({"workflow_dispatch", "push"})
@@ -415,12 +426,23 @@ def collect_release(args):
         expected_toolchain = args.expected_toolchain.strip()
         if not expected_toolchain:
             raise ValueError("--expected-toolchain 不能为空")
+    repo = getattr(args, "repo", None) or DEFAULT_RELEASE_REPO
+    if not GH_REPO_RE.fullmatch(repo):
+        raise ValueError(f"--repo 格式无效：{repo!r}")
+    commit = resolve_manifest_commit(ROOT, getattr(args, "commit", None))
+    min_updater_version = getattr(args, "min_updater_version", None) or DEFAULT_MIN_UPDATER_VERSION
+    label(min_updater_version)
+    key_id = getattr(args, "key_id", None) or DEFAULT_KEY_ID
+    if not KEY_ID_RE.fullmatch(key_id):
+        raise ValueError(f"--key-id 格式无效：{key_id!r}")
+
     artifacts = Path(args.artifacts)
     output = Path(args.output)
     output.mkdir()
     expected = _expected_release_archive_names(version)
     found = set()
     toolchain_mismatches = []
+    manifest_assets = []
     for path in sorted(artifacts.rglob("*")):
         if not (path.name.endswith(".zip") or path.name.endswith(".tar.gz")):
             continue
@@ -439,6 +461,7 @@ def collect_release(args):
         for source in (path, sidecar):
             with source.open("rb") as src, (output / source.name).open("xb") as dest:
                 shutil.copyfileobj(src, dest)
+        manifest_assets.append({"name": path.name, "size": path.stat().st_size, "sha256": digest})
         found.add(path.name)
     if found != expected or len(found) != 11:
         raise ValueError("完整发布必须包含六平台核心、macOS arm64 GUI、Windows双架构GUI及Linux双架构GUI共十一份归档；不能降级发布")
@@ -450,6 +473,15 @@ def collect_release(args):
         for archive_name, bin_name, actual, exp in toolchain_mismatches:
             lines.append(f"{archive_name} | {bin_name} | {actual} | {exp}")
         raise ValueError("\n".join(lines))
+
+    write_and_sign_release_manifest(
+        ROOT, output, repo=repo, version=version, commit=commit,
+        min_updater_version=min_updater_version, key_id=key_id,
+        notices_bin=getattr(args, "notices_bin", None),
+        require_signature=bool(getattr(args, "require_signature", False)),
+        manifest_assets=manifest_assets,
+    )
+
     notes = (
         f"DisplayKVM {version} 候选版\n\n"
         "各归档内保留manifest.json、完整许可、来源材料与SHA256SUMS；归档旁附.sha256。\n"
@@ -471,19 +503,28 @@ def _is_release_not_found(stderr):
     return "release not found" in text or "http 404" in text
 
 
-def _collect_local_release_assets(release_dir, expected_version=None):
+def _collect_local_release_assets(
+    release_dir, expected_version=None, expected_repo=None, expected_commit=None, require_signature=False,
+):
     root = no_links_ancestors(release_dir)
     if not root.is_dir():
         raise ValueError(f"发布目录不存在或不是目录：{root}")
-    archives = []
-    sidecars = {}
+    archives, sidecars = [], {}
+    manifest_file = sig_file = notes_file = None
     for item in sorted(root.iterdir()):
-        if item.name.endswith(".zip") or item.name.endswith(".tar.gz"):
-            regular(item)
+        regular(item)
+        if item.name == "RELEASE-NOTES.txt":
+            notes_file = item
+        elif item.name == RELEASE_MANIFEST_NAME:
+            manifest_file = item
+        elif item.name == RELEASE_MANIFEST_SIG_NAME:
+            sig_file = item
+        elif item.name.endswith(".zip") or item.name.endswith(".tar.gz"):
             archives.append(item)
         elif item.name.endswith(".sha256"):
-            regular(item)
             sidecars[item.name] = item
+        else:
+            raise ValueError(f"发布目录包含未允许的未知文件：{item.name}")
     if len(archives) != 11:
         raise ValueError(f"发布目录必须包含 11 份归档，当前：{len(archives)}")
     if expected_version is not None:
@@ -497,19 +538,35 @@ def _collect_local_release_assets(release_dir, expected_version=None):
                 f"（missing={missing}, unexpected={unexpected}）"
             )
     asset_paths = []
+    archive_meta = {}
     for arc in archives:
         sidecar_name = arc.name + ".sha256"
         if sidecar_name not in sidecars:
             raise ValueError(f"发布目录缺少摘要文件：{sidecar_name}")
+        sidecar_digest = _parse_sha256_sidecar(sidecars[sidecar_name], arc.name)
+        actual_digest = sha256_file(arc)
+        if sidecar_digest != actual_digest:
+            raise ValueError(f"发布归档 {arc.name} 与 .sha256 校验文件不一致")
+        archive_meta[arc.name] = (arc.stat().st_size, actual_digest)
         asset_paths.append(arc)
         asset_paths.append(sidecars[sidecar_name])
     if len(sidecars) != 11 or len(asset_paths) != 22:
-        raise ValueError(f"发布目录必须恰好包含 11 份归档与 11 份 .sha256（共 22 份），当前摘要数：{len(sidecars)}")
+        raise ValueError(f"发布目录必须恰好包含 11 份归档与 11 份 .sha256，当前摘要数：{len(sidecars)}")
+    if manifest_file is None:
+        raise ValueError(f"发布目录缺少必需清单：{RELEASE_MANIFEST_NAME}")
+    validate_release_manifest_for_publish(
+        manifest_file, archive_meta, expected_version, expected_repo, expected_commit,
+    )
+    asset_paths.append(manifest_file)
+    if sig_file is not None:
+        validate_release_sig_file(sig_file)
+        asset_paths.append(sig_file)
+    elif require_signature:
+        raise ValueError(f"已启用 --require-signature，但发布目录缺少 {RELEASE_MANIFEST_SIG_NAME}")
     asset_paths.sort(key=lambda p: p.name)
     asset_sizes = {p.name: p.stat().st_size for p in asset_paths}
-    notes_file = regular(root / "RELEASE-NOTES.txt")
-    if notes_file.stat().st_size == 0:
-        raise ValueError("RELEASE-NOTES.txt 不能为空")
+    if notes_file is None or notes_file.stat().st_size == 0:
+        raise ValueError("RELEASE-NOTES.txt 缺失或为空")
     return asset_paths, asset_sizes, notes_file
 
 
@@ -637,9 +694,30 @@ def _verify_remote_release_for_publish(gh_bin, tag, commit, local_sizes):
             if remote_sizes[name] != local_sizes[name]
         )
         raise RuntimeError(
-            "转正前检查失败：远端资产与本地 22 份文件不一致 "
+            f"转正前检查失败：远端资产与本地 {len(local_sizes)} 份文件不一致 "
             f"(only_remote={only_remote}, only_local={only_local}, size_diff={size_diff})"
         )
+
+
+def _probe_remote_release_state(gh_bin, tag, commit):
+    """探测远端状态；仅明确的 404/release not found 视作 missing，绝不吞掉 5xx/401。"""
+    view = _run_cmd([gh_bin, "release", "view", tag, "--json", "isDraft,targetCommitish,assets"])
+    if view.returncode != 0:
+        if _is_release_not_found(view.stderr):
+            return "missing"
+        raise RuntimeError(
+            f"探测远端 Release 失败（exit {view.returncode}）：{view.stderr.strip()}"
+        )
+    data = _parse_release_view(view.stdout)
+    is_draft = data.get("isDraft")
+    if is_draft is not True:
+        raise RuntimeError(f"Release {tag} 已发布或状态非草稿（isDraft={is_draft!r}），拒绝覆盖")
+    remote_commit = data.get("targetCommitish")
+    if remote_commit != commit:
+        raise RuntimeError(
+            f"草稿 Release {tag} 的 targetCommitish 不匹配（期望 {commit}，实际 {remote_commit!r}），拒绝续传"
+        )
+    return "draft"
 
 
 def publish_release(args):
@@ -648,40 +726,26 @@ def publish_release(args):
         raise ValueError(f"发布标签无效：{tag!r}")
     version = label(args.version)
     if version != tag:
-        raise ValueError(
-            f"发布版本（{version}）与发布标签（{tag}）不一致，拒绝跨版本发布"
-        )
+        raise ValueError(f"发布版本（{version}）与发布标签（{tag}）不一致，拒绝跨版本发布")
     commit = args.commit
     if not COMMIT40_RE.fullmatch(commit):
         raise ValueError(f"发布提交必须为 40 位小写十六进制 SHA：{commit!r}")
+    repo = getattr(args, "repo", None) or DEFAULT_RELEASE_REPO
+    if not GH_REPO_RE.fullmatch(repo):
+        raise ValueError(f"发布仓库格式无效：{repo!r}")
+    require_signature = bool(getattr(args, "require_signature", False))
     gh_bin = args.gh or "gh"
     prerelease_script = Path(args.prerelease_script) if args.prerelease_script else DEFAULT_RELEASE_FLAGS_SCRIPT
 
     asset_paths, local_sizes, notes_file = _collect_local_release_assets(
-        args.release_dir, expected_version=version
+        args.release_dir,
+        expected_version=version,
+        expected_repo=repo,
+        expected_commit=commit,
+        require_signature=require_signature,
     )
     prerelease_args = _resolve_prerelease_args(tag, prerelease_script)
-
-    # 第一步：探测远端状态；仅明确的 404/release not found 视作 missing，绝不吞掉 5xx/401。
-    view = _run_cmd([gh_bin, "release", "view", tag, "--json", "isDraft,targetCommitish,assets"])
-    if view.returncode != 0:
-        if _is_release_not_found(view.stderr):
-            state = "missing"
-        else:
-            raise RuntimeError(
-                f"探测远端 Release 失败（exit {view.returncode}）：{view.stderr.strip()}"
-            )
-    else:
-        data = _parse_release_view(view.stdout)
-        is_draft = data.get("isDraft")
-        if is_draft is not True:
-            raise RuntimeError(f"Release {tag} 已发布或状态非草稿（isDraft={is_draft!r}），拒绝覆盖")
-        remote_commit = data.get("targetCommitish")
-        if remote_commit != commit:
-            raise RuntimeError(
-                f"草稿 Release {tag} 的 targetCommitish 不匹配（期望 {commit}，实际 {remote_commit!r}），拒绝续传"
-            )
-        state = "draft"
+    state = _probe_remote_release_state(gh_bin, tag, commit)
 
     # 第二步：missing 创建草稿并显式绑定 --target；同 commit 草稿使用 --clobber 幂等续传。
     asset_args = [str(p) for p in asset_paths]
@@ -689,42 +753,29 @@ def publish_release(args):
         create_cmd = [
             gh_bin, "release", "create", tag,
             *asset_args,
-            "--verify-tag",
-            "--target", commit,
-            "--draft",
-            *prerelease_args,
-            "--title", tag,
-            "--notes-file", str(notes_file),
+            "--verify-tag", "--target", commit, "--draft", *prerelease_args,
+            "--title", tag, "--notes-file", str(notes_file),
         ]
         created = _run_cmd(create_cmd)
         if created.returncode != 0:
-            raise RuntimeError(
-                f"创建草稿 Release 失败（exit {created.returncode}）：{created.stderr.strip()}"
-            )
+            raise RuntimeError(f"创建草稿 Release 失败（exit {created.returncode}）：{created.stderr.strip()}")
     else:
         uploaded = _run_cmd([gh_bin, "release", "upload", tag, *asset_args, "--clobber"])
         if uploaded.returncode != 0:
-            raise RuntimeError(
-                f"续传草稿 Release 资产失败（exit {uploaded.returncode}）：{uploaded.stderr.strip()}"
-            )
+            raise RuntimeError(f"续传草稿 Release 资产失败（exit {uploaded.returncode}）：{uploaded.stderr.strip()}")
 
-    # 第三步：转正前重读远端状态，强验 isDraft、targetCommitish 以及 22 份资产 {name: size} 1:1 匹配。
+    # 第三步：转正前重读远端状态，强验 isDraft、targetCommitish 以及本地 23/24 份资产 {name: size} 1:1 匹配。
     _verify_remote_release_for_publish(gh_bin, tag, commit, local_sizes)
 
     # 第四步：执行转正发布，并显式同步标题、说明与预发布标志（避免草稿续传遗留旧元数据）。
     edit_cmd = [
         gh_bin, "release", "edit", tag,
-        "--draft=false",
-        "--verify-tag",
-        "--title", tag,
-        "--notes-file", str(notes_file),
+        "--draft=false", "--verify-tag", "--title", tag, "--notes-file", str(notes_file),
         f"--prerelease={'true' if prerelease_args else 'false'}",
     ]
     edited = _run_cmd(edit_cmd)
     if edited.returncode != 0:
-        raise RuntimeError(
-            f"将草稿 Release 转正失败（exit {edited.returncode}）：{edited.stderr.strip()}"
-        )
+        raise RuntimeError(f"将草稿 Release 转正失败（exit {edited.returncode}）：{edited.stderr.strip()}")
 
 
 def main():
@@ -752,6 +803,12 @@ def main():
     collect = modes.add_parser("collect-release")
     collect.add_argument("--version", required=True)
     collect.add_argument("--expected-toolchain", default=None)
+    collect.add_argument("--repo", default=DEFAULT_RELEASE_REPO)
+    collect.add_argument("--commit", default=None)
+    collect.add_argument("--min-updater-version", default=DEFAULT_MIN_UPDATER_VERSION)
+    collect.add_argument("--key-id", default=DEFAULT_KEY_ID)
+    collect.add_argument("--notices-bin", default=None)
+    collect.add_argument("--require-signature", action="store_true")
     collect.add_argument("--artifacts", required=True)
     collect.add_argument("--output", required=True)
     collect.set_defaults(action=collect_release)
@@ -767,8 +824,10 @@ def main():
     publish = modes.add_parser("publish-release")
     publish.add_argument("--tag", required=True)
     publish.add_argument("--version", required=True)
+    publish.add_argument("--repo", default=DEFAULT_RELEASE_REPO)
     publish.add_argument("--commit", required=True)
     publish.add_argument("--release-dir", required=True)
+    publish.add_argument("--require-signature", action="store_true")
     publish.add_argument("--gh", default="gh")
     publish.add_argument("--prerelease-script", default=None)
     publish.set_defaults(action=publish_release)

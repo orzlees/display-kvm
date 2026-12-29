@@ -104,10 +104,11 @@ GOOS=$host_os GOARCH=$host_arch CGO_ENABLED=0 \
     go build -mod=readonly -trimpath -buildvcs=false -o "$run/tools/notices" ./packaging/notices
 
 # Debian 12 兼容基线采用 Wails v3.1.0 GTK3/WebKit2GTK 4.1 后端（-tags production,gtk3）；
-# 预构建前端静态产物已内嵌，离线构建不调用 npm、wails3 CLI 或网络代理。
+# 预构建前端静态产物已内嵌，离线构建不调用 npm、wails3 CLI 或网络代理，保留 debug/buildinfo（禁加 -s -w）。
+linux_ldflags=$(buildinfo_ldflags "$root" "$version")
 GOMODCACHE="$root/desktop/.cache/gomod" GOOS=linux GOARCH="$arch" CGO_ENABLED=1 \
     go -C "$root/desktop" build -mod=readonly -tags production,gtk3 -trimpath -buildvcs=false \
-    -o "$run/stage/displaykvm" .
+    -ldflags="$linux_ldflags" -o "$run/stage/displaykvm" .
 
 cp "$desktop_entry" "$run/stage/DisplayKvm.desktop"
 cp "$desktop_icon" "$run/stage/displaykvm.png"
