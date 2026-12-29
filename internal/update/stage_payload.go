@@ -132,6 +132,19 @@ func findUniqueStagedAppBundle(payloadDir string) (string, error) {
 	return found, nil
 }
 
+// Linux 同目录合装的文件重命名映射（暂存合装与提交前全树校验单源共享，防止路径映射漂移）。
+var (
+	linuxMergedDesktopRenameMap = map[string]string{
+		"manifest.json": "manifest.desktop.json",
+		"SHA256SUMS":    "SHA256SUMS.desktop",
+	}
+	linuxMergedCoreRenameMap = map[string]string{
+		"displaykvm":    "displaykvm-cli", // 核心 CLI 显式映射为 displaykvm-cli，绝不覆写桌面 GUI displaykvm
+		"manifest.json": "manifest.core.json",
+		"SHA256SUMS":    "SHA256SUMS.core",
+	}
+)
+
 func prepareLinuxMergedPayload(desktopDir, coreDir, payloadDir string, meta *StagedReadyMeta, goarch string, opts StageOptions) error {
 	if err := verifyGoBinaryBuildInfo(filepath.Join(desktopDir, "displaykvm"), desktopMainModulePath, "linux", goarch, opts.ReadBuildInfoFn); err != nil {
 		return err
@@ -145,19 +158,10 @@ func prepareLinuxMergedPayload(desktopDir, coreDir, payloadDir string, meta *Sta
 	if err := os.MkdirAll(payloadDir, 0o755); err != nil {
 		return err
 	}
-	desktopMap := map[string]string{
-		"manifest.json": "manifest.desktop.json",
-		"SHA256SUMS":    "SHA256SUMS.desktop",
-	}
-	coreMap := map[string]string{
-		"displaykvm":    "displaykvm-cli", // Linux 同目录合装：核心 CLI 显式映射为 displaykvm-cli，绝不覆写桌面 GUI displaykvm
-		"manifest.json": "manifest.core.json",
-		"SHA256SUMS":    "SHA256SUMS.core",
-	}
-	if err := mergeExtractedTree(desktopDir, payloadDir, desktopMap); err != nil {
+	if err := mergeExtractedTree(desktopDir, payloadDir, linuxMergedDesktopRenameMap); err != nil {
 		return err
 	}
-	if err := mergeExtractedTree(coreDir, payloadDir, coreMap); err != nil {
+	if err := mergeExtractedTree(coreDir, payloadDir, linuxMergedCoreRenameMap); err != nil {
 		return err
 	}
 	_ = os.RemoveAll(desktopDir)
@@ -287,6 +291,8 @@ func detectLinuxNativeToolsChanged(liveDir, payloadDir string) bool {
 	return err1 != nil || err2 != nil || hStaged != hLive
 }
 
+// collectPayloadFileEntries 记录顶层核心文件的摘要元数据；
+// lib/、sources/、licenses/ 及全部顶层/深层条目的完整性统一由停机提交前 SHA256SUMS* 全树双向校验覆盖。
 func collectPayloadFileEntries(payloadDir string, isLinux bool) ([]StagedFileEntry, error) {
 	var entries []StagedFileEntry
 	err := filepath.WalkDir(payloadDir, func(p string, d fs.DirEntry, walkErr error) error {

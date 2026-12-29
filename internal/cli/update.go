@@ -114,7 +114,6 @@ func (r *runner) updateStatus(ctx context.Context, args []string) outcome {
 	if err := parse(fs, args); err != nil {
 		return r.parseFailure(err)
 	}
-	path := r.resolveSettingsPath(*filePath)
 	if *filePath == "" {
 		if online, ok, err := r.tryDaemonUpdateGet(ctx, defaultCLIUpdateRPCTimeout); err == nil && ok && online != nil {
 			st := cliStateFromModel(online.State)
@@ -122,14 +121,19 @@ func (r *runner) updateStatus(ctx context.Context, args []string) outcome {
 			if online.Topology != "" {
 				topo.Topology = update.Topology(online.Topology)
 			}
+			settingsFile := online.SettingsPath
+			if settingsFile == "" {
+				settingsFile = r.resolveSettingsPath(ctx, *filePath)
+			}
 			return outcome{data: updateStatusData{
 				Source: "daemon", DaemonConnected: true, DaemonVersion: online.DaemonVersion,
 				BusyForRestart: online.BusyForRestart, BusyReason: online.BusyReason,
-				CurrentVersion: buildinfo.Version, SettingsFile: path, SettingsLoaded: true,
+				CurrentVersion: buildinfo.Version, SettingsFile: settingsFile, SettingsLoaded: true,
 				Config: cliConfigFromModel(online.Config), Topology: topo, State: st,
 			}}
 		}
 	}
+	path := r.resolveSettingsPath(ctx, *filePath)
 	cfg, loaded, customized, err := r.loadUpdateSettings(path)
 	if err != nil {
 		return failure(err)
@@ -193,15 +197,19 @@ func (r *runner) updateConfig(ctx context.Context, args []string) outcome {
 	}
 	visited := map[string]bool{}
 	fs.Visit(func(entry *flag.Flag) { visited[entry.Name] = true })
-	path := r.resolveSettingsPath(filePath)
 	if !visited["auto-check"] && !visited["auto-install"] && !visited["include-prerelease"] && !visited["interval-days"] {
 		if filePath == "" {
 			if online, ok, err := r.tryDaemonUpdateGet(ctx, defaultCLIUpdateRPCTimeout); err == nil && ok && online != nil {
+				settingsFile := online.SettingsPath
+				if settingsFile == "" {
+					settingsFile = r.resolveSettingsPath(ctx, filePath)
+				}
 				return outcome{data: updateConfigReadData{
-					Source: "daemon", SettingsFile: path, SettingsLoaded: true, Config: cliConfigFromModel(online.Config),
+					Source: "daemon", SettingsFile: settingsFile, SettingsLoaded: true, Config: cliConfigFromModel(online.Config),
 				}}
 			}
 		}
+		path := r.resolveSettingsPath(ctx, filePath)
 		cfg, loaded, customized, err := r.loadUpdateSettings(path)
 		if err != nil {
 			return failure(err)
@@ -212,6 +220,7 @@ func (r *runner) updateConfig(ctx context.Context, args []string) outcome {
 	if err := patch.Validate(); err != nil {
 		return failure(err)
 	}
+	path := r.resolveSettingsPath(ctx, filePath)
 	if filePath == "" {
 		if updatedCfg, readBackOK, handled, err := r.tryDaemonUpdateConfigSave(ctx, patch, path); handled {
 			if err != nil {
@@ -273,7 +282,7 @@ func (r *runner) updateCheck(ctx context.Context, args []string) outcome {
 			return failure(classifyUpdateError(err))
 		}
 	}
-	mgr, err := r.newLocalUpdateManager(*filePath, false)
+	mgr, err := r.newLocalUpdateManager(ctx, *filePath, false)
 	if err != nil {
 		return failure(err)
 	}
@@ -302,7 +311,7 @@ func (r *runner) updateInstall(ctx context.Context, args []string) outcome {
 			return failure(classifyUpdateError(err))
 		}
 	}
-	mgr, err := r.newLocalUpdateManager(*filePath, true)
+	mgr, err := r.newLocalUpdateManager(ctx, *filePath, true)
 	if err != nil {
 		return failure(err)
 	}
@@ -344,8 +353,8 @@ func buildUpdateInstallOutcome(source string, st update.State, err error) outcom
 	return outcome{data: data}
 }
 
-func (r *runner) newLocalUpdateManager(explicitFile string, withStage bool) (*update.Manager, error) {
-	cfg, _, _, err := r.loadUpdateSettings(r.resolveSettingsPath(explicitFile))
+func (r *runner) newLocalUpdateManager(ctx context.Context, explicitFile string, withStage bool) (*update.Manager, error) {
+	cfg, _, _, err := r.loadUpdateSettings(r.resolveSettingsPath(ctx, explicitFile))
 	if err != nil {
 		return nil, err
 	}

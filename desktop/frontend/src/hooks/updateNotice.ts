@@ -1,6 +1,10 @@
 import type { TranslateFn } from '../context/AppContext';
 import { type ApiError, getUpdateBusyReason, toApiError } from '../lib/api';
-import { UPDATE_KNOWN_BUSY_REASONS, type UpdateViewResponse } from '../types/update';
+import {
+  isUpdateActiveStatus,
+  UPDATE_KNOWN_BUSY_REASONS,
+  type UpdateViewResponse,
+} from '../types/update';
 
 export interface UpdateInlineNotice {
   tone: 'info' | 'success' | 'warning' | 'danger';
@@ -8,6 +12,8 @@ export interface UpdateInlineNotice {
   detail?: string;
   code?: string;
   retryable?: boolean;
+  /** 仅在更新处于活跃态（checking/downloading/staging/applying）期间展示，脱离活跃态后自动清除 */
+  transientForActive?: boolean;
 }
 
 export function errNotice(
@@ -128,6 +134,16 @@ export function buildCheckNotice(
       message: t('settings.update.notice.update_found', {
         version: next.state.target_version || '',
       }),
+    };
+  }
+  if (isUpdateActiveStatus(next.state.status)) {
+    const isStaging = next.state.status === 'downloading' || next.state.status === 'staging';
+    return {
+      tone: 'info',
+      message: isStaging
+        ? t('settings.update.notice.stage_started', 'Staging.')
+        : t(`settings.update.status.${next.state.status}`, next.state.status),
+      transientForActive: true,
     };
   }
   return null;

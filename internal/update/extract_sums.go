@@ -24,28 +24,41 @@ func verifySHA256SUMSFile(rootDir, sumsPath string, exclude map[string]bool) err
 	if err != nil {
 		return err
 	}
+	skip := make(map[string]bool, len(exclude)+1)
+	skip["SHA256SUMS"] = true
+	for k, v := range exclude {
+		if v {
+			skip[k] = true
+		}
+	}
+	return verifyExpectedSumsTree(rootDir, expected, skip)
+}
+
+// verifyExpectedSumsTree 校验 rootDir 内所有磁盘条目与 expected 映射的 100% 双向覆盖：
+// 拒绝任何符号链接、非普通文件、未登记文件、哈希篡改或登记文件缺失，skipFiles 中列出的清单文件自身除外。
+func verifyExpectedSumsTree(rootDir string, expected map[string]string, skipFiles map[string]bool) error {
 	seen := make(map[string]struct{}, len(expected))
 	buf := make([]byte, streamCopyBufSize)
 	hasher := sha256.New()
-	err = filepath.WalkDir(rootDir, func(p string, d fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(rootDir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || p == rootDir {
 			return walkErr
 		}
 		if d.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("解压目录包含非法符号链接: %s", p)
+			return fmt.Errorf("载荷目录包含非法符号链接: %s", p)
 		}
 		if d.IsDir() {
 			return nil
 		}
 		if !d.Type().IsRegular() {
-			return fmt.Errorf("解压目录包含非普通文件: %s", p)
+			return fmt.Errorf("载荷目录包含非普通文件: %s", p)
 		}
 		rel, err := filepath.Rel(rootDir, p)
 		if err != nil {
 			return err
 		}
 		relSlash := filepath.ToSlash(rel)
-		if relSlash == "SHA256SUMS" || exclude[relSlash] {
+		if skipFiles[relSlash] {
 			return nil
 		}
 		want, ok := expected[relSlash]

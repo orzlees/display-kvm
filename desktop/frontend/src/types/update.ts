@@ -200,7 +200,8 @@ export function isUpdateViewResponse(raw: unknown): raw is UpdateViewResponse {
     typeof candidate.config.auto_check === 'boolean' &&
     typeof candidate.config.auto_install === 'boolean' &&
     typeof candidate.config.include_prerelease === 'boolean' &&
-    typeof candidate.config.check_interval_days === 'number'
+    typeof candidate.config.check_interval_days === 'number' &&
+    Number.isFinite(candidate.config.check_interval_days)
   );
 }
 
@@ -235,7 +236,65 @@ export const UPDATE_KNOWN_DIAGS: ReadonlySet<string> = new Set([
   'linux_split_install_layout',
   'split_install_layout',
   'macos_darwin_amd64_unsupported',
+  'insufficient_disk_space',
+  'macos_readonly_dmg',
+  'macos_app_translocation',
+  'macos_root_applications_perm',
+  'install_dir_not_writable',
+  'windows_unsupported_drive',
+  'macos_quarantine_clear_failed',
+  'macos_codesign_invalid',
 ]);
+
+export const UPDATE_MANUAL_ONLY_REASONS: ReadonlySet<string> = new Set([
+  'trusted_keys_unconfigured',
+  'dev_build_manual_only',
+  'signature_unavailable',
+  'updater_version_too_old',
+  'downgrade_rejected',
+]);
+
+export const UPDATE_MANUAL_ONLY_DIAGS: ReadonlySet<string> = new Set([
+  'linux_split_install_layout',
+  'split_install_layout',
+  'macos_darwin_amd64_unsupported',
+  'macos_readonly_dmg',
+  'macos_app_translocation',
+  'macos_root_applications_perm',
+  'install_dir_not_writable',
+  'windows_unsupported_drive',
+]);
+
+/**
+ * 判断当前更新视图是否允许点击「下载并暂存」：
+ * - available 态始终允许；
+ * - failed 态仅在存在目标版本、非分目录拓扑、已配置信任公钥、非手动更新限制且无已知手动更新原因/诊断码时允许重试，
+ *   避免暴露注定失败的暂存按钮。
+ */
+export function canStageUpdate(view: UpdateViewResponse | null, status: UpdateStatus): boolean {
+  if (status === 'available') return true;
+  if (status !== 'failed' || !view) return false;
+  if (!view.state.target_version) return false;
+  if (view.topology === 'split-manual') return false;
+  if (!Array.isArray(view.trusted_key_ids) || view.trusted_key_ids.length === 0) return false;
+  if (view.config.auto_check && view.config.auto_install && !view.effective_auto_install) {
+    return false;
+  }
+  const { reason, diagnostic_code: diag, last_error_code: errCode } = view.state;
+  if (
+    (reason && UPDATE_MANUAL_ONLY_REASONS.has(reason)) ||
+    (errCode && UPDATE_MANUAL_ONLY_REASONS.has(errCode))
+  ) {
+    return false;
+  }
+  if (
+    (diag && UPDATE_MANUAL_ONLY_DIAGS.has(diag)) ||
+    (errCode && UPDATE_MANUAL_ONLY_DIAGS.has(errCode))
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export const UPDATE_KNOWN_BUSY_REASONS: ReadonlySet<string> = new Set([
   'desktop_busy',

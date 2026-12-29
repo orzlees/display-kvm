@@ -614,7 +614,7 @@ func (s *Server) finishSettingsWithBackendSave(
 		s.Broadcast("desktop:theme", map[string]string{"theme": broadcastTheme})
 	}
 	if req.Update != nil && (!failed || (docChanged && fileOutcome != nil && fileOutcome.Succeeded)) {
-		s.notifyUpdateConfigChanged(r.Context(), resp.Update)
+		s.notifyUpdateConfigChanged(context.Background(), resp.Update)
 	}
 	if !failed || (docChanged && fileOutcome != nil && fileOutcome.Succeeded) {
 		s.Broadcast("settings:history", map[string]any{

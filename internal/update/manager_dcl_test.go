@@ -82,46 +82,78 @@ func TestManager_ConcurrentPeriodicDCLAndMemorySync(t *testing.T) {
 }
 
 func TestManager_TamperedStateFileFailsClosedWithoutNetwork(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix 权限 Fail-Closed 测试")
-	}
-	stateDir := realTempStateDir(t)
-	if err := WriteStateAtomic(stateDir, NewIdleState()); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(StateFilePath(stateDir), 0o644); err != nil {
-		t.Fatal(err)
+	assertFailClosed := func(t *testing.T, stateDir string) {
+		t.Helper()
+		var calls atomic.Int32
+		fetcher := &fakeFetcher{
+			checkFn: func(ctx context.Context, req CheckRequest) (CheckResult, error) {
+				calls.Add(1)
+				return CheckResult{NoFormalRelease: true}, nil
+			},
+		}
+		eval, stat, readBI := makeVirtualFS(map[string]string{"/opt/dk/displaykvmd": "github.com/orzlee/displayKvm"})
+		mgr, err := NewManager(ManagerOptions{
+			Client:            fetcher,
+			StateDir:          stateDir,
+			SelfExe:           "/opt/dk/displaykvmd",
+			GOOS:              "linux",
+			GOARCH:            "amd64",
+			CurrentVersion:    "v26.01.01",
+			IsDevBuild:        boolPtr(false),
+			EvalSymlinksFunc:  eval,
+			StatFunc:          stat,
+			ReadBuildInfoFunc: readBI,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly, Force: true}); err == nil {
+			t.Fatal("损坏或异常 update-state.json 必须 Fail-Closed 返回错误")
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("Fail-Closed 时严禁发起网络请求，实际调用 %d 次", calls.Load())
+		}
 	}
 
-	var calls atomic.Int32
-	fetcher := &fakeFetcher{
-		checkFn: func(ctx context.Context, req CheckRequest) (CheckResult, error) {
-			calls.Add(1)
-			return CheckResult{NoFormalRelease: true}, nil
-		},
-	}
-	eval, stat, readBI := makeVirtualFS(map[string]string{"/opt/dk/displaykvmd": "github.com/orzlee/displayKvm"})
-	mgr, err := NewManager(ManagerOptions{
-		Client:            fetcher,
-		StateDir:          stateDir,
-		SelfExe:           "/opt/dk/displaykvmd",
-		GOOS:              "linux",
-		GOARCH:            "amd64",
-		CurrentVersion:    "v26.01.01",
-		IsDevBuild:        boolPtr(false),
-		EvalSymlinksFunc:  eval,
-		StatFunc:          stat,
-		ReadBuildInfoFunc: readBI,
+	t.Run("unix_0644_perm", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix 0644 权限 Fail-Closed 测试仅在 Unix 宿主适用")
+		}
+		stateDir := realTempStateDir(t)
+		if err := WriteStateAtomic(stateDir, NewIdleState()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(StateFilePath(stateDir), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		assertFailClosed(t, stateDir)
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly, Force: true}); err == nil {
-		t.Fatal("update-state.json 权限为 0644 时必须 Fail-Closed 返回错误")
-	}
-	if calls.Load() != 0 {
-		t.Fatalf("Fail-Closed 时严禁发起网络请求，实际调用 %d 次", calls.Load())
-	}
+
+	t.Run("corrupt_json_cross_platform", func(t *testing.T) {
+		stateDir := realTempStateDir(t)
+		if err := WriteStateAtomic(stateDir, NewIdleState()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(StateFilePath(stateDir), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		assertFailClosed(t, stateDir)
+	})
+
+	t.Run("oversize_state_cross_platform", func(t *testing.T) {
+		stateDir := realTempStateDir(t)
+		if err := WriteStateAtomic(stateDir, NewIdleState()); err != nil {
+			t.Fatal(err)
+		}
+		oversize := make([]byte, MaxStateBytes+10)
+		for i := range oversize {
+			oversize[i] = ' '
+		}
+		if err := os.WriteFile(StateFilePath(stateDir), oversize, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		assertFailClosed(t, stateDir)
+	})
 }
 
 func TestManager_PreservesStagedPendingRestartOnSameVersionHTTP200(t *testing.T) {
@@ -155,10 +187,18 @@ func seedStagedReadyFixture(t *testing.T, version, assetName string) (stateDir, 
 	stateDir = realTempStateDir(t)
 	installDir = filepath.Join(filepath.Dir(stateDir), "install")
 	readyDir = filepath.Join(stateDir, StageDirPrefix+strings.ReplaceAll(version, ".", "-"))
-	if err := os.MkdirAll(readyDir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(readyDir, stagePayloadDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(installDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	relayPath := filepath.Join(readyDir, stagePayloadDir, "displaykvmd")
+	if err := os.WriteFile(relayPath, []byte("relay-bin-"+version), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	relaySHA, _, err := hashFileSHA256(relayPath)
+	if err != nil {
 		t.Fatal(err)
 	}
 	meta := StagedReadyMeta{
@@ -168,12 +208,17 @@ func seedStagedReadyFixture(t *testing.T, version, assetName string) (stateDir, 
 		InstallDir:    installDir,
 		StagedDir:     readyDir,
 		AssetNames:    []string{assetName},
+		RelayRelPath:  stagePayloadDir + "/displaykvmd",
+		RelaySHA256:   relaySHA,
 	}
 	rawMeta, err := json.Marshal(meta)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := writePrivateFileAtomic(stateDir, StagedReadyFileName, rawMeta); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(readyDir, StagedReadyFileName), rawMeta, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(rawMeta)
@@ -298,4 +343,159 @@ func TestManager_AdvancesOrRollsBackStagedPendingRestartOnVersionChange(t *testi
 		}
 		assertStagedState(t, st, "v26.02.01", oldAsset, oldReadyDir, oldDigest)
 	})
+}
+
+func TestManager_ETagBypassAutoStageStagedHealAndTopologyRecovery(t *testing.T) {
+	const asset = "displaykvm-v26.02.01-linux-amd64.tar.gz"
+
+	t.Run("periodic_auto_install_bypasses_etag_after_check_only", func(t *testing.T) {
+		stateDir := realTempStateDir(t)
+		now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+		fetcher, keys := signedReleaseFetcher(t, "v26.02.01", asset)
+		eval, stat, readBI := makeVirtualFS(map[string]string{"/opt/dk/displaykvmd": "github.com/orzlee/displayKvm"})
+		var stageCalled atomic.Int32
+		mgr, err := NewManager(ManagerOptions{
+			Client: fetcher, StateDir: stateDir, SelfExe: "/opt/dk/displaykvmd",
+			GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v26.01.01", IsDevBuild: boolPtr(false),
+			TrustedKeys: keys, InitialSettings: settings.DefaultUpdateSettings(),
+			NowFunc: func() time.Time { return now }, JitterFunc: func(time.Duration) time.Duration { return 0 },
+			EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,
+			StageFunc: func(ctx context.Context, req StageRequest) (StageResult, error) {
+				stageCalled.Add(1)
+				return StageResult{StagedDir: filepath.Join(stateDir, StageDirPrefix+"auto"), StagedMetaSHA256: strings.Repeat("d", 64)}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 1) 手动 check_only 写入 available + ETag
+		st1, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly})
+		if err != nil || st1.Status != StatusAvailable || st1.ETag != `"etag-v26"` || stageCalled.Load() != 0 {
+			t.Fatalf("check_only 状态异常: st=%+v err=%v", st1, err)
+		}
+		// 2) 次日周期检查（auto_install=true）必须绕过旧 ETag，不卡在 304 available，自动推进暂存
+		now = now.Add(25 * time.Hour)
+		st2, err := mgr.triggerInternal(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly}, true)
+		if err != nil || st2.Status != StatusStagedPendingRestart || stageCalled.Load() != 1 {
+			t.Fatalf("周期检查应绕过 ETag 自动推进暂存: st=%+v stage=%d err=%v", st2, stageCalled.Load(), err)
+		}
+		if fetcher.checkReqs[1].ETag != "" {
+			t.Fatalf("周期自动推进时应清空 ETag，实际发送 %q", fetcher.checkReqs[1].ETag)
+		}
+	})
+
+	t.Run("missing_or_tampered_staged_bypasses_etag_and_self_heals", func(t *testing.T) {
+		stateDir, installDir, readyDir, digest := seedStagedReadyFixture(t, "v26.02.01", asset)
+		stInit, _ := ReadStateSnapshot(StateFilePath(stateDir))
+		stInit.ETag = `"etag-v26"`
+		if err := WriteStateAtomic(stateDir, stInit); err != nil {
+			t.Fatal(err)
+		}
+		fetcher, keys := signedReleaseFetcher(t, "v26.02.01", asset)
+		eval, stat, readBI := makeVirtualFS(map[string]string{filepath.Join(installDir, "displaykvmd"): "github.com/orzlee/displayKvm"})
+		mgr, err := NewManager(ManagerOptions{
+			Client: fetcher, StateDir: stateDir, InstallDir: installDir, SelfExe: filepath.Join(installDir, "displaykvmd"),
+			GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v26.01.01", IsDevBuild: boolPtr(false),
+			TrustedKeys: keys, InitialSettings: settings.DefaultUpdateSettings(),
+			EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,
+			StageFunc: func(ctx context.Context, req StageRequest) (StageResult, error) {
+				return StageResult{StagedDir: readyDir, StagedMetaSHA256: digest}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 磁盘暂存完好时携带 ETag 命中 304 并维持 staged_pending_restart
+		stOK, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly})
+		if err != nil || stOK.Status != StatusStagedPendingRestart || fetcher.checkReqs[0].ETag != `"etag-v26"` {
+			t.Fatalf("完好暂存应走 ETag 304: st=%+v req=%+v err=%v", stOK, fetcher.checkReqs[0], err)
+		}
+		// 删除磁盘暂存目录后再次 check_only 必须绕过 ETag 自愈回 available 且归零悬空路径
+		if err := os.RemoveAll(readyDir); err != nil {
+			t.Fatal(err)
+		}
+		stHealed, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly})
+		if err != nil || stHealed.Status != StatusAvailable || stHealed.StagedDir != "" || stHealed.StagedMetaSHA256 != "" {
+			t.Fatalf("暂存丢失后应绕过 ETag 自愈为 available 并清空悬空路径: st=%+v err=%v", stHealed, err)
+		}
+		if fetcher.checkReqs[1].ETag != "" {
+			t.Fatalf("暂存失效时应绕过 ETag，实际发送 %q", fetcher.checkReqs[1].ETag)
+		}
+	})
+
+	t.Run("topology_recovery_from_manual_only_bypasses_etag", func(t *testing.T) {
+		stateDir := realTempStateDir(t)
+		fetcher, keys := signedReleaseFetcher(t, "v26.02.01", asset)
+		eval, stat, readBI := makeVirtualFS(map[string]string{"/opt/dk/displaykvmd": "github.com/orzlee/displayKvm"})
+		// 模拟上次因拓扑只读/受限落盘 available_manual_only + ETag
+		if err := WriteStateAtomic(stateDir, State{
+			SchemaVersion: StateSchemaVersion,
+			Status:        StatusAvailableManualOnly,
+			Reason:        "install_dir_not_writable",
+			ETag:          `"etag-v26"`,
+			TargetVersion: "v26.02.01",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(ManagerOptions{
+			Client: fetcher, StateDir: stateDir, SelfExe: "/opt/dk/displaykvmd",
+			GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v26.01.01", IsDevBuild: boolPtr(false),
+			TrustedKeys: keys, InitialSettings: settings.DefaultUpdateSettings(),
+			EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly})
+		if err != nil || st.Status != StatusAvailable {
+			t.Fatalf("拓扑恢复后应绕过 ETag 重评为 available: st=%+v err=%v", st, err)
+		}
+		if fetcher.checkReqs[0].ETag != "" {
+			t.Fatalf("拓扑恢复重评时应绕过旧 ETag，实际发送 %q", fetcher.checkReqs[0].ETag)
+		}
+	})
+}
+
+func TestManager_SyncDesktopInstallDirSurvivesLockContention(t *testing.T) {
+	stateDir := realTempStateDir(t)
+	if err := WriteStateAtomic(stateDir, State{
+		SchemaVersion:         StateSchemaVersion,
+		Status:                StatusIdle,
+		LastDesktopInstallDir: "/opt/old-desktop",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eval, stat, readBI := makeVirtualFS(map[string]string{"/opt/dk/displaykvmd": "github.com/orzlee/displayKvm"})
+	mgr, err := NewManager(ManagerOptions{
+		Client:            &fakeFetcher{},
+		StateDir:          stateDir,
+		SelfExe:           "/opt/dk/displaykvmd",
+		GOOS:              "linux",
+		GOARCH:            "amd64",
+		CurrentVersion:    "v26.01.01",
+		IsDevBuild:        boolPtr(false),
+		EvalSymlinksFunc:  eval,
+		StatFunc:          stat,
+		ReadBuildInfoFunc: readBI,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 持锁制造 SyncDesktopInstallDir 锁竞争，使新路径仅更新在内存
+	lock, err := TryAcquireLock(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.SyncDesktopInstallDir("/opt/new-desktop")
+	_ = lock.Release()
+
+	// 后续持锁检查时，prepareLockedState 必须优先保留内存最新 /opt/new-desktop，不被旧磁盘 /opt/old-desktop 覆盖
+	st, err := mgr.Trigger(context.Background(), TriggerRequest{Mode: TriggerModeCheckOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastDesktopInstallDir != "/opt/new-desktop" {
+		t.Fatalf("锁竞争后的最新桌面目录被旧磁盘值覆盖: got=%q want=%q", st.LastDesktopInstallDir, "/opt/new-desktop")
+	}
 }

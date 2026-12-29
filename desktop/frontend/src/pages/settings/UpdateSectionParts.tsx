@@ -54,9 +54,13 @@ export function trCode(
   prefix: string,
   code: string | undefined,
   t: TranslateFn,
-) {
+  unknownFallback?: string,
+): string | null {
   if (!code) return null;
-  return known.has(code) ? t(`${prefix}${code}`, code) : code;
+  if (known.has(code)) {
+    return t(`${prefix}${code}`, code);
+  }
+  return unknownFallback ?? null;
 }
 
 export function Callout({
@@ -145,7 +149,13 @@ function buildMetadataRows(
       ? t('settings.update.source.daemon', 'Managed by Daemon')
       : t('settings.update.source.desktop_offline', 'Desktop Offline Fallback');
   const topo =
-    trCode(UPDATE_KNOWN_TOPOLOGIES, 'settings.update.topology.', view.topology, t) ?? '—';
+    trCode(
+      UPDATE_KNOWN_TOPOLOGIES,
+      'settings.update.topology.',
+      view.topology,
+      t,
+      view.topology ? t('common.unknown', 'Unknown') : undefined,
+    ) ?? '—';
   const rows: Array<[string, string, string, boolean]> = [
     [
       t('settings.update.desktop_version', 'Desktop Version'),

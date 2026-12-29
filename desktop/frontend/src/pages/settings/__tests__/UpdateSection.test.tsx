@@ -8,11 +8,13 @@ import { setToken } from '../../../lib/api';
 import type { DesktopEventHandlers } from '../../../lib/events';
 import type { BootstrapResponse } from '../../../types/api';
 import {
+  canStageUpdate,
   isUpdateActiveStatus,
   isUpdateBusyStatus,
   isUpdateViewResponse,
   shouldShowUpdateBadge,
   UPDATE_KNOWN_BUSY_REASONS,
+  UPDATE_KNOWN_DIAGS,
   UPDATE_KNOWN_REASONS,
   type UpdateStatus,
   type UpdateViewResponse,
@@ -215,6 +217,19 @@ describe('update pure status helpers', () => {
         },
       }),
     ).toBe(false);
+    for (const nonFinite of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(
+        isUpdateViewResponse({
+          ...makeUpdateView(),
+          config: {
+            auto_check: true,
+            auto_install: true,
+            include_prerelease: false,
+            check_interval_days: nonFinite,
+          },
+        }),
+      ).toBe(false);
+    }
     for (const r of [
       'desktop_busy',
       'apply_restart_in_progress',
@@ -225,7 +240,73 @@ describe('update pure status helpers', () => {
     ]) {
       expect(UPDATE_KNOWN_BUSY_REASONS.has(r)).toBe(true);
     }
+    for (const d of [
+      'linux_split_install_layout',
+      'split_install_layout',
+      'macos_darwin_amd64_unsupported',
+      'insufficient_disk_space',
+      'macos_readonly_dmg',
+      'macos_app_translocation',
+      'macos_root_applications_perm',
+      'install_dir_not_writable',
+      'windows_unsupported_drive',
+      'macos_quarantine_clear_failed',
+      'macos_codesign_invalid',
+    ]) {
+      expect(UPDATE_KNOWN_DIAGS.has(d)).toBe(true);
+    }
     expect(UPDATE_KNOWN_REASONS.has('recovered_from_stale_lease')).toBe(true);
+  });
+
+  it('restricts canStageUpdate in failed status when manual-only or missing trusted keys', () => {
+    const retryableFailed = makeUpdateView({
+      trusted_key_ids: ['release-2026'],
+      topology: 'macos-app',
+      effective_auto_install: false,
+      config: {
+        auto_check: true,
+        auto_install: false,
+        include_prerelease: false,
+        check_interval_days: 7,
+      },
+      state: {
+        schema_version: 1,
+        status: 'failed',
+        target_version: 'v1.5.0',
+        reason: 'stage_failed',
+        last_error_code: 'stage_failed',
+      },
+    });
+    expect(canStageUpdate(retryableFailed, 'failed')).toBe(true);
+    expect(canStageUpdate({ ...retryableFailed, trusted_key_ids: [] }, 'failed')).toBe(false);
+    expect(
+      canStageUpdate(
+        {
+          ...retryableFailed,
+          config: { ...retryableFailed.config, auto_check: true, auto_install: true },
+          effective_auto_install: false,
+        },
+        'failed',
+      ),
+    ).toBe(false);
+    expect(
+      canStageUpdate(
+        {
+          ...retryableFailed,
+          state: { ...retryableFailed.state, reason: 'dev_build_manual_only' },
+        },
+        'failed',
+      ),
+    ).toBe(false);
+    expect(
+      canStageUpdate(
+        {
+          ...retryableFailed,
+          state: { ...retryableFailed.state, diagnostic_code: 'windows_unsupported_drive' },
+        },
+        'failed',
+      ),
+    ).toBe(false);
   });
 });
 
@@ -435,8 +516,8 @@ describe('UpdateSection', () => {
       if (url === '/api/v1/update/stage' && method === 'POST') {
         currentView = makeUpdateView({
           ...currentView,
-          can_apply_restart: true,
-          state: { ...currentView.state, status: 'staged_pending_restart' },
+          can_apply_restart: false,
+          state: { ...currentView.state, status: 'staging' },
         });
         return jsonResponse(currentView);
       }
@@ -518,13 +599,69 @@ describe('UpdateSection', () => {
     expect(notesBody.textContent).toContain('<script>alert("xss")</script>');
     expect(notesBody.querySelector('script')).toBeNull();
 
-    // 点击下载暂存
+    // 两段式异步暂存流转：先返 staging 显示 stage_started 蓝框，收敛至 staged_pending_restart 后蓝框自动清除
     fireEvent.click(screen.getByTestId('update-stage-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('update-status-badge').getAttribute('data-update-status')).toBe(
+        'staging',
+      );
+      const notice = screen.getByTestId('update-inline-notice');
+      expect(notice.getAttribute('data-notice-tone')).toBe('info');
+      expect(notice.textContent).toContain(EN_MESSAGES['settings.update.notice.stage_started']);
+    });
+
+    currentView = makeUpdateView({
+      ...currentView,
+      can_apply_restart: true,
+      state: { ...currentView.state, status: 'staged_pending_restart' },
+    });
+    act(() => {
+      capturedEventHandlers?.onUpdate?.(currentView);
+    });
     await waitFor(() => {
       expect(screen.getByTestId('update-status-badge').getAttribute('data-update-status')).toBe(
         'staged_pending_restart',
       );
       expect(screen.getByTestId('update-apply-restart-btn')).toBeTruthy();
+      expect(screen.queryByTestId('update-inline-notice')).toBeNull();
+    });
+
+    // 第二段：再次触发异步暂存返 staging 显示 stage_started，随后收敛至 failed，蓝框自动清除且不与错误框并存
+    act(() => {
+      capturedEventHandlers?.onUpdate?.(
+        makeUpdateView({
+          state: { schema_version: 1, status: 'available', target_version: 'v1.4.0' },
+        }),
+      );
+    });
+    fireEvent.click(screen.getByTestId('update-stage-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('update-inline-notice').textContent).toContain(
+        EN_MESSAGES['settings.update.notice.stage_started'],
+      );
+    });
+    act(() => {
+      capturedEventHandlers?.onUpdate?.(
+        makeUpdateView({
+          state: {
+            schema_version: 1,
+            status: 'failed',
+            target_version: 'v1.4.0',
+            reason: 'stage_failed',
+            last_error_code: 'stage_failed',
+            last_error_message: 'network connection reset during download',
+          },
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('update-status-badge').getAttribute('data-update-status')).toBe(
+        'failed',
+      );
+      expect(screen.queryByTestId('update-inline-notice')).toBeNull();
+      expect(screen.getByTestId('update-state-error').textContent).toContain(
+        'network connection reset during download',
+      );
     });
     assertZeroPopups();
   });
@@ -1089,6 +1226,187 @@ describe('UpdateSection', () => {
     expect((screen.getByTestId('update-apply-restart-btn') as HTMLButtonElement).disabled).toBe(
       false,
     );
+    assertZeroPopups();
+  });
+
+  it('localizes new Diag* codes, hides raw unknown snake_case, deduplicates same-code failed alerts, and gates failed canStage', async () => {
+    const initialView = makeUpdateView({
+      state: {
+        schema_version: 1,
+        status: 'available_manual_only',
+        target_version: 'v2.1.0',
+        diagnostic_code: 'windows_unsupported_drive',
+      },
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/update') return jsonResponse(initialView);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="settings">
+        <UpdateSection />
+        <ToastSpyHost />
+      </AppProvider>,
+    );
+
+    // 1. 新增 Diag*（windows_unsupported_drive / macos_quarantine_clear_failed / macos_codesign_invalid）均本地化不裸露原码
+    for (const diag of [
+      'windows_unsupported_drive',
+      'macos_quarantine_clear_failed',
+      'macos_codesign_invalid',
+    ] as const) {
+      act(() => {
+        capturedEventHandlers?.onUpdate?.(
+          makeUpdateView({
+            state: {
+              schema_version: 1,
+              status: 'available_manual_only',
+              target_version: 'v2.1.0',
+              diagnostic_code: diag,
+            },
+          }),
+        );
+      });
+      await waitFor(() => {
+        const el = screen.getByTestId('update-diagnostic-text');
+        expect(el.textContent).toBe(EN_MESSAGES[`settings.update.diag.${diag}`]);
+        expect(el.textContent).not.toContain(diag);
+      });
+    }
+
+    // 2. 未知 reason 与未知 diagnostic_code 回退友好翻译文案，严禁裸露 snake_case
+    act(() => {
+      capturedEventHandlers?.onUpdate?.(
+        makeUpdateView({
+          state: {
+            schema_version: 1,
+            status: 'available_manual_only',
+            target_version: 'v2.1.0',
+            reason: 'future_unknown_reason_code',
+          },
+        }),
+      );
+    });
+    expect(screen.getByTestId('update-reason-text').textContent).toBe(
+      EN_MESSAGES['settings.update.reason.unknown'],
+    );
+    expect(screen.getByTestId('update-reason-text').textContent).not.toContain(
+      'future_unknown_reason_code',
+    );
+
+    act(() => {
+      capturedEventHandlers?.onUpdate?.(
+        makeUpdateView({
+          state: {
+            schema_version: 1,
+            status: 'available_manual_only',
+            target_version: 'v2.1.0',
+            diagnostic_code: 'future_unknown_diag_code',
+          },
+        }),
+      );
+    });
+    expect(screen.getByTestId('update-diagnostic-text').textContent).toBe(
+      EN_MESSAGES['settings.update.diag.unknown'],
+    );
+    expect(screen.getByTestId('update-diagnostic-text').textContent).not.toContain(
+      'future_unknown_diag_code',
+    );
+
+    // 3. failed 态 last_error_code 与 reason 或 diagnostic_code 同码时只渲染红框，不渲染重复黄框
+    act(() => {
+      capturedEventHandlers?.onUpdate?.(
+        makeUpdateView({
+          state: {
+            schema_version: 1,
+            status: 'failed',
+            target_version: 'v2.1.0',
+            reason: 'signature_invalid',
+            last_error_code: 'signature_invalid',
+            last_error_message: 'Ed25519 signature invalid',
+          },
+        }),
+      );
+    });
+    expect(screen.queryByTestId('update-reason-box')).toBeNull();
+    expect(screen.getByTestId('update-state-error').textContent).toContain(
+      'Ed25519 signature invalid',
+    );
+
+    act(() => {
+      capturedEventHandlers?.onUpdate?.(
+        makeUpdateView({
+          state: {
+            schema_version: 1,
+            status: 'failed',
+            target_version: 'v2.1.0',
+            diagnostic_code: 'macos_codesign_invalid',
+            last_error_code: 'macos_codesign_invalid',
+            last_error_message: 'codesign verification failed',
+          },
+        }),
+      );
+    });
+    expect(screen.queryByTestId('update-reason-box')).toBeNull();
+    expect(screen.getByTestId('update-state-error').textContent).toContain(
+      'codesign verification failed',
+    );
+
+    // 4. failed 态缺少信任公钥或命中手动诊断码时隐藏暂存按钮；可重试临时失败仍保留暂存按钮
+    act(() => {
+      capturedEventHandlers?.onUpdate?.(
+        makeUpdateView({
+          trusted_key_ids: [],
+          effective_auto_install: false,
+          state: {
+            schema_version: 1,
+            status: 'failed',
+            target_version: 'v2.1.0',
+            last_error_code: 'stage_failed',
+            last_error_message: 'temporary error',
+          },
+        }),
+      );
+    });
+    expect(screen.queryByTestId('update-stage-btn')).toBeNull();
+
+    act(() => {
+      capturedEventHandlers?.onUpdate?.(
+        makeUpdateView({
+          trusted_key_ids: ['release-2026'],
+          state: {
+            schema_version: 1,
+            status: 'failed',
+            target_version: 'v2.1.0',
+            diagnostic_code: 'macos_readonly_dmg',
+            last_error_code: 'macos_readonly_dmg',
+            last_error_message: 'read-only DMG',
+          },
+        }),
+      );
+    });
+    expect(screen.queryByTestId('update-stage-btn')).toBeNull();
+
+    act(() => {
+      capturedEventHandlers?.onUpdate?.(
+        makeUpdateView({
+          trusted_key_ids: ['release-2026'],
+          state: {
+            schema_version: 1,
+            status: 'failed',
+            target_version: 'v2.1.0',
+            reason: 'stage_failed',
+            last_error_code: 'stage_failed',
+            last_error_message: 'temporary download timeout',
+          },
+        }),
+      );
+    });
+    expect(screen.getByTestId('update-stage-btn')).toBeTruthy();
     assertZeroPopups();
   });
 });

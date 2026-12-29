@@ -91,15 +91,20 @@ type runtimeManager struct {
 	saveSettings     func(context.Context, settings.Document, settings.Revision) (settings.SaveResult, error)
 	historyStore          *settings.HistoryStore
 	logManager            *logging.Manager
-	updateMu              sync.Mutex
-	updateManager         *update.Manager
-	updateCancel          context.CancelFunc
-	updateTriggerCh       chan update.TriggerRequest
-	updateTopology        update.Topology
-	updateStarted         bool
-	updateTriggerInFlight bool
-	updateTriggerMode     update.TriggerMode
-	updateWorkerWG        sync.WaitGroup
+	updateMu               sync.Mutex
+	updateManager          *update.Manager
+	updateCancel           context.CancelFunc
+	updateTriggerWake      chan struct{}
+	updatePendingTrigger   *update.TriggerRequest
+	updateTriggerSeq       uint64
+	updateCompletedSeq     uint64
+	updateLastTriggerCode  string
+	updateLastTriggerError string
+	updateTopology         update.Topology
+	updateStarted          bool
+	updateTriggerInFlight  bool
+	updateTriggerMode      update.TriggerMode
+	updateWorkerWG         sync.WaitGroup
 }
 
 func newRuntimeManager(opts options, instance *ipc.Instance, selected backend.Backend, schedules []scheduler.Schedule) *runtimeManager {

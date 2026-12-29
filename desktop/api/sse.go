@@ -138,7 +138,7 @@ func drainSSEChannel(ch <-chan sseEvent) bool {
 	}
 }
 
-func (s *Server) writeAuthoritativeSSESnapshot(w io.Writer, flusher http.Flusher) error {
+func (s *Server) writeAuthoritativeSSESnapshot(ctx context.Context, w io.Writer, flusher http.Flusher) error {
 	wb := s.workbenchSnapshot()
 	// 溢出回拉直读内存外观字段，严禁在 SSE 写循环调用会触发磁盘 I/O 的 ensureLoaded。
 	theme := wb.View.Appearance
@@ -153,7 +153,7 @@ func (s *Server) writeAuthoritativeSSESnapshot(w io.Writer, flusher http.Flusher
 		{name: "desktop:language", payload: s.catalog()},
 		{name: "desktop:theme", payload: map[string]string{"theme": theme}},
 		{name: "desktop:hotkeys", payload: s.currentHotkeyStatuses()},
-		{name: "desktop:update", payload: s.updateSnapshotForSSE()},
+		{name: "desktop:update", payload: s.updateSnapshotForSSE(ctx)},
 		{name: "settings:history", payload: map[string]any{"action": "resync"}},
 	}
 	for _, ev := range events {
@@ -169,12 +169,12 @@ func (s *Server) writeAuthoritativeSSESnapshot(w io.Writer, flusher http.Flusher
 	return nil
 }
 
-func (s *Server) flushSSEOverflow(w io.Writer, flusher http.Flusher, c *sseClient) (closed bool, err error) {
+func (s *Server) flushSSEOverflow(ctx context.Context, w io.Writer, flusher http.Flusher, c *sseClient) (closed bool, err error) {
 	for c.overflow.Swap(false) {
 		if !drainSSEChannel(c.ch) {
 			return true, nil
 		}
-		if err := s.writeAuthoritativeSSESnapshot(w, flusher); err != nil {
+		if err := s.writeAuthoritativeSSESnapshot(ctx, w, flusher); err != nil {
 			return false, err
 		}
 	}
@@ -273,7 +273,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	heartbeat := time.NewTicker(interval)
 	defer heartbeat.Stop()
 	for {
-		if closed, err := s.flushSSEOverflow(w, flusher, c); closed {
+		if closed, err := s.flushSSEOverflow(r.Context(), w, flusher, c); closed {
 			return
 		} else if err != nil {
 			logSSEWriteError(r.Context(), "resync", err)

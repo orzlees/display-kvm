@@ -322,7 +322,7 @@ func TestStopUpdateManager_CancelsHalfStageAndPreservesVerifiedStagedReady(t *te
 	m.startUpdateManager(context.Background(), updMgr)
 
 	m.updateMu.Lock()
-	m.updateTriggerCh <- update.TriggerRequest{Mode: update.TriggerModeStageInstall, Force: true}
+	m.enqueueUpdateTriggerLocked(update.TriggerRequest{Mode: update.TriggerModeStageInstall, Force: true})
 	m.updateMu.Unlock()
 
 	var halfDir string
@@ -426,5 +426,191 @@ func TestHistoryRollback_RealApplyCommitHotReloadsUpdateManager(t *testing.T) {
 	want := targetDoc.EffectiveUpdateSettings()
 	if got := updMgr.CurrentSettings(); got != want {
 		t.Fatalf("真实 applyCommit 历史回退后 updateManager 未热重载目标配置: got=%+v want=%+v", got, want)
+	}
+}
+
+func TestManagementUpdateTrigger_CoalescesSlotAndUpgradesStageAndForce(t *testing.T) {
+	m, _, _, _, _ := managementFixture(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(root, "update")
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callMu []update.CheckRequest
+	callCount := 0
+	stageCalled := 0
+	fetcher := &stubDaemonReleaseFetcher{
+		checkFn: func(ctx context.Context, req update.CheckRequest) (update.CheckResult, error) {
+			callCount++
+			callMu = append(callMu, req)
+			if callCount == 1 {
+				close(firstEntered)
+				select {
+				case <-releaseFirst:
+				case <-ctx.Done():
+					return update.CheckResult{}, ctx.Err()
+				}
+			}
+			return update.CheckResult{NoFormalRelease: true}, nil
+		},
+	}
+	updMgr, err := update.NewManager(update.ManagerOptions{
+		Client:          fetcher,
+		StateDir:        stateDir,
+		InstallDir:      root,
+		Role:            update.RoleDaemon,
+		InitialSettings: settings.DefaultUpdateSettings(),
+		StageFunc: func(context.Context, update.StageRequest) (update.StageResult, error) {
+			stageCalled++
+			return update.StageResult{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.startUpdateManager(context.Background(), updMgr)
+	defer m.stopUpdateManager()
+
+	round := &runtimeRound{generation: "run-upd-coalesce", life: context.Background()}
+	m.current = round
+
+	trigger := func(mode string, force bool) model.ManagementUpdateStatusData {
+		t.Helper()
+		payload, _ := json.Marshal(model.ManagementUpdateTriggerRequest{Mode: mode, Force: force})
+		resp, err := m.management(context.Background(), round, model.ManagementRequest{
+			Action: model.ManagementUpdateTrigger,
+			Data:   payload,
+		})
+		if err != nil {
+			t.Fatalf("update_trigger(%s, force=%v) 失败: %v", mode, force, err)
+		}
+		return decodeUpdateStatus(t, resp)
+	}
+
+	// 1. 首次 check_only 进入执行并阻塞
+	st1 := trigger(model.UpdateTriggerModeCheckOnly, false)
+	if st1.TriggerSeq != 1 || st1.SettingsPath != m.settingsSnapshot.Path {
+		t.Fatalf("首次触发序号或配置路径不符: seq=%d path=%q want=%q", st1.TriggerSeq, st1.SettingsPath, m.settingsSnapshot.Path)
+	}
+	select {
+	case <-firstEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待首次检查进入阻塞超时")
+	}
+
+	// 2. 在途期间连续压入 check_only(false) -> stage_install(true) -> check_only(false)
+	// 待执行槽必须无损升级为 stage_install + Force=true，且后续 check_only(false) 不得降级。
+	st2 := trigger(model.UpdateTriggerModeCheckOnly, false)
+	st3 := trigger(model.UpdateTriggerModeStageInstall, true)
+	st4 := trigger(model.UpdateTriggerModeCheckOnly, false)
+	if st2.TriggerSeq != 2 || st3.TriggerSeq != 3 || st4.TriggerSeq != 4 {
+		t.Fatalf("触发序号应单调递增 2/3/4，实际 %d/%d/%d", st2.TriggerSeq, st3.TriggerSeq, st4.TriggerSeq)
+	}
+
+	m.updateMu.Lock()
+	pending := m.updatePendingTrigger
+	m.updateMu.Unlock()
+	if pending == nil || pending.Mode != update.TriggerModeStageInstall || !pending.Force {
+		t.Fatalf("待执行槽未正确合并升级为 stage_install + Force=true: %+v", pending)
+	}
+
+	close(releaseFirst)
+
+	managementWait(t, func() bool {
+		resp, err := m.management(context.Background(), round, model.ManagementRequest{Action: model.ManagementUpdateGet})
+		if err != nil {
+			return false
+		}
+		got := decodeUpdateStatus(t, resp)
+		return got.CompletedTriggerSeq >= 4 && got.State.Status == string(update.StatusUpToDate)
+	})
+
+	if callCount != 2 {
+		t.Fatalf("合并后应精确执行 2 轮（首轮 + 合并后的升级轮），实际 %d 轮", callCount)
+	}
+	_ = stageCalled
+}
+
+func TestManagementUpdateTrigger_ReportsLockBusyAndClearsOnNextSuccess(t *testing.T) {
+	m, _, _, _, _ := managementFixture(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(root, "update")
+	updMgr, err := update.NewManager(update.ManagerOptions{
+		Client:          &stubDaemonReleaseFetcher{},
+		StateDir:        stateDir,
+		InstallDir:      root,
+		Role:            update.RoleDaemon,
+		InitialSettings: settings.DefaultUpdateSettings(),
+		LockTimeout:     40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.startUpdateManager(context.Background(), updMgr)
+	defer m.stopUpdateManager()
+
+	round := &runtimeRound{generation: "run-upd-lockbusy", life: context.Background()}
+	m.current = round
+
+	// 外部持锁 -> 触发必须推进 CompletedTriggerSeq 并透传 lock_busy 错误，而非吞错。
+	lock, err := update.TryAcquireLock(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload, _ := json.Marshal(model.ManagementUpdateTriggerRequest{Mode: model.UpdateTriggerModeCheckOnly, Force: true})
+	resp, err := m.management(context.Background(), round, model.ManagementRequest{
+		Action: model.ManagementUpdateTrigger,
+		Data:   payload,
+	})
+	if err != nil {
+		_ = lock.Release()
+		t.Fatalf("update_trigger 失败: %v", err)
+	}
+	seq1 := decodeUpdateStatus(t, resp).TriggerSeq
+
+	var afterBusy model.ManagementUpdateStatusData
+	managementWait(t, func() bool {
+		r, err := m.management(context.Background(), round, model.ManagementRequest{Action: model.ManagementUpdateGet})
+		if err != nil {
+			return false
+		}
+		afterBusy = decodeUpdateStatus(t, r)
+		return afterBusy.CompletedTriggerSeq >= seq1
+	})
+	if afterBusy.LastTriggerErrorCode != "lock_busy" || afterBusy.LastTriggerError == "" {
+		_ = lock.Release()
+		t.Fatalf("锁忙失败必须通过 LastTriggerErrorCode/LastTriggerError 透传: %+v", afterBusy)
+	}
+
+	// 释放锁后再次触发 -> 成功后清除上次触发错误。
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := m.management(context.Background(), round, model.ManagementRequest{
+		Action: model.ManagementUpdateTrigger,
+		Data:   payload,
+	})
+	if err != nil {
+		t.Fatalf("第二次 update_trigger 失败: %v", err)
+	}
+	seq2 := decodeUpdateStatus(t, resp2).TriggerSeq
+	var afterOK model.ManagementUpdateStatusData
+	managementWait(t, func() bool {
+		r, err := m.management(context.Background(), round, model.ManagementRequest{Action: model.ManagementUpdateGet})
+		if err != nil {
+			return false
+		}
+		afterOK = decodeUpdateStatus(t, r)
+		return afterOK.CompletedTriggerSeq >= seq2
+	})
+	if afterOK.LastTriggerErrorCode != "" || afterOK.LastTriggerError != "" {
+		t.Fatalf("后续成功触发应清空上次触发错误: %+v", afterOK)
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -142,11 +141,63 @@ func verifyStagedBeforeCommit(meta StagedReadyMeta, opts CommitOptions) error {
 		}
 	}
 	payloadDir := filepath.Join(meta.StagedDir, stagePayloadDir)
-	if meta.Topology == TopologyMacOSApp {
+	return verifyStagedPayloadTree(meta, payloadDir)
+}
+
+// verifyStagedPayloadTree 在停机提交窗口执行全拓扑双向整树校验，确保 payloadDir 磁盘文件
+// 与经签名校验的 SHA256SUMS* 严格一一对应，拦截 licenses/、sources/ 篡改及任意未登记文件或符号链接。
+func verifyStagedPayloadTree(meta StagedReadyMeta, payloadDir string) error {
+	switch meta.Topology {
+	case TopologyMacOSApp, TopologyWindowsDesktop, TopologyCoreOnly:
+		if _, ok := meta.ChecksumFiles[stagePayloadDir+"/SHA256SUMS"]; !ok {
+			return errors.New("暂存提交元数据缺少 SHA256SUMS 校验锚点")
+		}
 		return VerifyExtractedSHA256SUMS(payloadDir)
+	case TopologyLinuxMerged:
+		if _, ok := meta.ChecksumFiles[stagePayloadDir+"/SHA256SUMS.desktop"]; !ok {
+			return errors.New("暂存提交元数据缺少 SHA256SUMS.desktop 校验锚点")
+		}
+		if _, ok := meta.ChecksumFiles[stagePayloadDir+"/SHA256SUMS.core"]; !ok {
+			return errors.New("暂存提交元数据缺少 SHA256SUMS.core 校验锚点")
+		}
+		return verifyLinuxMergedPayloadSums(payloadDir)
+	default:
+		return fmt.Errorf("不支持提交的安装拓扑: %s", meta.Topology)
 	}
-	if meta.NativeToolsChanged {
-		return verifyStagedLibAgainstSums(payloadDir, meta.Topology)
+}
+
+func verifyLinuxMergedPayloadSums(payloadDir string) error {
+	desktopSums, err := parseSHA256SUMSFile(filepath.Join(payloadDir, "SHA256SUMS.desktop"))
+	if err != nil {
+		return fmt.Errorf("解析 SHA256SUMS.desktop 失败: %w", err)
+	}
+	coreSums, err := parseSHA256SUMSFile(filepath.Join(payloadDir, "SHA256SUMS.core"))
+	if err != nil {
+		return fmt.Errorf("解析 SHA256SUMS.core 失败: %w", err)
+	}
+	expected := make(map[string]string, len(desktopSums)+len(coreSums))
+	if err := mergeMappedSums(expected, desktopSums, linuxMergedDesktopRenameMap); err != nil {
+		return err
+	}
+	if err := mergeMappedSums(expected, coreSums, linuxMergedCoreRenameMap); err != nil {
+		return err
+	}
+	return verifyExpectedSumsTree(payloadDir, expected, map[string]bool{
+		"SHA256SUMS.desktop": true,
+		"SHA256SUMS.core":    true,
+	})
+}
+
+func mergeMappedSums(dst, src, renameMap map[string]string) error {
+	for rel, digest := range src {
+		target := rel
+		if mapped, ok := renameMap[rel]; ok {
+			target = mapped
+		}
+		if prev, exists := dst[target]; exists && prev != digest {
+			return fmt.Errorf("Linux 合装清单存在哈希冲突条目: %s", target)
+		}
+		dst[target] = digest
 	}
 	return nil
 }
@@ -165,66 +216,6 @@ func verifyStagedSingleFile(stageDir, relPath, wantSHA string) error {
 	}
 	if got != wantSHA {
 		return fmt.Errorf("暂存文件 SHA-256 被篡改 (%s)", relPath)
-	}
-	return nil
-}
-
-func verifyStagedLibAgainstSums(payloadDir string, topo Topology) error {
-	sumsName := "SHA256SUMS"
-	if topo == TopologyLinuxMerged {
-		sumsName = "SHA256SUMS.core"
-	}
-	expected, err := parseSHA256SUMSFile(filepath.Join(payloadDir, sumsName))
-	if err != nil {
-		return err
-	}
-	expectedLibCount := 0
-	for rel := range expected {
-		if strings.HasPrefix(rel, "lib/") {
-			expectedLibCount++
-		}
-	}
-	libDir := filepath.Join(payloadDir, "lib")
-	if _, err := os.Stat(libDir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if expectedLibCount == 0 {
-				return nil
-			}
-			return fmt.Errorf("暂存 lib/ 目录缺失: want=%d", expectedLibCount)
-		}
-		return err
-	}
-	matchedLibCount := 0
-	buf := make([]byte, streamCopyBufSize)
-	hasher := sha256.New()
-	err = filepath.WalkDir(libDir, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
-			return walkErr
-		}
-		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
-			return fmt.Errorf("暂存 lib/ 含非法条目: %s", p)
-		}
-		rel, err := filepath.Rel(payloadDir, p)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(rel)
-		want, ok := expected[relSlash]
-		if !ok {
-			return fmt.Errorf("暂存 lib/ 含未登记文件: %s", relSlash)
-		}
-		got, err := hashFileWithBuf(p, hasher, buf)
-		if err != nil || got != want {
-			return fmt.Errorf("暂存 lib/ 文件校验失败 (%s): %w", relSlash, err)
-		}
-		matchedLibCount++
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if matchedLibCount != expectedLibCount {
-		return fmt.Errorf("暂存 lib/ 文件缺失: matched=%d want=%d", matchedLibCount, expectedLibCount)
 	}
 	return nil
 }

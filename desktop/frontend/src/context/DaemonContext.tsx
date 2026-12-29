@@ -33,6 +33,11 @@ import { useI18nSync } from './I18nContext';
 import { useThemeSync } from './ThemeContext';
 import { useToastActions } from './ToastContext';
 import { type DaemonLifecycleRefs, useDaemonLifecycle } from './useDaemonLifecycle';
+import {
+  type DaemonUpdateSyncRefs,
+  type SyncUpdateViewCallbacks,
+  useDaemonUpdateSync,
+} from './useDaemonUpdateSync';
 
 export type ResyncListener = (reason: ResyncReason, revision?: number) => void;
 export type HotkeysPausedListener = (payload: HotkeysPausedEventPayload) => void;
@@ -118,6 +123,14 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
       daemonTransitionRef,
       workbenchEpochRef,
       syncAbortRef,
+    }),
+    [],
+  );
+
+  const updateSyncRefs = useMemo<DaemonUpdateSyncRefs>(
+    () => ({
+      applyingUpdateRestartRef,
+      updateAbortRef,
     }),
     [],
   );
@@ -247,11 +260,12 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
     setApplyingUpdateRestartState(restarting);
   }, []);
 
-  const syncUpdateView = useCallback(() => {
-    if (applyingUpdateRestartRef.current) return;
+  const syncUpdateView = useCallback((callbacks?: SyncUpdateViewCallbacks): boolean => {
+    if (applyingUpdateRestartRef.current) return false;
     updateAbortRef.current?.abort();
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     updateAbortRef.current = controller;
+    callbacks?.onStart?.(controller);
     const seq = ++updateSeqRef.current;
 
     void api
@@ -278,7 +292,9 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
         if (updateAbortRef.current === controller) {
           updateAbortRef.current = null;
         }
+        callbacks?.onSettled?.(controller);
       });
+    return true;
   }, []);
 
   const subscribeResync = useCallback((listener: ResyncListener) => {
@@ -519,6 +535,15 @@ export function DaemonProvider({ children }: DaemonProviderProps) {
     () => deriveDaemonStatus(workbench, bootstrapData),
     [workbench, bootstrapData],
   );
+
+  useDaemonUpdateSync({
+    loading,
+    daemonConnected: daemon.connected,
+    updateView,
+    applyingUpdateRestart,
+    refs: updateSyncRefs,
+    syncUpdateView,
+  });
 
   const actionsValue = useMemo<DaemonActionsContextValue>(
     () => ({

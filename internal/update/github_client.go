@@ -261,8 +261,9 @@ func (c *GitHubClient) configureBaseAndHosts(rawBase string, testHosts []string)
 		rawBase = DefaultGitHubAPIBaseURL
 	}
 	u, err := url.Parse(rawBase)
-	if err != nil || strings.ToLower(u.Scheme) != "https" || u.Host == "" || u.User != nil {
-		return errors.New("APIBaseURL 必须为不含凭证的 HTTPS 地址")
+	if err != nil || strings.ToLower(u.Scheme) != "https" || u.Host == "" || u.User != nil ||
+		u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(rawBase, "?#") {
+		return errors.New("APIBaseURL 必须为不含凭证、查询串或片段的 HTTPS 地址")
 	}
 	c.apiBaseURL = strings.TrimRight(rawBase, "/")
 	if !isLoopbackHostname(u.Hostname()) {

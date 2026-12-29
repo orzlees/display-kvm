@@ -8,6 +8,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/buildinfo"
+	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
 	"github.com/orzlee/displayKvm/internal/update"
@@ -423,5 +426,233 @@ func TestUpdateInstall_OfflineManualStageWithAutoInstallFalse(t *testing.T) {
 	}
 	if instData.Source != "offline" || !instData.ReadyForRestart || instData.State.Status != update.StatusStagedPendingRestart || !strings.Contains(instData.Note, "不会自动重启") {
 		t.Fatalf("离线 update install 输出不符: %+v", instData)
+	}
+}
+
+func TestUpdateCheckAndInstall_OnlineTriggerErrorNonZeroExit(t *testing.T) {
+	t.Run("锁忙错误即使旧状态非failed也必须非零退出", func(t *testing.T) {
+		stateDir := testRealDir(t)
+		polls := 0
+		f := &fakeClient{
+			managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+				switch req.Action {
+				case model.ManagementUpdateTrigger:
+					return marshalUpdateStatusResp(t, model.ManagementUpdateStatusData{
+						DaemonVersion:        "v26.01.01",
+						UpdaterSchemaVersion: 1,
+						Topology:             string(update.TopologyCoreOnly),
+						TrustedKeyIDs:        []string{},
+						TriggerSeq:           2,
+						CompletedTriggerSeq:  1,
+						Config:               model.ManagementUpdateConfig{AutoCheck: true, AutoInstall: true, CheckIntervalDays: 1},
+						State:                model.ManagementUpdateState{SchemaVersion: 1, Status: string(update.StatusChecking)},
+					}), nil
+				case model.ManagementUpdateGet:
+					polls++
+					return marshalUpdateStatusResp(t, model.ManagementUpdateStatusData{
+						DaemonVersion:        "v26.01.01",
+						UpdaterSchemaVersion: 1,
+						Topology:             string(update.TopologyCoreOnly),
+						TrustedKeyIDs:        []string{},
+						TriggerSeq:           2,
+						CompletedTriggerSeq:  2,
+						LastTriggerErrorCode: "lock_busy",
+						LastTriggerError:     update.ErrLockBusy.Error(),
+						Config:               model.ManagementUpdateConfig{AutoCheck: true, AutoInstall: true, CheckIntervalDays: 1},
+						// 模拟旧状态仍为 up_to_date（非 failed）
+						State: model.ManagementUpdateState{SchemaVersion: 1, Status: string(update.StatusUpToDate)},
+					}), nil
+				default:
+					t.Fatalf("未预期动作: %s", req.Action)
+					return model.ManagementResponse{}, nil
+				}
+			},
+		}
+
+		for _, sub := range []string{"check", "install"} {
+			var out, errBuf bytes.Buffer
+			code := Run(context.Background(), []string{"update", sub, "--json"}, Options{
+				Stdout:             &out,
+				Stderr:             &errBuf,
+				Connect:            func(string) (Client, error) { return f, nil },
+				UpdateStateDir:     func() (string, error) { return stateDir, nil },
+				UpdatePollInterval: 5 * time.Millisecond,
+			})
+			if code != ExitTimeout {
+				t.Fatalf("update %s 锁忙应返回 ExitTimeout(%d)，实际 %d out=%s", sub, ExitTimeout, code, out.String())
+			}
+			env := decodeEnvelope(t, out.String())
+			if string(env["ok"]) != "false" {
+				t.Fatalf("update %s 锁忙 envelope.ok 必须为 false: %s", sub, out.String())
+			}
+		}
+		if polls < 2 {
+			t.Fatalf("期望按 TriggerSeq 轮询直到 CompletedTriggerSeq==2，实际 polls=%d", polls)
+		}
+	})
+
+	t.Run("轮询期间后台重启序号回退必须报错退出", func(t *testing.T) {
+		stateDir := testRealDir(t)
+		f := &fakeClient{
+			managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+				switch req.Action {
+				case model.ManagementUpdateTrigger:
+					return marshalUpdateStatusResp(t, model.ManagementUpdateStatusData{
+						DaemonVersion:        "v26.01.01",
+						UpdaterSchemaVersion: 1,
+						Topology:             string(update.TopologyCoreOnly),
+						TrustedKeyIDs:        []string{},
+						TriggerSeq:           5,
+						CompletedTriggerSeq:  4,
+						Config:               model.ManagementUpdateConfig{AutoCheck: true, AutoInstall: true, CheckIntervalDays: 1},
+						State:                model.ManagementUpdateState{SchemaVersion: 1, Status: string(update.StatusChecking)},
+					}), nil
+				case model.ManagementUpdateGet:
+					return marshalUpdateStatusResp(t, model.ManagementUpdateStatusData{
+						DaemonVersion:        "v26.01.01",
+						UpdaterSchemaVersion: 1,
+						Topology:             string(update.TopologyCoreOnly),
+						TrustedKeyIDs:        []string{},
+						TriggerSeq:           0,
+						CompletedTriggerSeq:  0,
+						Config:               model.ManagementUpdateConfig{AutoCheck: true, AutoInstall: true, CheckIntervalDays: 1},
+						State:                model.ManagementUpdateState{SchemaVersion: 1, Status: string(update.StatusIdle)},
+					}), nil
+				default:
+					return model.ManagementResponse{}, nil
+				}
+			},
+		}
+		var out, errBuf bytes.Buffer
+		code := Run(context.Background(), []string{"update", "check", "--json"}, Options{
+			Stdout:             &out,
+			Stderr:             &errBuf,
+			Connect:            func(string) (Client, error) { return f, nil },
+			UpdateStateDir:     func() (string, error) { return stateDir, nil },
+			UpdatePollInterval: 5 * time.Millisecond,
+		})
+		if code != ExitUnavailable {
+			t.Fatalf("后台重启序号回退应返回 ExitUnavailable(%d)，实际 %d out=%s", ExitUnavailable, code, out.String())
+		}
+	})
+}
+
+func TestResolveSettingsPath_LoginStartAndUserConfigDirAndOnlineDaemon(t *testing.T) {
+	root := testRealDir(t)
+	cfgDir := filepath.Join(root, "user-config")
+	homeDir := filepath.Join(root, "user-home")
+	customSettings := filepath.Join(root, "custom-profile", "my-settings.json")
+	if err := os.MkdirAll(filepath.Dir(customSettings), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	doc := settings.NewDocument()
+	doc.SetUpdateSettings(settings.UpdateSettings{AutoCheck: false, AutoInstall: false, CheckIntervalDays: 15})
+	writeTestSettingsFile(t, customSettings, doc)
+
+	// 1. 不注入 Options.SettingsPath：优先使用 loginstart ServiceProfile.ConfigPath
+	profileDir := filepath.Join(cfgDir, "DisplayKVM")
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rawProfile, err := json.Marshal(loginstart.ServiceProfile{
+		Version:    2,
+		ConfigPath: customSettings,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profileDir, "startup.json"), rawProfile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lsMgr, err := loginstart.New(loginstart.Options{
+		Environment: func() (loginstart.Environment, error) {
+			return loginstart.Environment{ConfigDir: cfgDir, HomeDir: homeDir, UID: os.Getuid()}, nil
+		},
+		Run: func(context.Context, string, ...string) ([]byte, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := Run(context.Background(), []string{"update", "status", "--json"}, Options{
+		Stdout:         &out,
+		Stderr:         &errBuf,
+		Connect:        func(string) (Client, error) { return nil, model.NewError(model.CodeDaemonUnavailable, "offline", nil) },
+		NewLoginStart:  func() (*loginstart.Manager, error) { return lsMgr, nil },
+		NewSettings:    newTestSettingsStore(t, root),
+		UpdateStateDir: func() (string, error) { return filepath.Join(root, "update"), nil },
+	})
+	if code != ExitOK {
+		t.Fatalf("离线 update status 失败: code=%d stderr=%q out=%q", code, errBuf.String(), out.String())
+	}
+	var stData updateStatusData
+	if err := json.Unmarshal(decodeEnvelope(t, out.String())["data"], &stData); err != nil {
+		t.Fatal(err)
+	}
+	if stData.SettingsFile != customSettings || stData.Config.CheckIntervalDays != 15 {
+		t.Fatalf("未优先读取 loginstart 档案路径: file=%q want=%q cfg=%+v", stData.SettingsFile, customSettings, stData.Config)
+	}
+
+	// 2. 无 loginstart 档案且不注入 Options.SettingsPath：兜底 os.UserConfigDir()/displaykvm/settings.json
+	emptyLsMgr, err := loginstart.New(loginstart.Options{
+		Environment: func() (loginstart.Environment, error) {
+			return loginstart.Environment{ConfigDir: filepath.Join(root, "empty-cfg"), HomeDir: homeDir, UID: os.Getuid()}, nil
+		},
+		Run: func(context.Context, string, ...string) ([]byte, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &runner{opts: Options{NewLoginStart: func() (*loginstart.Manager, error) { return emptyLsMgr, nil }}}
+	gotFallback := r.resolveSettingsPath(context.Background(), "")
+	sysCfgDir, err := os.UserConfigDir()
+	if err != nil || sysCfgDir == "" {
+		t.Fatalf("获取 os.UserConfigDir 失败: %v", err)
+	}
+	wantFallback := filepath.Join(sysCfgDir, "displaykvm", "settings.json")
+	if gotFallback != wantFallback {
+		t.Fatalf("无档案兜底路径应与 os.UserConfigDir() 对齐: got=%q want=%q", gotFallback, wantFallback)
+	}
+
+	// 3. 在线态 CLI 优先展示 daemon 返回的真实 SettingsPath
+	daemonRealPath := filepath.Join(root, "daemon-active", "real.json")
+	f := &fakeClient{
+		managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
+			return marshalUpdateStatusResp(t, model.ManagementUpdateStatusData{
+				DaemonVersion:        "v26.05.01",
+				UpdaterSchemaVersion: 1,
+				SettingsPath:         daemonRealPath,
+				Topology:             string(update.TopologyCoreOnly),
+				TrustedKeyIDs:        []string{},
+				Config:               model.ManagementUpdateConfig{AutoCheck: true, AutoInstall: true, CheckIntervalDays: 7},
+				State:                model.ManagementUpdateState{SchemaVersion: 1, Status: string(update.StatusIdle)},
+			}), nil
+		},
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run(context.Background(), []string{"update", "status", "--json"}, Options{
+		Stdout:         &out,
+		Stderr:         &errBuf,
+		Connect:        func(string) (Client, error) { return f, nil },
+		NewLoginStart:  func() (*loginstart.Manager, error) { return lsMgr, nil },
+		UpdateStateDir: func() (string, error) { return filepath.Join(root, "update"), nil },
+	})
+	if code != ExitOK {
+		t.Fatalf("在线 update status 失败: code=%d stderr=%q", code, errBuf.String())
+	}
+	stData = updateStatusData{}
+	if err := json.Unmarshal(decodeEnvelope(t, out.String())["data"], &stData); err != nil {
+		t.Fatal(err)
+	}
+	if stData.SettingsFile != daemonRealPath {
+		t.Fatalf("在线态 CLI 必须展示 daemon 真实 SettingsPath: got=%q want=%q", stData.SettingsFile, daemonRealPath)
 	}
 }

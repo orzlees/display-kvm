@@ -408,6 +408,8 @@ export function AppShell({ children }: AppShellProps) {
                   : 0;
             const badgeWarning = item.id === 'hotkeys' && conflictCount > 0;
             const showUpdateDot = item.id === 'settings' && showSettingsUpdateBadge;
+            const updateBadgeLabel = t('nav.settings_update_available', 'Update available');
+            const collapsedAriaLabel = showUpdateDot ? `${label} (${updateBadgeLabel})` : label;
             const shortcutText = `${modKeyLabel}${item.shortcutDigit}`;
 
             return (
@@ -428,7 +430,7 @@ export function AppShell({ children }: AppShellProps) {
                 <button
                   type="button"
                   data-nav-id={item.id}
-                  aria-label={collapsed ? label : undefined}
+                  aria-label={collapsed ? collapsedAriaLabel : undefined}
                   aria-current={isActive ? 'page' : undefined}
                   onClick={() => handleNavClick(item.id)}
                   className={[
@@ -476,15 +478,18 @@ export function AppShell({ children }: AppShellProps) {
                       </span>
                     ))}
                   {showUpdateDot && (
-                    <span
-                      data-testid="nav-settings-update-badge"
-                      aria-hidden="true"
-                      className={
-                        collapsed
-                          ? 'absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--accent)]'
-                          : 'h-2 w-2 rounded-full bg-[var(--accent)] shrink-0'
-                      }
-                    />
+                    <>
+                      <span
+                        data-testid="nav-settings-update-badge"
+                        aria-hidden="true"
+                        className={
+                          collapsed
+                            ? 'absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--accent)]'
+                            : 'h-2 w-2 rounded-full bg-[var(--accent)] shrink-0'
+                        }
+                      />
+                      {!collapsed && <span className="sr-only"> ({updateBadgeLabel})</span>}
+                    </>
                   )}
                 </button>
               </Tooltip>

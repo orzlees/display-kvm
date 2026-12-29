@@ -28,6 +28,7 @@ function makeBootstrap(overrides?: Partial<BootstrapResponse>): BootstrapRespons
         'nav.hotkeys': '快捷键',
         'nav.diagnostics': '诊断中心',
         'nav.settings': '设置',
+        'nav.settings_update_available': '有可用更新',
         'nav.daemon_connected': '后台在线',
         'theme.label': '外观主题',
         'theme.system': '跟随系统',
@@ -972,22 +973,176 @@ describe('AppShell, navigation, theme, i18n, and API client', () => {
 
       render(<App />);
       await waitFor(() => {
-        expect(screen.getByRole('button', { name: '设置' })).toBeTruthy();
+        expect(document.querySelector('[data-nav-id="settings"]')).toBeTruthy();
       });
 
       if (litStatuses.has(status)) {
         await waitFor(() => {
           expect(screen.getByTestId('nav-settings-update-badge')).toBeTruthy();
         });
-        // 收起侧边栏后依然点亮徽标
+        // 展开态设置导航按钮附带无障碍可更新提示，屏幕阅读器可感知
+        expect(screen.getByRole('button', { name: /设置.*有可用更新/ })).toBeTruthy();
+        // 收起侧边栏后依然点亮徽标且 aria-label 包含可更新提示
         fireEvent.click(screen.getByTestId('sidebar-collapse-toggle'));
         expect(screen.getByTestId('nav-settings-update-badge')).toBeTruthy();
+        expect(screen.getByRole('button', { name: '设置 (有可用更新)' })).toBeTruthy();
       } else {
         await waitFor(() => {
           expect(screen.queryByTestId('nav-settings-update-badge')).toBeNull();
         });
+        expect(screen.getByRole('button', { name: '设置' })).toBeTruthy();
       }
       cleanup();
+    }
+  });
+
+  it('continues active staging poll in DaemonProvider after leaving Settings to Workbench, lights sidebar badge, and keeps EventSource count at 1', async () => {
+    class CountingEventSource {
+      static instances: CountingEventSource[] = [];
+      url: string;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        CountingEventSource.instances.push(this);
+      }
+      addEventListener() {}
+      close() {}
+    }
+    CountingEventSource.instances = [];
+    vi.stubGlobal('EventSource', CountingEventSource as unknown as typeof EventSource);
+
+    let updatePhase: 'available' | 'staging' | 'staged_pending_restart' = 'available';
+    let updateGets = 0;
+
+    const makeView = (status: 'available' | 'staging' | 'staged_pending_restart') => ({
+      desktop_version: 'v1.0.0',
+      daemon_connected: true,
+      manager_source: 'daemon',
+      topology: 'macos-app',
+      trusted_key_ids: ['k1'],
+      busy_for_restart: false,
+      config: {
+        auto_check: true,
+        auto_install: true,
+        include_prerelease: false,
+        check_interval_days: 1,
+      },
+      state: { schema_version: 1, status, target_version: 'v1.2.0' },
+      effective_auto_install: true,
+      can_apply_restart: status === 'staged_pending_restart',
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap());
+      if (url === '/api/v1/update' && method === 'GET') {
+        updateGets += 1;
+        return jsonResponse(makeView(updatePhase));
+      }
+      if (url === '/api/v1/update/stage' && method === 'POST') {
+        updatePhase = 'staging';
+        return jsonResponse(makeView('staging'));
+      }
+      if (url === '/api/v1/settings') {
+        return jsonResponse({
+          revision: 1,
+          version: '1',
+          loaded: true,
+          uncertain: false,
+          file_unknown: false,
+          language: 'zh-CN',
+          theme: 'light',
+          config_path: '/tmp/settings.json',
+          active_config_path: '/tmp/settings.json',
+          config_known: true,
+          profile_exists: true,
+          unsaved_document: false,
+          document_available: true,
+          service: { supported: true, known: true, enabled: false },
+          desktop: { supported: true, known: true, enabled: false },
+          can_pick: false,
+          can_save_file: true,
+          can_save: true,
+        });
+      }
+      if (url === '/api/v1/logging') {
+        return jsonResponse({
+          revision: 1,
+          daemon_connected: true,
+          config: { dir: '', level: 'info', max_size_mb: 20, auto_clean: true, retention_days: 7 },
+          effective_dir: '/tmp/logs',
+          effective_file: '/tmp/logs/app.log',
+          default_dir: '/tmp/logs',
+          using_default_dir: true,
+        });
+      }
+      if (url === '/api/v1/settings/history') {
+        return jsonResponse({
+          revision: 1,
+          max_steps: 10,
+          min_steps: 0,
+          max_allowed_steps: 50,
+          enabled: true,
+          can_undo: false,
+          daemon_connected: true,
+          items: [],
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    try {
+      render(<App />);
+      await waitFor(() => {
+        expect(CountingEventSource.instances).toHaveLength(1);
+        expect(screen.getByTestId('nav-settings-update-badge')).toBeTruthy();
+      });
+
+      // 切到设置页并等待 UpdateSection 渲染完成
+      fireEvent.click(document.querySelector('[data-nav-id="settings"]') as HTMLElement);
+      await waitFor(() => {
+        expect(screen.getByTestId('update-stage-btn')).toBeTruthy();
+      });
+
+      // 启用 fake timers 后点击暂存进入 staging（此时侧边栏徽标熄灭）
+      vi.useFakeTimers();
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('update-stage-btn'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId('update-status-badge').getAttribute('data-update-status')).toBe(
+        'staging',
+      );
+      expect(screen.queryByTestId('nav-settings-update-badge')).toBeNull();
+
+      // 立即切回工作台（卸载 UpdateSection）
+      await act(async () => {
+        fireEvent.click(document.querySelector('[data-nav-id="workbench"]') as HTMLElement);
+        await Promise.resolve();
+      });
+      expect(screen.queryByTestId('update-section-content')).toBeNull();
+      expect(screen.queryByTestId('nav-settings-update-badge')).toBeNull();
+
+      // 后端收敛为 staged_pending_restart，DaemonProvider 全局轮询推进后侧边栏徽标自动点亮
+      updatePhase = 'staged_pending_restart';
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1550);
+      });
+      expect(screen.getByTestId('nav-settings-update-badge')).toBeTruthy();
+      expect(screen.getByRole('button', { name: /设置.*有可用更新/ })).toBeTruthy();
+
+      // 收敛后全局轮询自动停止，不再发起额外 GET /api/v1/update，且 EventSource 实例仍严格为 1
+      const getsAfterConverge = updateGets;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4500);
+      });
+      expect(updateGets).toBe(getsAfterConverge);
+      expect(CountingEventSource.instances).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
     }
   });
 });

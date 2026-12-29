@@ -69,56 +69,75 @@ func TestStateAtomicWriteReadAndTruncation(t *testing.T) {
 }
 
 func TestStateReadRejectsSymlinkBadPermAndOversize(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix 权限与符号链接测试")
-	}
-	stateDir := realTempStateDir(t)
-	if err := WriteStateAtomic(stateDir, NewIdleState()); err != nil {
-		t.Fatal(err)
-	}
-	statePath := StateFilePath(stateDir)
+	t.Run("rejects_unix_0644_perm", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix 0644 权限校验仅在 Unix 宿主适用")
+		}
+		stateDir := realTempStateDir(t)
+		if err := WriteStateAtomic(stateDir, NewIdleState()); err != nil {
+			t.Fatal(err)
+		}
+		statePath := StateFilePath(stateDir)
+		if err := os.Chmod(statePath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadStateSnapshot(statePath); err == nil {
+			t.Fatal("0644 状态文件未被拒绝")
+		}
+	})
 
-	// 1) 放宽为 0644 必须拒绝
-	if err := os.Chmod(statePath, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadStateSnapshot(statePath); err == nil {
-		t.Fatal("0644 状态文件未被拒绝")
-	}
-	if err := os.Chmod(statePath, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("rejects_symlink", func(t *testing.T) {
+		stateDir := realTempStateDir(t)
+		if err := WriteStateAtomic(stateDir, NewIdleState()); err != nil {
+			t.Fatal(err)
+		}
+		statePath := StateFilePath(stateDir)
+		realTarget := filepath.Join(filepath.Dir(stateDir), "outside.json")
+		if err := os.WriteFile(realTarget, []byte(`{"schema_version":1,"status":"idle"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(statePath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realTarget, statePath); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("Windows 环境无符号链接创建权限: %v", err)
+			}
+			t.Fatal(err)
+		}
+		if _, err := ReadStateSnapshot(statePath); err == nil {
+			t.Fatal("符号链接状态文件未被拒绝读取")
+		}
+		if err := WriteStateAtomic(stateDir, NewIdleState()); err == nil {
+			t.Fatal("符号链接目标未被拒绝覆盖写入")
+		}
+	})
 
-	// 2) 替换为符号链接必须拒绝读与写
-	realTarget := filepath.Join(filepath.Dir(stateDir), "outside.json")
-	if err := os.WriteFile(realTarget, []byte(`{"schema_version":1,"status":"idle"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(statePath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(realTarget, statePath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadStateSnapshot(statePath); err == nil {
-		t.Fatal("符号链接状态文件未被拒绝读取")
-	}
-	if err := WriteStateAtomic(stateDir, NewIdleState()); err == nil {
-		t.Fatal("符号链接目标未被拒绝覆盖写入")
-	}
-	_ = os.Remove(statePath)
+	t.Run("rejects_oversize_and_corrupt_cross_platform", func(t *testing.T) {
+		stateDir := realTempStateDir(t)
+		if err := WriteStateAtomic(stateDir, NewIdleState()); err != nil {
+			t.Fatal(err)
+		}
+		statePath := StateFilePath(stateDir)
 
-	// 3) 超出 MaxStateBytes 必须拒绝
-	oversize := make([]byte, MaxStateBytes+10)
-	for i := range oversize {
-		oversize[i] = ' '
-	}
-	if err := os.WriteFile(statePath, oversize, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadStateSnapshot(statePath); err == nil {
-		t.Fatal("超大状态文件未被拒绝")
-	}
+		oversize := make([]byte, MaxStateBytes+10)
+		for i := range oversize {
+			oversize[i] = ' '
+		}
+		if err := os.WriteFile(statePath, oversize, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadStateSnapshot(statePath); err == nil {
+			t.Fatal("超大状态文件未被拒绝")
+		}
+
+		if err := os.WriteFile(statePath, []byte(`{"schema_version":1,"status":`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadStateSnapshot(statePath); err == nil {
+			t.Fatal("损坏 JSON 状态文件未被拒绝")
+		}
+	})
 }
 
 func TestLockTryAndBlockingAcquire(t *testing.T) {

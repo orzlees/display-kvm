@@ -50,6 +50,13 @@ func TestNewGitHubClient_RejectsNonWhitelistAndHTTP(t *testing.T) {
 		{APIBaseURL: "https://evil.example.com"},
 		{APIBaseURL: "https://api.github.com:8443"},
 		{APIBaseURL: "https://user:pass@api.github.com"},
+		{APIBaseURL: "https:api.github.com"},
+		{APIBaseURL: "https://api.github.com?foo=bar"},
+		{APIBaseURL: "https://api.github.com?"},
+		{APIBaseURL: "https://api.github.com#frag"},
+		{APIBaseURL: "https://api.github.com#"},
+		{APIBaseURL: "https://127.0.0.1:8443?token=abc"},
+		{APIBaseURL: "https://127.0.0.1:8443#frag"},
 		{APIBaseURL: "https://api.github.com", TestAllowedHosts: []string{"127.0.0.1:443"}},
 		{APIBaseURL: "https://127.0.0.1:8443", TestAllowedHosts: []string{"evil.example.com"}},
 	} {

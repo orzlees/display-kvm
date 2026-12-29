@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -23,6 +25,8 @@ func (m *updateModule) superviseOfflineFallback(ctx context.Context) {
 	}
 	ticker := time.NewTicker(m.superviseTick)
 	defer ticker.Stop()
+	lastConnected := m.server.daemonConnected()
+	lastOnlineSync := m.nowFn()
 	m.reconcileOfflineFallback(ctx)
 	for {
 		select {
@@ -30,9 +34,163 @@ func (m *updateModule) superviseOfflineFallback(ctx context.Context) {
 			return
 		case <-svcChanges:
 			m.reconcileOfflineFallback(ctx)
+			curConnected := m.server.daemonConnected()
+			if curConnected != lastConnected {
+				lastConnected = curConnected
+				lastOnlineSync = m.nowFn()
+				if view, ok := m.refreshAndBroadcastAuthoritative(ctx, false); ok && curConnected && update.IsActiveStatus(view.State.Status) {
+					m.startOnlineFollowUp(0)
+				}
+			}
 		case <-ticker.C:
 			m.reconcileOfflineFallback(ctx)
+			curConnected := m.server.daemonConnected()
+			if curConnected != lastConnected {
+				lastConnected = curConnected
+				lastOnlineSync = m.nowFn()
+				if view, ok := m.refreshAndBroadcastAuthoritative(ctx, false); ok && curConnected && update.IsActiveStatus(view.State.Status) {
+					m.startOnlineFollowUp(0)
+				}
+			} else if curConnected && m.nowFn().Sub(lastOnlineSync) >= m.onlineSyncInterval {
+				lastOnlineSync = m.nowFn()
+				if view, ok := m.refreshAndBroadcastAuthoritative(ctx, false); ok && update.IsActiveStatus(view.State.Status) {
+					m.startOnlineFollowUp(0)
+				}
+			}
 		}
+	}
+}
+
+func (m *updateModule) boundedContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	base := parent
+	if base == nil {
+		if m.server != nil && m.server.ctx != nil {
+			base = m.server.ctx
+		} else {
+			base = context.Background()
+		}
+	}
+	if timeout <= 0 {
+		timeout = defaultSSESnapshotTimeout
+	}
+	bounded, cancel := context.WithTimeout(base, timeout)
+	if m.server != nil && m.server.ctx != nil && base != m.server.ctx {
+		stop := context.AfterFunc(m.server.ctx, cancel)
+		return bounded, func() {
+			stop()
+			cancel()
+		}
+	}
+	return bounded, cancel
+}
+
+func updateViewsEqual(a, b updateViewResponse) bool {
+	rawA, errA := json.Marshal(a)
+	rawB, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(rawA, rawB)
+}
+
+func (m *updateModule) cacheAndBroadcast(view updateViewResponse, force bool) {
+	m.mu.Lock()
+	changed := m.cachedView == nil || !updateViewsEqual(*m.cachedView, view)
+	cp := view
+	cp.State = view.State.Clone()
+	cp.TrustedKeyIDs = append([]string(nil), view.TrustedKeyIDs...)
+	m.cachedView = &cp
+	m.mu.Unlock()
+	if (force || changed) && m.server != nil {
+		m.server.Broadcast("desktop:update", view)
+	}
+}
+
+func (m *updateModule) refreshAndBroadcastAuthoritative(ctx context.Context, force bool) (updateViewResponse, bool) {
+	bounded, cancel := m.boundedContext(ctx, m.sseSnapshotTimeout)
+	defer cancel()
+	view, ok := m.buildAuthoritativeView(bounded)
+	if !ok {
+		return updateViewResponse{}, false
+	}
+	m.cacheAndBroadcast(view, force)
+	return view, true
+}
+
+func (m *updateModule) startOnlineFollowUp(targetSeq uint64) {
+	if m.server == nil || m.server.ctx == nil || m.server.ctx.Err() != nil {
+		return
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	if targetSeq > m.followUpTargetSeq {
+		m.followUpTargetSeq = targetSeq
+	}
+	if m.onlineFollowUp {
+		m.onlineFollowUpExt = true
+		m.mu.Unlock()
+		return
+	}
+	m.onlineFollowUp = true
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+	go m.runOnlineFollowUp(m.server.ctx)
+}
+
+func (m *updateModule) runOnlineFollowUp(ctx context.Context) {
+	defer func() {
+		m.mu.Lock()
+		m.onlineFollowUp = false
+		m.onlineFollowUpExt = false
+		m.mu.Unlock()
+		m.bgWG.Done()
+	}()
+	deadline := time.Now().Add(m.followUpTimeout)
+	timer := time.NewTimer(m.followUpInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if !m.server.daemonConnected() {
+			m.refreshAndBroadcastAuthoritative(ctx, false)
+			return
+		}
+		bounded, cancel := m.boundedContext(ctx, m.sseSnapshotTimeout)
+		status, err := m.server.service.UpdateGet(bounded, m.installDir)
+		cancel()
+		done := false
+		if err == nil {
+			view := m.viewFromDaemonStatus(status)
+			m.cacheAndBroadcast(view, false)
+			m.mu.Lock()
+			targetSeq := m.followUpTargetSeq
+			m.mu.Unlock()
+			seqDone := targetSeq == 0 || status.CompletedTriggerSeq >= targetSeq || status.TriggerSeq < targetSeq
+			if seqDone && !update.IsActiveStatus(view.State.Status) {
+				done = true
+			}
+		} else if model.CodeOf(err) == model.CodeDaemonUnavailable || model.CodeOf(err) == model.CodeUnsupportedOperation {
+			m.refreshAndBroadcastAuthoritative(ctx, false)
+			return
+		}
+		m.mu.Lock()
+		extended := m.onlineFollowUpExt
+		m.onlineFollowUpExt = false
+		m.mu.Unlock()
+		if extended {
+			deadline = time.Now().Add(m.followUpTimeout)
+			done = false
+		}
+		if done || time.Now().After(deadline) {
+			return
+		}
+		timer.Reset(m.followUpInterval)
 	}
 }
 
@@ -111,6 +269,7 @@ func (m *updateModule) ensureOfflineManager(ctx context.Context) (*update.Manage
 		Client: client, StateDir: stateDir, InstallDir: m.installDir, GOOS: m.goos,
 		CurrentVersion: m.currentVersion, Role: update.RoleDesktop,
 		InitialSettings: m.localUpdateConfig(ctx), NowFunc: m.nowFn, StageFunc: stageFn,
+		LockTimeout:   m.opts.LockTimeout,
 		OnStateChange: m.onOfflineStateChange,
 	})
 	if err != nil {
@@ -132,6 +291,34 @@ func (m *updateModule) onOfflineStateChange(st update.State) {
 	view := m.buildOfflineView(context.Background(), &st)
 	m.cacheView(view)
 	m.server.Broadcast("desktop:update", view)
+}
+
+func (m *updateModule) buildAuthoritativeView(ctx context.Context) (updateViewResponse, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if m.server != nil && m.server.daemonConnected() {
+		status, err := m.server.service.UpdateGet(ctx, m.installDir)
+		if err == nil {
+			return m.viewFromDaemonStatus(status), true
+		}
+		if ctx.Err() != nil {
+			return updateViewResponse{}, false
+		}
+		code := model.CodeOf(err)
+		if code != model.CodeDaemonUnavailable && code != model.CodeUnsupportedOperation {
+			slog.Warn("查询在线后台更新状态失败", "error", err)
+			return updateViewResponse{}, false
+		}
+	}
+	if ctx.Err() != nil {
+		return updateViewResponse{}, false
+	}
+	view := m.buildOfflineView(ctx, nil)
+	if ctx.Err() != nil {
+		return updateViewResponse{}, false
+	}
+	return view, true
 }
 
 func (m *updateModule) buildView(ctx context.Context) updateViewResponse {
@@ -174,7 +361,7 @@ func (m *updateModule) viewFromDaemonStatus(status model.ManagementUpdateStatusD
 		Config:               cfg,
 		State:                st,
 		EffectiveAutoInstall: cfg.EffectiveAutoInstall(len(keys) > 0, true, buildinfo.IsDevBuild()),
-		CanApplyRestart:      !busy && st.Status == update.StatusStagedPendingRestart && m.hasValidStagedReady(),
+		CanApplyRestart:      !busy && st.Status == update.StatusStagedPendingRestart && m.canApplyRestart(),
 	}
 }
 
@@ -226,6 +413,6 @@ func (m *updateModule) buildOfflineView(ctx context.Context, override *update.St
 		Config:               cfg,
 		State:                st,
 		EffectiveAutoInstall: cfg.EffectiveAutoInstall(len(keys) > 0, true, buildinfo.IsDevBuild()),
-		CanApplyRestart:      !busy && st.Status == update.StatusStagedPendingRestart && m.hasValidStagedReady(),
+		CanApplyRestart:      !busy && st.Status == update.StatusStagedPendingRestart && m.canApplyRestart(),
 	}
 }

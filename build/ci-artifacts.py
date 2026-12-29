@@ -22,7 +22,7 @@ from release_manifest import (  # noqa: E402
     COMMIT40_RE, DEFAULT_KEY_ID, DEFAULT_MIN_UPDATER_VERSION, DEFAULT_RELEASE_REPO,
     GH_REPO_RE, HEX64_RE, KEY_ID_RE, RELEASE_MANIFEST_MAX_BYTES, RELEASE_MANIFEST_NAME,
     RELEASE_MANIFEST_SIG_MAX_BYTES, RELEASE_MANIFEST_SIG_NAME, SIGNING_PRIVATE_KEY_ENV,
-    resolve_manifest_commit, validate_release_manifest_for_publish,
+    is_valid_version, resolve_manifest_commit, validate_release_manifest_for_publish,
     validate_release_sig_file, write_and_sign_release_manifest,
 )
 
@@ -421,6 +421,8 @@ def _expected_release_archive_names(version):
 
 def collect_release(args):
     version = label(args.version)
+    if not is_valid_version(version):
+        raise ValueError(f"--version 不是合法版本号：{version!r}")
     expected_toolchain = None
     if args.expected_toolchain is not None:
         expected_toolchain = args.expected_toolchain.strip()
@@ -431,7 +433,8 @@ def collect_release(args):
         raise ValueError(f"--repo 格式无效：{repo!r}")
     commit = resolve_manifest_commit(ROOT, getattr(args, "commit", None))
     min_updater_version = getattr(args, "min_updater_version", None) or DEFAULT_MIN_UPDATER_VERSION
-    label(min_updater_version)
+    if not is_valid_version(min_updater_version):
+        raise ValueError(f"--min-updater-version 不是合法版本号：{min_updater_version!r}")
     key_id = getattr(args, "key_id", None) or DEFAULT_KEY_ID
     if not KEY_ID_RE.fullmatch(key_id):
         raise ValueError(f"--key-id 格式无效：{key_id!r}")

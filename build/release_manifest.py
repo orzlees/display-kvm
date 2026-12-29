@@ -14,6 +14,9 @@ COMMIT40_RE = re.compile(r"^[0-9a-f]{40}$")
 GH_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 KEY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 UTC_RFC3339_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]00:00)$")
+ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+VERSION_IDENT_RE = re.compile(r"^[0-9A-Za-z-]+$")
+MAX_UINT64 = (1 << 64) - 1
 
 DEFAULT_RELEASE_REPO = "orzlees/display-kvm"
 DEFAULT_KEY_ID = "prod-2026-01"
@@ -40,6 +43,45 @@ SIG_FIELDS = frozenset({"schema_version", "key_id", "algorithm", "signature"})
 def _is_exact_int(value, target):
     """严格判定整数等于 target，拦截 Python bool（True == 1）。"""
     return not isinstance(value, bool) and isinstance(value, int) and value == target
+
+
+def _is_valid_version(value):
+    """精确对齐 Go internal/update.ParseVersion：
+    [vV]?<major>.<minor>.<patch>[-<prerelease>][+<buildmeta>]，
+    核心 3 段及预发布纯数字段均为 ASCII 非负 uint64，拒绝空白、控制字符、空段及非法字符。
+    """
+    if not isinstance(value, str) or not value:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    s = value[1:] if value[0] in ("v", "V") else value
+    if "+" in s:
+        s, build_meta = s.split("+", 1)
+        if not build_meta:
+            return False
+        if any(not seg or not VERSION_IDENT_RE.fullmatch(seg) for seg in build_meta.split(".")):
+            return False
+    pre_raw = None
+    if "-" in s:
+        s, pre_raw = s.split("-", 1)
+    parts = s.split(".")
+    if len(parts) != 3:
+        return False
+    for seg in parts:
+        if not ASCII_DIGITS_RE.fullmatch(seg) or int(seg) > MAX_UINT64:
+            return False
+    if pre_raw is not None:
+        if not pre_raw:
+            return False
+        for seg in pre_raw.split("."):
+            if not seg or not VERSION_IDENT_RE.fullmatch(seg):
+                return False
+            if ASCII_DIGITS_RE.fullmatch(seg) and int(seg) > MAX_UINT64:
+                return False
+    return True
+
+
+is_valid_version = _is_valid_version
 
 
 def _is_valid_utc_rfc3339(value):
@@ -134,6 +176,10 @@ def write_and_sign_release_manifest(
     require_signature,
     manifest_assets,
 ):
+    if not _is_valid_version(version):
+        raise ValueError(f"{RELEASE_MANIFEST_NAME} version 无效：{version!r}")
+    if not _is_valid_version(min_updater_version):
+        raise ValueError(f"{RELEASE_MANIFEST_NAME} min_updater_version 无效：{min_updater_version!r}")
     manifest_assets = sorted(manifest_assets, key=lambda item: item["name"])
     manifest_doc = {
         "schema_version": 1,
@@ -188,8 +234,8 @@ def validate_release_manifest_for_publish(
         raise ValueError(f"{RELEASE_MANIFEST_NAME} repo 格式无效：{manifest['repo']!r}")
     if expected_repo is not None and manifest["repo"] != expected_repo:
         raise ValueError(f"{RELEASE_MANIFEST_NAME} repo（{manifest['repo']!r}）与目标仓库（{expected_repo!r}）不一致")
-    if not isinstance(manifest["version"], str) or not manifest["version"]:
-        raise ValueError(f"{RELEASE_MANIFEST_NAME} version 无效")
+    if not _is_valid_version(manifest["version"]):
+        raise ValueError(f"{RELEASE_MANIFEST_NAME} version 无效：{manifest['version']!r}")
     if expected_version is not None and manifest["version"] != expected_version:
         raise ValueError(f"{RELEASE_MANIFEST_NAME} version（{manifest['version']!r}）与发布标签（{expected_version!r}）不一致")
     commit = manifest["commit"]
@@ -200,8 +246,8 @@ def validate_release_manifest_for_publish(
     if not _is_valid_utc_rfc3339(manifest["published_at"]):
         raise ValueError(f"{RELEASE_MANIFEST_NAME} published_at 必须为合法 UTC RFC3339 时间")
     min_ver = manifest["min_updater_version"]
-    if not isinstance(min_ver, str) or not min_ver or min_ver.strip() != min_ver:
-        raise ValueError(f"{RELEASE_MANIFEST_NAME} min_updater_version 必须为非空字符串")
+    if not _is_valid_version(min_ver):
+        raise ValueError(f"{RELEASE_MANIFEST_NAME} min_updater_version 无效：{min_ver!r}")
     _validate_manifest_assets(manifest["assets"], expected_archive_map)
 
 
@@ -251,3 +297,6 @@ def validate_release_sig_file(sig_file):
         raise ValueError(f"{RELEASE_MANIFEST_SIG_NAME} signature 不是合法 Standard Base64：{exc}") from exc
     if len(raw_sig) != 64:
         raise ValueError(f"{RELEASE_MANIFEST_SIG_NAME} signature 解码后必须严格为 64 字节（实际 {len(raw_sig)}）")
+    # 对齐 Go base64.StdEncoding.Strict()，拦截末尾非零填充位 Base64 变体。
+    if base64.b64encode(raw_sig).decode("ascii") != signature:
+        raise ValueError(f"{RELEASE_MANIFEST_SIG_NAME} signature 含非规范 Base64 填充位")

@@ -361,7 +361,7 @@ func (m *Manager) triggerInternal(ctx context.Context, req TriggerRequest, perio
 		return st.Clone(), err
 	}
 	etag := st.ETag
-	if st.ETagIncludePrerelease != cfg.IncludePrerelease || req.Mode == TriggerModeStageInstall {
+	if m.shouldBypassETag(st, prevStatus, cfg, topo, req, periodic) {
 		etag = ""
 	}
 	res, err := m.client.CheckLatestRelease(ctx, CheckRequest{IncludePrerelease: cfg.IncludePrerelease, ETag: etag})
@@ -369,6 +369,49 @@ func (m *Manager) triggerInternal(ctx context.Context, req TriggerRequest, perio
 		return m.handleCheckError(ctx, &st, installDir, err)
 	}
 	return m.applyCheckResult(ctx, &st, cfg, topo, prevStatus, res, req, periodic)
+}
+
+// shouldBypassETag 判定本次检查是否必须忽略旧 ETag（不走 304 保留旧态），
+// 防止频道切换、显式暂存、周期自动安装推进、暂存缺失损坏或拓扑/降级条件恢复后卡在陈旧状态。
+func (m *Manager) shouldBypassETag(
+	st State,
+	prevStatus UpdateStatus,
+	cfg settings.UpdateSettings,
+	topo TopologyResult,
+	req TriggerRequest,
+	periodic bool,
+) bool {
+	if st.ETag == "" {
+		return false
+	}
+	if st.ETagIncludePrerelease != cfg.IncludePrerelease || req.Mode == TriggerModeStageInstall {
+		return true
+	}
+	if prevStatus == "" || prevStatus == StatusIdle || IsActiveStatus(prevStatus) || prevStatus == StatusFailed {
+		return true
+	}
+	if periodic && prevStatus == StatusAvailable && !topo.ManualOnly &&
+		cfg.EffectiveAutoInstall(len(m.trustedKeys) > 0, true, m.isDev) && m.stageFunc != nil {
+		return true
+	}
+	if prevStatus == StatusStagedPendingRestart {
+		if _, _, err := verifyManagerStagedReady(m.stateDir, st.InstallDir, st.StagedMetaSHA256); err != nil {
+			return true
+		}
+	}
+	if prevStatus == StatusAvailableManualOnly && !topo.ManualOnly {
+		switch st.Reason {
+		case string(ReasonTrustedKeysUnconfigured):
+			return len(m.trustedKeys) > 0
+		case string(ReasonDevBuildManualOnly):
+			return !m.isDev
+		case string(ReasonSignatureUnavailable):
+			return false
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) prepareLockedState(ctx context.Context, req TriggerRequest, cfg settings.UpdateSettings, periodic bool) (State, TopologyResult, string, error, bool) {
@@ -383,15 +426,16 @@ func (m *Manager) prepareLockedState(ctx context.Context, req TriggerRequest, cf
 		// 非 ENOENT（权限/软链/损坏/IO）必须 Fail-Closed，严禁回退空状态后覆盖磁盘或发请求。
 		return m.Snapshot(), TopologyResult{}, "", readErr, false
 	}
-	m.setMemoryState(st)
 	m.mu.RLock()
 	knownDesktopDir := m.lastDesktopDir
 	m.mu.RUnlock()
 	if req.DesktopInstallDir != "" {
 		st.LastDesktopInstallDir = req.DesktopInstallDir
-	} else if knownDesktopDir != "" && st.LastDesktopInstallDir == "" {
+	} else if knownDesktopDir != "" {
+		// SyncDesktopInstallDir 遇锁竞争未能落盘时，以内存最新已知桌面目录优先，防止被旧磁盘值覆盖。
 		st.LastDesktopInstallDir = knownDesktopDir
 	}
+	m.setMemoryState(st)
 	topo := m.detectTopology(ctx, st.LastDesktopInstallDir)
 	installDir := firstNonEmpty(m.installDir, topo.InstallDir)
 	if recovered, _ := RecoverStaleLease(m.stateDir, installDir, &st); recovered {

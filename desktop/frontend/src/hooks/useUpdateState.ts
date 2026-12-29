@@ -10,15 +10,8 @@ import {
   errNotice,
   type UpdateInlineNotice,
 } from './updateNotice';
-import { useDaemonReconnect } from './useDaemonReconnect';
 
 export type { UpdateInlineNotice } from './updateNotice';
-
-const DEFAULT_ACTIVE_POLL_INTERVAL_MS = 1500;
-
-export interface UseUpdateStateOptions {
-  pollIntervalMs?: number;
-}
 
 interface UpdateSyncRefs {
   mounted: MutableRefObject<boolean>;
@@ -26,49 +19,6 @@ interface UpdateSyncRefs {
   applyingRestart: MutableRefObject<boolean>;
   epoch: MutableRefObject<number>;
   loadAbort: MutableRefObject<AbortController | null>;
-}
-
-function useActiveUpdatePolling(
-  active: boolean,
-  disabled: boolean,
-  pollIntervalMs: number,
-  refs: UpdateSyncRefs,
-  onFreshView: (fresh: UpdateViewResponse) => void,
-) {
-  useEffect(() => {
-    if (!active || disabled) return;
-    let inFlight = false;
-    let disposed = false;
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = window.setInterval(() => {
-      if (inFlight || disposed || refs.applyingRestart.current) return;
-      inFlight = true;
-      const epoch = refs.epoch.current;
-      void api
-        .getUpdate(controller?.signal)
-        .then((fresh) => {
-          if (
-            !disposed &&
-            refs.mounted.current &&
-            !controller?.signal.aborted &&
-            epoch === refs.epoch.current &&
-            !refs.applyingRestart.current &&
-            isUpdateViewResponse(fresh)
-          ) {
-            onFreshView(fresh);
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          inFlight = false;
-        });
-    }, pollIntervalMs);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-      controller?.abort();
-    };
-  }, [active, disabled, pollIntervalMs, refs, onFreshView]);
 }
 
 function useUpdateRefresh(
@@ -200,8 +150,12 @@ function useUpdateMutationActions(deps: ActionDeps) {
         setStaging,
         () => api.stageUpdate({ force }),
         (next) =>
-          next.state.status === 'downloading' || next.state.status === 'staging'
-            ? { tone: 'info', message: t('settings.update.notice.stage_started', 'Staging.') }
+          isUpdateActiveStatus(next.state.status)
+            ? {
+                tone: 'info',
+                message: t('settings.update.notice.stage_started', 'Staging.'),
+                transientForActive: true,
+              }
             : null,
         (err) => classifyUpdateError('trigger', err, t),
       ),
@@ -320,32 +274,14 @@ function useOpenReleaseAction(deps: ActionDeps) {
 
 function useUpdateEventSync(params: {
   appLoading: boolean;
-  daemonConnected: boolean;
-  applyingUpdateRestart: boolean;
-  activeStatus: boolean;
-  pollIntervalMs: number;
   refs: UpdateSyncRefs;
   invalidateLoads: () => void;
-  setUpdateView: (next: UpdateViewResponse | null) => void;
   setLoadError: (err: string | null) => void;
   refreshUpdate: (opts?: { silent?: boolean }) => Promise<void>;
   subscribeUpdate: (cb: (view: UpdateViewResponse) => void) => () => void;
-  subscribeResync: (cb: () => void) => () => void;
 }) {
-  const {
-    appLoading,
-    daemonConnected,
-    applyingUpdateRestart,
-    activeStatus,
-    pollIntervalMs,
-    refs,
-    invalidateLoads,
-    setUpdateView,
-    setLoadError,
-    refreshUpdate,
-    subscribeUpdate,
-    subscribeResync,
-  } = params;
+  const { appLoading, refs, invalidateLoads, setLoadError, refreshUpdate, subscribeUpdate } =
+    params;
   const initialLoadedRef = useRef(false);
 
   useEffect(() => {
@@ -362,42 +298,14 @@ function useUpdateEventSync(params: {
       }),
     [invalidateLoads, refs, subscribeUpdate, setLoadError],
   );
-  useEffect(
-    () =>
-      subscribeResync(() => {
-        if (!refs.mounted.current || appLoading || refs.applyingRestart.current) return;
-        void refreshUpdate({ silent: true });
-      }),
-    [refs, subscribeResync, appLoading, refreshUpdate],
-  );
-  useDaemonReconnect(daemonConnected, {
-    enabled: !appLoading && !applyingUpdateRestart,
-    onChange: () => {
-      void refreshUpdate({ silent: true });
-    },
-  });
-  const handleFreshPoll = useCallback(
-    (fresh: UpdateViewResponse) => {
-      setUpdateView(fresh);
-      setLoadError(null);
-    },
-    [setLoadError, setUpdateView],
-  );
-  useActiveUpdatePolling(
-    activeStatus,
-    applyingUpdateRestart,
-    pollIntervalMs,
-    refs,
-    handleFreshPoll,
-  );
 }
 
 /**
- * 统一管理软件更新视图、配置保存、检查/下载暂存/重启应用、安全打开发布页、
- * SSE 同步与活跃态受控轮询；全程零弹窗零 Toast，所有状态与错误严格内联返回。
+ * 统一管理软件更新视图、配置保存、检查/下载暂存/重启应用与安全打开发布页；
+ * 全局活跃态轮询、daemon 重连与聚焦补拉已统一由 DaemonProvider 托管，
+ * 此处仅管理设置页局部交互与内联瞬态提示（全程零弹窗零 Toast）。
  */
-export function useUpdateState(options?: UseUpdateStateOptions) {
-  const pollIntervalMs = options?.pollIntervalMs ?? DEFAULT_ACTIVE_POLL_INTERVAL_MS;
+export function useUpdateState() {
   const daemonCtx = useDaemon();
   const { t } = useI18n();
   const [notice, setNotice] = useState<UpdateInlineNotice | null>(null);
@@ -432,6 +340,16 @@ export function useUpdateState(options?: UseUpdateStateOptions) {
     };
   }, [refs]);
 
+  const currentStatus = daemonCtx.updateView?.state?.status;
+  const isCurrentActive = isUpdateActiveStatus(currentStatus);
+
+  // 视图脱离活跃态时自动清除异步暂存/检查的瞬态进度提示，防止与终态或错误告警矛盾并存
+  useEffect(() => {
+    if (!isCurrentActive) {
+      setNotice((prev) => (prev?.transientForActive ? null : prev));
+    }
+  }, [isCurrentActive]);
+
   const { loading, loadError, setLoadError, refreshUpdate } = useUpdateRefresh(
     refs,
     daemonCtx.setUpdateView,
@@ -439,18 +357,14 @@ export function useUpdateState(options?: UseUpdateStateOptions) {
 
   useUpdateEventSync({
     appLoading: daemonCtx.loading,
-    daemonConnected: daemonCtx.daemon.connected,
-    applyingUpdateRestart: daemonCtx.applyingUpdateRestart,
-    activeStatus: isUpdateActiveStatus(daemonCtx.updateView?.state?.status),
-    pollIntervalMs,
     refs,
     invalidateLoads,
-    setUpdateView: daemonCtx.setUpdateView,
     setLoadError,
     refreshUpdate,
     subscribeUpdate: daemonCtx.subscribeUpdate,
-    subscribeResync: daemonCtx.subscribeResync,
   });
+
+  const effectiveNotice = notice?.transientForActive && !isCurrentActive ? null : notice;
 
   const deps: ActionDeps = {
     refs,
@@ -467,7 +381,7 @@ export function useUpdateState(options?: UseUpdateStateOptions) {
     loading,
     loadError,
     applyingUpdateRestart: daemonCtx.applyingUpdateRestart,
-    notice,
+    notice: effectiveNotice,
     clearNotice: useCallback(() => setNotice(null), []),
     refreshUpdate,
     ...useUpdateMutationActions(deps),

@@ -22,7 +22,7 @@ func setupStagedDirForCommit(t *testing.T, parentDir, stateDir, installDir, appB
 	if err := os.MkdirAll(payloadDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	var sumLines []string
+	var sumLines, desktopSumLines, coreSumLines []string
 	var entries []StagedFileEntry
 	for rel, content := range payloadFiles {
 		full := filepath.Join(payloadDir, filepath.FromSlash(rel))
@@ -34,20 +34,62 @@ func setupStagedDirForCommit(t *testing.T, parentDir, stateDir, installDir, appB
 		}
 		h := sha256.Sum256([]byte(content))
 		hexH := hex.EncodeToString(h[:])
-		sumLines = append(sumLines, fmt.Sprintf("%s  %s\n", hexH, rel))
-		if !strings.HasPrefix(rel, "lib/") && !strings.HasPrefix(rel, "licenses/") && !strings.HasPrefix(rel, "DisplayKvm.app/") {
+		if topo == TopologyLinuxMerged {
+			switch rel {
+			case "displaykvm":
+				desktopSumLines = append(desktopSumLines, fmt.Sprintf("%s  %s\n", hexH, rel))
+			case "manifest.desktop.json":
+				desktopSumLines = append(desktopSumLines, fmt.Sprintf("%s  manifest.json\n", hexH))
+			case "displaykvm-cli":
+				coreSumLines = append(coreSumLines, fmt.Sprintf("%s  displaykvm\n", hexH))
+			case "manifest.core.json":
+				coreSumLines = append(coreSumLines, fmt.Sprintf("%s  manifest.json\n", hexH))
+			default:
+				coreSumLines = append(coreSumLines, fmt.Sprintf("%s  %s\n", hexH, rel))
+			}
+		} else {
+			sumLines = append(sumLines, fmt.Sprintf("%s  %s\n", hexH, rel))
+		}
+		if !strings.HasPrefix(rel, "lib/") && !strings.HasPrefix(rel, "licenses/") && !strings.HasPrefix(rel, "sources/") && !strings.HasPrefix(rel, "DisplayKvm.app/") {
 			entries = append(entries, StagedFileEntry{RelPath: stagePayloadDir + "/" + rel, TargetPath: rel, SHA256: hexH})
 		}
 	}
-	sumsName := "SHA256SUMS"
+	checksumFiles := map[string]string{}
 	if topo == TopologyLinuxMerged {
-		sumsName = "SHA256SUMS.core"
+		if len(desktopSumLines) == 0 {
+			// 保底确保 SHA256SUMS.desktop 非空且与载荷一致
+			if _, ok := payloadFiles["displaykvm"]; !ok {
+				fallback := filepath.Join(payloadDir, "displaykvm")
+				_ = os.WriteFile(fallback, []byte("gui-fallback"), 0o755)
+				h := sha256.Sum256([]byte("gui-fallback"))
+				desktopSumLines = append(desktopSumLines, fmt.Sprintf("%s  displaykvm\n", hex.EncodeToString(h[:])))
+			}
+		}
+		if len(coreSumLines) == 0 {
+			fallback := filepath.Join(payloadDir, "displaykvmd")
+			_ = os.WriteFile(fallback, []byte("daemon-fallback"), 0o755)
+			h := sha256.Sum256([]byte("daemon-fallback"))
+			coreSumLines = append(coreSumLines, fmt.Sprintf("%s  displaykvmd\n", hex.EncodeToString(h[:])))
+		}
+		for name, lines := range map[string][]string{
+			"SHA256SUMS.desktop": desktopSumLines,
+			"SHA256SUMS.core":    coreSumLines,
+		} {
+			sumsFull := filepath.Join(payloadDir, name)
+			if err := os.WriteFile(sumsFull, []byte(strings.Join(lines, "")), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sumsSHA, _, _ := hashFileSHA256(sumsFull)
+			checksumFiles[stagePayloadDir+"/"+name] = sumsSHA
+		}
+	} else {
+		sumsFull := filepath.Join(payloadDir, "SHA256SUMS")
+		if err := os.WriteFile(sumsFull, []byte(strings.Join(sumLines, "")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sumsSHA, _, _ := hashFileSHA256(sumsFull)
+		checksumFiles[stagePayloadDir+"/SHA256SUMS"] = sumsSHA
 	}
-	sumsFull := filepath.Join(payloadDir, sumsName)
-	if err := os.WriteFile(sumsFull, []byte(strings.Join(sumLines, "")), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	sumsSHA, _, _ := hashFileSHA256(sumsFull)
 
 	meta := StagedReadyMeta{
 		SchemaVersion:      StateSchemaVersion,
@@ -58,7 +100,7 @@ func setupStagedDirForCommit(t *testing.T, parentDir, stateDir, installDir, appB
 		StagedDir:          stageDir,
 		AssetNames:         []string{"pkg"},
 		NativeToolsChanged: nativeChanged,
-		ChecksumFiles:      map[string]string{stagePayloadDir + "/" + sumsName: sumsSHA},
+		ChecksumFiles:      checksumFiles,
 		Files:              entries,
 		CreatedAt:          time.Now().UTC().Format(time.RFC3339),
 	}
@@ -410,27 +452,151 @@ func TestCleanupPostUpdateBackups(t *testing.T) {
 	}
 }
 
-func TestVerifyStagedLibAgainstSums_MissingLibDirBehavior(t *testing.T) {
-	t.Run("rejects_missing_lib_dir_when_sums_expect_lib_entries", func(t *testing.T) {
-		payload := t.TempDir()
-		sumContent := strings.Repeat("a", 64) + "  lib/libfoo.so\n" + strings.Repeat("b", 64) + "  displaykvmd\n"
-		if err := os.WriteFile(filepath.Join(payload, "SHA256SUMS.core"), []byte(sumContent), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		err := verifyStagedLibAgainstSums(payload, TopologyLinuxMerged)
-		if err == nil || !strings.Contains(err.Error(), "lib/") {
-			t.Fatalf("预期 lib/ 整目录缺失报错，实际: %v", err)
-		}
-	})
+func TestVerifyStagedBeforeCommit_FullTreeAcrossTopologies(t *testing.T) {
+	type topoCase struct {
+		name  string
+		topo  Topology
+		goos  string
+		files map[string]string
+	}
+	topos := []topoCase{
+		{
+			name: "windows_desktop",
+			topo: TopologyWindowsDesktop,
+			goos: "windows",
+			files: map[string]string{
+				"displaykvm.exe":              "gui-v2",
+				"displaykvmd.exe":             "daemon-v2",
+				"licenses/displaykvm/LICENSE": "lic-v2",
+				"sources/README.txt":          "src-v2",
+			},
+		},
+		{
+			name: "core_only",
+			topo: TopologyCoreOnly,
+			goos: "linux",
+			files: map[string]string{
+				"displaykvmd":                 "daemon-v2",
+				"licenses/displaykvm/LICENSE": "lic-v2",
+				"sources/README.txt":          "src-v2",
+			},
+		},
+		{
+			name: "linux_merged",
+			topo: TopologyLinuxMerged,
+			goos: "linux",
+			files: map[string]string{
+				"displaykvm":                  "gui-v2",
+				"displaykvmd":                 "daemon-v2",
+				"displaykvm-cli":              "cli-v2",
+				"manifest.desktop.json":       `{"desktop":true}`,
+				"manifest.core.json":          `{"core":true}`,
+				"lib/libfoo.so":               "so-v2",
+				"licenses/displaykvm/LICENSE": "lic-v2",
+				"sources/README.txt":          "src-v2",
+			},
+		},
+		{
+			name: "macos_app",
+			topo: TopologyMacOSApp,
+			goos: "darwin",
+			files: map[string]string{
+				"DisplayKvm.app/Contents/MacOS/displaykvm": "gui-v2",
+				"licenses/displaykvm/LICENSE":              "lic-v2",
+			},
+		},
+	}
 
-	t.Run("allows_missing_lib_dir_when_sums_have_zero_lib_entries", func(t *testing.T) {
-		payload := t.TempDir()
-		sumContent := strings.Repeat("b", 64) + "  displaykvmd\n"
-		if err := os.WriteFile(filepath.Join(payload, "SHA256SUMS"), []byte(sumContent), 0o600); err != nil {
+	for _, tc := range topos {
+		t.Run(tc.name+"/tamper_license_rejected", func(t *testing.T) {
+			root := realTempDir(t)
+			liveDir := filepath.Join(root, "live")
+			_ = os.MkdirAll(liveDir, 0o755)
+			appDir := ""
+			if tc.topo == TopologyMacOSApp {
+				appDir = filepath.Join(root, "DisplayKvm.app")
+			}
+			meta, digest := setupStagedDirForCommit(t, root, "", liveDir, appDir, tc.topo, false, tc.files)
+			licPath := filepath.Join(meta.StagedDir, stagePayloadDir, "licenses", "displaykvm", "LICENSE")
+			if err := os.WriteFile(licPath, []byte("tampered-license"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := CommitStagedUpdate(meta, CommitOptions{ExpectedMetaSHA256: digest, GOOS: tc.goos})
+			if err == nil || !strings.Contains(err.Error(), "SHA-256") {
+				t.Fatalf("%s: 篡改 licenses/ 必须被提交前整树校验拒绝，实际: %v", tc.name, err)
+			}
+		})
+
+		t.Run(tc.name+"/unlisted_top_level_file_rejected", func(t *testing.T) {
+			root := realTempDir(t)
+			liveDir := filepath.Join(root, "live")
+			_ = os.MkdirAll(liveDir, 0o755)
+			appDir := ""
+			if tc.topo == TopologyMacOSApp {
+				appDir = filepath.Join(root, "DisplayKvm.app")
+			}
+			meta, digest := setupStagedDirForCommit(t, root, "", liveDir, appDir, tc.topo, false, tc.files)
+			extraName := "sideload.dll"
+			if tc.goos != "windows" {
+				extraName = "unlisted-extra.bin"
+			}
+			if err := os.WriteFile(filepath.Join(meta.StagedDir, stagePayloadDir, extraName), []byte("evil"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := CommitStagedUpdate(meta, CommitOptions{ExpectedMetaSHA256: digest, GOOS: tc.goos})
+			if err == nil || !strings.Contains(err.Error(), "多余文件") {
+				t.Fatalf("%s: 顶层未登记文件 %s 必须被拒绝，实际: %v", tc.name, extraName, err)
+			}
+		})
+
+		t.Run(tc.name+"/symlink_in_payload_rejected", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("符号链接创建需 Unix 环境或管理员权限")
+			}
+			root := realTempDir(t)
+			liveDir := filepath.Join(root, "live")
+			_ = os.MkdirAll(liveDir, 0o755)
+			appDir := ""
+			if tc.topo == TopologyMacOSApp {
+				appDir = filepath.Join(root, "DisplayKvm.app")
+			}
+			meta, digest := setupStagedDirForCommit(t, root, "", liveDir, appDir, tc.topo, false, tc.files)
+			linkPath := filepath.Join(meta.StagedDir, stagePayloadDir, "evil-link")
+			if err := os.Symlink("/etc/passwd", linkPath); err != nil {
+				t.Fatal(err)
+			}
+			err := CommitStagedUpdate(meta, CommitOptions{ExpectedMetaSHA256: digest, GOOS: tc.goos})
+			if err == nil || !strings.Contains(err.Error(), "符号链接") {
+				t.Fatalf("%s: payload 内符号链接必须被拒绝，实际: %v", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("linux_merged/missing_lib_dir_and_mapped_cli_tamper_rejected", func(t *testing.T) {
+		root := realTempDir(t)
+		liveDir := filepath.Join(root, "live")
+		_ = os.MkdirAll(liveDir, 0o755)
+		files := map[string]string{
+			"displaykvm":     "gui-v2",
+			"displaykvmd":    "daemon-v2",
+			"displaykvm-cli": "cli-v2",
+			"lib/libfoo.so":  "so-v2",
+		}
+		meta, digest := setupStagedDirForCommit(t, root, "", liveDir, "", TopologyLinuxMerged, false, files)
+		// 即使 NativeToolsChanged=false，删除 lib/ 仍必须被全树双向校验拦截
+		if err := os.RemoveAll(filepath.Join(meta.StagedDir, stagePayloadDir, "lib")); err != nil {
 			t.Fatal(err)
 		}
-		if err := verifyStagedLibAgainstSums(payload, TopologyCoreOnly); err != nil {
-			t.Fatalf("SHA256SUMS 无 lib/ 条目时应允许缺失 lib/，实际: %v", err)
+		if err := CommitStagedUpdate(meta, CommitOptions{ExpectedMetaSHA256: digest, GOOS: "linux"}); err == nil || !strings.Contains(err.Error(), "缺失") {
+			t.Fatalf("lib/ 缺失必须被整树双向校验拦截，实际: %v", err)
+		}
+
+		meta2, digest2 := setupStagedDirForCommit(t, realTempDir(t), "", liveDir, "", TopologyLinuxMerged, false, files)
+		if err := os.WriteFile(filepath.Join(meta2.StagedDir, stagePayloadDir, "displaykvm-cli"), []byte("cli-evil"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := CommitStagedUpdate(meta2, CommitOptions{ExpectedMetaSHA256: digest2, GOOS: "linux"}); err == nil {
+			t.Fatal("篡改映射后的 displaykvm-cli 必须被拒绝")
 		}
 	})
 }

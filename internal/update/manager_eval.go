@@ -35,6 +35,7 @@ func (m *Manager) applyCheckResult(
 	}
 	if res.NoFormalRelease || res.Release == nil {
 		st.Status, st.Reason, st.Holder = StatusUpToDate, "no_formal_release", nil
+		st.StagedDir, st.StagedMetaSHA256 = "", ""
 		return st.Clone(), m.persistAndNotify(*st)
 	}
 	err := m.evaluateAndAdvance(ctx, st, cfg, topo, res.Release, req, periodic)
@@ -60,6 +61,7 @@ func (m *Manager) evaluateAndAdvance(
 	}
 	if cmpRes <= 0 {
 		st.Status, st.Reason, st.Holder = StatusUpToDate, "", nil
+		st.StagedDir, st.StagedMetaSHA256 = "", ""
 		if cmpRes < 0 {
 			st.Reason = string(ReasonDowngradeRejected)
 		}
@@ -69,6 +71,7 @@ func (m *Manager) evaluateAndAdvance(
 	assets, assetErr := TargetAssets(topo.Topology, m.goos, m.goarch, rel.TagName)
 	if topo.ManualOnly || assetErr != nil {
 		st.Status, st.DiagnosticCode, st.Holder = StatusAvailableManualOnly, topo.DiagnosticCode, nil
+		st.StagedDir, st.StagedMetaSHA256 = "", ""
 		st.Reason = firstNonEmpty(topo.Reason, fmt.Sprint(assetErr))
 		return m.persistAndNotify(*st)
 	}
@@ -100,6 +103,7 @@ func (m *Manager) advanceAfterEligibility(
 	switch elig.Outcome {
 	case OutcomeAvailableManualOnly:
 		st.Status, st.Reason, st.Holder = StatusAvailableManualOnly, string(elig.Reason), nil
+		st.StagedDir, st.StagedMetaSHA256 = "", ""
 		persistErr := m.persistAndNotify(*st)
 		if req.Mode == TriggerModeStageInstall {
 			return errors.Join(fmt.Errorf("%s: %s", elig.Reason, elig.Message), persistErr)
@@ -109,12 +113,13 @@ func (m *Manager) advanceAfterEligibility(
 		return m.failState(st, string(elig.Reason), elig.Message, errors.New(elig.Message))
 	case OutcomeUpToDate:
 		st.Status, st.Reason, st.Holder = StatusUpToDate, "", nil
+		st.StagedDir, st.StagedMetaSHA256 = "", ""
 		return m.persistAndNotify(*st)
 	}
 
-	// 若磁盘已存在同版本（或更新版本）的完整 staged-ready.json，保持 staged_pending_restart，
+	// 若磁盘已存在同版本（或更新版本）的完整 staged-ready.json 与完好接力助手，保持 staged_pending_restart，
 	// 防止 HTTP 200 重查把就绪态倒退为 available 或重复下载暂存。
-	if meta, digest, rErr := ReadAndVerifyStagedReady(m.stateDir, st.InstallDir, st.StagedMetaSHA256); rErr == nil && meta != nil {
+	if meta, digest, rErr := verifyManagerStagedReady(m.stateDir, st.InstallDir, st.StagedMetaSHA256); rErr == nil && meta != nil {
 		if stagedCmp, cErr := CompareVersion(rel.TagName, meta.Version); cErr == nil && stagedCmp <= 0 {
 			applyVerifiedStagedMeta(st, meta, digest)
 			return m.persistAndNotify(*st)
@@ -126,6 +131,7 @@ func (m *Manager) advanceAfterEligibility(
 		// 显式 stage_install：只要 8 项签名与环境硬门禁全部通过，即使 cfg.AutoInstall == false 也允许推进暂存。
 		if m.stageFunc == nil {
 			st.Status, st.Reason, st.Holder = StatusAvailable, "", nil
+			st.StagedDir, st.StagedMetaSHA256 = "", ""
 			return errors.Join(errors.New("当前尚未挂载更新暂存执行器"), m.persistAndNotify(*st))
 		}
 		shouldStage = true
@@ -134,6 +140,7 @@ func (m *Manager) advanceAfterEligibility(
 	}
 	if !shouldStage {
 		st.Status, st.Reason, st.Holder = StatusAvailable, "", nil
+		st.StagedDir, st.StagedMetaSHA256 = "", ""
 		return m.persistAndNotify(*st)
 	}
 	return m.runStage(ctx, st, StageRequest{
@@ -258,6 +265,17 @@ func applyVerifiedStagedMeta(st *State, meta *StagedReadyMeta, digest string) {
 	if len(meta.AssetNames) > 0 {
 		st.AssetNames = append([]string(nil), meta.AssetNames...)
 	}
+}
+
+func verifyManagerStagedReady(stateDir, installDir, expectedSHA256 string) (*StagedReadyMeta, string, error) {
+	meta, digest, err := ReadAndVerifyStagedReady(stateDir, installDir, expectedSHA256)
+	if err != nil || meta == nil {
+		return nil, "", err
+	}
+	if err := VerifyStagedRelay(*meta, digest); err != nil {
+		return nil, "", err
+	}
+	return meta, digest, nil
 }
 
 func (m *Manager) failState(st *State, code, msg string, cause error) error {

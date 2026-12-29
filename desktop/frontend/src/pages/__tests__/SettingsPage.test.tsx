@@ -1994,4 +1994,99 @@ describe('SettingsPage', () => {
       expect(screen.queryByTestId('runtime-discard')).toBeNull();
     });
   });
+
+  it('preserves unsaved logging draft without false RemoteUpdateBanner when toggling update switch broadcasts settings:history', async () => {
+    let loggingState = makeLoggingResponse({ revision: 1 });
+    let settingsState = makeSettingsResponse({ revision: 1 });
+    let historyState = makeHistoryResponse({ revision: 1 });
+    let updateState = {
+      desktop_version: 'v1.0.0',
+      daemon_connected: true,
+      manager_source: 'daemon',
+      topology: 'macos-app',
+      trusted_key_ids: ['k1'],
+      busy_for_restart: false,
+      config: {
+        auto_check: true,
+        auto_install: true,
+        include_prerelease: false,
+        check_interval_days: 7,
+      },
+      state: { schema_version: 1, status: 'idle' },
+      effective_auto_install: true,
+      can_apply_restart: false,
+    };
+    let savedLoggingRevision: number | undefined;
+    let loggingGets = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      if (url === '/api/v1/bootstrap') return jsonResponse(makeBootstrap('darwin'));
+      if (url === '/api/v1/settings' && method === 'GET') return jsonResponse(settingsState);
+      if (url === '/api/v1/logging' && method === 'GET') {
+        loggingGets += 1;
+        return jsonResponse(loggingState);
+      }
+      if (url === '/api/v1/logging' && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as { revision?: number; max_size_mb: number };
+        savedLoggingRevision = body.revision;
+        loggingState = makeLoggingResponse({
+          revision: 3,
+          config: { ...loggingState.config, max_size_mb: body.max_size_mb },
+        });
+        return jsonResponse(loggingState);
+      }
+      if (url === '/api/v1/settings/history' && method === 'GET') return jsonResponse(historyState);
+      if (url === '/api/v1/update' && method === 'GET') return jsonResponse(updateState);
+      if (url === '/api/v1/update/config' && method === 'PUT') {
+        const patch = JSON.parse(String(init?.body)) as Partial<typeof updateState.config>;
+        updateState = { ...updateState, config: { ...updateState.config, ...patch } };
+        settingsState = makeSettingsResponse({ revision: 2 });
+        loggingState = { ...loggingState, revision: 2 };
+        historyState = makeHistoryResponse({ revision: 2 });
+        queueMicrotask(() => {
+          capturedEventHandlers?.onResync?.('history', 2);
+        });
+        return jsonResponse(updateState);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(
+      <AppProvider initialPage="settings">
+        <SettingsPage />
+        <TestToastHost />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(document.getElementById('logging-max-size')).toBeTruthy();
+      expect(screen.getByTestId('update-auto-check')).toBeTruthy();
+    });
+
+    const maxSizeInput = document.getElementById('logging-max-size') as HTMLInputElement;
+    fireEvent.change(maxSizeInput, { target: { value: '40' } });
+    expect(maxSizeInput.value).toBe('40');
+
+    const getsBeforeUpdateToggle = loggingGets;
+    fireEvent.click(screen.getByTestId('update-auto-check'));
+    await waitFor(() => {
+      expect(screen.getByTestId('update-auto-check').getAttribute('aria-checked')).toBe('false');
+      expect(loggingGets).toBeGreaterThan(getsBeforeUpdateToggle);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // 不得误弹远端冲突横幅，也不得丢失未保存草稿
+    expect(screen.queryByTestId('remote-update-banner')).toBeNull();
+    expect(maxSizeInput.value).toBe('40');
+
+    // 随后保存日志草稿应自动携带已推进的 revision=2 且不报冲突
+    fireEvent.click(screen.getByTestId('logging-save'));
+    await waitFor(() => {
+      expect(savedLoggingRevision).toBe(2);
+    });
+  });
 });

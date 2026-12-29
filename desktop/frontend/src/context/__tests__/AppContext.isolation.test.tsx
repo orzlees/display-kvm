@@ -469,6 +469,20 @@ function UpdateEventProbe({ onStatus }: { onStatus: (status: string) => void }) 
   );
 }
 
+function UpdateSyncProbe({
+  onRestartSetter,
+}: {
+  onRestartSetter: (setter: (restarting: boolean) => void) => void;
+}) {
+  const { updateView, setApplyingUpdateRestart } = useDaemon();
+  onRestartSetter(setApplyingUpdateRestart);
+  return (
+    <div data-testid="sync-probe">
+      {updateView ? `${updateView.state.status}:${updateView.state.target_version ?? ''}` : 'none'}
+    </div>
+  );
+}
+
 describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -1791,6 +1805,141 @@ describe('AppContext 职责拆分与 Toast 重渲染隔离', () => {
 
     expect(screen.getByTestId('update-probe').textContent).toBe('available:v1.2.0');
     expect(receivedStatuses).toEqual(['available']);
+    expect(FakeEventSource.instances).toHaveLength(1);
+  });
+
+  it('DaemonProvider 全局托管 daemon.connected 恢复补拉、focus/visibilitychange 节流补拉与重启态立即停轮询', async () => {
+    let nextStatus: 'idle' | 'staging' | 'available' | 'staged_pending_restart' = 'idle';
+    let capturedRestartSetter: ((restarting: boolean) => void) | null = null;
+    const abortedSignals: boolean[] = [];
+
+    const makeView = (status: typeof nextStatus, targetVersion = '') => ({
+      desktop_version: 'v1.0.0',
+      daemon_connected: true,
+      manager_source: 'daemon' as const,
+      topology: 'macos-app' as const,
+      trusted_key_ids: ['k1'],
+      busy_for_restart: false,
+      config: {
+        auto_check: true,
+        auto_install: true,
+        include_prerelease: false,
+        check_interval_days: 1,
+      },
+      state: { schema_version: 1, status, target_version: targetVersion },
+      effective_auto_install: true,
+      can_apply_restart: status === 'staged_pending_restart',
+    });
+
+    // 首次 bootstrap 以离线态启动，随后经 SSE 恢复连接
+    const offlineBoot = createMockBootstrap();
+    offlineBoot.daemon.connected = false;
+    offlineBoot.workbench.view.connected = false;
+    vi.spyOn(api, 'bootstrap').mockResolvedValue(offlineBoot);
+
+    let pendingPollDeferred: ReturnType<typeof createDeferred<ReturnType<typeof makeView>>> | null =
+      null;
+    const getUpdateSpy = vi.spyOn(api, 'getUpdate').mockImplementation((signal?: AbortSignal) => {
+      if (signal) {
+        signal.addEventListener('abort', () => {
+          abortedSignals.push(true);
+        });
+      }
+      if (pendingPollDeferred) {
+        return pendingPollDeferred.promise;
+      }
+      return Promise.resolve(makeView(nextStatus, nextStatus === 'idle' ? '' : 'v1.5.0'));
+    });
+
+    render(
+      <AppProvider initialPage="workbench">
+        <UpdateSyncProbe
+          onRestartSetter={(setter) => {
+            capturedRestartSetter = setter;
+          }}
+        />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(screen.getByTestId('sync-probe').textContent).toBe('idle:');
+    });
+    const callsAfterMount = getUpdateSpy.mock.calls.length;
+
+    // 1. daemon.connected 由 false -> true 时自动补拉 GET /api/v1/update
+    nextStatus = 'available';
+    const onlineWb = createMockBootstrap().workbench;
+    onlineWb.view.revision = 2;
+    onlineWb.view.connected = true;
+    await act(async () => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.STATE, onlineWb);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(getUpdateSpy.mock.calls.length).toBeGreaterThan(callsAfterMount);
+      expect(screen.getByTestId('sync-probe').textContent).toBe('available:v1.5.0');
+    });
+
+    // 2. window focus 与 visibilitychange(visible) 节流补拉：5s 内连续触发只发 1 次，超 5s 后可再次触发
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-30T00:00:10Z'));
+    const callsBeforeFocus = getUpdateSpy.mock.calls.length;
+    nextStatus = 'staged_pending_restart';
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'visible',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getUpdateSpy.mock.calls.length).toBe(callsBeforeFocus + 1);
+    expect(screen.getByTestId('sync-probe').textContent).toBe('staged_pending_restart:v1.5.0');
+
+    // 5s 节流窗口内再次 focus 不触发
+    vi.setSystemTime(new Date('2026-12-30T00:00:12Z'));
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      await Promise.resolve();
+    });
+    expect(getUpdateSpy.mock.calls.length).toBe(callsBeforeFocus + 1);
+
+    // 超过 5s 后 visibilitychange(visible) 允许再次补拉
+    vi.setSystemTime(new Date('2026-12-30T00:00:16Z'));
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getUpdateSpy.mock.calls.length).toBe(callsBeforeFocus + 2);
+
+    // 3. 活跃态轮询中进入 applyingUpdateRestart：立即 clearInterval 且 abort 在途请求
+    act(() => {
+      FakeEventSource.instances[0].emit(DESKTOP_EVENTS.UPDATE, makeView('staging', 'v1.5.0'));
+    });
+    pendingPollDeferred = createDeferred<ReturnType<typeof makeView>>();
+    const callsBeforePoll = getUpdateSpy.mock.calls.length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1550);
+    });
+    expect(getUpdateSpy.mock.calls.length).toBe(callsBeforePoll + 1);
+
+    act(() => {
+      capturedRestartSetter?.(true);
+    });
+    expect(abortedSignals.length).toBeGreaterThanOrEqual(1);
+
+    const callsAfterRestart = getUpdateSpy.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4500);
+    });
+    expect(getUpdateSpy.mock.calls.length).toBe(callsAfterRestart);
     expect(FakeEventSource.instances).toHaveLength(1);
   });
 });

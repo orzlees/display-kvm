@@ -19,12 +19,18 @@ type updateConfigPutRequest struct {
 	CheckIntervalDays *int    `json:"check_interval_days,omitempty"`
 }
 
-func (s *Server) updateSnapshotForSSE() updateViewResponse {
+func (s *Server) updateSnapshotForSSE(ctx context.Context) updateViewResponse {
 	if s.updateMod == nil {
 		return updateViewResponse{
 			DesktopVersion: buildinfo.Version, ManagerSource: updateManagerSourceOffline,
 			TrustedKeyIDs: []string{}, Config: settings.DefaultUpdateSettings(), State: update.NewIdleState(),
 		}
+	}
+	bounded, cancel := s.updateMod.boundedContext(ctx, s.updateMod.sseSnapshotTimeout)
+	defer cancel()
+	if view, ok := s.updateMod.buildAuthoritativeView(bounded); ok {
+		s.updateMod.cacheView(view)
+		return view
 	}
 	s.updateMod.mu.Lock()
 	cached := s.updateMod.cachedView
@@ -32,6 +38,7 @@ func (s *Server) updateSnapshotForSSE() updateViewResponse {
 	if cached != nil {
 		cp := *cached
 		cp.State = cached.State.Clone()
+		cp.TrustedKeyIDs = append([]string(nil), cached.TrustedKeyIDs...)
 		return cp
 	}
 	cfg := settings.DefaultUpdateSettings()
@@ -62,8 +69,18 @@ func (s *Server) notifyUpdateConfigChanged(ctx context.Context, cfg settings.Upd
 	if s.updateMod == nil {
 		return
 	}
-	s.updateMod.syncConfig(cfg)
-	view := s.updateMod.buildView(ctx)
+	bounded, cancel := s.updateMod.boundedContext(ctx, s.updateMod.sseSnapshotTimeout)
+	defer cancel()
+	if !s.daemonConnected() {
+		s.updateMod.syncConfig(cfg)
+	}
+	view, ok := s.updateMod.buildAuthoritativeView(bounded)
+	if !ok {
+		return
+	}
+	if view.ManagerSource != updateManagerSourceDaemon {
+		s.updateMod.syncConfig(cfg)
+	}
 	s.updateMod.cacheView(view)
 	s.Broadcast("desktop:update", view)
 }
@@ -96,14 +113,16 @@ func (s *Server) handleUpdateConfigPut(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 0, err)
 		return
 	}
-	updatedCfg, rev, ok := s.persistUpdateConfigPatch(w, r, snap, patch)
+	updatedCfg, rev, usedDaemon, ok := s.persistUpdateConfigPatch(w, r, snap, patch)
 	if !ok {
 		return
 	}
-	s.updateMod.syncConfig(updatedCfg)
 	view := s.updateMod.buildView(r.Context())
-	view.Config = updatedCfg
-	view.EffectiveAutoInstall = updatedCfg.EffectiveAutoInstall(len(view.TrustedKeyIDs) > 0, true, buildinfo.IsDevBuild())
+	if usedDaemon || view.ManagerSource != updateManagerSourceDaemon {
+		s.updateMod.syncConfig(updatedCfg)
+		view.Config = updatedCfg
+		view.EffectiveAutoInstall = updatedCfg.EffectiveAutoInstall(len(view.TrustedKeyIDs) > 0, true, buildinfo.IsDevBuild())
+	}
 	s.updateMod.cacheView(view)
 	s.writeJSON(w, http.StatusOK, view)
 	s.Broadcast("desktop:update", view)
@@ -112,14 +131,14 @@ func (s *Server) handleUpdateConfigPut(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) persistUpdateConfigPatch(
 	w http.ResponseWriter, r *http.Request, snap localWriteSnapshot, patch model.ManagementUpdateSettingsPatch,
-) (settings.UpdateSettings, uint64, bool) {
+) (settings.UpdateSettings, uint64, bool, bool) {
 	sm := s.settingsMod
 	candidate := snap.document
 	nextCfg := candidate.EffectiveUpdateSettings()
 	applyDesktopUpdatePatch(&nextCfg, patch)
 	if err := settings.ValidateUpdateSettings(nextCfg); err != nil {
 		s.writeError(w, http.StatusBadRequest, err)
-		return settings.UpdateSettings{}, 0, false
+		return settings.UpdateSettings{}, 0, false, false
 	}
 	candidate.SetUpdateSettings(nextCfg)
 
@@ -129,25 +148,26 @@ func (s *Server) persistUpdateConfigPatch(
 		useDaemon, rpcErr = sm.shouldUseDaemonSettingsRPC(r.Context(), snap.path)
 		if rpcErr != nil {
 			s.writeError(w, 0, rpcErr)
-			return settings.UpdateSettings{}, 0, false
+			return settings.UpdateSettings{}, 0, false, false
 		}
 	} else if snap.backend == nil && s.daemonConnected() {
 		useDaemon = true
 	}
 	if useDaemon {
 		if cfg, rev, handled, wroteErr := s.persistUpdateConfigOnline(w, r, snap, patch, nextCfg); wroteErr || handled {
-			return cfg, rev, !wroteErr
+			return cfg, rev, true, !wroteErr
 		}
 	}
 	if snap.needPersist() {
-		return s.persistUpdateConfigOffline(w, r, snap, candidate, nextCfg)
+		cfg, rev, ok := s.persistUpdateConfigOffline(w, r, snap, candidate, nextCfg)
+		return cfg, rev, false, ok
 	}
 	sm.mu.Lock()
 	sm.document = candidate
 	sm.revision++
 	rev := sm.revision
 	sm.mu.Unlock()
-	return nextCfg, rev, true
+	return nextCfg, rev, false, true
 }
 
 func (s *Server) persistUpdateConfigOnline(

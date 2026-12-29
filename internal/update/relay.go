@@ -139,8 +139,7 @@ func executeRelayLockedCommit(ctx context.Context, cfg relayInvocation, goos str
 		return false
 	}
 	if err != nil || meta == nil {
-		logRelay(cfg.StateDir, "staged_invalid", fmt.Sprint(err))
-		removeStagedReadyIfRegular(StagedReadyPath(cfg.StateDir))
+		failRelayCommit(cfg, nil, "staged_invalid", "staged_invalid", fmt.Sprint(err))
 		return true
 	}
 	if stopIdleFn != nil {
@@ -154,12 +153,7 @@ func executeRelayLockedCommit(ctx context.Context, cfg relayInvocation, goos str
 	_ = WriteStateAtomic(cfg.StateDir, st)
 
 	if commitErr := commitFn(*meta, CommitOptions{StateDir: cfg.StateDir, ExpectedMetaSHA256: digest, GOOS: goos}); commitErr != nil {
-		now := time.Now().UTC()
-		removeStagedReadyIfRegular(StagedReadyPath(cfg.StateDir))
-		st.Status, st.Reason, st.Holder = StatusFailed, "commit_failed", nil
-		st.LastErrorCode, st.LastErrorMessage, st.LastErrorAt = "commit_failed", commitErr.Error(), &now
-		_ = WriteStateAtomic(cfg.StateDir, st)
-		logRelay(cfg.StateDir, "commit_failed_rolled_back", commitErr.Error())
+		failRelayCommit(cfg, &st, "commit_failed", "commit_failed_rolled_back", commitErr.Error())
 		return true
 	}
 	st.Status, st.Reason, st.Holder = StatusAppliedRelaunching, "", nil
@@ -168,6 +162,23 @@ func executeRelayLockedCommit(ctx context.Context, cfg relayInvocation, goos str
 	_ = WriteStateAtomic(cfg.StateDir, st)
 	logRelay(cfg.StateDir, "commit_ok", fmt.Sprintf("version=%s", meta.Version))
 	return false
+}
+
+// failRelayCommit 统一处理接力提交失败与无效暂存：消费 staged-ready.json、清扫孤儿暂存目录、
+// 归零 StagedDir/StagedMetaSHA256/Holder 并原子落盘 failed 状态，避免冷启动反复死循环或遗留脏目录。
+func failRelayCommit(cfg relayInvocation, st *State, code, logStage, msg string) {
+	if st == nil {
+		loaded := loadStateForRelay(cfg.StateDir)
+		st = &loaded
+	}
+	removeStagedReadyIfRegular(StagedReadyPath(cfg.StateDir))
+	_ = CleanupOrphanStageDirs(stageCandidateRoots(cfg.StateDir, cfg.InstallDir), "")
+	now := time.Now().UTC()
+	st.Status, st.Reason, st.Holder = StatusFailed, code, nil
+	st.StagedDir, st.StagedMetaSHA256 = "", ""
+	st.LastErrorCode, st.LastErrorMessage, st.LastErrorAt = code, msg, &now
+	_ = WriteStateAtomic(cfg.StateDir, *st)
+	logRelay(cfg.StateDir, logStage, msg)
 }
 
 func loadStateForRelay(stateDir string) State {

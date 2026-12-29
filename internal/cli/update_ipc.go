@@ -6,8 +6,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
 	"github.com/orzlee/displayKvm/internal/update"
@@ -94,6 +96,10 @@ func (r *runner) tryDaemonUpdateConfigSave(ctx context.Context, patch model.Mana
 	if err := resp.Validate(); err != nil {
 		return settings.UpdateSettings{}, false, true, err
 	}
+	var saveRes model.ManagementSettingsUpdateResult
+	if err := model.DecodeJSON(resp.Data, &saveRes); err == nil && saveRes.SettingsPath != "" {
+		fallbackPath = saveRes.SettingsPath
+	}
 	if st, ok, _ := r.tryDaemonUpdateGet(ctx, defaultCLIUpdateProbeTimout); ok && st != nil {
 		return cliConfigFromModel(st.Config), true, true, nil
 	}
@@ -164,7 +170,14 @@ func (r *runner) pollDaemonUpdateUntilTerminal(ctx context.Context, current mode
 	if pollDelay <= 0 {
 		pollDelay = defaultCLIUpdatePollDelay
 	}
-	for update.IsActiveStatus(update.UpdateStatus(current.State.Status)) {
+	targetSeq := current.TriggerSeq
+	stillPending := func(st model.ManagementUpdateStatusData) bool {
+		if targetSeq > 0 {
+			return st.CompletedTriggerSeq < targetSeq
+		}
+		return update.IsActiveStatus(update.UpdateStatus(st.State.Status))
+	}
+	for stillPending(current) {
 		timer := time.NewTimer(pollDelay)
 		select {
 		case <-ctx.Done():
@@ -179,7 +192,13 @@ func (r *runner) pollDaemonUpdateUntilTerminal(ctx context.Context, current mode
 		if !ok || next == nil {
 			return &current, true, model.NewError(model.CodeDaemonUnavailable, "轮询更新状态期间后台连接中断", nil)
 		}
+		if targetSeq > 0 && next.TriggerSeq < targetSeq {
+			return &current, true, model.NewError(model.CodeDaemonUnavailable, "轮询更新状态期间后台已重启，本次触发结果未知", nil)
+		}
 		current = *next
+	}
+	if current.LastTriggerErrorCode != "" || current.LastTriggerError != "" {
+		return &current, true, cliTriggerError(current.LastTriggerErrorCode, current.LastTriggerError)
 	}
 	if current.State.Status == string(update.StatusFailed) {
 		msg := current.State.LastErrorMessage
@@ -197,6 +216,38 @@ func (r *runner) pollDaemonUpdateUntilTerminal(ctx context.Context, current mode
 		return &current, true, err
 	}
 	return &current, true, nil
+}
+
+func cliTriggerError(code, msg string) error {
+	if msg == "" {
+		msg = "后台更新触发执行失败"
+	}
+	switch code {
+	case "lock_busy":
+		err := model.NewError(model.CodeTimeout, msg, update.ErrLockBusy)
+		err.Retryable = true
+		return err
+	case "rate_limited":
+		err := model.NewError(model.CodeTimeout, msg, errors.New(msg))
+		err.Retryable = true
+		return err
+	case string(model.CodeCanceled):
+		return model.NewError(model.CodeCanceled, msg, context.Canceled)
+	case string(model.CodeTimeout):
+		err := model.NewError(model.CodeTimeout, msg, context.DeadlineExceeded)
+		err.Retryable = true
+		return err
+	case string(model.CodeIO):
+		return model.NewError(model.CodeIO, msg, errors.New(msg))
+	case string(model.CodePermissionDenied):
+		return model.NewError(model.CodePermissionDenied, msg, errors.New(msg))
+	case string(model.CodeBackendUnavailable):
+		return model.NewError(model.CodeBackendUnavailable, msg, errors.New(msg))
+	case string(model.CodeUnsupportedOperation):
+		return model.NewError(model.CodeUnsupportedOperation, msg, errors.New(msg))
+	default:
+		return model.NewError(model.CodeTransport, msg, errors.New(msg))
+	}
 }
 
 func cliConfigFromModel(cfg model.ManagementUpdateConfig) settings.UpdateSettings {
@@ -267,18 +318,34 @@ func (r *runner) loadUpdateSettings(path string) (settings.UpdateSettings, bool,
 	return snap.Document.EffectiveUpdateSettings(), true, snap.Document.Update != nil, nil
 }
 
-func (r *runner) resolveSettingsPath(explicit string) string {
+func (r *runner) loginStartManager() (*loginstart.Manager, error) {
+	if r.opts.NewLoginStart != nil {
+		return r.opts.NewLoginStart()
+	}
+	return loginstart.New(loginstart.Options{})
+}
+
+func (r *runner) resolveSettingsPath(ctx context.Context, explicit string) string {
 	if explicit != "" {
 		return explicit
 	}
 	if r.opts.SettingsPath != nil {
 		return r.opts.SettingsPath()
 	}
-	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
-		return filepath.Join(homeDir, ".config", "displaykvm", "settings.json")
+	if mgr, err := r.loginStartManager(); err == nil && mgr != nil {
+		profileCtx := ctx
+		if profileCtx == nil {
+			profileCtx = context.Background()
+		}
+		if prof, pErr := mgr.Profile(profileCtx); pErr == nil && strings.TrimSpace(prof.ConfigPath) != "" && filepath.IsAbs(prof.ConfigPath) {
+			return prof.ConfigPath
+		}
 	}
 	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
 		return filepath.Join(cfgDir, "displaykvm", "settings.json")
+	}
+	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		return filepath.Join(homeDir, ".config", "displaykvm", "settings.json")
 	}
 	return ""
 }
@@ -298,10 +365,7 @@ func (r *runner) newUpdateClient() (update.ReleaseFetcher, error) {
 }
 
 func (r *runner) autostartDesktopExe(ctx context.Context) string {
-	if r.opts.NewLoginStart == nil {
-		return ""
-	}
-	mgr, err := r.opts.NewLoginStart()
+	mgr, err := r.loginStartManager()
 	if err != nil || mgr == nil {
 		return ""
 	}

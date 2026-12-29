@@ -119,10 +119,15 @@ type ManagementUpdateStatusData struct {
 	DaemonVersion        string                 `json:"daemon_version"`
 	DaemonCommit         string                 `json:"daemon_commit,omitempty"`
 	UpdaterSchemaVersion int                    `json:"updater_schema_version"`
+	SettingsPath         string                 `json:"settings_path,omitempty"`
 	Topology             string                 `json:"topology"`
 	TrustedKeyIDs        []string               `json:"trusted_key_ids"`
 	BusyForRestart       bool                   `json:"busy_for_restart"`
 	BusyReason           string                 `json:"busy_reason,omitempty"`
+	TriggerSeq           uint64                 `json:"trigger_seq,omitempty"`
+	CompletedTriggerSeq  uint64                 `json:"completed_trigger_seq,omitempty"`
+	LastTriggerErrorCode string                 `json:"last_trigger_error_code,omitempty"`
+	LastTriggerError     string                 `json:"last_trigger_error,omitempty"`
 	Config               ManagementUpdateConfig `json:"config"`
 	State                ManagementUpdateState  `json:"state"`
 }
@@ -133,6 +138,12 @@ func (d ManagementUpdateStatusData) Validate() error {
 	}
 	if d.UpdaterSchemaVersion < 1 {
 		return invalid("updater_schema_version", "更新模式版本无效")
+	}
+	if d.SettingsPath != "" && strings.ContainsAny(d.SettingsPath, "\x00\r\n") {
+		return invalid("settings_path", "配置文件路径不能包含控制字符")
+	}
+	if d.CompletedTriggerSeq > d.TriggerSeq {
+		return invalid("completed_trigger_seq", "已完成触发序号不能大于当前触发序号")
 	}
 	if err := d.Config.Validate(); err != nil {
 		return err

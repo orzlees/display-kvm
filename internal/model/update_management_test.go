@@ -99,15 +99,30 @@ func TestManagementUpdateSettingsPatchAndStatusValidation(t *testing.T) {
 	okStatus := ManagementUpdateStatusData{
 		DaemonVersion:        "v26.01.01",
 		UpdaterSchemaVersion: 1,
+		SettingsPath:         filepath.Join(t.TempDir(), "settings.json"),
 		Topology:             "core-only",
 		TrustedKeyIDs:        []string{},
 		BusyForRestart:       true,
 		BusyReason:           "applying_commit",
+		TriggerSeq:           3,
+		CompletedTriggerSeq:  2,
+		LastTriggerErrorCode: "lock_busy",
+		LastTriggerError:     "更新锁已被其他进程占用",
 		Config:               ManagementUpdateConfig{AutoCheck: true, AutoInstall: true, CheckIntervalDays: 1},
 		State:                ManagementUpdateState{SchemaVersion: 1, Status: "idle"},
 	}
 	if err := okStatus.Validate(); err != nil {
 		t.Fatalf("合法状态载荷应通过: %v", err)
+	}
+	badSeq := okStatus
+	badSeq.CompletedTriggerSeq = 4
+	if err := badSeq.Validate(); err == nil {
+		t.Fatal("CompletedTriggerSeq > TriggerSeq 应被拒绝")
+	}
+	badPath := okStatus
+	badPath.SettingsPath = "/tmp/bad\nsettings.json"
+	if err := badPath.Validate(); err == nil {
+		t.Fatal("包含控制字符的 SettingsPath 应被拒绝")
 	}
 	badBusy := okStatus
 	badBusy.BusyReason = ""

@@ -19,11 +19,15 @@ import (
 )
 
 const (
-	defaultUpdateOfflineGrace  = 20 * time.Second
-	defaultUpdateSuperviseTick = 1 * time.Second
-	defaultUpdateRestartDelay  = 120 * time.Millisecond
-	updateManagerSourceDaemon  = "daemon"
-	updateManagerSourceOffline = "desktop_offline"
+	defaultUpdateOfflineGrace     = 20 * time.Second
+	defaultUpdateSuperviseTick    = 1 * time.Second
+	defaultUpdateRestartDelay     = 120 * time.Millisecond
+	defaultSSESnapshotTimeout     = 1500 * time.Millisecond
+	defaultOnlineFollowUpInterval = 500 * time.Millisecond
+	defaultOnlineFollowUpTimeout  = 2 * time.Minute
+	defaultOnlineSyncInterval     = 15 * time.Second
+	updateManagerSourceDaemon     = "daemon"
+	updateManagerSourceOffline    = "desktop_offline"
 )
 
 // DesktopUpdateBridge 为桌面更新协调重启与安全外链打开提供可选原生宿主能力，
@@ -47,6 +51,11 @@ type UpdateOptions struct {
 	OfflineGracePeriod time.Duration
 	SupervisorInterval time.Duration
 	QuitDelay          time.Duration
+	SSESnapshotTimeout time.Duration
+	FollowUpInterval   time.Duration
+	FollowUpTimeout    time.Duration
+	OnlineSyncInterval time.Duration
+	LockTimeout        time.Duration
 }
 
 type updateViewResponse struct {
@@ -69,23 +78,32 @@ type updateTriggerHTTPRequest struct {
 }
 
 type updateModule struct {
-	server           *Server
-	opts             UpdateOptions
-	startedAt        time.Time
-	nowFn            func() time.Time
-	gracePeriod      time.Duration
-	superviseTick    time.Duration
-	quitDelay        time.Duration
-	installDir       string
-	goos             string
-	currentVersion   string
-	mu               sync.Mutex
-	offlineMgr       *update.Manager
-	offlineActive    bool
-	offlineStaging   bool
-	applyingRestart  bool
-	cachedView       *updateViewResponse
-	supervisorDoneCh chan struct{}
+	server             *Server
+	opts               UpdateOptions
+	startedAt          time.Time
+	nowFn              func() time.Time
+	gracePeriod        time.Duration
+	superviseTick      time.Duration
+	quitDelay          time.Duration
+	sseSnapshotTimeout time.Duration
+	followUpInterval   time.Duration
+	followUpTimeout    time.Duration
+	onlineSyncInterval time.Duration
+	installDir         string
+	goos               string
+	currentVersion     string
+	mu                 sync.Mutex
+	closed             bool
+	offlineMgr         *update.Manager
+	offlineActive      bool
+	offlineStaging     bool
+	onlineFollowUp     bool
+	onlineFollowUpExt  bool
+	followUpTargetSeq  uint64
+	applyingRestart    bool
+	cachedView         *updateViewResponse
+	supervisorDoneCh   chan struct{}
+	bgWG               sync.WaitGroup
 }
 
 func newUpdateModule(server *Server, opts *UpdateOptions) *updateModule {
@@ -109,6 +127,22 @@ func newUpdateModule(server *Server, opts *UpdateOptions) *updateModule {
 	if quitDelay <= 0 {
 		quitDelay = defaultUpdateRestartDelay
 	}
+	sseTimeout := cfg.SSESnapshotTimeout
+	if sseTimeout <= 0 {
+		sseTimeout = defaultSSESnapshotTimeout
+	}
+	followUpInterval := cfg.FollowUpInterval
+	if followUpInterval <= 0 {
+		followUpInterval = defaultOnlineFollowUpInterval
+	}
+	followUpTimeout := cfg.FollowUpTimeout
+	if followUpTimeout <= 0 {
+		followUpTimeout = defaultOnlineFollowUpTimeout
+	}
+	onlineSyncInterval := cfg.OnlineSyncInterval
+	if onlineSyncInterval <= 0 {
+		onlineSyncInterval = defaultOnlineSyncInterval
+	}
 	goos := cfg.GOOS
 	if goos == "" {
 		goos = runtime.GOOS
@@ -120,6 +154,8 @@ func newUpdateModule(server *Server, opts *UpdateOptions) *updateModule {
 	m := &updateModule{
 		server: server, opts: cfg, startedAt: nowFn(), nowFn: nowFn,
 		gracePeriod: grace, superviseTick: tick, quitDelay: quitDelay,
+		sseSnapshotTimeout: sseTimeout, followUpInterval: followUpInterval,
+		followUpTimeout: followUpTimeout, onlineSyncInterval: onlineSyncInterval,
 		installDir: resolveDesktopInstallDir(cfg.InstallDir), goos: goos, currentVersion: curVer,
 		supervisorDoneCh: make(chan struct{}),
 	}
@@ -153,6 +189,10 @@ func (m *updateModule) Close() {
 		return
 	}
 	<-m.supervisorDoneCh
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	m.bgWG.Wait()
 	m.stopOfflineScheduler()
 }
 
@@ -241,6 +281,7 @@ func (s *Server) executeUpdateTrigger(w http.ResponseWriter, r *http.Request, mo
 			m.cacheView(view)
 			s.writeJSON(w, http.StatusOK, view)
 			s.Broadcast("desktop:update", view)
+			m.startOnlineFollowUp(status.TriggerSeq)
 			return
 		}
 		if model.CodeOf(err) != model.CodeDaemonUnavailable && model.CodeOf(err) != model.CodeUnsupportedOperation {
@@ -254,7 +295,6 @@ func (s *Server) executeUpdateTrigger(w http.ResponseWriter, r *http.Request, mo
 		return
 	}
 	if mode == model.UpdateTriggerModeStageInstall {
-		m.triggerOfflineStageAsync(mgr, force)
 		view := m.buildOfflineView(r.Context(), nil)
 		if !update.IsActiveStatus(view.State.Status) {
 			view.State.Status = update.StatusStaging
@@ -262,6 +302,7 @@ func (s *Server) executeUpdateTrigger(w http.ResponseWriter, r *http.Request, mo
 		m.cacheView(view)
 		s.writeJSON(w, http.StatusOK, view)
 		s.Broadcast("desktop:update", view)
+		m.triggerOfflineStageAsync(mgr, force)
 		return
 	}
 	st, err := mgr.Trigger(r.Context(), update.TriggerRequest{
@@ -278,18 +319,26 @@ func (s *Server) executeUpdateTrigger(w http.ResponseWriter, r *http.Request, mo
 }
 
 func (m *updateModule) triggerOfflineStageAsync(mgr *update.Manager, force bool) {
+	if m.server == nil || m.server.ctx == nil || m.server.ctx.Err() != nil {
+		return
+	}
 	m.mu.Lock()
-	if m.offlineStaging {
+	if m.closed || m.offlineStaging {
 		m.mu.Unlock()
 		return
 	}
 	m.offlineStaging = true
+	m.bgWG.Add(1)
 	m.mu.Unlock()
 	go func() {
 		defer func() {
 			m.mu.Lock()
 			m.offlineStaging = false
 			m.mu.Unlock()
+			if m.server != nil && m.server.ctx != nil && m.server.ctx.Err() == nil {
+				m.refreshAndBroadcastAuthoritative(m.server.ctx, true)
+			}
+			m.bgWG.Done()
 		}()
 		if _, err := mgr.Trigger(m.server.ctx, update.TriggerRequest{
 			Mode: update.TriggerModeStageInstall, Force: force, DesktopInstallDir: m.installDir,

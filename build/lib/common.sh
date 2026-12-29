@@ -241,9 +241,17 @@ buildinfo_ldflags() {
     if [ -z "$_bi_commit" ]; then
         _bi_commit=$(git -C "$_bi_root" rev-parse HEAD 2>/dev/null || true)
     fi
-    case "$_bi_commit" in
-        ''|*[!0-9a-fA-F]*) _bi_commit= ;;
-    esac
+    if [ -n "$_bi_commit" ]; then
+        _bi_commit=$(printf '%s' "$_bi_commit" | LC_ALL=C tr 'A-F' 'a-f')
+        case "$_bi_commit" in
+            *[!0-9a-f]*) _bi_commit= ;;
+            *)
+                if [ "${#_bi_commit}" -ne 40 ]; then
+                    _bi_commit=
+                fi
+                ;;
+        esac
+    fi
     _bi_date=${DISPLAYKVM_BUILD_DATE:-}
     if [ -z "$_bi_date" ]; then
         _bi_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)

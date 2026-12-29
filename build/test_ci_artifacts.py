@@ -659,6 +659,55 @@ class CollectReleaseTests(_TmpMixin, unittest.TestCase):
             ci_artifacts.collect_release(args2)
 
 
+    def test_collect_release_and_write_manifest_reject_invalid_versions(self):
+        bad_versions = [
+            "v26.01",
+            "1.2.3-rc_1",
+            "18446744073709551616.0.0",
+            "1.0.0-rc.18446744073709551616",
+            "1.2.3-",
+            "1.2.3-rc..1",
+            "dev",
+        ]
+        for bad in bad_versions:
+            with self.subTest(bad_version=bad):
+                tmp = self._tmp_root()
+                cands = tmp / "cands"
+                cands.mkdir()
+                with self.assertRaisesRegex(ValueError, "不是合法版本号"):
+                    ci_artifacts.collect_release(type("A", (), {
+                        "version": bad,
+                        "expected_toolchain": None,
+                        "artifacts": str(cands),
+                        "output": str(tmp / "out1"),
+                    })())
+                with self.assertRaisesRegex(ValueError, "不是合法版本号"):
+                    ci_artifacts.collect_release(type("A", (), {
+                        "version": "v1.2.3",
+                        "min_updater_version": bad,
+                        "commit": VALID_COMMIT,
+                        "expected_toolchain": None,
+                        "artifacts": str(cands),
+                        "output": str(tmp / "out2"),
+                    })())
+                with self.assertRaisesRegex(ValueError, "version 无效"):
+                    ci_artifacts.write_and_sign_release_manifest(
+                        REPO_ROOT, tmp, repo="orzlees/display-kvm", version=bad,
+                        commit=VALID_COMMIT, min_updater_version="0.0.0", key_id="prod-2026-01",
+                        notices_bin=None, require_signature=False, manifest_assets=[],
+                    )
+                with self.assertRaisesRegex(ValueError, "min_updater_version 无效"):
+                    ci_artifacts.write_and_sign_release_manifest(
+                        REPO_ROOT, tmp, repo="orzlees/display-kvm", version="v1.2.3",
+                        commit=VALID_COMMIT, min_updater_version=bad, key_id="prod-2026-01",
+                        notices_bin=None, require_signature=False, manifest_assets=[],
+                    )
+
+        # 确认合法 CalVer（含前导零）与 SemVer 均被放行，对齐 Go ParseVersion。
+        for good in ("v26.01.05", "V26.1.5", "0.0.0", "1.2.3-rc.1", "0.0.1-candidate", "18446744073709551615.0.0", "1.2.3+build.sha"):
+            with self.subTest(good_version=good):
+                self.assertTrue(ci_artifacts.release_manifest._is_valid_version(good))
+
     def test_collect_release_rejects_mismatched_macos_001_version(self):
         tmp = self._tmp_root()
         cands = tmp / "candidates"
@@ -931,9 +980,18 @@ class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
             ("sig_schema_bool_true", True, lambda _, s: s.__setitem__("schema_version", True), "schema_version"),
             ("sig_invalid_base64", True, lambda _, s: s.__setitem__("signature", "not-valid-base64!!!"), "Base64"),
             ("sig_non_64b_base64", True, lambda _, s: s.__setitem__("signature", "AAAA"), "64 字节"),
+            ("sig_non_canonical_padding_bits", True, lambda _, s: s.__setitem__("signature", "A" * 85 + "B=="), "填充位"),
             ("manifest_missing_published_at", False, lambda m, _: m.pop("published_at"), "字段与契约不符"),
             ("manifest_extra_unknown_key", False, lambda m, _: m.__setitem__("evil_extra", 1), "字段与契约不符"),
             ("sig_extra_unknown_key", True, lambda _, s: s.__setitem__("evil_extra", 1), "字段与契约不符"),
+            ("manifest_min_ver_two_parts", False, lambda m, _: m.__setitem__("min_updater_version", "v26.01"), "min_updater_version"),
+            ("manifest_min_ver_underscore", False, lambda m, _: m.__setitem__("min_updater_version", "1.2.3-rc_1"), "min_updater_version"),
+            ("manifest_min_ver_uint64_overflow", False, lambda m, _: m.__setitem__("min_updater_version", "18446744073709551616.0.0"), "min_updater_version"),
+            ("manifest_min_ver_pre_uint64_overflow", False, lambda m, _: m.__setitem__("min_updater_version", "1.0.0-rc.18446744073709551616"), "min_updater_version"),
+            ("manifest_min_ver_non_ascii_digit", False, lambda m, _: m.__setitem__("min_updater_version", "1.2.٣"), "min_updater_version"),
+            ("manifest_version_two_parts", False, lambda m, _: m.__setitem__("version", "v26.01"), "version 无效"),
+            ("manifest_version_underscore", False, lambda m, _: m.__setitem__("version", "1.2.3-rc_1"), "version 无效"),
+            ("manifest_version_uint64_overflow", False, lambda m, _: m.__setitem__("version", "18446744073709551616.0.0"), "version 无效"),
         ]
         for case_name, with_sig, mutator, expected_msg in cases:
             with self.subTest(case=case_name):
@@ -2090,6 +2148,19 @@ class CommonSHGuardTests(_TmpMixin, unittest.TestCase):
         self.assertIn("-X github.com/orzlee/displayKvm/internal/buildinfo.BuildDate=2026-02-01T12:00:00Z", flags)
         self.assertNotIn("-s", flags.split())
         self.assertNotIn("-w", flags.split())
+
+        # 大写 40 位十六进制提交 SHA 必须规范为小写；非 40 位（短 SHA / 超长 SHA）必须置空。
+        env_upper = dict(env, DISPLAYKVM_BUILD_COMMIT="A" * 40)
+        res_upper = self._run_sh(f'buildinfo_ldflags "{REPO_ROOT}" "v26.02.01"', env=env_upper)
+        self.assertEqual(res_upper.returncode, 0, res_upper.stderr)
+        self.assertIn(f"-X github.com/orzlee/displayKvm/internal/buildinfo.Commit={'a' * 40}", res_upper.stdout.strip())
+
+        for bad_commit in ("abcdef1", "a" * 39, "a" * 41, "g" * 40):
+            with self.subTest(bad_commit=bad_commit):
+                env_bad = dict(env, DISPLAYKVM_BUILD_COMMIT=bad_commit)
+                res_bad = self._run_sh(f'buildinfo_ldflags "{REPO_ROOT}" "v26.02.01"', env=env_bad)
+                self.assertEqual(res_bad.returncode, 0, res_bad.stderr)
+                self.assertIn("-X github.com/orzlee/displayKvm/internal/buildinfo.Commit= -X", res_bad.stdout.strip())
 
         for rel in (
             "build/build-core.sh",

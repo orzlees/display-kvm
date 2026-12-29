@@ -1,6 +1,7 @@
 package update
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -142,4 +143,87 @@ func TestRelay_LockTimeoutKeepsAliveWithDirectReexec(t *testing.T) {
 	if err != nil || !strings.Contains(string(logRaw), "[lock_failed]") {
 		t.Fatalf("update-relay.log 必须记录 lock_failed: err=%v log=%s", err, string(logRaw))
 	}
+}
+
+func TestRelay_FailRelayCommitCleansOrphansAndZerosStagedFields(t *testing.T) {
+	t.Run("staged_invalid_cleans_orphans_and_persists_failed", func(t *testing.T) {
+		root := realTempDir(t)
+		stateDir := filepath.Join(root, "state")
+		installDir := filepath.Join(root, "install")
+		_ = os.MkdirAll(installDir, 0o755)
+		orphan := filepath.Join(installDir, StageDirPrefix+"orphan-invalid")
+		_ = os.MkdirAll(orphan, 0o700)
+
+		if err := WriteStateAtomic(stateDir, State{
+			SchemaVersion:    StateSchemaVersion,
+			Status:           StatusStagedPendingRestart,
+			StagedDir:        orphan,
+			StagedMetaSHA256: strings.Repeat("a", 64),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePrivateFileAtomic(stateDir, StagedReadyFileName, []byte(`{"schema_version":1,"version":"bad"}`)); err != nil {
+			t.Fatal(err)
+		}
+
+		args := buildRelayCLIArgs(RoleDaemon, stateDir, installDir, 12345, time.Now().UnixNano(), nil)
+		handled, code := RunRelayFromArgs(args, RelayRuntimeOptions{
+			WaitParentFunc: func(int, int64, time.Duration) error { return nil },
+			LaunchFunc:     func(string, []string, []string) error { return nil },
+			SleepFunc:      func(time.Duration) {},
+		})
+		if !handled || code != 0 {
+			t.Fatalf("staged_invalid 保活重拉后应返回 handled=true code=0: got %v %d", handled, code)
+		}
+		if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+			t.Fatalf("staged_invalid 必须清扫孤儿暂存目录: %v", err)
+		}
+		if _, err := os.Stat(StagedReadyPath(stateDir)); !os.IsNotExist(err) {
+			t.Fatalf("staged_invalid 必须删除 staged-ready.json: %v", err)
+		}
+		st, err := ReadStateSnapshot(StateFilePath(stateDir))
+		if err != nil || st.Status != StatusFailed || st.LastErrorCode != "staged_invalid" || st.StagedDir != "" || st.StagedMetaSHA256 != "" || st.Holder != nil {
+			t.Fatalf("staged_invalid 落盘状态异常: err=%v st=%+v", err, st)
+		}
+	})
+
+	t.Run("commit_failed_cleans_orphans_and_persists_failed", func(t *testing.T) {
+		root := realTempDir(t)
+		stateDir := filepath.Join(root, "state")
+		installDir := filepath.Join(root, "install")
+		_ = os.MkdirAll(installDir, 0o755)
+
+		meta, digest := setupStagedDirForCommit(t, installDir, stateDir, installDir, "", TopologyCoreOnly, false, map[string]string{
+			"displaykvmd": "daemon-v2",
+		})
+		if err := WriteStateAtomic(stateDir, State{
+			SchemaVersion:    StateSchemaVersion,
+			Status:           StatusStagedPendingRestart,
+			StagedDir:        meta.StagedDir,
+			StagedMetaSHA256: digest,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		args := buildRelayCLIArgs(RoleDaemon, stateDir, installDir, 12345, time.Now().UnixNano(), nil)
+		handled, code := RunRelayFromArgs(args, RelayRuntimeOptions{
+			WaitParentFunc: func(int, int64, time.Duration) error { return nil },
+			CommitFunc:     func(StagedReadyMeta, CommitOptions) error { return errors.New("simulated commit fail") },
+			LaunchFunc:     func(string, []string, []string) error { return nil },
+			SleepFunc:      func(time.Duration) {},
+		})
+		if !handled || code != 0 {
+			t.Fatalf("commit_failed 保活重拉后应返回 handled=true code=0: got %v %d", handled, code)
+		}
+		if _, err := os.Stat(meta.StagedDir); !os.IsNotExist(err) {
+			t.Fatalf("commit_failed 必须清扫暂存目录: %v", err)
+		}
+		if _, err := os.Stat(StagedReadyPath(stateDir)); !os.IsNotExist(err) {
+			t.Fatalf("commit_failed 必须删除 staged-ready.json: %v", err)
+		}
+		st, err := ReadStateSnapshot(StateFilePath(stateDir))
+		if err != nil || st.Status != StatusFailed || st.LastErrorCode != "commit_failed" || st.StagedDir != "" || st.StagedMetaSHA256 != "" || st.Holder != nil {
+			t.Fatalf("commit_failed 落盘状态异常: err=%v st=%+v", err, st)
+		}
+	})
 }

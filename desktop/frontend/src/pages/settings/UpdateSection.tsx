@@ -4,6 +4,7 @@ import { Badge, type BadgeTone, Button, Card, CardHeader } from '../../component
 import { type TranslateFn, useI18n } from '../../context/AppContext';
 import { type UpdateInlineNotice, useUpdateState } from '../../hooks/useUpdateState';
 import {
+  canStageUpdate,
   isUpdateBusyStatus,
   UPDATE_KNOWN_BUSY_REASONS,
   UPDATE_KNOWN_DIAGS,
@@ -38,17 +39,38 @@ function StatusAlerts({
   t: TranslateFn;
 }) {
   const { view, applyingUpdateRestart, restartTargetVersion } = state;
-  const reasonText = trCode(
-    UPDATE_KNOWN_REASONS,
-    'settings.update.reason.',
-    view?.state?.reason,
-    t,
-  );
+  const rawReason = view?.state?.reason?.trim() || undefined;
+  const rawDiag = view?.state?.diagnostic_code?.trim() || undefined;
+  const rawErrorCode = view?.state?.last_error_code?.trim() || undefined;
+  const hasFailedErrorBox = Boolean(status === 'failed' && view?.state?.last_error_message);
+
+  // failed 态当 last_error_code 与 reason 或 diagnostic_code 同码时跳过重复黄框，避免双框重复告警
+  const effectiveReason =
+    hasFailedErrorBox && rawErrorCode && rawReason === rawErrorCode ? undefined : rawReason;
+  const effectiveDiag =
+    hasFailedErrorBox && rawErrorCode && rawDiag === rawErrorCode ? undefined : rawDiag;
+
   const diagText = trCode(
     UPDATE_KNOWN_DIAGS,
     'settings.update.diag.',
-    view?.state?.diagnostic_code,
+    effectiveDiag,
     t,
+    t(
+      'settings.update.diag.unknown',
+      'Automatic update is unavailable in the current environment; please update manually from the release page.',
+    ),
+  );
+  const reasonText = trCode(
+    UPDATE_KNOWN_REASONS,
+    'settings.update.reason.',
+    effectiveReason,
+    t,
+    diagText
+      ? undefined
+      : t(
+          'settings.update.reason.unknown',
+          'Additional update status details are available; refresh or visit the release page if needed.',
+        ),
   );
   const busyText =
     trCode(UPDATE_KNOWN_BUSY_REASONS, 'settings.update.busy_reason.', view?.busy_reason, t) ??
@@ -106,11 +128,7 @@ function ActionButtons({
   t: TranslateFn;
 }) {
   const { view } = state;
-  const canStage =
-    status === 'available' ||
-    (status === 'failed' &&
-      Boolean(view?.state?.target_version) &&
-      view?.topology !== 'split-manual');
+  const canStage = canStageUpdate(view, status);
   const applyDisabled =
     !view?.can_apply_restart || Boolean(view?.busy_for_restart) || state.applyingRestart || busy;
   const releaseUrl = view?.state?.release_url;

@@ -309,8 +309,17 @@ func TestE2E_RealBinaryRelayUpgradeRollbackAndDualAutostart(t *testing.T) {
 			t.Fatalf("回滚保活未保留原始参数: got=%v", rec.Args)
 		}
 		st, err := update.ReadStateSnapshot(update.StateFilePath(stateDir))
-		if err != nil || st.Status != update.StatusFailed {
-			t.Fatalf("提交失败后应写入 failed 状态: err=%v st=%+v", err, st)
+		if err != nil || st.Status != update.StatusFailed || st.LastErrorCode != "commit_failed" {
+			t.Fatalf("提交失败后应写入 failed/commit_failed 状态: err=%v st=%+v", err, st)
+		}
+		if st.StagedDir != "" || st.StagedMetaSHA256 != "" || st.Holder != nil {
+			t.Fatalf("提交失败后 StagedDir/StagedMetaSHA256/Holder 必须归零: %+v", st)
+		}
+		if _, err := os.Stat(res.StagedDir); !os.IsNotExist(err) {
+			t.Fatalf("提交失败后孤儿暂存目录 %s 必须已清理: err=%v", res.StagedDir, err)
+		}
+		if _, err := os.Stat(update.StagedReadyPath(stateDir)); !os.IsNotExist(err) {
+			t.Fatalf("提交失败后 staged-ready.json 必须已删除: err=%v", err)
 		}
 	})
 

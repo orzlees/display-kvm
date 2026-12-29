@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"os"
 	"time"
 
 	"github.com/orzlee/displayKvm/internal/buildinfo"
@@ -20,32 +22,120 @@ func (m *runtimeManager) startUpdateManager(parentCtx context.Context, mgr *upda
 		return
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
-	triggerCh := make(chan update.TriggerRequest, 1)
+	wakeCh := make(chan struct{}, 1)
 	topo := mgr.DetectCurrentTopology(ctx).Topology
 	m.updateMu.Lock()
-	m.updateManager, m.updateCancel, m.updateTriggerCh = mgr, cancel, triggerCh
+	m.updateManager, m.updateCancel, m.updateTriggerWake = mgr, cancel, wakeCh
+	m.updatePendingTrigger = nil
 	m.updateTopology, m.updateStarted = topo, true
 	m.updateMu.Unlock()
 	if err := mgr.Start(ctx); err != nil {
 		slog.Warn("启动后台更新周期调度器失败", "error", err)
 	}
 	m.updateWorkerWG.Add(1)
-	go m.runUpdateTriggerWorker(ctx, mgr, triggerCh)
+	go m.runUpdateTriggerWorker(ctx, mgr, wakeCh)
 }
 
-func (m *runtimeManager) runUpdateTriggerWorker(ctx context.Context, mgr *update.Manager, triggerCh <-chan update.TriggerRequest) {
+// enqueueUpdateTriggerLocked 在持有 m.updateMu 时写入并无损合并待执行触发槽：
+// stage_install 优先覆盖 check_only，Force 取逻辑或，DesktopInstallDir 取最新非空值。
+func (m *runtimeManager) enqueueUpdateTriggerLocked(req update.TriggerRequest) uint64 {
+	m.updateTriggerSeq++
+	if m.updatePendingTrigger == nil {
+		cp := req
+		m.updatePendingTrigger = &cp
+	} else {
+		if req.Mode == update.TriggerModeStageInstall {
+			m.updatePendingTrigger.Mode = update.TriggerModeStageInstall
+		}
+		m.updatePendingTrigger.Force = m.updatePendingTrigger.Force || req.Force
+		if req.DesktopInstallDir != "" {
+			m.updatePendingTrigger.DesktopInstallDir = req.DesktopInstallDir
+		}
+	}
+	m.updateTriggerInFlight = true
+	if m.updateTriggerMode != update.TriggerModeStageInstall || m.updatePendingTrigger.Mode == update.TriggerModeStageInstall {
+		m.updateTriggerMode = m.updatePendingTrigger.Mode
+	}
+	if m.updateTriggerWake != nil {
+		select {
+		case m.updateTriggerWake <- struct{}{}:
+		default:
+		}
+	}
+	return m.updateTriggerSeq
+}
+
+func classifyDaemonTriggerError(err error) (string, string) {
+	if err == nil {
+		return "", ""
+	}
+	if errors.Is(err, update.ErrLockBusy) {
+		return "lock_busy", err.Error()
+	}
+	var rl *update.RateLimitError
+	if errors.As(err, &rl) {
+		return "rate_limited", rl.Error()
+	}
+	if errors.Is(err, context.Canceled) {
+		return string(model.CodeCanceled), err.Error()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return string(model.CodeTimeout), err.Error()
+	}
+	var me *model.Error
+	if errors.As(err, &me) && me != nil {
+		return string(me.Code), me.Message
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return string(model.CodePermissionDenied), err.Error()
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return string(model.CodeIO), err.Error()
+	}
+	return string(model.CodeTransport), err.Error()
+}
+
+func (m *runtimeManager) runUpdateTriggerWorker(ctx context.Context, mgr *update.Manager, wakeCh <-chan struct{}) {
 	defer m.updateWorkerWG.Done()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case req := <-triggerCh:
-			if _, err := mgr.Trigger(ctx, req); err != nil && ctx.Err() == nil {
-				slog.Warn("后台异步更新触发执行失败", "mode", req.Mode, "error", err)
-			}
+		case <-wakeCh:
+		}
+		for {
 			m.updateMu.Lock()
-			if len(triggerCh) == 0 {
+			pending := m.updatePendingTrigger
+			if pending == nil {
 				m.updateTriggerInFlight, m.updateTriggerMode = false, ""
+				m.updateMu.Unlock()
+				break
+			}
+			req := *pending
+			m.updatePendingTrigger = nil
+			runSeq := m.updateTriggerSeq
+			m.updateTriggerInFlight, m.updateTriggerMode = true, req.Mode
+			m.updateMu.Unlock()
+
+			if ctx.Err() != nil {
+				return
+			}
+			_, err := mgr.Trigger(ctx, req)
+			errCode, errMsg := classifyDaemonTriggerError(err)
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("后台异步更新触发执行失败", "mode", req.Mode, "seq", runSeq, "error", err)
+			}
+
+			m.updateMu.Lock()
+			if runSeq > m.updateCompletedSeq {
+				m.updateCompletedSeq = runSeq
+			}
+			m.updateLastTriggerCode, m.updateLastTriggerError = errCode, errMsg
+			if m.updatePendingTrigger == nil {
+				m.updateTriggerInFlight, m.updateTriggerMode = false, ""
+			} else {
+				m.updateTriggerMode = m.updatePendingTrigger.Mode
 			}
 			m.updateMu.Unlock()
 		}
@@ -56,6 +146,7 @@ func (m *runtimeManager) stopUpdateManager() {
 	m.updateMu.Lock()
 	cancel, mgr, started := m.updateCancel, m.updateManager, m.updateStarted
 	m.updateStarted, m.updateCancel = false, nil
+	m.updatePendingTrigger = nil
 	m.updateTriggerInFlight, m.updateTriggerMode = false, ""
 	m.updateMu.Unlock()
 	deadline := time.Now().Add(updateStopTimeout)
@@ -167,17 +258,13 @@ func (m *runtimeManager) handleUpdateTrigger(round *runtimeRound, request model.
 	busyReason := m.busyForUpdateRestartReasonLocked(round)
 	m.mu.Unlock()
 	m.updateMu.Lock()
-	mgr, triggerCh := m.updateManager, m.updateTriggerCh
-	if mgr == nil || triggerCh == nil {
+	mgr := m.updateManager
+	if mgr == nil || m.updateTriggerWake == nil {
 		m.updateMu.Unlock()
 		return response, model.NewError(model.CodeBackendUnavailable, "后台更新管理器尚未就绪", nil)
 	}
 	trigReq := update.TriggerRequest{Mode: update.TriggerMode(req.Mode), Force: req.Force, DesktopInstallDir: req.DesktopInstallDir}
-	select {
-	case triggerCh <- trigReq:
-		m.updateTriggerInFlight, m.updateTriggerMode = true, trigReq.Mode
-	default:
-	}
+	m.enqueueUpdateTriggerLocked(trigReq)
 	m.updateMu.Unlock()
 	if req.DesktopInstallDir != "" {
 		mgr.SyncDesktopInstallDir(req.DesktopInstallDir)
@@ -192,16 +279,23 @@ func (m *runtimeManager) buildUpdateStatusData(busyReason string) model.Manageme
 	if info.TrustedKeyIDs == nil {
 		info.TrustedKeyIDs = []string{}
 	}
+	m.settingsMu.Lock()
+	settingsPath := m.settingsSnapshot.Path
+	fallbackCfg := m.settingsSnapshot.Document.EffectiveUpdateSettings()
+	m.settingsMu.Unlock()
+	if settingsPath == "" {
+		settingsPath = m.opts.settingsPath
+	}
+
 	m.updateMu.Lock()
-	mgr, cachedTopo, inFlight, trigMode := m.updateManager, m.updateTopology, m.updateTriggerInFlight, m.updateTriggerMode
+	mgr, cachedTopo := m.updateManager, m.updateTopology
+	inFlight, trigMode := m.updateTriggerInFlight, m.updateTriggerMode
+	trigSeq, completedSeq := m.updateTriggerSeq, m.updateCompletedSeq
+	lastErrCode, lastErrMsg := m.updateLastTriggerCode, m.updateLastTriggerError
 	m.updateMu.Unlock()
-	st, cfg := update.NewIdleState(), settings.DefaultUpdateSettings()
+	st, cfg := update.NewIdleState(), fallbackCfg
 	if mgr != nil {
 		st, cfg = mgr.Snapshot(), mgr.CurrentSettings()
-	} else {
-		m.settingsMu.Lock()
-		cfg = m.settingsSnapshot.Document.EffectiveUpdateSettings()
-		m.settingsMu.Unlock()
 	}
 	if inFlight && !update.IsActiveStatus(st.Status) {
 		if trigMode == update.TriggerModeStageInstall {
@@ -226,7 +320,10 @@ func (m *runtimeManager) buildUpdateStatusData(busyReason string) model.Manageme
 	}
 	return model.ManagementUpdateStatusData{
 		DaemonVersion: info.Version, DaemonCommit: info.Commit, UpdaterSchemaVersion: info.UpdaterSchemaVersion,
-		Topology: topo, TrustedKeyIDs: info.TrustedKeyIDs, BusyForRestart: busyReason != "", BusyReason: busyReason,
+		SettingsPath: settingsPath,
+		Topology:     topo, TrustedKeyIDs: info.TrustedKeyIDs, BusyForRestart: busyReason != "", BusyReason: busyReason,
+		TriggerSeq: trigSeq, CompletedTriggerSeq: completedSeq,
+		LastTriggerErrorCode: lastErrCode, LastTriggerError: lastErrMsg,
 		Config: model.ManagementUpdateConfig{
 			AutoCheck: cfg.AutoCheck, AutoInstall: cfg.AutoInstall,
 			IncludePrerelease: cfg.IncludePrerelease, CheckIntervalDays: cfg.CheckIntervalDays,
