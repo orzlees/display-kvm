@@ -1,0 +1,40 @@
+name: Setup Go and desktop cache
+description: 安装固定版本 Go 工具链并恢复 desktop/.cache/{gomod,build} 缓存（强制按 Go 版本隔离）
+
+inputs:
+  go-version:
+    description: 固定 Go 版本（与 build/version-pins.env 中 GO_VERSION 对齐）
+    required: false
+    default: '1.27.5'
+  architecture:
+    description: 目标 Go 架构（如 x64 / arm64；留空沿用 runner 默认架构）
+    required: false
+    default: ''
+  cache-scope:
+    description: 可选缓存前缀作用域（如 debian12-；默认空）
+    required: false
+    default: ''
+  cache-key-suffix:
+    description: 缓存键 OS/Arch 后缀（留空默认 runner.os-runner.arch）
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: 安装固定版本 Go 工具链
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version: ${{ inputs.go-version }}
+        architecture: ${{ inputs.architecture }}
+        check-latest: false
+        cache: false
+    - name: 恢复桌面 Go 模块与编译缓存
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: |
+          desktop/.cache/gomod
+          desktop/.cache/build
+        key: go-desktop-${{ inputs.cache-scope }}go${{ inputs.go-version }}-${{ inputs.cache-key-suffix || format('{0}-{1}', runner.os, runner.arch) }}-${{ hashFiles('desktop/go.sum') }}
+        restore-keys: |
+          go-desktop-${{ inputs.cache-scope }}go${{ inputs.go-version }}-${{ inputs.cache-key-suffix || format('{0}-{1}', runner.os, runner.arch) }}-

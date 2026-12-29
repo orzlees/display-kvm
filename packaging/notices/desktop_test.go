@@ -297,9 +297,9 @@ func TestDarwinInfoPlistInRepoIsValid(t *testing.T) {
 	if plist["CFBundleExecutable"] != "displaykvm" ||
 		plist["CFBundleIdentifier"] != "io.github.orzlee.displaykvm" ||
 		plist["LSMinimumSystemVersion"] != "13.0.0" ||
-		!validLabel(plist["CFBundleShortVersionString"]) ||
-		!validLabel(plist["CFBundleVersion"]) {
-		t.Fatalf("Info.plist 关键字段不符：%+v", plist)
+		plist["CFBundleShortVersionString"] != "0.0.1" ||
+		plist["CFBundleVersion"] != "0.0.1" {
+		t.Fatalf("Info.plist 关键字段不符（源码模板应保持 0.0.1 且仅由构建脚本对临时 .app 副本注入版本）：%+v", plist)
 	}
 	if _, leaked := plist["NSHighResolutionCapable"]; leaked {
 		t.Fatalf("非 string 键值 NSHighResolutionCapable 不应进入 string map：%+v", plist)

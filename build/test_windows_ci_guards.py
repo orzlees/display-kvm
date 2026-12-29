@@ -13,6 +13,7 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_TEST_YML = REPO_ROOT / ".github" / "workflows" / "ci-test.yml"
 BUILD_YML = REPO_ROOT / ".github" / "workflows" / "build.yml"
+ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
 WINDOWS_PS1 = REPO_ROOT / "build" / "ci" / "windows-native.ps1"
 
 PINNED_UPLOAD_ARTIFACT = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
@@ -57,16 +58,54 @@ _RE_VAR_BLOCK_UNSAFE_PTR = re.compile(
 _RE_SYSCALL_OR_CALL = re.compile(r"\.(?:Call|Syscall\w*)\s*\(")
 
 
-def _extract_cache_blocks(text: str) -> list[dict[str, object]]:
-    """提取工作流中全部 go-desktop-* actions/cache 步骤的 key 与 restore-keys。"""
+def _extract_cache_blocks(text: str, *, prefix: str = "go-desktop-", actions_dir: Path | None = None, _seen_actions: set[Path] | None = None, _source: str = "workflow") -> list[dict[str, object]]:
+    """提取工作流（及递归展开引用的本地 ./.github/actions/* composite action）中匹配前缀的 actions/cache 步骤。"""
     lines = text.splitlines()
     blocks: list[dict[str, object]] = []
+    seen = set(_seen_actions) if _seen_actions else set()
     i = 0
     while i < len(lines):
-        if "uses: actions/cache@" not in lines[i]:
+        line = lines[i]
+        m_local = re.search(r"uses:\s*\./\.github/actions/([A-Za-z0-9._/-]+)", line)
+        if m_local and actions_dir is not None:
+            action_name = m_local.group(1)
+            action_yml = (actions_dir / action_name / "action.yml").resolve()
+            if not action_yml.is_file():
+                raise AssertionError(f"引用的本地 composite action 不存在：{action_yml}")
+            if action_yml in seen:
+                raise AssertionError(f"检测到循环引用本地 composite action：{action_yml}")
+            # 提取调用处 with.go-version（如有），核验调用方显式透传 ${{ env.GO_VERSION }}。
+            step_indent = len(line) - len(line.lstrip(" "))
+            passed_go_version = ""
+            k = i + 1
+            while k < len(lines):
+                cur = lines[k]
+                stripped = cur.strip()
+                if stripped and (len(cur) - len(cur.lstrip(" "))) <= step_indent and stripped.startswith("- "):
+                    break
+                if stripped and (len(cur) - len(cur.lstrip(" "))) < step_indent:
+                    break
+                if stripped.startswith("go-version:"):
+                    passed_go_version = stripped.split(":", 1)[1].strip()
+                k += 1
+            nested_seen = set(seen)
+            nested_seen.add(action_yml)
+            nested_blocks = _extract_cache_blocks(
+                action_yml.read_text(encoding="utf-8"),
+                prefix=prefix,
+                actions_dir=actions_dir,
+                _seen_actions=nested_seen,
+                _source=f"action:{action_name}",
+            )
+            for blk in nested_blocks:
+                blk["caller_go_version"] = passed_go_version
+            blocks.extend(nested_blocks)
             i += 1
             continue
-        step_indent = len(lines[i]) - len(lines[i].lstrip(" "))
+        if "uses: actions/cache@" not in line:
+            i += 1
+            continue
+        step_indent = len(line) - len(line.lstrip(" "))
         key = ""
         restore_keys: list[str] = []
         j = i + 1
@@ -93,8 +132,8 @@ def _extract_cache_blocks(text: str) -> list[dict[str, object]]:
                 in_restore = True
                 restore_indent = indent
             j += 1
-        if key.startswith("go-desktop-"):
-            blocks.append({"key": key, "restore_keys": restore_keys})
+        if key.startswith(prefix):
+            blocks.append({"key": key, "restore_keys": restore_keys, "source": _source, "caller_go_version": ""})
         i = j
     return blocks
 
@@ -406,24 +445,51 @@ def _scan_windows_go_source(src: str) -> list[tuple[int, str]]:
 
 
 class CiCacheAndArtifactContractTests(unittest.TestCase):
-    def test_all_seven_go_desktop_caches_include_go_version(self):
+    def test_all_go_desktop_and_core_caches_include_go_version(self):
         ci_text = CI_TEST_YML.read_text(encoding="utf-8")
         build_text = BUILD_YML.read_text(encoding="utf-8")
         for label, wf_text in (("ci-test.yml", ci_text), ("build.yml", build_text)):
             self.assertIn(f"GO_VERSION: '{EXPECTED_GO_VERSION}'", wf_text, label)
             self.assertIn(f"DISPLAYKVM_GO_VERSION: '{EXPECTED_DISPLAYKVM_GO}'", wf_text, label)
 
-        ci_caches = _extract_cache_blocks(ci_text)
-        build_caches = _extract_cache_blocks(build_text)
-        self.assertEqual(len(ci_caches), 1, f"ci-test.yml 期望 1 处 go-desktop cache，实际 {len(ci_caches)}")
+        ci_caches = _extract_cache_blocks(ci_text, prefix="go-desktop-", actions_dir=ACTIONS_DIR)
+        build_caches = _extract_cache_blocks(build_text, prefix="go-desktop-", actions_dir=ACTIONS_DIR)
+        self.assertEqual(len(ci_caches), 2, f"ci-test.yml 期望 2 处 go-desktop cache（含 windows-arm64），实际 {len(ci_caches)}")
         self.assertEqual(len(build_caches), 6, f"build.yml 期望 6 处 go-desktop cache，实际 {len(build_caches)}")
         for idx, block in enumerate(ci_caches + build_caches, 1):
             key = str(block["key"])
             rkeys = list(block["restore_keys"])
-            self.assertIn("go${{ env.GO_VERSION }}", key, f"第 {idx} 处 cache key 缺少 Go 版本隔离：{key}")
+            src = str(block["source"])
+            if src == "action:setup-go-desktop":
+                expected_token = "go${{ inputs.go-version }}"
+                self.assertEqual(
+                    block["caller_go_version"],
+                    "${{ env.GO_VERSION }}",
+                    f"第 {idx} 处 setup-go-desktop 调用必须显式传入 go-version: ${{{{ env.GO_VERSION }}}}，实际：{block['caller_go_version']!r}",
+                )
+            else:
+                expected_token = "go${{ env.GO_VERSION }}"
+            self.assertIn(expected_token, key, f"第 {idx} 处 cache key 缺少 Go 版本隔离（{expected_token}）：{key}")
             self.assertTrue(rkeys, f"第 {idx} 处 cache 缺少 restore-keys")
             for rk in rkeys:
-                self.assertIn("go${{ env.GO_VERSION }}", rk, f"第 {idx} 处 restore-keys 缺少 Go 版本隔离：{rk}")
+                self.assertIn(expected_token, rk, f"第 {idx} 处 restore-keys 缺少 Go 版本隔离（{expected_token}）：{rk}")
+
+        # 核验 core-cross 与 core-darwin-arm64 的 go-core-* 缓存同样按 Go 版本隔离。
+        core_caches = _extract_cache_blocks(build_text, prefix="go-core-", actions_dir=ACTIONS_DIR)
+        self.assertEqual(len(core_caches), 2, f"build.yml 期望 2 处 go-core cache，实际 {len(core_caches)}")
+        for idx, block in enumerate(core_caches, 1):
+            key = str(block["key"])
+            rkeys = list(block["restore_keys"])
+            self.assertIn("go${{ env.GO_VERSION }}", key, f"第 {idx} 处 go-core cache key 缺少 Go 版本隔离：{key}")
+            self.assertTrue(rkeys, f"第 {idx} 处 go-core cache 缺少 restore-keys")
+            for rk in rkeys:
+                self.assertIn("go${{ env.GO_VERSION }}", rk, f"第 {idx} 处 go-core restore-keys 缺少 Go 版本隔离：{rk}")
+
+        # 核验 linux-tools 缓存强绑定宿主机预计算 hash 且禁用 restore-keys。
+        linux_tools_caches = _extract_cache_blocks(build_text, prefix="linux-tools-", actions_dir=ACTIONS_DIR)
+        self.assertEqual(len(linux_tools_caches), 1, f"build.yml 期望 1 处 linux-tools cache，实际 {len(linux_tools_caches)}")
+        self.assertIn("needs.prepare.outputs.linux_tools_hash", str(linux_tools_caches[0]["key"]))
+        self.assertEqual(linux_tools_caches[0]["restore_keys"], [], "linux-tools 缓存严禁配置 restore-keys")
 
     def test_windows_failure_log_upload_steps_and_permissions(self):
         ci_text = CI_TEST_YML.read_text(encoding="utf-8")
@@ -444,6 +510,14 @@ class CiCacheAndArtifactContractTests(unittest.TestCase):
         self.assertIn(f"path: {REDACTED_ARTIFACT_PATH}", ci_step)
         self.assertIn("if-no-files-found: ignore", ci_step)
         self.assertIn("retention-days: 7", ci_step)
+
+        ci_arm_step = _extract_step_by_name(ci_text, "上传 Windows ARM64 测试失败日志")
+        self.assertIn("if: failure()", ci_arm_step)
+        self.assertIn(f"uses: {PINNED_UPLOAD_ARTIFACT}", ci_arm_step)
+        self.assertIn("name: windows-test-logs-arm64", ci_arm_step)
+        self.assertIn(f"path: {REDACTED_ARTIFACT_PATH}", ci_arm_step)
+        self.assertIn("if-no-files-found: ignore", ci_arm_step)
+        self.assertIn("retention-days: 7", ci_arm_step)
 
         build_step = _extract_step_by_name(build_text, "保留 Windows 原生测试失败日志")
         self.assertIn("if: failure()", build_step)

@@ -94,7 +94,7 @@ def _build_release_archive(path, binaries, extra_manifest=None):
     return _write_sha256_sidecar(path)
 
 
-def _expected_release_names(version="1.2.3", mac_version="0.9.0"):
+def _expected_release_names(version="v1.2.3"):
     names = [
         f"displaykvm-{version}-darwin-amd64.tar.gz",
         f"displaykvm-{version}-darwin-arm64.tar.gz",
@@ -106,7 +106,7 @@ def _expected_release_names(version="1.2.3", mac_version="0.9.0"):
         f"displaykvm-desktop-{version}-windows-arm64.zip",
         f"displaykvm-desktop-{version}-linux-amd64.tar.gz",
         f"displaykvm-desktop-{version}-linux-arm64.tar.gz",
-        f"displaykvm-desktop-{mac_version}-darwin-arm64.tar.gz",
+        f"displaykvm-desktop-{version}-darwin-arm64.tar.gz",
     ]
     return names
 
@@ -273,6 +273,10 @@ class PackAndMergeLinuxTests(_TmpMixin, unittest.TestCase):
             for arch in ("amd64", "arm64"):
                 out_tar = art_dir / f"linux-tools-{arch}.tar"
                 ci_artifacts.pack_linux(type("A", (), {"run_id": "src-run", "arch": arch, "output": str(out_tar)})())
+                sidecar = out_tar.with_name(out_tar.name + ".sha256")
+                self.assertTrue(sidecar.is_file(), "pack_linux 必须生成 .tar.sha256 侧车校验文件")
+                expected_digest = ci_artifacts.sha256_file(out_tar)
+                self.assertEqual(sidecar.read_text(encoding="utf-8"), f"{expected_digest}  {out_tar.name}\n")
 
             ci_artifacts.merge_linux(type("A", (), {"run_id": "dst-run", "artifacts": str(art_dir)})())
 
@@ -298,6 +302,8 @@ class PackAndMergeLinuxTests(_TmpMixin, unittest.TestCase):
         with mock.patch.object(ci_artifacts, "ROOT", fake_root):
             with self.assertRaisesRegex(ValueError, "符号链接"):
                 ci_artifacts.pack_linux(type("A", (), {"run_id": "bad-run", "arch": "amd64", "output": str(out_tar)})())
+        self.assertFalse(out_tar.exists(), "pack_linux 中途失败必须清理半成品 .tar")
+        self.assertFalse(out_tar.with_name(out_tar.name + ".sha256").exists())
 
     def test_merge_linux_rejects_traversal_duplicate_wrong_arch_and_missing_manifest(self):
         fake_root = self._tmp_root()
@@ -564,11 +570,118 @@ class CollectReleaseTests(_TmpMixin, unittest.TestCase):
             ci_artifacts.collect_release(args2)
 
 
+    def test_collect_release_rejects_mismatched_macos_001_version(self):
+        tmp = self._tmp_root()
+        cands = tmp / "candidates"
+        cands.mkdir()
+        for name in _expected_release_names(version="1.2.3"):
+            if name == "displaykvm-desktop-1.2.3-darwin-arm64.tar.gz":
+                name = "displaykvm-desktop-0.0.1-darwin-arm64.tar.gz"
+            _build_release_archive(cands / name, [{"file": "displaykvm", "go_version": TOOLCHAIN}])
+        args = type("A", (), {
+            "version": "1.2.3",
+            "expected_toolchain": TOOLCHAIN,
+            "artifacts": str(cands),
+            "output": str(tmp / "release"),
+        })()
+        with self.assertRaisesRegex(ValueError, "意外归档"):
+            ci_artifacts.collect_release(args)
+
+
+class VerifySourceRunTests(_TmpMixin, unittest.TestCase):
+    def _make_fake_gh_api(self, tmp, runs_by_id):
+        gh_path = tmp / "fake_gh_api.py"
+        code = f"""#!/usr/bin/env python3
+import json
+import sys
+
+runs = json.loads({json.dumps(runs_by_id)!r})
+args = sys.argv[1:]
+if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/"):
+    run_id = args[1].rsplit("/", 1)[-1]
+    if run_id not in runs:
+        sys.stderr.write("HTTP 404: Not Found\\n")
+        sys.exit(1)
+    print(json.dumps(runs[run_id]))
+    sys.exit(0)
+sys.stderr.write(f"unexpected args: {{args!r}}\\n")
+sys.exit(2)
+"""
+        gh_path.write_text(code, encoding="utf-8")
+        os.chmod(gh_path, 0o755)
+        return str(gh_path)
+
+    def test_verify_source_run_accepts_valid_candidate_run(self):
+        tmp = self._tmp_root()
+        gh = self._make_fake_gh_api(tmp, {
+            "9002": {"id": 9002, "workflow_id": 42, "status": "in_progress", "conclusion": None, "event": "workflow_dispatch", "head_sha": OTHER_COMMIT},
+            "9001": {"id": 9001, "workflow_id": 42, "status": "completed", "conclusion": "success", "event": "workflow_dispatch", "head_sha": VALID_COMMIT},
+        })
+        args = type("A", (), {
+            "repo": "orzlee/displayKvm",
+            "current_run_id": "9002",
+            "source_run_id": "9001",
+            "expected_commit": VALID_COMMIT,
+            "gh": gh,
+        })()
+        ci_artifacts.verify_source_run(args)
+
+    def test_verify_source_run_rejects_cross_commit_non_success_wrong_workflow_and_untrusted_event(self):
+        bad_cases = [
+            ("cross_commit", {"workflow_id": 42, "status": "completed", "conclusion": "success", "event": "workflow_dispatch", "head_sha": OTHER_COMMIT}, "head_sha"),
+            ("conclusion_failure", {"workflow_id": 42, "status": "completed", "conclusion": "failure", "event": "workflow_dispatch", "head_sha": VALID_COMMIT}, "结论非成功"),
+            ("status_in_progress", {"workflow_id": 42, "status": "in_progress", "conclusion": None, "event": "workflow_dispatch", "head_sha": VALID_COMMIT}, "状态未完成"),
+            ("wrong_workflow_id", {"workflow_id": 99, "status": "completed", "conclusion": "success", "event": "workflow_dispatch", "head_sha": VALID_COMMIT}, "workflow_id"),
+            ("untrusted_event_pr", {"workflow_id": 42, "status": "completed", "conclusion": "success", "event": "pull_request", "head_sha": VALID_COMMIT}, "触发事件不受信任"),
+        ]
+        for case_name, src_payload, expected_err in bad_cases:
+            with self.subTest(case=case_name):
+                tmp = self._tmp_root()
+                gh = self._make_fake_gh_api(tmp, {
+                    "9002": {"id": 9002, "workflow_id": 42},
+                    "9001": src_payload,
+                })
+                args = type("A", (), {
+                    "repo": "orzlee/displayKvm",
+                    "current_run_id": "9002",
+                    "source_run_id": "9001",
+                    "expected_commit": VALID_COMMIT,
+                    "gh": gh,
+                })()
+                with self.assertRaisesRegex(RuntimeError, expected_err):
+                    ci_artifacts.verify_source_run(args)
+
+        # 防止 Python True == 1 绕过 workflow_id 整数校验。
+        tmp_bool = self._tmp_root()
+        gh_bool = self._make_fake_gh_api(tmp_bool, {
+            "9002": {"id": 9002, "workflow_id": 1},
+            "9001": {"workflow_id": True, "status": "completed", "conclusion": "success", "event": "workflow_dispatch", "head_sha": VALID_COMMIT},
+        })
+        with self.assertRaisesRegex(RuntimeError, "workflow_id"):
+            ci_artifacts.verify_source_run(type("A", (), {
+                "repo": "orzlee/displayKvm",
+                "current_run_id": "9002",
+                "source_run_id": "9001",
+                "expected_commit": VALID_COMMIT,
+                "gh": gh_bool,
+            })())
+
+        tmp = self._tmp_root()
+        with self.assertRaisesRegex(ValueError, "不能指向当前"):
+            ci_artifacts.verify_source_run(type("A", (), {
+                "repo": "orzlee/displayKvm",
+                "current_run_id": "9001",
+                "source_run_id": "9001",
+                "expected_commit": VALID_COMMIT,
+                "gh": "gh",
+            })())
+
+
 class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
-    def _prepare_release_dir(self, tmp):
+    def _prepare_release_dir(self, tmp, *, version="v1.2.3"):
         rel_dir = tmp / "ci-release"
         rel_dir.mkdir()
-        names = _expected_release_names()
+        names = _expected_release_names(version=version)
         assets = {}
         for name in names:
             arc = rel_dir / name
@@ -578,9 +691,10 @@ class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
         (rel_dir / "RELEASE-NOTES.txt").write_text("notes\n", encoding="utf-8")
         return rel_dir, assets
 
-    def _run_publish(self, tmp, state, *, tag="v1.2.3", commit=VALID_COMMIT, release_dir=None):
+    def _run_publish(self, tmp, state, *, tag="v1.2.3", version=None, commit=VALID_COMMIT, release_dir=None):
+        eff_version = tag if version is None else version
         if release_dir is None:
-            release_dir, _ = self._prepare_release_dir(tmp)
+            release_dir, _ = self._prepare_release_dir(tmp, version=eff_version)
         state_path = tmp / "gh_state.json"
         log_path = tmp / "gh_calls.json"
         gh_path = tmp / "fake_gh.py"
@@ -588,6 +702,7 @@ class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
         _create_fake_gh(gh_path, state_path, log_path)
         args = type("A", (), {
             "tag": tag,
+            "version": eff_version,
             "commit": commit,
             "release_dir": str(release_dir),
             "gh": str(gh_path),
@@ -667,7 +782,7 @@ class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
 
     def test_existing_prerelease_draft_syncs_metadata_on_edit(self):
         tmp = self._tmp_root()
-        rel_dir, local_sizes = self._prepare_release_dir(tmp)
+        rel_dir, local_sizes = self._prepare_release_dir(tmp, version="v1.2.3-rc.1")
         state = {
             "release": {
                 "tagName": "v1.2.3-rc.1",
@@ -744,6 +859,27 @@ class PublishReleaseStateMachineTests(_TmpMixin, unittest.TestCase):
         err, calls, _ = self._run_publish(tmp, {"release": None}, release_dir=rel_dir)
         self.assertIsInstance(err, ValueError)
         self.assertEqual(calls, [])
+
+    def test_cross_version_forgery_blocks_before_gh_calls(self):
+        # 1) --version 与 --tag 不一致
+        tmp1 = self._tmp_root()
+        rel_dir1, _ = self._prepare_release_dir(tmp1, version="0.0.1-candidate")
+        err1, calls1, _ = self._run_publish(
+            tmp1, {"release": None}, tag="v1.2.3", version="0.0.1-candidate", release_dir=rel_dir1
+        )
+        self.assertIsInstance(err1, ValueError)
+        self.assertIn("拒绝跨版本发布", str(err1))
+        self.assertEqual(calls1, [])
+
+        # 2) --version == --tag 但 ci-release 内实际归档为另一版本（伪造归档目录）
+        tmp2 = self._tmp_root()
+        rel_dir2, _ = self._prepare_release_dir(tmp2, version="0.0.1-candidate")
+        err2, calls2, _ = self._run_publish(
+            tmp2, {"release": None}, tag="v1.2.3", version="v1.2.3", release_dir=rel_dir2
+        )
+        self.assertIsInstance(err2, ValueError)
+        self.assertIn("归档与版本 v1.2.3 不匹配", str(err2))
+        self.assertEqual(calls2, [])
 
 
 class WindowsNativeAndUnixScriptTests(_TmpMixin, unittest.TestCase):
@@ -1601,6 +1737,129 @@ class CommonSHGuardTests(_TmpMixin, unittest.TestCase):
         res_fifo = self._run_sh('verify_dist_tree "$2" 测试树', str(fifo_dir))
         self.assertNotEqual(res_fifo.returncode, 0)
         self.assertIn("非常规文件", res_fifo.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX 构建脚本守卫仅在 Unix 运行")
+    def test_build_core_cross_requires_linux_tools_run_id(self):
+        proc = subprocess.run(
+            ["/bin/sh", str(REPO_ROOT / "build" / "build-core.sh"), "--target", "cross", "--version", "v1.2.3", "--run-id", "test-cross-neg"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--linux-tools-run-id", proc.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX 构建缓存守卫仅在 Unix 运行")
+    def test_displaykvm_gocache_override_validation_and_positive_setup(self):
+        tmp = self._tmp_root()
+        real_dir = tmp / "real-cache"
+        real_dir.mkdir()
+        sym_dir = tmp / "sym-cache"
+        sym_dir.symlink_to(real_dir)
+        reg_file = tmp / "not-a-dir"
+        reg_file.write_text("x", encoding="utf-8")
+
+        for label_name, bad_val, expected_err in (
+            ("relative", "relative/cache", "绝对路径"),
+            ("root_slash", "/", "根目录"),
+            ("root_slashes", "///", "根目录"),
+            ("newline", f"{tmp}/line1\nline2", "换行符"),
+            ("dotdot", f"{tmp}/a/../b", "穿越段"),
+            ("symlink_self", str(sym_dir), "符号链接"),
+            ("symlink_ancestor", str(sym_dir / "child"), "符号链接"),
+            ("regular_file", str(reg_file), "不是目录"),
+        ):
+            with self.subTest(bad_gocache=label_name):
+                env = os.environ.copy()
+                env["DISPLAYKVM_GOCACHE"] = bad_val
+                res = self._run_sh("validate_gocache_override", env=env)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(expected_err, res.stderr)
+
+        # 直接子进程调用 build-windows.sh 与 build-linux-desktop.sh 校验相对路径 DISPLAYKVM_GOCACHE 被前置拒绝。
+        for script_rel, target_arg in (
+            ("build/build-windows.sh", "windows-amd64"),
+            ("build/build-linux-desktop.sh", "linux-amd64"),
+        ):
+            with self.subTest(script=script_rel):
+                env = os.environ.copy()
+                env["DISPLAYKVM_GOCACHE"] = "relative/gocache"
+                proc = subprocess.run(
+                    ["/bin/sh", str(REPO_ROOT / script_rel), "--target", target_arg, "--version", "v1.2.3", "--run-id", "neg-gocache-test"],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("绝对路径", proc.stderr)
+
+        # 验证受控绝对路径有效时导出 GOCACHE，且不替代默认目录创建。
+        valid_cache = tmp / "custom-gocache"
+        default_cache = tmp / "run-default-build"
+        default_cache.mkdir()
+        env = os.environ.copy()
+        env["DISPLAYKVM_GOCACHE"] = str(valid_cache)
+        ok = self._run_sh('setup_build_gocache "$2" && printf "%s" "$GOCACHE"', str(default_cache), env=env)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout, str(valid_cache))
+        self.assertTrue(valid_cache.is_dir())
+
+        # 未设置 DISPLAYKVM_GOCACHE 时严格沿用默认隔离目录。
+        env_unset = os.environ.copy()
+        env_unset.pop("DISPLAYKVM_GOCACHE", None)
+        ok_def = self._run_sh('setup_build_gocache "$2" && printf "%s" "$GOCACHE"', str(default_cache), env=env_unset)
+        self.assertEqual(ok_def.returncode, 0, ok_def.stderr)
+        self.assertEqual(ok_def.stdout, str(default_cache))
+
+    @unittest.skipIf(os.name == "nt", "macOS 构建脚本参数校验仅在 Unix 运行")
+    def test_macos_build_version_flag_validation_and_plist_set(self):
+        # 1) 重复 --version、空 --version、路径穿越 --version 均在构建前被拒绝。
+        for label_name, extra_args in (
+            ("duplicate", ["--version", "v1.0.0", "--version", "v1.0.1"]),
+            ("empty", ["--version", ""]),
+            ("traversal", ["--version", "../evil"]),
+        ):
+            with self.subTest(version_case=label_name):
+                proc = subprocess.run(
+                    ["/bin/sh", str(MACOS_BUILD_SH_PATH), *extra_args],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+
+        # 2) 源码模板 Info.plist 保持 0.0.1，且脚本使用 PlistBuddy Set（而非 Add）写入临时副本。
+        build_sh_text = MACOS_BUILD_SH_PATH.read_text(encoding="utf-8")
+        self.assertIn('Set :CFBundleShortVersionString $version', build_sh_text)
+        self.assertIn('Set :CFBundleVersion $version', build_sh_text)
+        plist_src = REPO_ROOT / "desktop" / "build" / "darwin" / "Info.plist"
+        plist_before = plist_src.read_text(encoding="utf-8")
+        self.assertIn("<string>0.0.1</string>", plist_before)
+
+        plist_buddy = Path("/usr/libexec/PlistBuddy")
+        if plist_buddy.is_file():
+            tmp = self._tmp_root()
+            copy_plist = tmp / "Info.plist"
+            shutil.copy2(plist_src, copy_plist)
+            ver = "v1.2.3-rc.1"
+            for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+                r = subprocess.run(
+                    [str(plist_buddy), "-c", f"Set :{key} {ver}", str(copy_plist)],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                g = subprocess.run(
+                    [str(plist_buddy), "-c", f"Print :{key}", str(copy_plist)],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(g.returncode, 0, g.stderr)
+                self.assertEqual(g.stdout.strip(), ver)
+            self.assertEqual(plist_src.read_text(encoding="utf-8"), plist_before, "源码 Info.plist 严禁被修改")
 
 
 if __name__ == "__main__":

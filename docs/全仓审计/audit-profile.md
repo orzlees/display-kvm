@@ -10,7 +10,7 @@
 - `[代码/配置]` 配置 `kind=displaykvm-settings`, `version=1`（内嵌 `config.Config` v3，`MaxConfigBytes=1048576`，支持 v1/v2 迁移），禁重/悬空/未知字段；历史 `history_max_steps` 0–50（默认 10），原子回退。
 - `[代码/配置]` `InputScheme` 仅 `vcp`(0x60) 与 `lg_input_alt`(0)，**禁止静默互退**；`lg_input_alt` 及 Win LG 无可靠读回、不支持 5 秒预览。
 - `[代码/配置]` 状态：`sent` ≠ 读回确认 ≠ 人工确认看到画面。
-- `[代码/配置]` 根 Go 零第三方依赖（`go 1.26.10`）；前端零 `dangerouslySetInnerHTML`/`innerHTML`/`eval`/`alert`/`confirm`/`prompt`。
+- `[代码/配置]` 根 Go 零第三方依赖（`go 1.27.5`）；前端零 `dangerouslySetInnerHTML`/`innerHTML`/`eval`/`alert`/`confirm`/`prompt`。
 - `[推断]` 引导与 5 分区设置减负须保持 Schema 兼容，以渐进引导与就地反馈为主，不重写信息架构。
 
 ## 2. 环境、数据源与隔离边界

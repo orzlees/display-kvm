@@ -20,7 +20,7 @@
     <string>0.0.1</string>
     <key>CFBundleShortVersionString</key>
     <string>0.0.1</string>
-    <!-- 当前 Go 1.27.3 产物最低要求 macOS 13，与构建脚本的 C/链接目标一致。
+    <!-- 当前 Go 1.27.5 产物最低要求 macOS 13，与构建脚本的 C/链接目标一致。
          不能沿用上游 Wails 模板的 12.0 声明；这不会改变 go.mod 的最低 Go 版本。
          官方依据：https://go.dev/doc/go1.27 的 Ports / Darwin。 -->
     <key>LSMinimumSystemVersion</key>

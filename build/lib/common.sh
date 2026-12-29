@@ -186,3 +186,43 @@ check_go_version() {
         [ "$actual_go" = "$expected_go" ] || die "当前Go工具链（${actual_go}）与DISPLAYKVM_GO_VERSION（${expected_go}）不符"
     fi
 }
+
+# 预校验受控构建缓存覆写变量 DISPLAYKVM_GOCACHE（未设或为空时沿用隔离默认目录）：
+# 必须为绝对路径、禁止根目录/换行符/父目录穿越段、整条路径及祖先不得含符号链接、不得指向非目录文件。
+validate_gocache_override() {
+    if [ -n "${DISPLAYKVM_GOCACHE+x}" ] && [ -n "$DISPLAYKVM_GOCACHE" ]; then
+        _vgo_nl=$(printf '\nx')
+        _vgo_nl=${_vgo_nl%x}
+        case "$DISPLAYKVM_GOCACHE" in
+            *"$_vgo_nl"*) die 'DISPLAYKVM_GOCACHE 不允许包含换行符' ;;
+        esac
+        case "$DISPLAYKVM_GOCACHE" in
+            /*) ;;
+            *) die "DISPLAYKVM_GOCACHE 必须为绝对路径：${DISPLAYKVM_GOCACHE}" ;;
+        esac
+        if [ -z "$(printf '%s' "$DISPLAYKVM_GOCACHE" | tr -d '/')" ]; then
+            die "DISPLAYKVM_GOCACHE 不允许指向根目录：${DISPLAYKVM_GOCACHE}"
+        fi
+        case "$DISPLAYKVM_GOCACHE" in
+            */../*|*/..) die "DISPLAYKVM_GOCACHE 不允许包含父目录穿越段：${DISPLAYKVM_GOCACHE}" ;;
+        esac
+        no_links "$DISPLAYKVM_GOCACHE"
+        if [ -e "$DISPLAYKVM_GOCACHE" ] && [ ! -d "$DISPLAYKVM_GOCACHE" ]; then
+            die "DISPLAYKVM_GOCACHE 已存在且不是目录：${DISPLAYKVM_GOCACHE}"
+        fi
+    fi
+}
+
+# 落位并导出构建使用的 GOCACHE；始终不替代调用方对 $run/cache/build 的创建。
+setup_build_gocache() {
+    _sbg_default=$1
+    if [ -n "${DISPLAYKVM_GOCACHE+x}" ] && [ -n "$DISPLAYKVM_GOCACHE" ]; then
+        validate_gocache_override
+        mkdir -p "$DISPLAYKVM_GOCACHE"
+        no_links "$DISPLAYKVM_GOCACHE"
+        [ -d "$DISPLAYKVM_GOCACHE" ] || die "DISPLAYKVM_GOCACHE 无效或不是目录：${DISPLAYKVM_GOCACHE}"
+        export GOCACHE="$DISPLAYKVM_GOCACHE"
+    else
+        export GOCACHE="$_sbg_default"
+    fi
+}

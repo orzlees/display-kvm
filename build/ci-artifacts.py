@@ -19,8 +19,11 @@ UNPACK_MAX_ENTRIES = 10000
 MANIFEST_MAX_BYTES = 16 * 1024 * 1024
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT40_RE = re.compile(r"^[0-9a-f]{40}$")
+RUN_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
+GH_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 TOP_PREFIXES = ("dist", "dist-licenses")
 DEFAULT_RELEASE_FLAGS_SCRIPT = ROOT / "build/ci/release-flags.sh"
+ALLOWED_SOURCE_RUN_EVENTS = frozenset({"workflow_dispatch", "push"})
 
 
 def label(value):
@@ -250,15 +253,34 @@ def pack_linux(args):
     if not payload.is_dir():
         raise ValueError("原生Linux载荷尚未生成")
     output = Path(args.output).absolute()
+    no_links_ancestors(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    # 只传身份与该架构载荷；work包含构建中间文件，不能混进发布材料。
-    with output.open("xb") as stream, tarfile.open(fileobj=stream, mode="w") as archive:
-        archive.add(marker, arcname=".displaykvm-run", recursive=False)
-        for path in sorted(payload.rglob("*")):
-            if path.is_dir() and not path.is_symlink():
-                continue
-            regular(path)
-            archive.add(path, arcname=path.relative_to(run).as_posix(), recursive=False)
+    sidecar = output.with_name(output.name + ".sha256")
+    no_links_ancestors(sidecar)
+    tar_created = False
+    sidecar_created = False
+    try:
+        # 只传身份与该架构载荷；work包含构建中间文件，不能混进发布材料。
+        with output.open("xb") as stream:
+            tar_created = True
+            with tarfile.open(fileobj=stream, mode="w") as archive:
+                archive.add(marker, arcname=".displaykvm-run", recursive=False)
+                for path in sorted(payload.rglob("*")):
+                    if path.is_dir() and not path.is_symlink():
+                        continue
+                    regular(path)
+                    archive.add(path, arcname=path.relative_to(run).as_posix(), recursive=False)
+        # 同步生成侧车 SHA-256 校验文件，供容器命中缓存时用纯 POSIX sha256sum -c 零依赖验签。
+        digest = sha256_file(output)
+        with sidecar.open("xb") as sidecar_stream:
+            sidecar_created = True
+            sidecar_stream.write(f"{digest}  {output.name}\n".encode("utf-8"))
+    except Exception:
+        if sidecar_created:
+            sidecar.unlink(missing_ok=True)
+        if tar_created:
+            output.unlink(missing_ok=True)
+        raise
 
 
 def merge_linux(args):
@@ -370,6 +392,22 @@ def _check_archive_toolchain(path, expected_toolchain):
     return mismatches
 
 
+def _expected_release_archive_names(version):
+    ver = label(version)
+    expected = {
+        f"displaykvm-{ver}-{target}.{extension}"
+        for target, extension in (
+            ("darwin-amd64", "tar.gz"), ("darwin-arm64", "tar.gz"),
+            ("linux-amd64", "tar.gz"), ("linux-arm64", "tar.gz"),
+            ("windows-amd64", "zip"), ("windows-arm64", "zip"),
+        )
+    }
+    expected.add(f"displaykvm-desktop-{ver}-darwin-arm64.tar.gz")
+    expected.update(f"displaykvm-desktop-{ver}-windows-{arch}.zip" for arch in ("amd64", "arm64"))
+    expected.update(f"displaykvm-desktop-{ver}-linux-{arch}.tar.gz" for arch in ("amd64", "arm64"))
+    return expected
+
+
 def collect_release(args):
     version = label(args.version)
     expected_toolchain = None
@@ -380,18 +418,8 @@ def collect_release(args):
     artifacts = Path(args.artifacts)
     output = Path(args.output)
     output.mkdir()
-    expected = {
-        f"displaykvm-{version}-{target}.{extension}"
-        for target, extension in (
-            ("darwin-amd64", "tar.gz"), ("darwin-arm64", "tar.gz"),
-            ("linux-amd64", "tar.gz"), ("linux-arm64", "tar.gz"),
-            ("windows-amd64", "zip"), ("windows-arm64", "zip"),
-        )
-    }
-    expected.update(f"displaykvm-desktop-{version}-windows-{arch}.zip" for arch in ("amd64", "arm64"))
-    expected.update(f"displaykvm-desktop-{version}-linux-{arch}.tar.gz" for arch in ("amd64", "arm64"))
+    expected = _expected_release_archive_names(version)
     found = set()
-    mac = []
     toolchain_mismatches = []
     for path in sorted(artifacts.rglob("*")):
         if not (path.name.endswith(".zip") or path.name.endswith(".tar.gz")):
@@ -400,10 +428,7 @@ def collect_release(args):
         if path.name in found:
             raise ValueError("发布材料归档名称重复")
         if path.name not in expected:
-            # 保留既有macOS GUI的真实plist版本；不伪造产品版本或改写签名后的app。
-            if not re.fullmatch(r"displaykvm-desktop-[A-Za-z0-9][A-Za-z0-9._-]{0,63}-darwin-arm64\.tar\.gz", path.name):
-                raise ValueError(f"发布材料包含意外归档：{path.name}")
-            mac.append(path.name)
+            raise ValueError(f"发布材料包含意外归档：{path.name}")
         sidecar = path.with_name(path.name + ".sha256")
         regular(sidecar)
         digest = sha256_file(path)
@@ -415,7 +440,7 @@ def collect_release(args):
             with source.open("rb") as src, (output / source.name).open("xb") as dest:
                 shutil.copyfileobj(src, dest)
         found.add(path.name)
-    if not expected.issubset(found) or len(mac) != 1 or len(found) != 11:
+    if found != expected or len(found) != 11:
         raise ValueError("完整发布必须包含六平台核心、macOS arm64 GUI、Windows双架构GUI及Linux双架构GUI共十一份归档；不能降级发布")
     if toolchain_mismatches:
         lines = [
@@ -430,7 +455,7 @@ def collect_release(args):
         "各归档内保留manifest.json、完整许可、来源材料与SHA256SUMS；归档旁附.sha256。\n"
         "Windows ZIP含同目录displaykvm.exe、displaykvmd.exe、displaykvm-cli.exe；桌面启动时会自动拉起同目录后台（手动启动后台可使用 displaykvmd.exe -settings <绝对路径> 指定配置文件），需WebView2 Runtime。\n"
         "Linux 桌面 tar.gz 含 displaykvm（Wails GTK3/WebKit2GTK 4.1，Debian 12 / glibc 2.36 基线）、DisplayKvm.desktop 与 displaykvm.png；须与对应架构 Linux 核心包内的 displaykvmd 搭配运行（桌面启动时自动拉起后台；手动启动后台可使用 displaykvmd -settings <绝对路径> 指定配置文件）。\n"
-        "macOS GUI沿用app的真实plist版本，桌面启动时自动拉起后台（手动启动后台可使用 displaykvmd -settings <绝对路径> 指定配置文件）；候选包未完成开发者签名/公证。\n"
+        "macOS arm64 GUI 与其余候选包统一版本标签，桌面启动时自动拉起后台（手动启动后台可使用 displaykvmd -settings <绝对路径> 指定配置文件）；候选包未完成开发者签名/公证。\n"
         "配置与运行目录：主配置位于 ~/.config/displaykvm/settings.json（跨平台）；锁文件与历史记录等位于 os.UserConfigDir()/DisplayKVM。\n"
         "CI通过不替代DDC、USB、登录启动、休眠与多显示器的最终实机验收。\n"
     )
@@ -446,7 +471,7 @@ def _is_release_not_found(stderr):
     return "release not found" in text or "http 404" in text
 
 
-def _collect_local_release_assets(release_dir):
+def _collect_local_release_assets(release_dir, expected_version=None):
     root = no_links_ancestors(release_dir)
     if not root.is_dir():
         raise ValueError(f"发布目录不存在或不是目录：{root}")
@@ -461,6 +486,16 @@ def _collect_local_release_assets(release_dir):
             sidecars[item.name] = item
     if len(archives) != 11:
         raise ValueError(f"发布目录必须包含 11 份归档，当前：{len(archives)}")
+    if expected_version is not None:
+        expected_names = _expected_release_archive_names(expected_version)
+        actual_names = {arc.name for arc in archives}
+        if actual_names != expected_names:
+            missing = sorted(expected_names - actual_names)
+            unexpected = sorted(actual_names - expected_names)
+            raise ValueError(
+                f"发布目录归档与版本 {expected_version} 不匹配"
+                f"（missing={missing}, unexpected={unexpected}）"
+            )
     asset_paths = []
     for arc in archives:
         sidecar_name = arc.name + ".sha256"
@@ -476,6 +511,68 @@ def _collect_local_release_assets(release_dir):
     if notes_file.stat().st_size == 0:
         raise ValueError("RELEASE-NOTES.txt 不能为空")
     return asset_paths, asset_sizes, notes_file
+
+
+def _fetch_workflow_run(gh_bin, repo, run_id):
+    proc = _run_cmd([gh_bin, "api", f"repos/{repo}/actions/runs/{run_id}"])
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"查询 GitHub Actions Run {run_id} 失败（exit {proc.returncode}）：{proc.stderr.strip()}"
+        )
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"无法解析 Actions Run {run_id} 响应 JSON：{exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Actions Run {run_id} 响应顶层必须是对象")
+    return data
+
+
+def verify_source_run(args):
+    """核验 source_run_id 候选转正的 5 项安全约束：workflow_id/status/conclusion/event/head_sha。"""
+    repo = args.repo
+    if not repo or not GH_REPO_RE.fullmatch(repo):
+        raise ValueError(f"仓库名无效：{repo!r}")
+    current_run_id = args.current_run_id
+    source_run_id = args.source_run_id
+    if not RUN_ID_RE.fullmatch(current_run_id):
+        raise ValueError(f"当前 Run ID 无效：{current_run_id!r}")
+    if not RUN_ID_RE.fullmatch(source_run_id):
+        raise ValueError(f"source_run_id 无效：{source_run_id!r}")
+    if source_run_id == current_run_id:
+        raise ValueError("source_run_id 不能指向当前正在运行的 workflow run")
+    expected_commit = args.expected_commit
+    if not COMMIT40_RE.fullmatch(expected_commit):
+        raise ValueError(f"目标提交必须为 40 位小写十六进制 SHA：{expected_commit!r}")
+    gh_bin = args.gh or "gh"
+
+    current_run = _fetch_workflow_run(gh_bin, repo, current_run_id)
+    current_wf_id = current_run.get("workflow_id")
+    if isinstance(current_wf_id, bool) or not isinstance(current_wf_id, int) or current_wf_id <= 0:
+        raise RuntimeError(f"当前 Run {current_run_id} 缺少有效 workflow_id：{current_wf_id!r}")
+
+    source_run = _fetch_workflow_run(gh_bin, repo, source_run_id)
+    source_wf_id = source_run.get("workflow_id")
+    if isinstance(source_wf_id, bool) or not isinstance(source_wf_id, int) or source_wf_id != current_wf_id:
+        raise RuntimeError(
+            f"source_run_id {source_run_id} 的 workflow_id（{source_wf_id!r}）与当前工作流（{current_wf_id}）不一致"
+        )
+    status = source_run.get("status")
+    if status != "completed":
+        raise RuntimeError(f"source_run_id {source_run_id} 状态未完成（status={status!r}），拒绝转正")
+    conclusion = source_run.get("conclusion")
+    if conclusion != "success":
+        raise RuntimeError(f"source_run_id {source_run_id} 结论非成功（conclusion={conclusion!r}），拒绝转正")
+    event = source_run.get("event")
+    if event not in ALLOWED_SOURCE_RUN_EVENTS:
+        raise RuntimeError(
+            f"source_run_id {source_run_id} 触发事件不受信任（event={event!r}，仅允许 workflow_dispatch/push）"
+        )
+    head_sha = source_run.get("head_sha")
+    if head_sha != expected_commit:
+        raise RuntimeError(
+            f"source_run_id {source_run_id} 的 head_sha（{head_sha!r}）与目标提交（{expected_commit}）不一致"
+        )
 
 
 def _parse_release_view(stdout):
@@ -549,13 +646,20 @@ def publish_release(args):
     tag = args.tag
     if not tag or tag.startswith("-") or _has_control_chars(tag) or any(ch.isspace() for ch in tag):
         raise ValueError(f"发布标签无效：{tag!r}")
+    version = label(args.version)
+    if version != tag:
+        raise ValueError(
+            f"发布版本（{version}）与发布标签（{tag}）不一致，拒绝跨版本发布"
+        )
     commit = args.commit
     if not COMMIT40_RE.fullmatch(commit):
         raise ValueError(f"发布提交必须为 40 位小写十六进制 SHA：{commit!r}")
     gh_bin = args.gh or "gh"
     prerelease_script = Path(args.prerelease_script) if args.prerelease_script else DEFAULT_RELEASE_FLAGS_SCRIPT
 
-    asset_paths, local_sizes, notes_file = _collect_local_release_assets(args.release_dir)
+    asset_paths, local_sizes, notes_file = _collect_local_release_assets(
+        args.release_dir, expected_version=version
+    )
     prerelease_args = _resolve_prerelease_args(tag, prerelease_script)
 
     # 第一步：探测远端状态；仅明确的 404/release not found 视作 missing，绝不吞掉 5xx/401。
@@ -652,8 +756,17 @@ def main():
     collect.add_argument("--output", required=True)
     collect.set_defaults(action=collect_release)
 
+    verify_run = modes.add_parser("verify-source-run")
+    verify_run.add_argument("--repo", required=True)
+    verify_run.add_argument("--current-run-id", required=True)
+    verify_run.add_argument("--source-run-id", required=True)
+    verify_run.add_argument("--expected-commit", required=True)
+    verify_run.add_argument("--gh", default="gh")
+    verify_run.set_defaults(action=verify_source_run)
+
     publish = modes.add_parser("publish-release")
     publish.add_argument("--tag", required=True)
+    publish.add_argument("--version", required=True)
     publish.add_argument("--commit", required=True)
     publish.add_argument("--release-dir", required=True)
     publish.add_argument("--gh", default="gh")

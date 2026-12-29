@@ -1,0 +1,156 @@
+name: Go lint and cross-platform static gate
+description: 统一执行根模块、desktop purego、GOOS=windows/darwin 跨平台 golangci-lint 与 8 目标交叉 go vet
+
+inputs:
+  go-version:
+    description: 固定 Go 版本（与 build/version-pins.env 中 GO_VERSION 对齐）
+    required: false
+    default: '1.27.5'
+  golangci-lint-version:
+    description: 固定 golangci-lint 版本（与 build/version-pins.env 中 GOLANGCI_LINT_VERSION 对齐）
+    required: false
+    default: 'v2.15.0'
+
+runs:
+  using: composite
+  steps:
+    - name: 安装固定版本 Go 工具链
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version: ${{ inputs.go-version }}
+        check-latest: false
+        cache: false
+    - name: 运行 golangci-lint（根模块 Linux）
+      id: lint-root
+      continue-on-error: true
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      with:
+        version: ${{ inputs.golangci-lint-version }}
+        args: ./cmd/... ./internal/... ./packaging/...
+    - name: 运行 golangci-lint（desktop 模块 Linux purego）
+      id: lint-desktop
+      continue-on-error: true
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      with:
+        version: ${{ inputs.golangci-lint-version }}
+        working-directory: desktop
+        args: --config=../.golangci.yml --build-tags purego ./...
+    - name: 运行 golangci-lint（根模块 GOOS=windows）
+      id: lint-windows-root
+      continue-on-error: true
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      env:
+        GOOS: windows
+        GOARCH: amd64
+        CGO_ENABLED: '0'
+      with:
+        version: ${{ inputs.golangci-lint-version }}
+        args: ./cmd/... ./internal/... ./packaging/...
+    - name: 运行 golangci-lint（desktop 模块 GOOS=windows）
+      id: lint-windows-desktop
+      continue-on-error: true
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      env:
+        GOOS: windows
+        GOARCH: amd64
+        CGO_ENABLED: '0'
+      with:
+        version: ${{ inputs.golangci-lint-version }}
+        working-directory: desktop
+        args: --config=../.golangci.yml ./...
+    - name: 运行 golangci-lint（根模块 GOOS=darwin）
+      id: lint-darwin-root
+      continue-on-error: true
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      env:
+        GOOS: darwin
+        GOARCH: arm64
+        CGO_ENABLED: '0'
+      with:
+        version: ${{ inputs.golangci-lint-version }}
+        args: ./cmd/... ./internal/... ./packaging/...
+    - name: 运行 golangci-lint（desktop 模块 GOOS=darwin purego）
+      id: lint-darwin-desktop
+      continue-on-error: true
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      env:
+        GOOS: darwin
+        GOARCH: arm64
+        CGO_ENABLED: '0'
+      with:
+        version: ${{ inputs.golangci-lint-version }}
+        working-directory: desktop
+        args: --config=../.golangci.yml --build-tags purego ./...
+    - name: 交叉校验 Windows 与 macOS 静态检查（go vet）
+      id: cross-vet
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        fail=0
+        run_vet() {
+          local label=$1
+          shift
+          echo "==> cross-vet: $label"
+          if "$@"; then
+            echo "PASS: $label"
+          else
+            echo "::error::cross-vet failed: $label"
+            fail=$((fail + 1))
+          fi
+        }
+        for arch in amd64 arm64; do
+          run_vet "windows/${arch} root" env GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go vet ./cmd/... ./internal/... ./packaging/...
+          run_vet "windows/${arch} desktop" env GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go -C desktop vet ./...
+          run_vet "darwin/${arch} root" env GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go vet ./cmd/... ./internal/... ./packaging/...
+          run_vet "darwin/${arch} desktop (purego)" env GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go -C desktop vet -tags purego ./...
+        done
+        echo "cross-vet total failures: $fail"
+        [ "$fail" -eq 0 ]
+    - name: 汇总 go-lint 检查结果
+      id: lint-summary
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        LINT_ROOT: ${{ steps.lint-root.outcome }}
+        LINT_DESKTOP: ${{ steps.lint-desktop.outcome }}
+        LINT_WINDOWS_ROOT: ${{ steps.lint-windows-root.outcome }}
+        LINT_WINDOWS_DESKTOP: ${{ steps.lint-windows-desktop.outcome }}
+        LINT_DARWIN_ROOT: ${{ steps.lint-darwin-root.outcome }}
+        LINT_DARWIN_DESKTOP: ${{ steps.lint-darwin-desktop.outcome }}
+        CROSS_VET: ${{ steps.cross-vet.outcome }}
+      run: |
+        set -euo pipefail
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          {
+            echo "### go-lint 汇总"
+            echo ""
+            echo "| 检查项 | 结果 |"
+            echo "| --- | --- |"
+            echo "| lint-root | ${LINT_ROOT:-unknown} |"
+            echo "| lint-desktop | ${LINT_DESKTOP:-unknown} |"
+            echo "| lint-windows-root | ${LINT_WINDOWS_ROOT:-unknown} |"
+            echo "| lint-windows-desktop | ${LINT_WINDOWS_DESKTOP:-unknown} |"
+            echo "| lint-darwin-root | ${LINT_DARWIN_ROOT:-unknown} |"
+            echo "| lint-darwin-desktop | ${LINT_DARWIN_DESKTOP:-unknown} |"
+            echo "| cross-vet | ${CROSS_VET:-unknown} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+        failed=0
+        for item in \
+          "lint-root:${LINT_ROOT:-}" \
+          "lint-desktop:${LINT_DESKTOP:-}" \
+          "lint-windows-root:${LINT_WINDOWS_ROOT:-}" \
+          "lint-windows-desktop:${LINT_WINDOWS_DESKTOP:-}" \
+          "lint-darwin-root:${LINT_DARWIN_ROOT:-}" \
+          "lint-darwin-desktop:${LINT_DARWIN_DESKTOP:-}" \
+          "cross-vet:${CROSS_VET:-}"; do
+          name=${item%%:*}
+          outcome=${item#*:}
+          echo "go-lint summary: ${name}=${outcome:-<empty>}"
+          if [ "$outcome" != "success" ]; then
+            echo "::error::go-lint step did not succeed: ${name} (outcome=${outcome:-<empty>})"
+            failed=$((failed + 1))
+          fi
+        done
+        [ "$failed" -eq 0 ]

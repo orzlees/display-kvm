@@ -26,6 +26,7 @@ valid_label "$run_id" '运行编号'
 # 禁止读取个人Go配置、隐式下载或继承构建标签，确保工件与许可查询使用同一契约。
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS= GOEXPERIMENT=
 export CGO_ENABLED=1 GOAMD64=v1 GOARM64=v8.0
+validate_gocache_override
 check_go_version
 
 host_os=$(go env GOHOSTOS)
@@ -95,7 +96,8 @@ run=$root/build/out/$run_id
 mkdir "$run" || die '运行编号已存在，请使用新编号'
 printf '%s\n' displaykvm-linux-desktop-build-v1 > "$run/.displaykvm-run"
 mkdir "$run/tools" "$run/cache" "$run/cache/gomod" "$run/cache/build" "$run/cache/tmp" "$run/stage"
-export GOMODCACHE="$run/cache/gomod" GOCACHE="$run/cache/build" GOTMPDIR="$run/cache/tmp" TMPDIR="$run/cache/tmp"
+export GOMODCACHE="$run/cache/gomod" GOTMPDIR="$run/cache/tmp" TMPDIR="$run/cache/tmp"
+setup_build_gocache "$run/cache/build"
 
 cd "$root"
 GOOS=$host_os GOARCH=$host_arch CGO_ENABLED=0 \

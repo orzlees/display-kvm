@@ -11,7 +11,7 @@ sh packaging/package.sh linux-desktop --run-id local-linux-pkg --app build/out/l
 
 完整发布共包含 **11 份归档**（6 份核心包 + 1 份 macOS `arm64` 桌面包 + 2 份 Windows `amd64/arm64` 桌面 ZIP + 2 份 Linux `amd64/arm64` GTK3 桌面 `tar.gz`）：
 - 核心便携包：Unix 采用 `displaykvm-<version>-<os>-<arch>.tar.gz`，Windows 采用 `displaykvm-<version>-windows-<arch>.zip`。
-- macOS 桌面包：`displaykvm-desktop-<plist-version>-darwin-arm64.tar.gz`，保留完整 `.app`（内含 `displaykvm`、`displaykvmd`、`displaykvm-cli` 与随包 `m1ddc`）。
+- macOS 桌面包：`displaykvm-desktop-<version>-darwin-arm64.tar.gz`（CI 通过 `sh desktop/build-macos.sh --version "$BUILD_VERSION"` 在签名前注入临时 `.app/Contents/Info.plist`，源码模板保持 `0.0.1` 不变），保留完整 `.app`（内含 `displaykvm`、`displaykvmd`、`displaykvm-cli` 与随包 `m1ddc`）。
 - Windows 桌面候选包：`displaykvm-desktop-<version>-windows-<arch>.zip`（同目录内含 `displaykvm.exe`、`displaykvmd.exe`、`displaykvm-cli.exe`）。
 - Linux 桌面候选包：`displaykvm-desktop-<version>-linux-<arch>.tar.gz`（Debian 12 / glibc 2.36 基线，内含 Wails GTK3/WebKit2GTK 4.1 桌面 `displaykvm`、freedesktop.org 启动器 `DisplayKvm.desktop` 与 512×512 图标 `displaykvm.png`，须搭配对应架构 Linux 核心包内的 `displaykvmd` 运行；可将两者置于同一用户目录以便桌面自动拉起）。
 
@@ -23,7 +23,7 @@ sh packaging/package.sh linux-desktop --run-id local-linux-pkg --app build/out/l
 
 升级前停止程序并备份配置，在新目录验证新版本后再替换程序。卸载只移除程序与本次解压目录，保留用户配置及备份。回滚时需使用旧程序能够读取的配置备份；当前v3配置不能假定可由更旧程序直接读取。程序撤回也不能撤回已经发出的显示器输入切换。
 
-既有Windows原生接入记录：原生后端、工具就绪解析器、IPC及设置写锁已完成独立静态审查，当时发现的关键问题已闭合。主机七包回归、六份Windows双架构专测编译、三入口双架构共六个程序构建及最终带许可ZIP核验通过，exe均未运行。当时交付推荐`build/out/windows-native-20261107/with-notices/`下的amd64/arm64两个ZIP；路径、完整哈希及实际模块许可材料见[本轮摘要](../docs/verification/2026-11-07-windows-display/summary.md)，当前布局与手动使用见[候选说明](../docs/usage/windows-candidate.md)。初始七文件ZIP保留为历史归档，不作为最终推荐；许可材料已收集不表示法律审查已完成。设计边界见[本轮设计](../docs/superpowers/specs/2026-11-07-windows-display-design.md)与[实施计划](../docs/superpowers/plans/2026-11-07-windows-display.md)。Windows真实ACL、锁、端点替换、启动、DDC/CI、桌面、WebView2及安装均未实机验证。
+既有Windows原生接入记录：原生后端、工具就绪解析器、IPC及设置写锁已完成独立静态审查，当时发现的关键问题已闭合。主机七包回归、六份Windows双架构专测编译、三入口双架构共六个程序构建及最终带许可ZIP核验通过，exe均未运行。当时交付推荐`build/out/windows-native-20261107/with-notices/`下的amd64/arm64两个ZIP；本地未入仓历史摘要路径为 `docs/verification/2026-11-07-windows-display/summary.md`（`docs/verification/` 已列入 `.gitignore`，不随远端仓库分发），当前布局与手动使用见[候选说明](../docs/usage/windows-candidate.md)。初始七文件ZIP保留为历史归档，不作为最终推荐；许可材料已收集不表示法律审查已完成。设计边界见[本轮设计](../docs/superpowers/specs/2026-11-07-windows-display-design.md)与[实施计划](../docs/superpowers/plans/2026-11-07-windows-display.md)。Windows真实ACL、锁、端点替换、启动、DDC/CI、桌面、WebView2及安装均未实机验证。
 
 本次Windows接入的整体候选最低正式基线为Windows 10 1803（OS build 17134）及以后，本地文件系统须支持目录大小写规则查询及端点扩展替换；仅本地磁盘不保证支持。能力不足时拒绝并返回原生失败，替换失败时保留旧端点，不静默降级；Windows各版本（包括Windows 11/NTFS）、驱动及真实系统行为仍未实机验证，不能仅凭版本号确认可运行。
 
@@ -37,7 +37,7 @@ displaykvm-cli.exe
 
 `displaykvm.exe`：桌面界面；`displaykvmd.exe`：后台；`displaykvm-cli.exe`：命令行。三者必须来自同一个版本、架构和源码构建。核心包中原有的 `displaykvm.exe` 是命令行，复制进入桌面候选时更名为 `displaykvm-cli.exe`；不要用核心包中的同名文件覆盖桌面界面。Windows文件名大小写不敏感，不能仅靠大小写区分桌面与CLI。
 
-解压到同一受支持的本地目录，保留三程序及许可证、清单和校验文件。直接打开 `displaykvm.exe` 时若未检测到正在运行的后台，会自动拉起同目录随包 `displaykvmd.exe`（默认复用或初始化 `~/.config/displaykvm/settings.json`），并可通过界面侧边栏、设置页「后台服务运行状态」开关或系统托盘优雅停止与重启后台；手动指定 `-settings` 的 PowerShell 示例见[候选说明](../docs/usage/windows-candidate.md#手动启动)。登录启动由用户在现有启动设置中分别启用后台和桌面，在当前用户登录后生效，不是登录前系统服务；若仅启用桌面自启，桌面静默启动后检测到后台离线同样会尝试自动拉起同目录随包后台。
+解压到同一受支持的本地目录，保留三程序及许可证、清单和校验文件。直接打开 `displaykvm.exe` 时若未检测到正在运行的后台，会自动拉起同目录随包 `displaykvmd.exe`（默认复用或初始化 `~/.config/displaykvm/settings.json`），并可通过界面侧边栏、设置页「后台服务运行状态」开关或系统托盘优雅停止与重启后台；手动指定 `-settings` 的 PowerShell 示例见[候选说明](../docs/usage/windows-candidate.md#3-手动启动与-cli-排障)。登录启动由用户在现有启动设置中分别启用后台和桌面，在当前用户登录后生效，不是登录前系统服务；若仅启用桌面自启，桌面静默启动后检测到后台离线同样会尝试自动拉起同目录随包后台。
 
 登录项使用当前用户的 HKCU Run，只管理本应用值。路径或文件身份不符合安全校验时会拒绝设置；请保留原始文件布局。Windows 原生登录行为、驱动、WebView2、睡眠唤醒与真实硬件仍需实机验收；不据此推断系统已具备或会自动安装运行条件。
 

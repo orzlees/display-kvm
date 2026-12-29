@@ -55,7 +55,9 @@ done
 caller_pwd=$(pwd -P)
 script_dir=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 repo_root=$(CDPATH='' cd "$script_dir/../.." && pwd -P)
+version_pins_file="$repo_root/build/version-pins.env"
 ci_workflow="$repo_root/.github/workflows/ci-test.yml"
+build_workflow="$repo_root/.github/workflows/build.yml"
 
 # 在 export GOENV=off 之前预采集用户 go env 中的 GOBIN 与 GOPATH，避免丢失 go env -w 配置。
 user_gobin=""
@@ -184,11 +186,11 @@ resolve_golangci_lint() {
 
 resolve_golangci_lint || true
 
-# 单源解析 .github/workflows/ci-test.yml 中的 GO_VERSION、两步 golangci-lint version 与 node-version。
-parse_ci_versions() {
-  local wf=$1
-  if [ ! -f "$wf" ]; then
-    echo "local-check: 缺少 CI 工作流文件：$wf" >&2
+# 单源解析 build/version-pins.env 中的锁定版本字段。
+parse_version_pins() {
+  local pins=$1
+  if [ ! -f "$pins" ]; then
+    echo "local-check: 缺少单一版本真源文件：$pins" >&2
     return 1
   fi
 
@@ -203,57 +205,256 @@ parse_ci_versions() {
       }
       return val
     }
-    BEGIN {
-      go_ver = ""
-      node_ver = ""
-      in_gl = 0
-      gl_actions = 0
-      gl_count = 0
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^[[:space:]]*$/ || line ~ /^[[:space:]]*#/) next
+      eq = index(line, "=")
+      if (eq == 0) next
+      key = substr(line, 1, eq - 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+      val = clean(substr(line, eq + 1))
+      if (key == "GO_VERSION") go_ver = val
+      else if (key == "DISPLAYKVM_GO_VERSION") disp_go = val
+      else if (key == "GOLANGCI_LINT_VERSION") gl_ver = val
+      else if (key == "NODE_VERSION") node_ver = val
+      else if (key == "LINUX_DEBIAN_IMAGE") debian_img = val
+    }
+    END {
+      printf "%s|%s|%s|%s|%s\n", go_ver, disp_go, gl_ver, node_ver, debian_img
+    }
+  ' "$pins"
+}
+
+# 从 YAML 中提取 env/with 键或 inputs.<name>.default 的标量值（去引号与行内注释）。
+extract_yaml_key_values() {
+  local file=$1
+  local target_key=$2
+  awk -v k="$target_key" '
+    function clean(val) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+      sub(/(^|[[:space:]]+)#.*/, "", val)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+      if ((substr(val, 1, 1) == "\x27" && substr(val, length(val), 1) == "\x27") ||
+          (substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"")) {
+        val = substr(val, 2, length(val) - 2)
+      }
+      return val
     }
     {
       line = $0
       sub(/\r$/, "", line)
-
-      if (go_ver == "" && line ~ /^[[:space:]]*GO_VERSION:[[:space:]]*/) {
-        v = line
-        sub(/^[[:space:]]*GO_VERSION:[[:space:]]*/, "", v)
-        go_ver = clean(v)
+      if (line ~ /^[[:space:]]*#/) next
+      if (match(line, "^[[:space:]]*" k ":[[:space:]]*")) {
+        v = substr(line, RSTART + RLENGTH)
+        print clean(v)
       }
+    }
+  ' "$file"
+}
 
-      if (node_ver == "" && line ~ /^[[:space:]]*node-version:[[:space:]]*/) {
-        v = line
-        sub(/^[[:space:]]*node-version:[[:space:]]*/, "", v)
-        node_ver = clean(v)
+extract_action_input_default() {
+  local file=$1
+  local input_name=$2
+  awk -v inp="$input_name" '
+    function clean(val) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+      sub(/(^|[[:space:]]+)#.*/, "", val)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+      if ((substr(val, 1, 1) == "\x27" && substr(val, length(val), 1) == "\x27") ||
+          (substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"")) {
+        val = substr(val, 2, length(val) - 2)
       }
-
-      if (line ~ /^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*golangci\/golangci-lint-action@/) {
-        in_gl = 1
-        gl_actions++
+      return val
+    }
+    BEGIN { in_inputs = 0; in_target = 0; target_indent = -1 }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^inputs:[[:space:]]*$/) { in_inputs = 1; next }
+      if (in_inputs && line ~ /^[^[:space:]#]/) { in_inputs = 0; in_target = 0 }
+      if (!in_inputs) next
+      if (line ~ "^[[:space:]]+" inp ":[[:space:]]*$") {
+        match(line, /^[[:space:]]+/)
+        target_indent = RLENGTH
+        in_target = 1
         next
       }
+      if (in_target) {
+        if (line ~ /^[[:space:]]*$/ || line ~ /^[[:space:]]*#/) next
+        match(line, /^[[:space:]]*/)
+        if (RLENGTH <= target_indent) { in_target = 0; next }
+        if (match(line, /^[[:space:]]+default:[[:space:]]*/)) {
+          print clean(substr(line, RSTART + RLENGTH))
+          in_target = 0
+        }
+      }
+    }
+  ' "$file"
+}
 
-      if (in_gl == 1) {
-        if (line ~ /^[[:space:]]*version:[[:space:]]*/) {
-          v = line
-          sub(/^[[:space:]]*version:[[:space:]]*/, "", v)
-          gl_count++
-          gl_vers[gl_count] = clean(v)
-          in_gl = 0
-          next
-        }
-        if (line ~ /^[[:space:]]*-[[:space:]]+/) {
-          in_gl = 0
-        }
+check_gomod_go_version() {
+  local mod_file=$1
+  local expected_go=$2
+  if [ ! -f "$mod_file" ]; then
+    echo "local-check: 缺少模块文件：$mod_file" >&2
+    return 1
+  fi
+  local got=""
+  got=$(awk '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^go[[:space:]]+[0-9]+\.[0-9]+(\.[0-9]+)?[[:space:]]*$/) {
+        sub(/^go[[:space:]]+/, "", line)
+        gsub(/[[:space:]]+$/, "", line)
+        print line
+        exit
       }
     }
-    END {
-      gl_joined = ""
-      for (i = 1; i <= gl_count; i++) {
-        gl_joined = (i == 1 ? gl_vers[i] : gl_joined "," gl_vers[i])
-      }
-      printf "%s|%s|%s|%d|%d\n", go_ver, gl_joined, node_ver, gl_count, gl_actions
-    }
-  ' "$wf"
+  ' "$mod_file")
+  if [ "$got" != "$expected_go" ]; then
+    echo "local-check: $mod_file 的 go 版本（${got:-<空>}）与 build/version-pins.env（${expected_go}）不一致" >&2
+    return 1
+  fi
+}
+
+check_workflow_alignment() {
+  local wf=$1
+  local expected_go=$2
+  local expected_disp_go=$3
+  local expected_gl=$4
+  local expected_node=$5
+  local expected_debian=$6
+  local require_debian=${7:-0}
+
+  if [ ! -f "$wf" ]; then
+    echo "local-check: 缺少工作流文件：$wf" >&2
+    return 1
+  fi
+
+  local val="" go_count=0 disp_count=0 gl_count=0 node_count=0 img_count=0
+  while IFS= read -r val; do
+    go_count=$((go_count + 1))
+    if [ -z "$val" ]; then
+      echo "local-check: 未能从 $wf 解析 GO_VERSION" >&2
+      return 1
+    fi
+    if [ "$val" != "$expected_go" ]; then
+      echo "local-check: $wf 中 GO_VERSION（${val}）与 build/version-pins.env（${expected_go}）不一致" >&2
+      return 1
+    fi
+  done < <(extract_yaml_key_values "$wf" "GO_VERSION")
+  if [ "$go_count" -lt 1 ]; then
+    echo "local-check: 未能从 $wf 解析 GO_VERSION" >&2
+    return 1
+  fi
+
+  while IFS= read -r val; do
+    disp_count=$((disp_count + 1))
+    if [ "$val" != "$expected_disp_go" ]; then
+      echo "local-check: $wf 中 DISPLAYKVM_GO_VERSION（${val:-<空>}）与 build/version-pins.env（${expected_disp_go}）不一致" >&2
+      return 1
+    fi
+  done < <(extract_yaml_key_values "$wf" "DISPLAYKVM_GO_VERSION")
+  if [ "$disp_count" -lt 1 ]; then
+    echo "local-check: 未能从 $wf 解析 DISPLAYKVM_GO_VERSION" >&2
+    return 1
+  fi
+
+  while IFS= read -r val; do
+    gl_count=$((gl_count + 1))
+    if [ -z "$val" ]; then
+      echo "local-check: $wf 中存在空的 golangci-lint-version" >&2
+      return 1
+    fi
+    case "$val" in
+      '${{'*) continue ;;
+    esac
+    if [ "$val" != "$expected_gl" ]; then
+      echo "local-check: $wf 中 golangci-lint-version（${val}）与 build/version-pins.env（${expected_gl}）不一致" >&2
+      return 1
+    fi
+  done < <(extract_yaml_key_values "$wf" "golangci-lint-version")
+  if [ "$gl_count" -lt 1 ]; then
+    echo "local-check: $wf 缺少 golangci-lint-version 声明" >&2
+    return 1
+  fi
+
+  while IFS= read -r val; do
+    node_count=$((node_count + 1))
+    if [ -z "$val" ]; then
+      echo "local-check: $wf 中存在空的 node-version" >&2
+      return 1
+    fi
+    case "$val" in
+      '${{'*) continue ;;
+    esac
+    if [ "$val" != "$expected_node" ]; then
+      echo "local-check: $wf 中 node-version（${val}）与 build/version-pins.env（${expected_node}）不一致" >&2
+      return 1
+    fi
+  done < <(extract_yaml_key_values "$wf" "node-version")
+  if [ "$node_count" -lt 1 ]; then
+    echo "local-check: $wf 缺少 node-version 声明" >&2
+    return 1
+  fi
+
+  if [ "$require_debian" -eq 1 ]; then
+    img_count=0
+    while IFS= read -r val; do
+      img_count=$((img_count + 1))
+      if [ "$val" != "$expected_debian" ]; then
+        echo "local-check: $wf 中容器镜像（${val}）与 build/version-pins.env（${expected_debian}）不一致" >&2
+        return 1
+      fi
+    done < <(extract_yaml_key_values "$wf" "image")
+    if [ "$img_count" -lt 2 ]; then
+      echo "local-check: $wf 缺少预期的固定 Debian 镜像声明（实际 ${img_count} 处）" >&2
+      return 1
+    fi
+  fi
+}
+
+check_composite_actions_alignment() {
+  local expected_go=$1
+  local expected_gl=$2
+  local expected_node=$3
+  local act_setup="$repo_root/.github/actions/setup-go-desktop/action.yml"
+  local act_lint="$repo_root/.github/actions/go-lint-gate/action.yml"
+  local act_fe="$repo_root/.github/actions/frontend-verify/action.yml"
+  local got=""
+
+  for f in "$act_setup" "$act_lint" "$act_fe"; do
+    if [ ! -f "$f" ]; then
+      echo "local-check: 缺少共享 Composite Action：$f" >&2
+      return 1
+    fi
+  done
+
+  got=$(extract_action_input_default "$act_setup" "go-version")
+  if [ "$got" != "$expected_go" ]; then
+    echo "local-check: $act_setup 默认 go-version（${got:-<空>}）与 build/version-pins.env（${expected_go}）不一致" >&2
+    return 1
+  fi
+
+  got=$(extract_action_input_default "$act_lint" "go-version")
+  if [ "$got" != "$expected_go" ]; then
+    echo "local-check: $act_lint 默认 go-version（${got:-<空>}）与 build/version-pins.env（${expected_go}）不一致" >&2
+    return 1
+  fi
+
+  got=$(extract_action_input_default "$act_lint" "golangci-lint-version")
+  if [ "$got" != "$expected_gl" ]; then
+    echo "local-check: $act_lint 默认 golangci-lint-version（${got:-<空>}）与 build/version-pins.env（${expected_gl}）不一致" >&2
+    return 1
+  fi
+
+  got=$(extract_action_input_default "$act_fe" "node-version")
+  if [ "$got" != "$expected_node" ]; then
+    echo "local-check: $act_fe 默认 node-version（${got:-<空>}）与 build/version-pins.env（${expected_node}）不一致" >&2
+    return 1
+  fi
 }
 
 strip_version_prefix() {
@@ -307,51 +508,55 @@ check_golangci_and_node_drift() {
 }
 
 step_toolchain_check() {
-  local parsed="" ci_go_ver="" ci_gl_joined="" ci_node_ver=""
-  local ci_gl_count=0 ci_gl_actions=0 ci_gl_ver=""
+  local parsed="" pin_go_ver="" pin_disp_go="" pin_gl_ver="" pin_node_ver="" pin_debian_img=""
+  local nvmrc_file="$repo_root/desktop/frontend/.nvmrc" nvmrc_val=""
   local actual_go="" actual_go_norm="" ci_go_norm=""
 
-  parsed=$(parse_ci_versions "$ci_workflow") || return 1
-  IFS='|' read -r ci_go_ver ci_gl_joined ci_node_ver ci_gl_count ci_gl_actions <<EOF
+  parsed=$(parse_version_pins "$version_pins_file") || return 1
+  IFS='|' read -r pin_go_ver pin_disp_go pin_gl_ver pin_node_ver pin_debian_img <<EOF
 $parsed
 EOF
 
-  if [ -z "$ci_go_ver" ]; then
-    echo "local-check: 未能从 $ci_workflow 解析 GO_VERSION" >&2
+  if [ -z "$pin_go_ver" ]; then
+    echo "local-check: 未能从 $version_pins_file 解析 GO_VERSION" >&2
     return 1
   fi
-  if [ "$ci_gl_actions" -lt 2 ] || [ "$ci_gl_count" -ne "$ci_gl_actions" ] || [ -z "$ci_gl_joined" ]; then
-    echo "local-check: 未能从 $ci_workflow 解析出全部 golangci-lint-action version（步骤 ${ci_gl_actions} 处，版本 ${ci_gl_count} 处）" >&2
+  if [ "$pin_disp_go" != "go${pin_go_ver}" ]; then
+    echo "local-check: $version_pins_file 中 DISPLAYKVM_GO_VERSION（${pin_disp_go:-<空>}）必须等于 go${pin_go_ver}" >&2
     return 1
   fi
-
-  local rest="${ci_gl_joined}," item="" gl_seen=0
-  while [ -n "$rest" ]; do
-    item=${rest%%,*}
-    rest=${rest#*,}
-    gl_seen=$((gl_seen + 1))
-    if [ -z "$item" ]; then
-      echo "local-check: $ci_workflow 中存在空的 golangci-lint version（第 ${gl_seen} 处）" >&2
-      return 1
-    fi
-    if [ -z "$ci_gl_ver" ]; then
-      ci_gl_ver="$item"
-    elif [ "$item" != "$ci_gl_ver" ]; then
-      echo "local-check: $ci_workflow 中多个 golangci-lint-action 的 version 不一致：$ci_gl_joined" >&2
-      return 1
-    fi
-  done
-  if [ "$gl_seen" -ne "$ci_gl_actions" ]; then
-    echo "local-check: $ci_workflow 中 golangci-lint version 数量不匹配（解析 ${gl_seen} 处，期望 ${ci_gl_actions} 处）" >&2
+  if [ -z "$pin_gl_ver" ]; then
+    echo "local-check: 未能从 $version_pins_file 解析 GOLANGCI_LINT_VERSION" >&2
+    return 1
+  fi
+  if [ -z "$pin_node_ver" ]; then
+    echo "local-check: 未能从 $version_pins_file 解析 NODE_VERSION" >&2
+    return 1
+  fi
+  if [ -z "$pin_debian_img" ]; then
+    echo "local-check: 未能从 $version_pins_file 解析 LINUX_DEBIAN_IMAGE" >&2
     return 1
   fi
 
-  if [ -z "$ci_node_ver" ]; then
-    echo "local-check: 未能从 $ci_workflow 解析 node-version" >&2
+  # 校三方一致：build/version-pins.env <-> go.mod / desktop/go.mod / .nvmrc <-> workflows & composite actions。
+  check_gomod_go_version "$repo_root/go.mod" "$pin_go_ver" || return 1
+  check_gomod_go_version "$repo_root/desktop/go.mod" "$pin_go_ver" || return 1
+
+  if [ ! -f "$nvmrc_file" ]; then
+    echo "local-check: 缺少 Node 版本文件：$nvmrc_file" >&2
+    return 1
+  fi
+  nvmrc_val=$(tr -d '\r\n ' < "$nvmrc_file")
+  if [ "$nvmrc_val" != "$pin_node_ver" ]; then
+    echo "local-check: $nvmrc_file（${nvmrc_val:-<空>}）与 build/version-pins.env NODE_VERSION（${pin_node_ver}）不一致" >&2
     return 1
   fi
 
-  echo "CI 锁定版本：Go=${ci_go_ver}, golangci-lint=${ci_gl_ver}, Node=${ci_node_ver}"
+  check_workflow_alignment "$ci_workflow" "$pin_go_ver" "$pin_disp_go" "$pin_gl_ver" "$pin_node_ver" "$pin_debian_img" 0 || return 1
+  check_workflow_alignment "$build_workflow" "$pin_go_ver" "$pin_disp_go" "$pin_gl_ver" "$pin_node_ver" "$pin_debian_img" 1 || return 1
+  check_composite_actions_alignment "$pin_go_ver" "$pin_gl_ver" "$pin_node_ver" || return 1
+
+  echo "CI 锁定版本：Go=${pin_go_ver}, golangci-lint=${pin_gl_ver}, Node=${pin_node_ver}"
 
   # 由子进程调用 build/lib/common.sh 的 check_go_version，严格遵循最低版本与透传约束。
   (
@@ -363,12 +568,12 @@ EOF
 
   actual_go=$(go env GOVERSION) || return 1
   actual_go_norm=$(strip_version_prefix "$actual_go")
-  ci_go_norm=$(strip_version_prefix "$ci_go_ver")
+  ci_go_norm=$(strip_version_prefix "$pin_go_ver")
   if [ "$actual_go_norm" != "$ci_go_norm" ]; then
-    echo "[WARN] 本机 Go 版本 (${actual_go}) 与 CI 锁定版本 (${ci_go_ver}) 不一致。" >&2
+    echo "[WARN] 本机 Go 版本 (${actual_go}) 与 CI 锁定版本 (${pin_go_ver}) 不一致。" >&2
   fi
 
-  check_golangci_and_node_drift "$ci_gl_ver" "$ci_node_ver"
+  check_golangci_and_node_drift "$pin_gl_ver" "$pin_node_ver"
 }
 
 step_golangci_root_host() {

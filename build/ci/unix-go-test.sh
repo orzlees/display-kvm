@@ -12,6 +12,7 @@ repo_root=$(CDPATH='' cd "$script_dir/../.." && pwd -P)
 mode=""
 enable_race=false
 offline=false
+skip_cross_check=false
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -26,6 +27,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --offline)
       offline=true
+      shift
+      ;;
+    --skip-cross-check)
+      skip_cross_check=true
       shift
       ;;
     *)
@@ -138,7 +143,11 @@ compile_check_target() {
   fi
 }
 
-compile_check_target windows amd64 ""
-compile_check_target windows arm64 ""
-compile_check_target linux amd64 "purego"
-compile_check_target linux arm64 "purego"
+if [ "$skip_cross_check" = false ]; then
+  compile_check_target windows amd64 ""
+  compile_check_target windows arm64 ""
+  compile_check_target linux amd64 "purego"
+  compile_check_target linux arm64 "purego"
+else
+  echo "unix-go-test: --skip-cross-check enabled, skipping cross compile checks"
+fi

@@ -1,0 +1,38 @@
+name: Frontend verify and Python CI gates
+description: 统一执行前端依赖安装、lint、typecheck、Vitest、脚本测试、生产构建与全部 4 份 Python CI 门禁单测
+
+inputs:
+  node-version:
+    description: 固定 Node.js 主版本（与 build/version-pins.env 中 NODE_VERSION 及 desktop/frontend/.nvmrc 对齐）
+    required: false
+    default: '22'
+
+runs:
+  using: composite
+  steps:
+    - name: 安装固定版本 Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: 'npm'
+        cache-dependency-path: 'desktop/frontend/package-lock.json'
+    - name: 前端依赖安装、Biome lint、TypeScript 检查、Vitest 单测、脚本测试与构建守卫
+      shell: bash
+      run: |
+        set -euo pipefail
+        (
+          cd desktop/frontend
+          npm ci --no-audit --no-fund
+          npm run lint
+          npm run typecheck
+          npx vitest run
+          npm run test:scripts
+        )
+        sh desktop/build-frontend.sh --skip-install
+        test -f desktop/uiassets/dist/index.html && test -s desktop/uiassets/dist/index.html
+        test -f desktop/uiassets/dist-licenses/frontend-licenses.json && test -s desktop/uiassets/dist-licenses/frontend-licenses.json
+    - name: 运行 Python 构建与 CI 工具单元测试
+      shell: bash
+      run: |
+        set -euo pipefail
+        PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py build/test_windows_ci_guards.py

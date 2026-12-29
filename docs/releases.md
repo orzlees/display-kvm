@@ -2,7 +2,7 @@
 
 当前没有正式发布或已确认可下载的候选。本页记录准备状态与查询入口，不表示候选平台或硬件已经验收通过。
 
-截至2026-11-06，构建工具Go 1.27.3和Wails v3.1.0已按官方稳定版本核对；模块最低Go要求仍为1.26.10。间接依赖锁定值以[桌面模块清单](../desktop/go.mod)为准；构建目标以[目标清单](../build/targets.json)为准。
+当前构建与模块最低 Go 版本统一为 **Go 1.27.5**，Wails 固定为 **v3.1.0**，Node.js 固定为 **22**（单一版本真源见 [build/version-pins.env](../build/version-pins.env)；历史候选 rc12 曾使用 Go 1.27.3 构建）。间接依赖锁定值以[桌面模块清单](../desktop/go.mod)为准；构建目标以[目标清单](../build/targets.json)为准。
 
 核心候选矩阵为Windows/Linux/macOS各amd64与arm64；可构建、可安装运行与显示器实际切换分别记录。桌面候选构建入口覆盖macOS arm64、Windows amd64/arm64及Linux amd64/arm64（Debian 12 GTK3/WebKit2GTK 4.1），原生运行与真实硬件仍待验证。Windows、Linux与macOS Intel的现有功能限制见[兼容表](compatibility.md)。
 
@@ -22,7 +22,7 @@
 候选通过 GitHub Actions 构建。普通构建上传工件；标签触发或手动明确选择发布时，工作流才尝试创建 Release。完整发布须先通过 Linux 双架构物料和候选校验，再由 `build/ci-artifacts.py collect-release` 收集**十一份归档**及各自的 `.sha256` 校验文件（缺一拒绝发布）：
 
 - 六份核心包：`displaykvm-<version>-darwin-{amd64,arm64}.tar.gz`、`displaykvm-<version>-linux-{amd64,arm64}.tar.gz`、`displaykvm-<version>-windows-{amd64,arm64}.zip`
-- 一份 macOS arm64 桌面包：`displaykvm-desktop-<plist-version>-darwin-arm64.tar.gz`（沿用 app 实际 `CFBundleShortVersionString`）
+- 一份 macOS arm64 桌面包：`displaykvm-desktop-<version>-darwin-arm64.tar.gz`（CI 通过 `sh desktop/build-macos.sh --version "$BUILD_VERSION"` 在签名前注入临时 `.app/Contents/Info.plist`，与其余十份归档版本严格一致）
 - 两份 Windows 桌面 ZIP：`displaykvm-desktop-<version>-windows-{amd64,arm64}.zip`
 - 两份 Linux GTK3 桌面包：`displaykvm-desktop-<version>-linux-{amd64,arm64}.tar.gz`
 
@@ -44,7 +44,7 @@ project_root=$(pwd -P)
 
 `project_root` 取当前项目的真实绝对路径；这些命令尚未在本功能实施阶段执行。构建目录及应用目标已存在时拒绝接管，失败现场保留；包装使用不同的新编号。无参构建仍选择原桌面输出路径，但同样拒绝覆盖已有应用。候选目录的身份标记与包装目录区分，包装仅接受原桌面路径或项目 `build/out/单个构建编号/DisplayKvm.app` 的受控布局，不接受符号链接或任意外部应用。
 
-应用内三个程序分别从真实入口构建：`displaykvm` 为桌面模块的GUI主入口，`displaykvmd` 与 `displaykvm-cli` 分别为根模块后台和CLI。沿用Go1.27.3、本机离线缓存、只读模块及最低macOS13；桌面保留 `production` 构建标签，后台保留CGO原生事件支持。辅助程序先做本地ad-hoc签名，再签整个应用并严格验证；这不等于正式签名或公证。
+应用内三个程序分别从真实入口构建：`displaykvm` 为桌面模块的GUI主入口，`displaykvmd` 与 `displaykvm-cli` 分别为根模块后台和CLI。沿用Go 1.27.5、本机离线缓存、只读模块及最低macOS13；桌面保留 `production` 构建标签，后台保留CGO原生事件支持。辅助程序先做本地ad-hoc签名，再签整个应用并严格验证；这不等于正式签名或公证。
 
 桌面包装按三个程序各自实际的 Go BuildInfo（构建信息）核对入口、模块、目标和构建参数，再收集实际链接模块及Go工具链许可，分别列入 `manifest.json` 和 `SHA256SUMS`。未链接的模块声明不能冒充依赖载荷；普通非空许可文件、来源归属、哈希和复制一致性检查继续保留。新包装明确拒绝缺少后台或CLI的旧单程序应用，旧工件与历史证据保持原样，核心六目标包装及 `archives.json` 语义不变。应用包不携带用户业务配置、实际控制工具或私有源目录。
 

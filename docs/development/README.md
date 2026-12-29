@@ -9,13 +9,13 @@
 - [internal/automation](../../internal/automation)、[internal/scheduler](../../internal/scheduler)：事件规则与按时区计算的日程。
 - [desktop](../../desktop)：独立 Go 模块；公共管理服务连接后台，页面以原生表单维护草稿和提交状态，静态资源由程序内嵌。
 
-桌面使用 Wails v3，固定依赖版本以桌面模块清单为准。最低 Go 版本及固定模块信息见[根 go.mod](../../go.mod)和[桌面 go.mod](../../desktop/go.mod)。不需要 Node 前端开发服务器。
+桌面使用 Wails v3.1.0 + React 19，固定依赖版本以桌面模块清单为准。最低 Go 版本（`go 1.27.5`）、Node 主版本（`22`，见 [desktop/frontend/.nvmrc](../../desktop/frontend/.nvmrc)）及 CI 工具链锁定值统一维护于 [build/version-pins.env](../../build/version-pins.env)，并与[根 go.mod](../../go.mod)、[桌面 go.mod](../../desktop/go.mod)强绑定校验。纯 Go 契约测试（无 `-tags production`）不依赖 Node 前端开发服务器；`-tags production` 生产构建需先执行 `sh desktop/build-frontend.sh`。
 
 ## 数据与兼容边界
 
 当前显示器配置为版本3，包含可选校准数据；规则和日程文档分别为版本1。准确字段和兼容处理以[配置代码](../../internal/config/config.go)、[规则代码](../../internal/automation/rules.go)、[日程代码](../../internal/scheduler/schedules.go)为准。
 
-现存 `docs/contracts.md` 的部分文字和示例仍描述配置版本2，`docs/README.md` 也保留早期规划措辞；它们不能作为当前配置格式或交付状态依据。本说明和使用示例采用当前代码的版本3，不据此增加任何运行时兼容行为。
+[docs/contracts.md](../contracts.md) 已与当前核心配置版本 3 及统一设置文档 v1 保持同步（由 `packaging/notices/contracts_doc_test.go` 自动化防漂移校验）；早期 `docs/README.md` 若保留历史规划措辞，均不作为当前配置格式或交付状态依据。本说明和使用示例采用当前代码的版本3，不据此增加任何运行时兼容行为。
 
 管理模型采用严格 JSON 解码。新增日程操作通过独立的 `Data` 负载传递，不向旧快照固定增加字段。日程状态子文档使用 `{"items":[...]}` 对象，空列表为 `{"items":[]}`，不能将顶层数组交给只接受对象的解码器。
 

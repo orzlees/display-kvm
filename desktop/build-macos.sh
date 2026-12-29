@@ -20,6 +20,8 @@ pin_file() {
 
 app_bundle="$desktop_root/bin/DisplayKvm.app"
 output_set=0
+version=
+version_set=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output)
@@ -29,9 +31,20 @@ while [ "$#" -gt 0 ]; do
       output_set=1
       shift 2
       ;;
-    *) die "未知参数：$1；用法：build-macos.sh [--output 绝对路径]" ;;
+    --version)
+      [ "$version_set" = 0 ] || die '--version不能重复'
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die '--version必须提供非空版本标签'
+      version=$2
+      version_set=1
+      shift 2
+      ;;
+    *) die "未知参数：$1；用法：build-macos.sh [--output 绝对路径] [--version 版本标签]" ;;
   esac
 done
+
+if [ "$version_set" = 1 ]; then
+  valid_label "$version" '版本标签'
+fi
 
 if [ "$output_set" = 1 ]; then
   case "$app_bundle" in
@@ -162,6 +175,11 @@ cp "$app_icon" "$app_bundle/Contents/Resources/AppIcon.icns"
 # 登录项登记据此区分具备新启动行为的应用包与旧单GUI包；字符串版本需与核心校验一致。
 # 只标记本次生成的副本，且在签名前写入；该能力版本不代表正式签名或分发认证。
 /usr/libexec/PlistBuddy -c 'Add :DisplayKVMStartupVersion string 1' "$app_bundle/Contents/Info.plist"
+if [ "$version_set" = 1 ]; then
+  # 仅对本次临时 .app 副本在签名前注入版本，绝不修改源码树 desktop/build/darwin/Info.plist。
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app_bundle/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$app_bundle/Contents/Info.plist"
+fi
 
 # 固定m1ddc v1.3.1 / 7339ceebb03f691b1eaeb8471dca301d215d19c8的九个官方原件。
 # 保留完整源码、原始Makefile、README和MIT许可，以便随包来源清单逐字节追溯；不执行上游安装规则。

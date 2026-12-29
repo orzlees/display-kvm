@@ -696,7 +696,7 @@ func TestCIArtifactsCollectReleaseRequiresElevenPackages(t *testing.T) {
 		"displaykvm-" + version + "-linux-arm64.tar.gz",
 		"displaykvm-" + version + "-windows-amd64.zip",
 		"displaykvm-" + version + "-windows-arm64.zip",
-		"displaykvm-desktop-0.0.1-darwin-arm64.tar.gz",
+		"displaykvm-desktop-" + version + "-darwin-arm64.tar.gz",
 		"displaykvm-desktop-" + version + "-windows-amd64.zip",
 		"displaykvm-desktop-" + version + "-windows-arm64.zip",
 		"displaykvm-desktop-" + version + "-linux-amd64.tar.gz",
@@ -733,6 +733,22 @@ func TestCIArtifactsCollectReleaseRequiresElevenPackages(t *testing.T) {
 		cmd := exec.Command(python, script, "collect-release", "--version", version, "--artifacts", inDir, "--output", outDir)
 		if out, err := cmd.CombinedOutput(); err == nil {
 			t.Fatalf("缺少 Linux 桌面的 9 份归档必须被拒绝：\n%s", out)
+		}
+	})
+
+	t.Run("mismatched-macos-0.0.1-rejected", func(t *testing.T) {
+		work := noticeTempDir(t)
+		inDir := filepath.Join(work, "in")
+		outDir := filepath.Join(work, "out")
+		for _, name := range eleven {
+			if name == "displaykvm-desktop-"+version+"-darwin-arm64.tar.gz" {
+				name = "displaykvm-desktop-0.0.1-darwin-arm64.tar.gz"
+			}
+			writeArchiveWithSidecar(t, inDir, name)
+		}
+		cmd := exec.Command(python, script, "collect-release", "--version", version, "--artifacts", inDir, "--output", outDir)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("macOS 桌面版本与发布版本不一致（0.0.1 vs %s）必须被拒绝：\n%s", version, out)
 		}
 	})
 }

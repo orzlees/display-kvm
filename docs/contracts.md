@@ -73,7 +73,7 @@ func Encode(writer io.Writer, cfg Config) error
 | `schedules` | 是 | `[]scheduler.Schedule` 定时任务列表（编码时空切片规范为 `[]`） |
 | `runtime` | 是 | `controltools.Paths`：`tool_path` 必填（可为空串表示自动解析随包工具），可选 `busctl_path`、`udevadm_path`；非空须为无控制字符的绝对路径 |
 | `desktop` | 可选 | `DesktopSettings`：`language`（`system` / `zh-CN` / `en`）、可选 `theme`（`system` / `light` / `dark`）、可选 `hotkeys`（`[]HotkeyBinding`，上限 256 条，ID 与规范化快捷键唯一，动作引用须有效且不得预置 `action.id`） |
-| `logging` | 可选 | `LoggingSettings`：5 个字段完整且非 null——`dir`（空串代表运行时解析为 `<os.TempDir()>/displaykvm/logs`，非空须为绝对路径）、`level`（`debug`/`info`/`warn`/`error`，默认 `warn`）、`max_size_mb`（`1–500`，默认 `10`）、`auto_clean`（默认 `true`）、`retention_days`（`>= 0`，默认 `7`）；后台与桌面分别写 `displaykvmd.log` / `desktop.log`，CLI 默认不写日志文件 |
+| `logging` | 可选 | `LoggingSettings`：5 个字段完整且非 null——`dir`（空串代表运行时解析为 `<os.TempDir()>/displaykvm/logs`，非空须为绝对路径）、`level`（`debug`/`info`/`warn`/`error`，默认 `warn`）、`max_size_mb`（`1–500`，默认 `10`）、`auto_clean`（默认 `true`）、`retention_days`（后端校验 `>= 0`，桌面 UI 范围 `0–3650`，默认 `7`）；后台与桌面分别写 `displaykvmd.log` / `desktop.log`，CLI 默认不写日志文件 |
 | `history_max_steps` | 可选 | 配置改动历史快照保留步数，范围 `0–50`（默认 `10`，`0` 表示禁用快照） |
 
 兼容与校验边界：缺少可选的 `desktop`、`logging` 或 `history_max_steps` 分区时，仅在内存补齐默认值而不改写磁盘原件；但一旦显式出现，即严格拒绝 `null`、未知字段、缺失必填子字段、空 `desktop.language` 或越界数值。`Encode` 统一输出校验后的 `displaykvm-settings` v1（含 `configuration.version = 3`）。

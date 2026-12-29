@@ -23,6 +23,7 @@ valid_label "$run_id" '运行编号'
 # 运行编号独占，失败现场不清理；链接拒绝逻辑及原始字节核验继续由notices统一负责。
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS= GOEXPERIMENT=
 export CGO_ENABLED=0 GOAMD64=v1 GOARM64=v8.0
+validate_gocache_override
 check_go_version
 # 严格离线打包：本脚本不调用 npm；生产构建（-tags production）要求前端产物已提前生成至 desktop/uiassets/dist。
 frontend_dist="$root/desktop/uiassets/dist"
@@ -47,7 +48,8 @@ run=$root/build/out/$run_id
 mkdir "$run" || die '运行编号已存在，请使用新编号'
 printf '%s\n' displaykvm-windows-build-v1 > "$run/.displaykvm-run"
 mkdir "$run/tools" "$run/cache" "$run/cache/gomod" "$run/cache/build" "$run/cache/tmp"
-export GOMODCACHE="$run/cache/gomod" GOCACHE="$run/cache/build" GOTMPDIR="$run/cache/tmp" TMPDIR="$run/cache/tmp"
+export GOMODCACHE="$run/cache/gomod" GOTMPDIR="$run/cache/tmp" TMPDIR="$run/cache/tmp"
+setup_build_gocache "$run/cache/build"
 host_os=$(go env GOHOSTOS)
 host_arch=$(go env GOHOSTARCH)
 cd "$root"
