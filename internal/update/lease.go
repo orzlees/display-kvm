@@ -71,7 +71,7 @@ func RecoverStaleLease(stateDir, installDir string, st *State) (bool, error) {
 	if readyErr == nil && meta != nil {
 		keepDir = filepath.Clean(meta.StagedDir)
 	}
-	sweepErr := CleanupOrphanStageDirs([]string{stateDir, installDir}, keepDir)
+	sweepErr := CleanupOrphanStageDirs(stageCandidateRoots(stateDir, installDir), keepDir)
 
 	if readyErr == nil && meta != nil {
 		st.Status = StatusStagedPendingRestart
@@ -174,6 +174,33 @@ func CleanupOrphanStageDirs(roots []string, keepDir string) error {
 	return allErr
 }
 
+func macOSAppParentDir(installDir string) string {
+	if installDir == "" {
+		return ""
+	}
+	clean := filepath.Clean(installDir)
+	if filepath.Base(clean) != "MacOS" {
+		return ""
+	}
+	contents := filepath.Dir(clean)
+	if filepath.Base(contents) != "Contents" {
+		return ""
+	}
+	appDir := filepath.Dir(contents)
+	if !strings.HasSuffix(filepath.Base(appDir), ".app") {
+		return ""
+	}
+	return filepath.Dir(appDir)
+}
+
+func stageCandidateRoots(stateDir, installDir string) []string {
+	roots := []string{stateDir, installDir}
+	if appParent := macOSAppParentDir(installDir); appParent != "" {
+		roots = append(roots, appParent)
+	}
+	return roots
+}
+
 func isAllowedStageDirLocation(stageDir, stateDir, installDir string) bool {
 	if !filepath.IsAbs(stageDir) {
 		return false
@@ -183,11 +210,10 @@ func isAllowedStageDirLocation(stageDir, stateDir, installDir string) bool {
 		return false
 	}
 	parent := filepath.Dir(stageDir)
-	if stateDir != "" && parent == filepath.Clean(stateDir) {
-		return true
-	}
-	if installDir != "" && parent == filepath.Clean(installDir) {
-		return true
+	for _, root := range stageCandidateRoots(stateDir, installDir) {
+		if root != "" && parent == filepath.Clean(root) {
+			return true
+		}
 	}
 	return false
 }

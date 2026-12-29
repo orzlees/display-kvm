@@ -208,11 +208,11 @@ func (m *Manager) runStage(ctx context.Context, st *State, req StageRequest) err
 	}
 	if err != nil {
 		if meta, digest, rErr := ReadAndVerifyStagedReady(m.stateDir, req.InstallDir, st.StagedMetaSHA256); rErr == nil && meta != nil {
-			_ = CleanupOrphanStageDirs([]string{m.stateDir, req.InstallDir}, meta.StagedDir)
+			_ = CleanupOrphanStageDirs(stageCandidateRoots(m.stateDir, req.InstallDir), meta.StagedDir)
 			applyVerifiedStagedMeta(st, meta, digest)
 			return errors.Join(err, m.persistAndNotify(*st))
 		}
-		_ = CleanupOrphanStageDirs([]string{m.stateDir, req.InstallDir}, "")
+		_ = CleanupOrphanStageDirs(stageCandidateRoots(m.stateDir, req.InstallDir), "")
 		return m.failState(st, "stage_failed", err.Error(), err)
 	}
 	st.Status, st.Reason, st.Holder = StatusStagedPendingRestart, "", nil
@@ -241,11 +241,11 @@ func (m *Manager) handleCheckError(ctx context.Context, st *State, installDir st
 
 func (m *Manager) handleCancelLocked(st *State, installDir string) {
 	if meta, digest, err := ReadAndVerifyStagedReady(m.stateDir, installDir, st.StagedMetaSHA256); err == nil && meta != nil {
-		_ = CleanupOrphanStageDirs([]string{m.stateDir, installDir}, meta.StagedDir)
+		_ = CleanupOrphanStageDirs(stageCandidateRoots(m.stateDir, installDir), meta.StagedDir)
 		applyVerifiedStagedMeta(st, meta, digest)
 		return
 	}
-	_ = CleanupOrphanStageDirs([]string{m.stateDir, installDir}, "")
+	_ = CleanupOrphanStageDirs(stageCandidateRoots(m.stateDir, installDir), "")
 	st.Status, st.Reason, st.StagedDir, st.StagedMetaSHA256, st.Holder = StatusIdle, "canceled", "", "", nil
 }
 

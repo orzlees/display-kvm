@@ -2,6 +2,8 @@ package update
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -180,6 +183,77 @@ func (c *GitHubClient) FetchSmallAsset(ctx context.Context, rawURL string, maxBy
 		return nil, fmt.Errorf("下载更新元数据失败 (HTTP %d, %s)", status, SanitizeURLForLog(rawURL))
 	}
 	return body, nil
+}
+
+// DownloadArchiveToFile 强制经由 HTTPS + Host 白名单重定向与 URL 脱敏流式下载归档至 destPath，
+// 边写盘边计算 SHA-256（绝不 io.ReadAll）；超 maxBytes 或任意失败时立即截断报错并删除临时文件。
+func (c *GitHubClient) DownloadArchiveToFile(ctx context.Context, rawURL, destPath string, maxBytes int64) (int64, string, error) {
+	if maxBytes <= 0 || maxBytes > MaxArchiveBytes {
+		return 0, "", fmt.Errorf("无效归档下载上限: %d", maxBytes)
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return 0, "", errors.New("归档下载地址无效")
+	}
+	if err := c.validateURL(parsed); err != nil {
+		return 0, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		return 0, "", fmt.Errorf("构造归档下载请求失败 (%s)", SanitizeURLForLog(rawURL))
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	dlClient := *c.httpClient
+	if dlClient.Timeout == DefaultHTTPTimeout {
+		dlClient.Timeout = 10 * time.Minute
+	}
+	resp, err := dlClient.Do(req)
+	if err != nil {
+		return 0, "", sanitizeHTTPError(err, rawURL)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return 0, "", fmt.Errorf("%w: %s", ErrAssetNotFound, SanitizeURLForLog(rawURL))
+	}
+	if rlErr := c.parseRateLimitError(resp.StatusCode, resp.Header, rawURL); rlErr != nil {
+		return 0, "", rlErr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, "", fmt.Errorf("下载更新归档失败 (HTTP %d, %s)", resp.StatusCode, SanitizeURLForLog(rawURL))
+	}
+	if resp.ContentLength > maxBytes {
+		return 0, "", fmt.Errorf("归档声明大小超限 (%d > %d, %s)", resp.ContentLength, maxBytes, SanitizeURLForLog(rawURL))
+	}
+	return streamArchiveResponse(resp.Body, destPath, maxBytes, rawURL)
+}
+
+func streamArchiveResponse(body io.Reader, destPath string, maxBytes int64, rawURL string) (int64, string, error) {
+	out, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return 0, "", fmt.Errorf("创建归档临时文件失败: %w", err)
+	}
+	cleanup := func(cause error) (int64, string, error) {
+		_ = out.Close()
+		_ = os.Remove(destPath)
+		return 0, "", cause
+	}
+	hasher := sha256.New()
+	buf := make([]byte, 32*1024)
+	written, err := io.CopyBuffer(io.MultiWriter(out, hasher), io.LimitReader(body, maxBytes+1), buf)
+	if err != nil {
+		return cleanup(fmt.Errorf("流式写入归档失败 (%s): %w", SanitizeURLForLog(rawURL), sanitizeHTTPError(err, rawURL)))
+	}
+	if written > maxBytes {
+		return cleanup(fmt.Errorf("归档实际大小超过上限 (%d 字节, %s)", maxBytes, SanitizeURLForLog(rawURL)))
+	}
+	if err := out.Sync(); err != nil {
+		return cleanup(fmt.Errorf("同步归档文件失败: %w", err))
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(destPath)
+		return 0, "", fmt.Errorf("关闭归档文件失败: %w", err)
+	}
+	return written, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func (c *GitHubClient) configureBaseAndHosts(rawBase string, testHosts []string) error {

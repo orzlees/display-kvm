@@ -24,6 +24,7 @@ import (
 	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/model"
 	"github.com/orzlee/displayKvm/internal/settings"
+	"github.com/orzlee/displayKvm/internal/update"
 )
 
 type options struct {
@@ -35,6 +36,10 @@ type options struct {
 }
 
 func main() {
+	// 早于参数解析、配置加载与 IPC 独占锁接管 --internal-update-relay 接力助手模式。
+	if handled, code := update.RunRelayFromArgs(os.Args[1:], update.RelayRuntimeOptions{}); handled {
+		os.Exit(code)
+	}
 	opts, err := parseOptions(os.Args[1:], loginstart.LoadServiceProfile)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -112,6 +117,9 @@ func parseOptions(args []string, load func(string) (loginstart.ServiceProfile, e
 }
 
 func run(ctx context.Context, opts options) (result error) {
+	// 早于日志、配置与 IPC 独占锁执行冷启动暂存更新无锁快检与接力提交。
+	update.MaybeCommitOnColdStart(update.RoleDaemon, os.Args[1:], update.ColdStartOptions{})
+
 	// 启动早期即以默认临时目录 + warn 兜底初始化 displaykvmd.log，
 	// 保证在读取 settings.json 之前、读取失败或被桌面 DaemonLauncher 脱离拉起（无 stdout/stderr）时
 	// 都能稳定记录启动诊断；日志目录异常绝不阻断守护进程启动。

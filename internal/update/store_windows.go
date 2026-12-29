@@ -296,3 +296,22 @@ func (l *LockHandle) Release() error {
 	l.file = nil
 	return f.Close()
 }
+
+// createPrivateStageDir 通过 winsec.CreatePrivateDirectory 以当前用户独占受保护 DACL 创建暂存目录。
+func createPrivateStageDir(stageDir string) error {
+	sid, err := winsec.CurrentUserSID()
+	if err != nil {
+		return winErr(model.CodePermissionDenied, "读取当前用户SID失败", err)
+	}
+	created, err := winsec.CreatePrivateDirectory(stageDir, sid)
+	if err != nil {
+		return winErr(model.CodeIO, "创建Windows私有暂存目录失败", err)
+	}
+	if !created {
+		return winErr(model.CodeIO, "暂存目录名称冲突", os.ErrExist)
+	}
+	return nil
+}
+
+// syncDirBestEffort 在 Windows 上无需对目录句柄执行 Unix 语义的 fsync。
+func syncDirBestEffort(string) error { return nil }

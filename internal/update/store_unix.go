@@ -247,3 +247,20 @@ func (l *LockHandle) Release() error {
 	l.file = nil
 	return errors.Join(syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
 }
+
+// createPrivateStageDir 以当前用户独占 0700 权限原子创建隐藏暂存目录（绝不覆盖已存在路径）。
+func createPrivateStageDir(stageDir string) error {
+	if err := os.Mkdir(stageDir, 0o700); err != nil {
+		return model.NewError(unixErrCode(err), "创建暂存目录失败", err)
+	}
+	if err := os.Chmod(stageDir, 0o700); err != nil {
+		_ = os.RemoveAll(stageDir)
+		return model.NewError(unixErrCode(err), "设置暂存目录权限失败", err)
+	}
+	return nil
+}
+
+// syncDirBestEffort 在 Unix 上对目录执行 fsync，保证 rename/创建元数据落盘。
+func syncDirBestEffort(dir string) error {
+	return syncUnixDir(dir)
+}

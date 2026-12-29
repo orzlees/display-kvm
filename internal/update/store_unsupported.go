@@ -19,3 +19,9 @@ func TryAcquireLock(string) (*LockHandle, error) {
 
 // Release 释放锁句柄。
 func (l *LockHandle) Release() error { return nil }
+
+func createPrivateStageDir(string) error {
+	return model.NewError(model.CodeUnsupportedOperation, "当前平台不支持创建私有暂存目录", nil)
+}
+
+func syncDirBestEffort(string) error { return nil }

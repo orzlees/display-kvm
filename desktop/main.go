@@ -19,6 +19,7 @@ import (
 	"github.com/orzlee/displayKvm/internal/logging"
 	"github.com/orzlee/displayKvm/internal/loginstart"
 	"github.com/orzlee/displayKvm/internal/settings"
+	"github.com/orzlee/displayKvm/internal/update"
 )
 
 // hostBridgeAdapter 将 desktop/api.HostBridge 桥接至 Wails 原生宿主主题管理、事件总线与按需后台拉起。
@@ -255,6 +256,12 @@ func main() {
 }
 
 func runMain() error {
+	// 早于 Wails / 单实例锁 / 日志与配置初始化接管接力助手或冷启动暂存更新提交。
+	if handled, code := update.RunRelayFromArgs(os.Args[1:], update.RelayRuntimeOptions{}); handled {
+		os.Exit(code)
+	}
+	update.MaybeCommitOnColdStart(update.RoleDesktop, os.Args[1:], update.ColdStartOptions{})
+
 	// 启动最早期即以默认临时目录 + warn 兜底初始化 desktop.log，
 	// 读取 settings.json 成功后立即热切换至配置参数；日志异常绝不阻断桌面端启动。
 	bootstrapLogManager, closeBootstrapLogging := initDesktopBootstrapLogging()

@@ -84,15 +84,30 @@ type State struct {
 	LastErrorAt           *time.Time   `json:"last_error_at,omitempty"`
 }
 
+// StagedFileEntry 描述暂存目录中待提交的单个文件或校验目标及其预期摘要。
+type StagedFileEntry struct {
+	RelPath    string `json:"rel_path"`
+	TargetPath string `json:"target_path"`
+	SHA256     string `json:"sha256"`
+	Executable bool   `json:"executable,omitempty"`
+	Category   string `json:"category,omitempty"` // binary | tool | lib | meta | app
+}
+
 // StagedReadyMeta 描述已完整校验并就绪的暂存更新元数据（staged-ready.json）。
 type StagedReadyMeta struct {
-	SchemaVersion int      `json:"schema_version"`
-	Version       string   `json:"version"`
-	Topology      Topology `json:"topology"`
-	InstallDir    string   `json:"install_dir"`
-	StagedDir     string   `json:"staged_dir"`
-	AssetNames    []string `json:"asset_names"`
-	CreatedAt     string   `json:"created_at"`
+	SchemaVersion      int               `json:"schema_version"`
+	Version            string            `json:"version"`
+	Topology           Topology          `json:"topology"`
+	InstallDir         string            `json:"install_dir"`
+	AppBundleDir       string            `json:"app_bundle_dir,omitempty"`
+	StagedDir          string            `json:"staged_dir"`
+	AssetNames         []string          `json:"asset_names"`
+	RelayRelPath       string            `json:"relay_rel_path,omitempty"`
+	RelaySHA256        string            `json:"relay_sha256,omitempty"`
+	NativeToolsChanged bool              `json:"native_tools_changed,omitempty"`
+	ChecksumFiles      map[string]string `json:"checksum_files,omitempty"`
+	Files              []StagedFileEntry `json:"files,omitempty"`
+	CreatedAt          string            `json:"created_at"`
 }
 
 // LockHandle 表示已取得的跨进程 update.lock 排他锁。
