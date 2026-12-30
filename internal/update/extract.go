@@ -107,7 +107,7 @@ func extractTarGzSafe(archivePath string, tr *extractTracker) error {
 					return err
 				}
 			}
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			if hdr.Size < 0 {
 				return fmt.Errorf("tar 文件条目大小无效: %q", hdr.Name)
 			}
