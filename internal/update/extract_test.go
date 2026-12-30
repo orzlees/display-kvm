@@ -434,3 +434,41 @@ func TestDownloadArchiveToFile_StreamRedirectAndOversizeCleanup(t *testing.T) {
 		t.Fatalf("超限临时文件未被清理: %v", err)
 	}
 }
+
+func TestValidateSafeRelPath_RejectsDriveAndADSColons(t *testing.T) {
+	cases := []struct {
+		name    string
+		rel     string
+		wantErr bool
+	}{
+		{name: "valid_top_level_exe", rel: "displaykvmd.exe", wantErr: false},
+		{name: "valid_nested_file", rel: "payload/displaykvmd.exe", wantErr: false},
+		{name: "valid_macos_bundle_path", rel: "DisplayKvm.app/Contents/MacOS/displaykvm", wantErr: false},
+		{name: "valid_version_dots_dashes", rel: "assets/v26.02.01-beta_1/file.json", wantErr: false},
+		{name: "reject_drive_abs_slash", rel: "C:/evil/displaykvmd.exe", wantErr: true},
+		{name: "reject_drive_relative", rel: "C:displaykvmd.exe", wantErr: true},
+		{name: "reject_lowercase_drive_relative", rel: "d:sub/displaykvmd.exe", wantErr: true},
+		{name: "reject_ntfs_ads_zone_identifier", rel: "payload/displaykvmd.exe:Zone.Identifier", wantErr: true},
+		{name: "reject_ntfs_ads_data_stream", rel: "payload/file.txt::$DATA", wantErr: true},
+		{name: "reject_leading_colon", rel: ":hidden", wantErr: true},
+		{name: "reject_colon_in_dir_segment", rel: "sub/a:b/displaykvmd.exe", wantErr: true},
+		{name: "reject_empty", rel: "", wantErr: true},
+		{name: "reject_leading_slash", rel: "/etc/passwd", wantErr: true},
+		{name: "reject_trailing_slash", rel: "payload/", wantErr: true},
+		{name: "reject_backslash", rel: `payload\displaykvmd.exe`, wantErr: true},
+		{name: "reject_parent_traversal", rel: "../evil", wantErr: true},
+		{name: "reject_dot_segment", rel: "payload/./displaykvmd.exe", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateSafeRelPath(tc.rel)
+			if tc.wantErr && err == nil {
+				t.Fatalf("validateSafeRelPath(%q) 预期拒绝，但实际放行", tc.rel)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("validateSafeRelPath(%q) 误杀合法路径: %v", tc.rel, err)
+			}
+		})
+	}
+}

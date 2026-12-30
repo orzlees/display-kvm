@@ -226,23 +226,24 @@ func TestStopUpdateManager_CancelsHalfStageAndPreservesVerifiedStagedReady(t *te
 	if err := os.MkdirAll(readyDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	prevAssets, err := update.TargetAssets(update.TopologyCoreOnly, runtime.GOOS, runtime.GOARCH, "v26.01.02")
+	if err != nil {
+		t.Fatal(err)
+	}
 	meta := update.StagedReadyMeta{
 		SchemaVersion: update.StateSchemaVersion,
 		Version:       "v26.01.02",
 		Topology:      update.TopologyCoreOnly,
 		InstallDir:    installDir,
 		StagedDir:     readyDir,
-		AssetNames:    []string{"displaykvm-v26.01.02-linux-amd64.tar.gz"},
+		AssetNames:    prevAssets,
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
-	rawMeta, _ := json.Marshal(meta)
+	rawMeta, _, err := update.WriteStagedReadyAtomic(stateDir, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(readyDir, update.StagedReadyFileName), rawMeta, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(update.StagedReadyPath(stateDir), rawMeta, 0o600); err != nil {
 		t.Fatal(err)
 	}
 

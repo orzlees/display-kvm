@@ -173,7 +173,8 @@ func parseSHA256SUMSFile(sumsPath string) (map[string]string, error) {
 
 func validateSafeRelPath(rel string) error {
 	if rel == "" || strings.HasPrefix(rel, "/") || strings.HasSuffix(rel, "/") ||
-		strings.ContainsRune(rel, '\\') || hasControlOrNul(rel) || path.Clean(rel) != rel {
+		strings.ContainsRune(rel, '\\') || strings.ContainsRune(rel, ':') ||
+		hasControlOrNul(rel) || path.Clean(rel) != rel {
 		return fmt.Errorf("相对路径格式无效: %q", rel)
 	}
 	for _, seg := range strings.Split(rel, "/") {

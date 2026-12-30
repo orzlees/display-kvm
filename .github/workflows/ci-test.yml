@@ -164,3 +164,4 @@ jobs:
       - uses: ./.github/actions/frontend-verify
         with:
           node-version: '22'
+          go-version: ${{ env.GO_VERSION }}

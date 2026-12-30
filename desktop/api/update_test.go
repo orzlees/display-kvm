@@ -243,9 +243,6 @@ func TestUpdateREST_ApplyRestartBusyConflictAndSuccessAndOpenRelease(t *testing.
 	}
 	stateDir := filepath.Join(root, "update")
 	installDir := filepath.Join(root, "install")
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.MkdirAll(installDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -265,22 +262,26 @@ func TestUpdateREST_ApplyRestartBusyConflictAndSuccessAndOpenRelease(t *testing.
 		t.Fatal(err)
 	}
 	relaySum := sha256.Sum256(relayBytes)
+	assets, err := update.TargetAssets(update.TopologyCoreOnly, runtime.GOOS, runtime.GOARCH, "v99.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	meta := update.StagedReadyMeta{
 		SchemaVersion: update.StateSchemaVersion,
 		Version:       "v99.0.0",
 		Topology:      update.TopologyCoreOnly,
 		InstallDir:    installDir,
 		StagedDir:     stageDir,
-		AssetNames:    []string{"displaykvm-v99.0.0-linux-amd64.tar.gz"},
+		AssetNames:    assets,
 		RelayRelPath:  relayRel,
 		RelaySHA256:   hex.EncodeToString(relaySum[:]),
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
-	rawMeta, _ := json.Marshal(meta)
-	if err := os.WriteFile(filepath.Join(stageDir, update.StagedReadyFileName), rawMeta, 0o600); err != nil {
+	rawMeta, _, err := update.WriteStagedReadyAtomic(stateDir, meta)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(update.StagedReadyPath(stateDir), rawMeta, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(stageDir, update.StagedReadyFileName), rawMeta, 0o600); err != nil {
 		t.Fatal(err)
 	}
 

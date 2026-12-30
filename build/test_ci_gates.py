@@ -270,6 +270,8 @@ class CiWorkflowAndHygieneTests(unittest.TestCase):
         self.assertNotIn(".conclusion", lint_action)
 
         fe_action = (ACTIONS_DIR / "frontend-verify" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e", fe_action)
+        self.assertIn("cache: false", fe_action)
         self.assertIn("npm ci --no-audit --no-fund", fe_action)
         self.assertIn(
             "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest build/linux/test_bundle.py build/test_ci_artifacts.py build/test_ci_gates.py build/test_windows_ci_guards.py",
@@ -390,7 +392,25 @@ class CiWorkflowAndHygieneTests(unittest.TestCase):
         lint_act = (ACTIONS_DIR / "go-lint-gate" / "action.yml").read_text(encoding="utf-8")
         self.assertIn(f"default: '{go_ver}'", lint_act)
         self.assertIn(f"default: '{gl_ver}'", lint_act)
-        self.assertIn(f"default: '{node_ver}'", (ACTIONS_DIR / "frontend-verify" / "action.yml").read_text(encoding="utf-8"))
+        fe_act = (ACTIONS_DIR / "frontend-verify" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn(f"default: '{node_ver}'", fe_act)
+        self.assertIn(f"default: '{go_ver}'", fe_act)
+        self.assertIn(f"go-version: ${{{{ inputs.go-version || '{go_ver}' }}}}", fe_act)
+
+        for wf in (CI_WORKFLOW_PATH, BUILD_WORKFLOW_PATH):
+            wf_text = wf.read_text(encoding="utf-8")
+            m = re.search(
+                r"^(?P<indent>[ \t]*)-\s+uses:\s+\./\.github/actions/frontend-verify[ \t]*\r?\n"
+                r"(?P<block>(?:(?P=indent)[ \t]+[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)*)",
+                wf_text,
+                flags=re.MULTILINE,
+            )
+            self.assertIsNotNone(m, f"{wf.name} 缺少 ./.github/actions/frontend-verify 调用")
+            self.assertIn(
+                "go-version: ${{ env.GO_VERSION }}",
+                m.group("block"),
+                f"{wf.name} 调用 frontend-verify 时必须显式绑定 go-version: ${{{{ env.GO_VERSION }}}}",
+            )
 
 
 @unittest.skipIf(os.name == "nt", "Unix bash 工作流片段实跑仅在 Unix 执行")

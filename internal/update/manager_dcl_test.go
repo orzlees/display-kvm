@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -187,6 +188,9 @@ func seedStagedReadyFixture(t *testing.T, version, assetName string) (stateDir, 
 	stateDir = realTempStateDir(t)
 	installDir = filepath.Join(filepath.Dir(stateDir), "install")
 	readyDir = filepath.Join(stateDir, StageDirPrefix+strings.ReplaceAll(version, ".", "-"))
+	if err := ensurePrivateStateDir(stateDir); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(readyDir, stagePayloadDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -244,12 +248,13 @@ func newStagedTestManager(
 ) *Manager {
 	t.Helper()
 	fetcher, keys := signedReleaseFetcher(t, remoteTag, remoteAsset)
-	eval, stat, readBI := makeVirtualFS(map[string]string{filepath.Join(installDir, "displaykvmd"): "github.com/orzlee/displayKvm"})
+	virtualSelfExe := path.Join("/opt/dk", "displaykvmd")
+	eval, stat, readBI := makeVirtualFS(map[string]string{virtualSelfExe: "github.com/orzlee/displayKvm"})
 	mgr, err := NewManager(ManagerOptions{
 		Client:            fetcher,
 		StateDir:          stateDir,
 		InstallDir:        installDir,
-		SelfExe:           filepath.Join(installDir, "displaykvmd"),
+		SelfExe:           virtualSelfExe,
 		GOOS:              "linux",
 		GOARCH:            "amd64",
 		CurrentVersion:    "v26.01.01",
@@ -392,9 +397,10 @@ func TestManager_ETagBypassAutoStageStagedHealAndTopologyRecovery(t *testing.T) 
 			t.Fatal(err)
 		}
 		fetcher, keys := signedReleaseFetcher(t, "v26.02.01", asset)
-		eval, stat, readBI := makeVirtualFS(map[string]string{filepath.Join(installDir, "displaykvmd"): "github.com/orzlee/displayKvm"})
+		virtualSelfExe := path.Join("/opt/dk", "displaykvmd")
+		eval, stat, readBI := makeVirtualFS(map[string]string{virtualSelfExe: "github.com/orzlee/displayKvm"})
 		mgr, err := NewManager(ManagerOptions{
-			Client: fetcher, StateDir: stateDir, InstallDir: installDir, SelfExe: filepath.Join(installDir, "displaykvmd"),
+			Client: fetcher, StateDir: stateDir, InstallDir: installDir, SelfExe: virtualSelfExe,
 			GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v26.01.01", IsDevBuild: boolPtr(false),
 			TrustedKeys: keys, InitialSettings: settings.DefaultUpdateSettings(),
 			EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,
@@ -624,7 +630,10 @@ func TestManager_ETagBypassOnDegradation(t *testing.T) {
 			if tc.dropKeys {
 				keys = map[string][32]byte{}
 			}
-			selfExe := filepath.Join(installDir, "displaykvmd")
+			selfExe := path.Join("/opt/dk", "displaykvmd")
+			if !tc.seeded {
+				selfExe = path.Join(installDir, "displaykvmd")
+			}
 			files := map[string]string{selfExe: "github.com/orzlee/displayKvm"}
 			var autostartFn func(context.Context) string
 			if tc.manualOnly {
@@ -665,9 +674,10 @@ func TestManager_FailStateClearsInvalidStagedPointers(t *testing.T) {
 				return CheckResult{ETag: `"etag-bad"`, Release: &ReleaseInfo{TagName: "bad-tag"}}, nil
 			},
 		}
-		eval, stat, readBI := makeVirtualFS(map[string]string{filepath.Join(installDir, "displaykvmd"): "github.com/orzlee/displayKvm"})
+		virtualSelfExe := path.Join("/opt/dk", "displaykvmd")
+		eval, stat, readBI := makeVirtualFS(map[string]string{virtualSelfExe: "github.com/orzlee/displayKvm"})
 		mgr, err := NewManager(ManagerOptions{
-			Client: fetcher, StateDir: stateDir, InstallDir: installDir, SelfExe: filepath.Join(installDir, "displaykvmd"),
+			Client: fetcher, StateDir: stateDir, InstallDir: installDir, SelfExe: virtualSelfExe,
 			GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v26.01.01", IsDevBuild: boolPtr(false),
 			InitialSettings: settings.DefaultUpdateSettings(),
 			EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,
@@ -691,9 +701,10 @@ func TestManager_FailStateClearsInvalidStagedPointers(t *testing.T) {
 				return CheckResult{}, errors.New("temporary network outage")
 			},
 		}
-		eval, stat, readBI := makeVirtualFS(map[string]string{filepath.Join(installDir, "displaykvmd"): "github.com/orzlee/displayKvm"})
+		virtualSelfExe := path.Join("/opt/dk", "displaykvmd")
+		eval, stat, readBI := makeVirtualFS(map[string]string{virtualSelfExe: "github.com/orzlee/displayKvm"})
 		mgr, err := NewManager(ManagerOptions{
-			Client: fetcher, StateDir: stateDir, InstallDir: installDir, SelfExe: filepath.Join(installDir, "displaykvmd"),
+			Client: fetcher, StateDir: stateDir, InstallDir: installDir, SelfExe: virtualSelfExe,
 			GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v26.01.01", IsDevBuild: boolPtr(false),
 			InitialSettings: settings.DefaultUpdateSettings(),
 			EvalSymlinksFunc: eval, StatFunc: stat, ReadBuildInfoFunc: readBI,

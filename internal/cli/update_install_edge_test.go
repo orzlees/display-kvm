@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,8 +16,8 @@ import (
 func TestUpdateInstall_NonReadyTerminalStatesMustNotReturnOK(t *testing.T) {
 	t.Run("离线退避跳过留存available不得假成功", func(t *testing.T) {
 		root := testRealDir(t)
-		stateDir := root + "/update"
-		cfgPath := root + "/settings.json"
+		stateDir := filepath.Join(root, "update")
+		cfgPath := filepath.Join(root, "settings.json")
 		writeTestSettingsFile(t, cfgPath, settings.NewDocument())
 
 		nextAllowed := fixedTime.Add(time.Hour)
@@ -57,7 +58,7 @@ func TestUpdateInstall_NonReadyTerminalStatesMustNotReturnOK(t *testing.T) {
 	})
 
 	t.Run("在线终态回退idle(canceled)不得假成功", func(t *testing.T) {
-		stateDir := testRealDir(t)
+		stateDir := filepath.Join(testRealDir(t), "update")
 		f := &fakeClient{
 			managementFn: func(_ context.Context, req model.ManagementRequest) (model.ManagementResponse, error) {
 				switch req.Action {
@@ -113,8 +114,8 @@ func TestUpdateInstall_NonReadyTerminalStatesMustNotReturnOK(t *testing.T) {
 
 func TestUpdateConfigOnlineSave_ReadBackFailureMergesPatch(t *testing.T) {
 	root := testRealDir(t)
-	cfgPath := root + "/settings.json"
-	stateDir := root + "/update"
+	cfgPath := filepath.Join(root, "settings.json")
+	stateDir := filepath.Join(root, "update")
 	doc := settings.NewDocument()
 	doc.SetUpdateSettings(settings.UpdateSettings{AutoCheck: false, AutoInstall: false, IncludePrerelease: true, CheckIntervalDays: 7})
 	writeTestSettingsFile(t, cfgPath, doc)

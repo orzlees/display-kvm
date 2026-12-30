@@ -203,7 +203,7 @@ func TestIsHolderAliveAndPIDReuseDefense(t *testing.T) {
 func TestRecoverStaleLease_SweepsOrphanOrPreservesStagedReady(t *testing.T) {
 	stateDir := realTempStateDir(t)
 	installDir := filepath.Join(filepath.Dir(stateDir), "install")
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+	if err := ensurePrivateStateDir(stateDir); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(installDir, 0o700); err != nil {
@@ -282,5 +282,12 @@ func TestRecoverStaleLease_SweepsOrphanOrPreservesStagedReady(t *testing.T) {
 	st3 := State{SchemaVersion: StateSchemaVersion, Status: StatusDownloading, Holder: &live}
 	if rec, err := RecoverStaleLease(stateDir, installDir, &st3); err != nil || rec || st3.Status != StatusDownloading {
 		t.Fatalf("活跃持锁者不应被误恢复: rec=%t err=%v st=%+v", rec, err, st3)
+	}
+
+	// 场景 D：WriteStagedReadyAtomic 空白状态目录快速失败
+	for _, badDir := range []string{"", "   "} {
+		if _, _, err := WriteStagedReadyAtomic(badDir, meta); err == nil {
+			t.Fatalf("WriteStagedReadyAtomic(%q) 应当快速失败", badDir)
+		}
 	}
 }

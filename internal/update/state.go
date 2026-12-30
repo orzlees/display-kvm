@@ -3,6 +3,8 @@ package update
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -216,6 +218,30 @@ func WriteStateAtomic(stateDir string, st State) error {
 		return fmt.Errorf("更新状态超过上限 (%d > %d)", len(encoded), MaxStateBytes)
 	}
 	return writePrivateFileAtomic(stateDir, StateFileName, encoded)
+}
+
+// WriteStagedReadyAtomic 校验大小并经平台私有原子写盘将 staged-ready.json 持久化到状态目录，
+// 返回实际落盘的规范 JSON 字节与十六进制 SHA-256 摘要，便于调用方同步写入暂存目录副本。
+func WriteStagedReadyAtomic(stateDir string, meta StagedReadyMeta) ([]byte, string, error) {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil, "", errors.New("更新状态目录不能为空")
+	}
+	if meta.SchemaVersion == 0 {
+		meta.SchemaVersion = StateSchemaVersion
+	}
+	encoded, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return nil, "", fmt.Errorf("编码 staged-ready.json 失败: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	if len(encoded) > MaxStateBytes {
+		return nil, "", fmt.Errorf("staged-ready.json 超过大小上限 (%d > %d)", len(encoded), MaxStateBytes)
+	}
+	if err := writePrivateFileAtomic(stateDir, StagedReadyFileName, encoded); err != nil {
+		return nil, "", err
+	}
+	sum := sha256.Sum256(encoded)
+	return encoded, hex.EncodeToString(sum[:]), nil
 }
 
 // AcquireLockBlocking 在有界超时与 ctx 取消范围内轮询获取跨进程 update.lock。

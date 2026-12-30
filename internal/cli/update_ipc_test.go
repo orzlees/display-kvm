@@ -8,6 +8,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -93,8 +95,8 @@ func TestVersionCommand_OnlineDaemonAndOfflineFallback(t *testing.T) {
 
 func TestUpdateStatusAndConfig_OnlineIPC(t *testing.T) {
 	root := testRealDir(t)
-	cfgPath := root + "/settings.json"
-	stateDir := root + "/update"
+	cfgPath := filepath.Join(root, "settings.json")
+	stateDir := filepath.Join(root, "update")
 
 	var mu sync.Mutex
 	curCfg := model.ManagementUpdateConfig{AutoCheck: true, AutoInstall: true, CheckIntervalDays: 1}
@@ -389,8 +391,8 @@ func TestUpdateInstall_OfflineManualStageWithAutoInstallFalse(t *testing.T) {
 	}
 
 	root := testRealDir(t)
-	stateDir := root + "/update"
-	cfgPath := root + "/settings.json"
+	stateDir := filepath.Join(root, "update")
+	cfgPath := filepath.Join(root, "settings.json")
 	doc := settings.NewDocument()
 	// 显式关闭 auto_install=false，验证手动 `update install` 仍可在 8 门禁通过后主动暂存
 	doc.SetUpdateSettings(settings.UpdateSettings{AutoCheck: true, AutoInstall: false, IncludePrerelease: false, CheckIntervalDays: 1})
@@ -409,7 +411,7 @@ func TestUpdateInstall_OfflineManualStageWithAutoInstallFalse(t *testing.T) {
 		NewUpdateStage: func(update.ReleaseFetcher) func(context.Context, update.StageRequest) (update.StageResult, error) {
 			return func(_ context.Context, req update.StageRequest) (update.StageResult, error) {
 				stageCalled++
-				return update.StageResult{StagedDir: root + "/staged-v99"}, nil
+				return update.StageResult{StagedDir: filepath.Join(root, "staged-v99")}, nil
 			}
 		},
 		Now: func() time.Time { return fixedTime },
@@ -555,29 +557,31 @@ func TestResolveSettingsPath_LoginStartAndUserConfigDirAndOnlineDaemon(t *testin
 	doc.SetUpdateSettings(settings.UpdateSettings{AutoCheck: false, AutoInstall: false, CheckIntervalDays: 15})
 	writeTestSettingsFile(t, customSettings, doc)
 
-	// 1. 不注入 Options.SettingsPath：优先使用 loginstart ServiceProfile.ConfigPath
-	profileDir := filepath.Join(cfgDir, "DisplayKVM")
-	if err := os.MkdirAll(profileDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	rawProfile, err := json.Marshal(loginstart.ServiceProfile{
-		Version:    2,
-		ConfigPath: customSettings,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(profileDir, "startup.json"), rawProfile, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// 1. 不注入 Options.SettingsPath：优先使用 loginstart ServiceProfile.ConfigPath（经生产私有 ACL 落盘）
 	lsMgr, err := loginstart.New(loginstart.Options{
 		Environment: func() (loginstart.Environment, error) {
 			return loginstart.Environment{ConfigDir: cfgDir, HomeDir: homeDir, UID: os.Getuid()}, nil
 		},
-		Run: func(context.Context, string, ...string) ([]byte, error) { return nil, nil },
+		Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "/bin/launchctl" && len(args) > 0 {
+				if args[0] == "print-disabled" {
+					return []byte("disabled services = {\n}\n"), nil
+				}
+				if args[0] == "print" && len(args) > 1 {
+					return []byte(fmt.Sprintf("Could not find service %q in domain for user gui: %d", filepath.Base(args[1]), os.Getuid())), errors.New("not loaded")
+				}
+			}
+			return nil, nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if res, err := lsMgr.SaveProfile(context.Background(), loginstart.ServiceProfile{
+		Version:    2,
+		ConfigPath: customSettings,
+	}); err != nil || res.Saved == nil || !*res.Saved {
+		t.Fatalf("SaveProfile 失败: res=%+v err=%v", res, err)
 	}
 
 	var out, errBuf bytes.Buffer

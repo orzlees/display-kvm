@@ -380,7 +380,11 @@ func TestUpdateREST_ApplyRestartRejectsTamperedOrTraversalRelayBeforeStopDaemon(
 		tamper   bool
 	}{
 		{"路径穿越相对路径", "../outside-relay", false},
+		{"Windows反斜杠穿越相对路径", `..\outside-relay`, false},
 		{"绝对路径绕过", "/tmp/evil", false},
+		{"Windows盘符绝对路径绕过", `C:\evil\relay.exe`, false},
+		{"Windows盘符正斜杠白名单文件名绕过", "C:/evil/displaykvmd.exe", false},
+		{"Windows UNC路径绕过", `\\evil\share\relay.exe`, false},
 		{"接力助手字节被篡改", validRelayRel, true},
 	}
 
@@ -393,9 +397,6 @@ func TestUpdateREST_ApplyRestartRejectsTamperedOrTraversalRelayBeforeStopDaemon(
 			stateDir := filepath.Join(root, "update")
 			installDir := filepath.Join(root, "install")
 			stageDir := filepath.Join(installDir, update.StageDirPrefix+"v99.0.0-badrelay")
-			if err := os.MkdirAll(stateDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
 			relayBytes := []byte("original-relay-binary")
 			relaySum := sha256.Sum256(relayBytes)
 			relayFile := filepath.Join(stageDir, filepath.FromSlash(validRelayRel))
@@ -409,22 +410,26 @@ func TestUpdateREST_ApplyRestartRejectsTamperedOrTraversalRelayBeforeStopDaemon(
 			if err := os.WriteFile(relayFile, writeBytes, 0o700); err != nil {
 				t.Fatal(err)
 			}
+			assets, err := update.TargetAssets(update.TopologyCoreOnly, runtime.GOOS, runtime.GOARCH, "v99.0.0")
+			if err != nil {
+				t.Fatal(err)
+			}
 			meta := update.StagedReadyMeta{
 				SchemaVersion: update.StateSchemaVersion,
 				Version:       "v99.0.0",
 				Topology:      update.TopologyCoreOnly,
 				InstallDir:    installDir,
 				StagedDir:     stageDir,
-				AssetNames:    []string{"displaykvm-v99.0.0-linux-amd64.tar.gz"},
+				AssetNames:    assets,
 				RelayRelPath:  tc.relayRel,
 				RelaySHA256:   hex.EncodeToString(relaySum[:]),
 				CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 			}
-			rawMeta, _ := json.Marshal(meta)
-			if err := os.WriteFile(filepath.Join(stageDir, update.StagedReadyFileName), rawMeta, 0o600); err != nil {
+			rawMeta, _, err := update.WriteStagedReadyAtomic(stateDir, meta)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(update.StagedReadyPath(stateDir), rawMeta, 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(stageDir, update.StagedReadyFileName), rawMeta, 0o600); err != nil {
 				t.Fatal(err)
 			}
 

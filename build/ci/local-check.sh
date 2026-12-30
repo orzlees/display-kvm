@@ -455,6 +455,12 @@ check_composite_actions_alignment() {
     echo "local-check: $act_fe 默认 node-version（${got:-<空>}）与 build/version-pins.env（${expected_node}）不一致" >&2
     return 1
   fi
+
+  got=$(extract_action_input_default "$act_fe" "go-version")
+  if [ "$got" != "$expected_go" ]; then
+    echo "local-check: $act_fe 默认 go-version（${got:-<空>}）与 build/version-pins.env（${expected_go}）不一致" >&2
+    return 1
+  fi
 }
 
 strip_version_prefix() {

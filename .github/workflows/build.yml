@@ -163,6 +163,7 @@ jobs:
       - uses: ./.github/actions/frontend-verify
         with:
           node-version: '22'
+          go-version: ${{ env.GO_VERSION }}
       - name: 打包前端构建产物与许可目录并生成 SHA-256
         shell: bash
         run: |

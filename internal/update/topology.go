@@ -226,35 +226,188 @@ func resolveCleanPath(goos, raw string, evalSymlinks func(string) (string, error
 	return topoClean(goos, raw)
 }
 
-func topoClean(goos, p string) string {
-	if goos == "windows" && strings.Contains(p, `\`) {
-		return strings.ReplaceAll(path.Clean(strings.ReplaceAll(p, `\`, "/")), "/", `\`)
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isWinSep(b byte) bool {
+	return b == '\\' || b == '/'
+}
+
+// isRootOnlyWindowsVolume 判断 Windows 卷前缀是否不存在“盘符相对路径”概念（始终以卷根为根），
+// 覆盖标准 UNC（\\server\share）、扩展 UNC（\\?\UNC\server\share）及卷 GUID 前缀（\\?\Volume{...}），
+// 仅排除扩展盘符前缀（\\?\C:）。
+func isRootOnlyWindowsVolume(vol string) bool {
+	if !strings.HasPrefix(vol, `\\`) {
+		return false
 	}
-	return filepath.Clean(p)
+	if len(vol) == 6 && strings.HasPrefix(vol, `\\?\`) && isASCIIAlpha(vol[4]) && vol[5] == ':' {
+		return false
+	}
+	return true
+}
+
+func stripWindowsExtendedPrefix(p string) string {
+	if strings.HasPrefix(p, `\\?\UNC\`) {
+		return `\\` + p[len(`\\?\UNC\`):]
+	}
+	if len(p) >= 6 && strings.HasPrefix(p, `\\?\`) && isASCIIAlpha(p[4]) && p[5] == ':' {
+		return p[4:]
+	}
+	return p
+}
+
+func splitWindowsVolume(p string) (vol, rest string) {
+	if len(p) >= 2 && isASCIIAlpha(p[0]) && p[1] == ':' {
+		return p[:2], p[2:]
+	}
+	// 扩展长度前缀：\\?\C:\...、\\?\UNC\server\share\... 或 \\?\Volume{...}\...
+	if len(p) >= 4 && isWinSep(p[0]) && isWinSep(p[1]) && p[2] == '?' && isWinSep(p[3]) {
+		after := p[4:]
+		if len(after) >= 2 && isASCIIAlpha(after[0]) && after[1] == ':' {
+			return `\\?\` + after[:2], after[2:]
+		}
+		if len(after) >= 4 && strings.EqualFold(after[:3], "UNC") && isWinSep(after[3]) {
+			norm := strings.ReplaceAll(after[4:], `\`, "/")
+			parts := strings.SplitN(norm, "/", 3)
+			if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
+				vol = `\\?\UNC\` + parts[0] + `\` + parts[1]
+				if len(parts) == 3 {
+					return vol, "/" + parts[2]
+				}
+				return vol, ""
+			}
+			return "", p
+		}
+		norm := strings.ReplaceAll(after, `\`, "/")
+		parts := strings.SplitN(norm, "/", 2)
+		if parts[0] != "" && !strings.EqualFold(parts[0], "UNC") {
+			vol = `\\?\` + parts[0]
+			if len(parts) == 2 {
+				return vol, "/" + parts[1]
+			}
+			return vol, ""
+		}
+		return "", p
+	}
+	// 标准 UNC：\\server\share\...
+	if len(p) >= 5 && isWinSep(p[0]) && isWinSep(p[1]) && !isWinSep(p[2]) {
+		norm := strings.ReplaceAll(p[2:], `\`, "/")
+		parts := strings.SplitN(norm, "/", 3)
+		if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
+			vol = `\\` + parts[0] + `\` + parts[1]
+			if len(parts) == 3 {
+				return vol, "/" + parts[2]
+			}
+			return vol, ""
+		}
+	}
+	return "", p
+}
+
+func cleanWindowsPath(p string) string {
+	if p == "" {
+		return "."
+	}
+	vol, rest := splitWindowsVolume(p)
+	norm := strings.ReplaceAll(rest, `\`, "/")
+	if vol != "" {
+		if norm == "" {
+			return vol
+		}
+		cleaned := path.Clean(norm)
+		// 统一无盘符相对语义的卷根（UNC、\\?\UNC\、\\?\Volume{...} 等）为无尾斜杠形态，避免同目录判定失配。
+		if isRootOnlyWindowsVolume(vol) && cleaned == "/" {
+			return vol
+		}
+		return vol + strings.ReplaceAll(cleaned, "/", `\`)
+	}
+	return strings.ReplaceAll(path.Clean(norm), "/", `\`)
+}
+
+func topoClean(goos, p string) string {
+	if goos == "windows" {
+		return cleanWindowsPath(p)
+	}
+	return path.Clean(p)
 }
 func topoDir(goos, p string) string {
-	if goos == "windows" && strings.Contains(p, `\`) {
-		return strings.ReplaceAll(path.Dir(strings.ReplaceAll(p, `\`, "/")), "/", `\`)
+	if goos == "windows" {
+		if p == "" {
+			return "."
+		}
+		vol, rest := splitWindowsVolume(p)
+		norm := strings.ReplaceAll(rest, `\`, "/")
+		if vol != "" {
+			if norm == "" {
+				if isRootOnlyWindowsVolume(vol) {
+					return vol
+				}
+				return vol + "."
+			}
+			d := path.Dir(path.Clean(norm))
+			if isRootOnlyWindowsVolume(vol) && d == "/" {
+				return vol
+			}
+			return vol + strings.ReplaceAll(d, "/", `\`)
+		}
+		return strings.ReplaceAll(path.Dir(path.Clean(norm)), "/", `\`)
 	}
-	return filepath.Dir(p)
+	return path.Dir(p)
 }
 func topoBase(goos, p string) string {
-	if goos == "windows" && strings.Contains(p, `\`) {
-		return path.Base(strings.ReplaceAll(p, `\`, "/"))
+	if goos == "windows" {
+		if p == "" {
+			return "."
+		}
+		vol, rest := splitWindowsVolume(p)
+		if vol != "" {
+			norm := strings.ReplaceAll(rest, `\`, "/")
+			if norm == "" {
+				return `\`
+			}
+			b := path.Base(norm)
+			if b == "/" {
+				return `\`
+			}
+			return b
+		}
+		b := path.Base(strings.ReplaceAll(p, `\`, "/"))
+		if b == "/" {
+			return `\`
+		}
+		return b
 	}
-	return filepath.Base(p)
+	return path.Base(p)
 }
 func topoJoin(goos string, elem ...string) string {
-	if goos == "windows" && len(elem) > 0 && strings.Contains(elem[0], `\`) {
-		parts := make([]string, len(elem))
-		for i, e := range elem {
-			parts[i] = strings.ReplaceAll(e, `\`, "/")
+	if goos == "windows" {
+		nonEmpty := make([]string, 0, len(elem))
+		for _, e := range elem {
+			if e != "" {
+				nonEmpty = append(nonEmpty, e)
+			}
 		}
-		return strings.ReplaceAll(path.Join(parts...), "/", `\`)
+		if len(nonEmpty) == 0 {
+			return ""
+		}
+		if len(nonEmpty) == 1 {
+			return cleanWindowsPath(nonEmpty[0])
+		}
+		first := nonEmpty[0]
+		tail := strings.Join(nonEmpty[1:], `\`)
+		// 盘符相对前缀（如 "C:"）或已以分隔符结尾时不再额外补 "\"，防止 ("C:", "sub") 错拼成 "C:\sub"。
+		if (len(first) == 2 && isASCIIAlpha(first[0]) && first[1] == ':') || isWinSep(first[len(first)-1]) {
+			return cleanWindowsPath(first + tail)
+		}
+		return cleanWindowsPath(first + `\` + tail)
 	}
-	return filepath.Join(elem...)
+	return path.Join(elem...)
 }
 func topoSameDir(goos, a, b string) bool {
 	ca, cb := topoClean(goos, a), topoClean(goos, b)
+	if goos == "windows" {
+		ca, cb = stripWindowsExtendedPrefix(ca), stripWindowsExtendedPrefix(cb)
+	}
 	return ca == cb || ((goos == "windows" || goos == "darwin") && strings.EqualFold(ca, cb))
 }

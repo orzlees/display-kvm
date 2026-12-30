@@ -6,6 +6,10 @@ inputs:
     description: 固定 Node.js 主版本（与 build/version-pins.env 中 NODE_VERSION 及 desktop/frontend/.nvmrc 对齐）
     required: false
     default: '22'
+  go-version:
+    description: 固定 Go 版本（与 build/version-pins.env 中 GO_VERSION 对齐，供 Python CI 单测编译 packaging/notices 签验）
+    required: false
+    default: '1.27.5'
 
 runs:
   using: composite
@@ -16,6 +20,12 @@ runs:
         node-version: ${{ inputs.node-version }}
         cache: 'npm'
         cache-dependency-path: 'desktop/frontend/package-lock.json'
+    - name: 安装固定版本 Go（供 Python 门禁单测编译 notices 签验）
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version: ${{ inputs.go-version || '1.27.5' }}
+        check-latest: false
+        cache: false
     - name: 前端依赖安装、Biome lint、TypeScript 检查、Vitest 单测、脚本测试与构建守卫
       shell: bash
       run: |

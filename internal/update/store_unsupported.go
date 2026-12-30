@@ -4,6 +4,10 @@ package update
 
 import "github.com/orzlee/displayKvm/internal/model"
 
+func ensurePrivateStateDir(string) error {
+	return model.NewError(model.CodeUnsupportedOperation, "当前平台不支持私有更新状态目录", nil)
+}
+
 func readPrivateStateFile(string, int64) ([]byte, error) {
 	return nil, model.NewError(model.CodeUnsupportedOperation, "当前平台不支持私有更新状态存储", nil)
 }
